@@ -19,6 +19,7 @@ use pika_core::search_index::ops::{
     flush_search_hot, has_eligible_tombstone_purge, plan_size_tiered_merges,
     sweep_search_tombstones, tombstone_gc_status,
 };
+use pika_core::search_index::pipeline::MAX_SEARCH_PLAN_HOT_JSON_BYTES;
 use pika_core::traits::{
     Clock, IdGen, Meta, MetaRead, MetaReadExt, MetaTx, Objects, SqlVal, ZstdCodec,
     assert_bind_limit,
@@ -191,16 +192,28 @@ struct SearchHotState {
     busy: bool,
     last_write: Option<i64>,
     count: usize,
+    /// UTF-8 text bytes plus 96 per row, compared with `flush_hot_bytes`.
     bytes: usize,
+    /// Upper bound of what `begin_search` charges against `MAX_SEARCH_PLAN_HOT_JSON_BYTES`.
+    search_json_bytes: usize,
     max_at: Option<i64>,
 }
 
 fn read_search_hot_state(r: &dyn MetaRead) -> anyhow::Result<SearchHotState> {
     let busy = is_setting_set(r, SETTING_SEARCH_BUSY_FLUSH)?;
     let last_write = read_u64_as_i64(r, SETTING_LAST_HOT_WRITE_MS)?;
+    // `LENGTH` of TEXT counts characters, of a BLOB bytes. The JSON sum repeats the row charge of
+    // `begin_search`: `json_quote` output is as long as `escaped_json_len`, quotes included.
     let row = r
         .query_opt(
-            "SELECT COUNT(*), COALESCE(SUM(LENGTH(text) + 96), 0), MAX(at_ms) FROM search_hot",
+            "SELECT COUNT(*),
+                    COALESCE(SUM(LENGTH(CAST(text AS BLOB)) + 96), 0),
+                    COALESCE(SUM(LENGTH(CAST(json_quote(text) AS BLOB))
+                        + CASE WHEN entry_id IS NULL THEN 0
+                               ELSE LENGTH(CAST(json_quote(entry_id) AS BLOB)) END
+                        + 128), 0),
+                    MAX(at_ms)
+             FROM search_hot",
             &[],
         )?
         .expect("aggregate query returns one row");
@@ -208,11 +221,16 @@ fn read_search_hot_state(r: &dyn MetaRead) -> anyhow::Result<SearchHotState> {
         busy,
         last_write,
         count: usize::try_from(row.get_i64(0)?.max(0)).unwrap_or(0),
-        bytes: usize::try_from(row.get_i64(1)?.max(0)).unwrap_or(0),
-        max_at: row.get_opt_i64(2)?,
+        // A sum above `usize::MAX` (wasm32) is over every limit.
+        bytes: usize::try_from(row.get_i64(1)?.max(0)).unwrap_or(usize::MAX),
+        search_json_bytes: usize::try_from(row.get_i64(2)?.max(0)).unwrap_or(usize::MAX),
+        max_at: row.get_opt_i64(3)?,
     })
 }
 
+/// Decides `(flush now with force_all, next idle deadline)`. A flush starts at `flush_hot_bytes`
+/// or at half of the search's hot-text budget; the other half keeps the backlog searchable while
+/// rows arrive before the flush has run.
 fn decide_hot_flush(
     cfg: &EngineConfig,
     hot: &SearchHotState,
@@ -223,7 +241,9 @@ fn decide_hot_flush(
     }
     if hot.busy {
         (Some(true), None)
-    } else if hot.bytes >= cfg.flush_hot_bytes {
+    } else if hot.bytes >= cfg.flush_hot_bytes
+        || hot.search_json_bytes >= MAX_SEARCH_PLAN_HOT_JSON_BYTES / 2
+    {
         (Some(false), None)
     } else if let Some(ts) = hot.last_write.or(hot.max_at) {
         if now_ms.saturating_sub(ts) >= IDLE_FLUSH_HOT_MS {
