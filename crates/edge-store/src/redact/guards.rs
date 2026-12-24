@@ -497,7 +497,7 @@ fn ident_words(v: &str) -> Vec<&str> {
 /// Drops from `found` what is in an id of `s`, but for credentials named for one.
 pub(super) fn no_ids(s: &str, found: &mut Vec<Span>) {
     let bytes = s.as_bytes();
-    found.retain(|f| {
+    found.retain_mut(|f| {
         let Some((l, r)) = id_around(bytes, f.start, f.end) else { return true };
         if f.start > l || f.end < r {
             return false; // a piece of an id
@@ -506,7 +506,13 @@ pub(super) fn no_ids(s: &str, found: &mut Vec<Span>) {
             "SECRET" => {
                 // a short digest after a key's name in a sentence (密钥为 5d41402abc4b2a76) is that key
                 let words = field_words(bytes, l);
-                credential_id(&words, &bytes[l..r]) || words == ["key"] && key_phrase(bytes, l)
+                if words != ["key"] {
+                    return credential_id(&words, &bytes[l..r]);
+                }
+                // the word before `key` is not in the rule's match, and the find depends on it
+                let Some(phrase) = key_phrase(bytes, l) else { return false };
+                f.context = f.context.min(phrase);
+                true
             }
             _ => true,
         }
@@ -635,18 +641,19 @@ fn credential_words(words: &[String]) -> bool {
     })
 }
 
-/// Says the bare key whose value starts at `s[at]` is the second word of a credential's name: api key, access key,
-/// secret key, private key.
-fn key_phrase(s: &[u8], at: usize) -> bool {
-    let before = s[at.saturating_sub(24)..at].to_ascii_lowercase();
-    let Some(i) = before.windows(3).rposition(|w| w == b"key") else { return false };
-    let mut end = i;
+/// Where the credential's name starts whose second word is the bare key with its value at `s[at]`: api key, access key,
+/// secret key, private key; `None` for a key that is no such word.
+fn key_phrase(s: &[u8], at: usize) -> Option<usize> {
+    let from = at.saturating_sub(24);
+    let before = s[from..at].to_ascii_lowercase();
+    let mut end = before.windows(3).rposition(|w| w == b"key")?;
     while end > 0 && before[end - 1] == b' ' {
         end -= 1;
     }
     let before = &before[..end];
-    ["api", "access", "secret", "private", "signing", "license", "licence"].iter().any(|w| {
-        before.ends_with(w.as_bytes()) && (before.len() == w.len() || !word_byte(before[before.len() - w.len() - 1]))
+    ["api", "access", "secret", "private", "signing", "license", "licence"].iter().find_map(|w| {
+        let start = before.strip_suffix(w.as_bytes())?.len();
+        (start == 0 || !word_byte(before[start - 1])).then_some(from + start)
     })
 }
 

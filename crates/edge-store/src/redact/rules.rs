@@ -23,6 +23,10 @@ use serde_json::Value;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Span {
+    /// Where the text that makes `start..end` a credential starts: the whole match, from the field's name, the scheme or
+    /// the URL before the value; `start` when nothing before it counts. A window may not be cut after `context` and
+    /// before `end`. A value found by its JSON key has `start` here: only [`discover`] finds those, in uncut text.
+    pub(super) context: usize,
     pub(super) start: usize,
     pub(super) end: usize,
     pub(super) kind: &'static str,
@@ -31,7 +35,16 @@ pub(super) struct Span {
 
 impl Span {
     pub(super) const fn new(start: usize, end: usize, kind: &'static str) -> Self {
-        Self { start, end, kind, reached_eof: false }
+        Self { context: start, start, end, kind, reached_eof: false }
+    }
+
+    const fn with_context(self, context: usize) -> Self {
+        Self { context, ..self }
+    }
+
+    /// The span in the text that the one it was found in starts at `by` of.
+    const fn offset(self, by: usize) -> Self {
+        Self { context: self.context + by, start: self.start + by, end: self.end + by, ..self }
     }
 }
 
@@ -48,6 +61,116 @@ pub(super) struct Rule {
     ok: Option<fn(&str) -> bool>,
     /// Checks the value at `s[a..b]` by what is around it.
     at: Option<fn(&str, usize, usize) -> bool>,
+    /// Where a match can go on past any window; none for a pattern without a group, whose value is all of the match.
+    open: fn() -> Vec<Stage>,
+}
+
+/// A part of a rule's match that repeats without a limit: the rest of a name, the blanks around a separator, a URL's
+/// user, the value. A text cut there holds the start of a match that no pattern takes yet.
+pub(super) struct Stage {
+    /// The match so far, to the end of the text. Group 1 is the value so far in a stage that is the `value`; in
+    /// another, what is after the repeated part: a quote, or a word too short to matter by itself.
+    pub(super) text: Regex,
+    /// A short text that leaves the match where `text` does, and so goes on as any text in this stage does.
+    pub(super) like: String,
+    /// The bytes that repeat: any number of them leaves the match in this stage.
+    pub(super) run: fn(u8) -> bool,
+    pub(super) value: bool,
+}
+
+impl Stage {
+    fn new(text: &str, like: &str, run: fn(u8) -> bool) -> Self {
+        Self { text: Regex::new(&format!("(?i){text}$")).unwrap(), like: like.to_owned(), run, value: false }
+    }
+
+    fn value(text: &str, like: &str, run: fn(u8) -> bool) -> Self {
+        Self { value: true, ..Self::new(text, like, run) }
+    }
+}
+
+fn blank(c: u8) -> bool {
+    b" \t".contains(&c)
+}
+
+fn name_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || b"_.-".contains(&c)
+}
+
+/// The bytes of [`SECRET_CH`].
+fn secret_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || b"_-./+=~!@#%^&*".contains(&c)
+}
+
+fn url_stages() -> Vec<Stage> {
+    let user = r#"[A-Z][A-Z0-9+.-]*://[^\t\n\x0C\r :@/?#"'<>]*"#;
+    vec![
+        // one letter is scheme enough, so only the last counts
+        Stage::new(r"[A-Z][0-9+.-]*((?::/?)?)", "a", |c| c.is_ascii_digit() || b"+.-".contains(&c)),
+        Stage::new(&format!("{user}()"), "a://", |c| !b"\t\n\x0C\r :@/?#\"'<>".contains(&c)),
+        Stage::value(&format!(r#"{user}:([^\t\n\x0C\r @/?#"'<>]*)"#), "a://:aaa", |c| {
+            !b"\t\n\x0C\r @/?#\"'<>".contains(&c)
+        }),
+    ]
+}
+
+fn authorization_stages(scheme: &str) -> Vec<Stage> {
+    let name = format!("authori[sz]ation{QUOTE}[ \\t]*");
+    let sent = format!("{name}[:=][ \\t]*{QUOTE}{scheme}[ \\t]+");
+    vec![
+        Stage::new(&format!("{name}()"), "authorization ", blank),
+        Stage::new(&format!(r#"{name}[:=][ \t]*(\\?["']?[a-z]{{0,6}})"#), "authorization:", blank),
+        Stage::new(&format!("{sent}()"), &format!("authorization:{scheme} "), blank),
+        Stage::value(&format!(r"{sent}([A-Z0-9_\-.~+/]+=*)"), &format!("authorization:{scheme} aaaaaaaa"), |c| {
+            c.is_ascii_alphanumeric() || b"_-.~+/=".contains(&c)
+        }),
+    ]
+}
+
+/// The stages after a field's `name`, one text of which is `like`, up to a value of `least` characters.
+fn field_stages(name: &str, like: &str, least: usize) -> Vec<Stage> {
+    let set = format!("{name}{QUOTE}[ \\t]*[:=][ \\t]*");
+    vec![
+        Stage::new(&format!(r#"{name}(?:\\?["']|[ \t])[ \t]*()"#), &format!("{like} "), blank),
+        Stage::new(&format!(r#"{set}(\\?["']?)"#), &format!("{like}="), blank),
+        Stage::value(&format!("{set}{QUOTE}({SECRET_CH}+)"), &format!("{like}={}", "a".repeat(least)), secret_byte),
+    ]
+}
+
+fn secret_field_stages() -> Vec<Stage> {
+    let name = format!("[A-Z0-9_.-]*(?:{})[A-Z0-9_.-]*", names_pattern());
+    let mut stages = field_stages(&name, "token", 8);
+    stages.push(Stage::new(&format!(r"{name}(\\?)"), "token", name_byte));
+    stages
+}
+
+fn key_field_stages() -> Vec<Stage> {
+    field_stages(&format!("(?:^|[^A-Z0-9_.-]){QUOTE}key"), "key", 16)
+}
+
+/// The stages of [`cjk_named`]. Its value has an end, so it is no stage of its own.
+fn cjk_stages(names: &[&str]) -> Vec<Stage> {
+    let name = format!(r"(?:{})[ \t]*", names.join("|"));
+    let value = format!(r#"((?:\\?["'“「]?)?{SECRET_CH}{{0,64}})"#);
+    vec![
+        Stage::new(&format!("{name}{value}"), &format!("{} ", names[0]), blank),
+        Stage::new(&format!(r"{name}[为為是][ \t]*{value}"), &format!("{}为", names[0]), blank),
+        Stage::new(&format!(r"{name}(?:[为為是][ \t]*)?[:：=はは는][ \t]*{value}"), &format!("{}:", names[0]), blank),
+    ]
+}
+
+/// An English name before a Chinese copula.
+fn copula_name() -> String {
+    format!(r"(?:{}|pwd|api[ ]key|access[ ]key|secret[ ]key|key|(?-u:\b)pin(?:[ ]?code)?)", names_pattern())
+}
+
+fn copula_stages() -> Vec<Stage> {
+    let name = copula_name();
+    let is = format!(r"{name}{QUOTE}[ \t]*(?:[为為是][ \t]*[:：]?|：)[ \t]*");
+    vec![
+        Stage::new(&format!(r#"{name}(?:\\?["']|[ \t])[ \t]*()"#), "key ", blank),
+        Stage::new(&format!(r#"{is}((?:\\?["'“「]?)?)"#), "key为", blank),
+        Stage::value(&format!(r#"{is}(?:\\?["'“「])?({SECRET_CH}+)"#), "key为aaaa", secret_byte),
+    ]
 }
 
 const ALNUM: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -102,6 +225,7 @@ fn build_rules(extra: Vec<Rule>) -> Vec<Rule> {
         bound: b"",
         ok: None,
         at: None,
+        open: Vec::new,
     };
     let mut rules = vec![
         Rule {
@@ -148,6 +272,7 @@ fn build_rules(extra: Vec<Rule>) -> Vec<Rule> {
             markers: strings(&["://"]),
             ok: Some(not_a_variable),
             at: Some(hidden_in_url),
+            open: url_stages,
             ..rule("PASSWORD", re(r#"[A-Za-z][A-Za-z0-9+.-]*://[^\t\n\x0C\r :@/?#"'<>]*:([^\t\n\x0C\r @/?#"'<>]{3,})@"#))
         },
         // the credential of an Authorization header, as a log, a curl -H or a JSON body writes it (header scrubbing). Docs
@@ -155,11 +280,13 @@ fn build_rules(extra: Vec<Rule>) -> Vec<Rule> {
         Rule {
             fold: strings(&["authori"]),
             ok: Some(bearer_value),
+            open: || authorization_stages("bearer"),
             ..rule("TOKEN", re(&format!(r"(?i)authori[sz]ation{QUOTE}[ \t]*[:=][ \t]*{QUOTE}bearer[ \t]+([A-Za-z0-9_\-.~+/]{{8,}}=*)")))
         },
         Rule {
             fold: strings(&["authori"]),
             ok: Some(basic_value),
+            open: || authorization_stages("basic"),
             ..rule("TOKEN", re(&format!(r"(?i)authori[sz]ation{QUOTE}[ \t]*[:=][ \t]*{QUOTE}basic[ \t]+([A-Za-z0-9_\-.~+/]{{8,}}=*)")))
         },
         // password = …, API_KEY: "…", as .env files and configs have them
@@ -167,6 +294,7 @@ fn build_rules(extra: Vec<Rule>) -> Vec<Rule> {
             fold: names_fold(),
             ok: Some(secret_value),
             at: Some(field_at),
+            open: secret_field_stages,
             ..rule("SECRET", re(&format!(r"(?i)[A-Za-z0-9_.-]*(?:{})[A-Za-z0-9_.-]*{QUOTE}[ \t]*[:=][ \t]*{QUOTE}({SECRET_CH}{{8,}})", names_pattern())))
         },
         // a field called key and nothing more, as a providers file has one: "key": "oc_sk_…". Only a long value of
@@ -175,6 +303,7 @@ fn build_rules(extra: Vec<Rule>) -> Vec<Rule> {
             fold: strings(&["key"]),
             ok: Some(secret_value),
             at: Some(field_at),
+            open: key_field_stages,
             ..rule("SECRET", re(&format!(r"(?i)(?:^|[^A-Za-z0-9_.-]){QUOTE}key{QUOTE}[ \t]*[:=][ \t]*{QUOTE}({SECRET_CH}{{16,}})")))
         },
         // a password after its name in Chinese, Japanese or Korean, as people write one into a message. Nothing in
@@ -182,19 +311,26 @@ fn build_rules(extra: Vec<Rule>) -> Vec<Rule> {
         Rule {
             fold: lower_all(CJK_PASSWORD_NAMES),
             ok: Some(not_a_variable),
+            open: || cjk_stages(CJK_PASSWORD_NAMES),
             ..rule("PASSWORD", cjk_named(CJK_PASSWORD_NAMES))
         },
         // a key, a secret or a token after its name the same way: 密钥为 …, 令牌是 …
-        Rule { fold: lower_all(CJK_KEY_NAMES), at: Some(key_at), ..rule("SECRET", cjk_named(CJK_KEY_NAMES)) },
+        Rule {
+            fold: lower_all(CJK_KEY_NAMES),
+            at: Some(key_at),
+            open: || cjk_stages(CJK_KEY_NAMES),
+            ..rule("SECRET", cjk_named(CJK_KEY_NAMES))
+        },
         // an English name for one before 为, 為, 是 or ：, as a Chinese message has it: apikey 为 …, token 是 …
         Rule {
             fold: strings(CJK_COPULAS),
             at: Some(key_at),
+            open: copula_stages,
             ..rule(
                 "SECRET",
                 re(&format!(
-                    r#"(?i)(?:{}|pwd|api[ ]key|access[ ]key|secret[ ]key|key|(?-u:\b)pin(?:[ ]?code)?){QUOTE}[ \t]*(?:[为為是][ \t]*[:：]?|：)[ \t]*(?:\\?["'“「])?({SECRET_CH}{{3,}}{SECRET_END})"#,
-                    names_pattern()
+                    r#"(?i){}{QUOTE}[ \t]*(?:[为為是][ \t]*[:：]?|：)[ \t]*(?:\\?["'“「])?({SECRET_CH}{{3,}}{SECRET_END})"#,
+                    copula_name()
                 )))
         },
     ]);
@@ -244,6 +380,15 @@ pub struct RuleSet {
     /// A token's marker, as the rules have them, and its first characters through the text's end.
     cut_token: Regex,
     cut_guard: Option<CutGuard>,
+    /// Built for the first text that is read in windows.
+    open: OnceLock<OpenStages>,
+}
+
+struct OpenStages {
+    /// Each rule's [`Stage`]s, after its index in [`RuleSet::rules`].
+    stages: Vec<(usize, Stage)>,
+    /// Any of the stages: one search instead of one for each.
+    any: Regex,
 }
 
 impl RuleSet {
@@ -270,6 +415,7 @@ impl RuleSet {
                 bound: TOKEN_CH,
                 ok: None,
                 at: None,
+                open: Vec::new,
             })
             .collect();
         let mut prefixes = STANDARD_CUT_PREFIXES.to_owned();
@@ -366,7 +512,31 @@ impl RuleSet {
             unfiltered_rules,
             cut_token,
             cut_guard,
+            open: OnceLock::new(),
         }
+    }
+
+    fn open(&self) -> &OpenStages {
+        self.open.get_or_init(|| {
+            let stages: Vec<(usize, Stage)> = self
+                .rules
+                .iter()
+                .enumerate()
+                .flat_map(|(i, rule)| (rule.open)().into_iter().map(move |stage| (i, stage)))
+                .collect();
+            let any: Vec<String> = stages.iter().map(|(_, stage)| format!("(?:{})", stage.text)).collect();
+            OpenStages { any: Regex::new(&any.join("|")).unwrap(), stages }
+        })
+    }
+
+    /// Every stage of every rule, each after the index of its rule.
+    pub(super) fn open_stages(&self) -> &[(usize, Stage)] {
+        &self.open().stages
+    }
+
+    /// Where the first match starts that `s`'s end leaves at any of the stages.
+    pub(super) fn first_open(&self, s: &str) -> Option<usize> {
+        self.open().any.find(s).map(|m| m.start())
     }
 
     #[inline]
@@ -488,7 +658,9 @@ pub(super) fn discover(s: &str, known: &mut Known, depth: usize, cut: bool, frag
 }
 
 fn append_remapped_child(out: &mut Discovery, child: Discovery, offsets: &[usize]) {
-    out.spans.extend(child.spans.into_iter().map(|f| Span::new(offsets[f.start], offsets[f.end], f.kind)));
+    out.spans.extend(child.spans.into_iter().map(|f| {
+        Span::new(offsets[f.start], offsets[f.end], f.kind).with_context(offsets[f.context])
+    }));
     out.encoded.extend(child.encoded.into_iter().map(|e| Encoded {
         text: e.text, offsets: e.offsets.into_iter().map(|i| offsets[i]).collect(),
     }));
@@ -515,12 +687,7 @@ fn discover_rules(s: &str, start: usize, end: usize, known: &mut Known, out: &mu
     for f in &spans {
         if !cut || f.end != text.len() { known.learn(&text[f.start..f.end], f.kind); }
     }
-    out.spans.extend(spans.into_iter().map(|f| Span {
-        start: start + f.start,
-        end: start + f.end,
-        kind: f.kind,
-        reached_eof: f.reached_eof,
-    }));
+    out.spans.extend(spans.into_iter().map(|f| f.offset(start)));
     for (i, _) in text.match_indices("[REDACTED") {
         if let Some(marker) = REDACTION_MARKERS.iter().find(|m| text[i..].starts_with(**m)) {
             out.spans.push(Span::new(start + i, start + i + marker.len(), KEEP_SPAN));
@@ -535,14 +702,7 @@ pub(super) fn find_plain_spans(s: &str, set: &RuleSet) -> Vec<Span> {
     let mut last = 0usize;
     let push_segment = |seg_start: usize, seg_end: usize, spans: &mut Vec<Span>| {
         let text = &s[seg_start..seg_end];
-        for f in find_rules(text, set) {
-            spans.push(Span {
-                start: seg_start + f.start,
-                end: seg_start + f.end,
-                kind: f.kind,
-                reached_eof: f.reached_eof,
-            });
-        }
+        spans.extend(find_rules(text, set).into_iter().map(|f| f.offset(seg_start)));
         for (i, _) in text.match_indices("[REDACTED") {
             if let Some(marker) = REDACTION_MARKERS.iter().find(|m| text[i..].starts_with(**m)) {
                 spans.push(Span::new(seg_start + i, seg_start + i + marker.len(), KEEP_SPAN));
@@ -598,12 +758,13 @@ fn find_rules(s: &str, set: &RuleSet) -> Vec<Span> {
     let run_rule = |rule: &Rule, found: &mut Vec<Span>| {
         if rule.re.captures_len() > 1 {
             for caps in rule.re.captures_iter(s) {
-                let m = caps.get(1).or_else(|| caps.get(0)).unwrap();
-                rule.take(s, m.start(), m.end(), found);
+                let all = caps.get(0).unwrap();
+                let m = caps.get(1).unwrap_or(all);
+                rule.take(s, all.start(), m.start(), m.end(), found);
             }
         } else {
             for m in rule.re.find_iter(s) {
-                rule.take(s, m.start(), m.end(), found);
+                rule.take(s, m.start(), m.start(), m.end(), found);
             }
         }
     };
@@ -645,7 +806,8 @@ pub(super) fn is_marker(s: &str) -> bool {
 }
 
 impl Rule {
-    fn take(&self, s: &str, a: usize, b: usize, found: &mut Vec<Span>) {
+    /// Adds the value at `s[a..b]`, of a match that starts at `context`, unless a guard turns it away.
+    fn take(&self, s: &str, context: usize, a: usize, b: usize, found: &mut Vec<Span>) {
         let bytes = s.as_bytes();
         if b <= a
             || a > 0 && self.bound.contains(&bytes[a - 1])
@@ -655,7 +817,7 @@ impl Rule {
         {
             return;
         }
-        found.push(Span::new(a, b, self.kind));
+        found.push(Span::new(a, b, self.kind).with_context(context));
     }
 }
 
@@ -677,7 +839,7 @@ fn open_keys(s: &str, found: &mut Vec<Span>) {
     for header in KEY_HEADER.find_iter(s) {
         let (end, reached_eof) = key_lines_end(s.as_bytes(), header.end());
         if let Some(end) = end {
-            found.push(Span { start: header.start(), end, kind: "PRIVATE_KEY", reached_eof });
+            found.push(Span { reached_eof, ..Span::new(header.start(), end, "PRIVATE_KEY") });
         }
     }
 }
@@ -1023,7 +1185,10 @@ fn cut_tail(s: &str, set: &RuleSet) -> Option<Span> {
     }
     let window = &s[from..];
     let bytes = s.as_bytes();
-    let span = |m: regex::Match<'_>, kind| Span::new(from + m.start(), s.len(), kind);
+    let span = |caps: &regex::Captures<'_>, group: usize, kind| {
+        Span::new(from + caps.get(group).unwrap().start(), s.len(), kind)
+            .with_context(from + caps.get(0).unwrap().start())
+    };
     let lower = ascii_lower(window);
     let token_marker = set.rules.iter().filter(|r| matches!(r.kind, "API_KEY" | "TOKEN"))
         .any(|r| r.markers.iter().any(|m| window.contains(m.as_str())));
@@ -1037,26 +1202,26 @@ fn cut_tail(s: &str, set: &RuleSet) -> Option<Span> {
         // a product's guard turns away starts that read as names (a lowercase-hex-only token's `name_v2`)
         let random = random && set.cut_guard.is_none_or(|guard| guard(all.as_str(), &caps[1]));
         if random && (a == 0 || !TOKEN_CH.contains(&bytes[a - 1])) {
-            return Some(span(all, if all.as_str().starts_with("eyJ") { "TOKEN" } else { "API_KEY" }));
+            return Some(span(&caps, 0, if all.as_str().starts_with("eyJ") { "TOKEN" } else { "API_KEY" }));
         }
     }
     if let Some(caps) = lower.contains("authori").then(|| CUT_AUTHORIZATION.captures(window)).flatten() {
         let v = caps.get(1).unwrap();
         if not_a_variable(v.as_str()) && !SNAKE_NAME.is_match(v.as_str()) && !WORDS.is_match(v.as_str()) {
-            return Some(span(v, "TOKEN"));
+            return Some(span(&caps, 1, "TOKEN"));
         }
     }
     if let Some(caps) = window.contains("://").then(|| CUT_URL.captures(window)).flatten() {
         // all digits is a port: https://example.org:8443
         let v = caps.get(1).unwrap();
         if not_a_variable(v.as_str()) && !v.as_str().bytes().all(|c| c.is_ascii_digit()) {
-            return Some(span(v, "PASSWORD"));
+            return Some(span(&caps, 1, "PASSWORD"));
         }
     }
     if let Some(caps) = name_marker(&lower).then(|| CUT_FIELD.captures(window)).flatten() {
         let v = caps.get(2).unwrap();
         if secret_name(&caps[1]) && not_a_variable(v.as_str()) && field_at(s, from + v.start(), s.len()) {
-            return Some(span(v, "SECRET"));
+            return Some(span(&caps, 2, "SECRET"));
         }
     }
     None
