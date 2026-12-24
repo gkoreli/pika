@@ -389,18 +389,22 @@ In `password` mode the first of these sources wins:
 
 A password from 1 or 2 is hashed in memory at startup; when one is used while a stored hash also exists, the server logs that the stored one is ignored. A server using the stored hash reads it at each login, so `pika password set` applies at once.
 
-- `pika password set` reads the new password twice without echo from the terminal, or once from stdin (one trailing newline removed) when stdin is not a terminal. It requires at least 12 characters, stores an argon2id PHC string in `settings` (`password_hash`), and revokes every session.
+- `pika password set` reads the new password twice without echo from the terminal, or once from stdin (one trailing newline removed) when stdin is not a terminal. It requires at least 12 characters, stores `pbkdf2_sha256$<iterations>$<salt>$<hash>` with 100,000 iterations and a random 16-byte salt in `settings` (`password_hash`), and revokes every session.
 - `pika password clear` removes the stored hash and, when there was one, revokes every session.
 
-Passwords are verified with argon2id: the `argon2` crate's default parameters, a random salt, and constant-time comparison.
+A login hash has one of two formats. Both are compared in constant time, and the Edge secret `PIKA_AUTH_PASSWORD_HASH` accepts both:
+- `pbkdf2_sha256$<iterations>$<salt>$<hash>`: PBKDF2-HMAC-SHA256 with 1 to 2,000,000 iterations; salt and hash are base64url without padding.
+- `sha256$<hex of SHA-256>`, in lowercase: the in-memory form of a configured password (1 or 2 above, or the Edge secret `PIKA_AUTH_PASSWORD`).
+
+Any other stored or configured hash rejects every login, including one that submits the value itself. On Edge a non-empty `PIKA_AUTH_PASSWORD_HASH` wins over `PIKA_AUTH_PASSWORD`, even when its format is not supported.
 
 ### Sessions
 - **Storage:** the table `auth_sessions(id_hash TEXT PRIMARY KEY, created_at INTEGER, last_seen_at INTEGER, expires_at INTEGER, user_agent TEXT, ip TEXT)` (named so because `sessions` holds pi sessions). The cookie `pika_session` holds a random 32-byte base64url id; only its SHA-256 is stored.
 - **Lifetime:** 30 days absolute. `last_seen_at` is updated at most once a minute per session. Expired rows are deleted lazily: when their cookie is next seen, and at every login.
 - **Retirement:** the 0.1 HMAC cookie `pika_auth` is no longer accepted; users log in again.
-- **Password change:** when the effective password changes between starts, every session is revoked. The server detects this with a fingerprint in `settings` (`password_fingerprint`); neither the password nor a fast hash of it is ever stored.
-  - For a password from `--password-file` or `--password`, the fingerprint is an argon2id PHC string of it, with the same parameters as login hashes. At startup the server verifies the password against the stored fingerprint (one argon2 run) and uses that PHC string for logins. When it does not match, or there is none, the server revokes every session and stores a new PHC string.
-  - For the stored hash, the fingerprint is an HMAC of its PHC string keyed with a random database key (`cookie_key`). `pika password set` updates it along with the hash.
+- **Password change:** when the login secret differs from the one the native server used at its previous start, startup revokes every session in the transaction that stores the new fingerprint. Edge does not compare its secret between deployments.
+  - The fingerprint is the setting `password_fingerprint` in each user database: a salted `pbkdf2_sha256` string, at the strength of a stored login hash, computed over the kind of the secret (configured or stored) and the secret itself, which is the configured password or the stored hash string. Neither the password nor a fast hash of it is stored.
+  - A missing fingerprint counts as a change, and so does switching between a configured and a stored password. `pika password set` and `pika password clear` revoke the sessions themselves and leave the fingerprint, so the next start revokes once more.
 - **Cookie attributes:** `HttpOnly; SameSite=Lax; Path=<base>/` (or `/`); `Max-Age`. `Secure` follows `--cookie-secure` / `PIKA_COOKIE_SECURE`:
   - `auto` (default): set when the request arrived over HTTPS, as reported by a trusted proxy;
   - `always`;
@@ -424,7 +428,7 @@ Kept in memory, so a restart resets it.
   - **Lockout:** this means anyone can block new logins for up to an hour by sending wrong passwords from many addresses. Existing sessions keep working (only `POST login` is refused), and ingest and pairing are unaffected. Restarting the server clears every login and pairing limit. To recover, use a browser that is still logged in, or restart pika, then block the offending addresses at the reverse proxy.
 - **Client IP:** an IPv4 address, also when it arrives IPv4-mapped (`::ffff:a.b.c.d`); for IPv6, the address's /64. The pairing limit counts clients the same way. Each limit tracks at most 10,000 clients; when that many have live entries, a new client gets the same 429 until one expires.
 - **Counting:** an attempt counts as failed before its password is checked, and a correct password takes it back. A request cancelled during the check still counts.
-- **Password checks:** at most 2 run at once. A login waits up to 5 s for one, then gets 429 `too_many_attempts` with `retryAfter: 1`. A check whose request was cancelled keeps its slot until argon2 finishes.
+- **Password checks:** the native server runs at most 2 at once. A login waits up to 5 s for one, then gets 429 `too_many_attempts` with `retryAfter: 1`. A check whose request was cancelled keeps its slot until the check finishes.
 
 ## Nodes & Join Tickets
 

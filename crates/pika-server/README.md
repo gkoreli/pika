@@ -50,7 +50,7 @@ pika delete project <projectKey> [--yes]
 | Command | What it does |
 | --- | --- |
 | `serve` | Serves ingest, Relay, Workspace/node routing, the read API, telemetry, and the web UI. Stops cleanly on Ctrl-C or SIGTERM. In `password` mode (the default) it exits with status 2 when no password is configured. |
-| `password set` | Stores a new UI password (at least 12 characters) as an argon2id PHC hash and signs every browser out. Reads it twice without echo from the terminal, or once from stdin. |
+| `password set` | Stores a new UI password (at least 12 characters) as `pbkdf2_sha256$<iterations>$<salt>$<hash>` (100,000 iterations, random 16-byte salt) and signs every browser out. Reads it twice without echo from the terminal, or once from stdin. The only other supported format is `sha256$<hex of SHA-256>`, the in-memory form of a password from `--password-file` or `--password`; any other stored value rejects every login. |
 | `password clear` | Removes the stored password and signs every browser out. |
 | `node create <name>` | Creates a [node](#nodes) named `<name>` and prints its unified `pkn_…` credential once on stdout; stderr says `created node <id> (<name>)`. Only the credential's SHA-256 is stored. A name is 1–64 characters without control characters; names need not be unique. Pass `--no-read-access` to ensure agent read access is disabled (`read_access` defaults to `off` for newly joined nodes; see [Agent read access](#agent-read-access)). |
 | `node list` | Lists nodes, tab-separated: id, name, creation time, last seen (`never`), last host (`-`), `read` when agent read access is enabled (`-`), and the first 32 hex characters of the node key's fingerprint in groups of 4 (`-` before its first connection), sorted by name. |

@@ -374,6 +374,8 @@ pub fn hash_password_pbkdf2(password: &str, id_gen: &dyn IdGen, iterations: u32)
     )
 }
 
+/// Verifies `candidate` against a `pbkdf2_sha256$<iterations>$<salt>$<hash>` or `sha256$<hex>`
+/// login hash. A `stored` value in any other format matches nothing, not even itself.
 pub fn verify_password(stored: &str, candidate: &str) -> bool {
     if let Some(rest) = stored.strip_prefix("pbkdf2_sha256$") {
         let mut parts = rest.split('$');
@@ -411,7 +413,27 @@ pub fn verify_password(stored: &str, candidate: &str) -> bool {
         let actual = sha256_hex(candidate.as_bytes());
         return constant_time_eq(actual.as_bytes(), hex_digest.as_bytes());
     }
-    constant_time_eq(stored.as_bytes(), candidate.as_bytes())
+    false
+}
+
+/// Picks the login hash from the optional hash and plaintext password secrets; an empty secret
+/// counts as unset. A set `password_hash` wins and is returned as given, so an unsupported value
+/// locks login instead of falling back to `password`. A `password` is always hashed, even when its
+/// text looks like a supported hash.
+///
+/// The result lives only in memory and the Worker and the Durable Object compute it for every
+/// request, so `password` takes the cheap `sha256$<hex>` form: PBKDF2 would add its cost to every
+/// request.
+pub fn login_hash_from_secrets(
+    password_hash: Option<&str>,
+    password: Option<&str>,
+) -> Option<String> {
+    if let Some(hash) = password_hash.filter(|s| !s.is_empty()) {
+        return Some(hash.to_owned());
+    }
+    password
+        .filter(|s| !s.is_empty())
+        .map(|pw| format!("sha256${}", sha256_hex(pw.as_bytes())))
 }
 
 pub fn stored_password_hash<M: Meta>(meta: &M) -> anyhow::Result<Option<String>> {
@@ -1563,7 +1585,10 @@ pub use crate::nodes_v2::*;
 
 #[cfg(test)]
 mod tests {
+    use pika_core::traits::{MetaRead, MetaTx, SqlRow};
+
     use super::*;
+    use crate::platform::{CryptoIdGen, SystemClock};
 
     #[test]
     fn loopback_redirect_validation_rejects_non_loopback_ports_and_queries() {
@@ -1659,5 +1684,244 @@ mod tests {
             hex::encode(pbkdf2_hmac_sha256(b"password", b"salt", 1, 32)),
             "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
         );
+    }
+
+    const LOGIN_PASSWORD: &str = "horse battery";
+
+    fn sha256_login_hash(password: &str) -> String {
+        format!("sha256${}", sha256_hex(password.as_bytes()))
+    }
+
+    fn argon2_shaped_hash() -> String {
+        [
+            "",
+            "argon2id",
+            "v=19",
+            "m=19456,t=2,p=1",
+            &base64url_encode(&[1u8; 16]),
+            &base64url_encode(&[2u8; 32]),
+        ]
+        .join("$")
+    }
+
+    fn assert_rejects_every_candidate(stored: &str) {
+        let after_prefix = stored.split_once('$').map_or("", |(_, rest)| rest);
+        for candidate in [stored, LOGIN_PASSWORD, "", after_prefix] {
+            assert!(
+                !verify_password(stored, candidate),
+                "{stored:?} accepted {candidate:?}"
+            );
+        }
+    }
+
+    /// Serves the setting `password_hash` and otherwise behaves like an empty database.
+    struct LoginMeta {
+        password_hash: Option<String>,
+    }
+
+    impl MetaRead for &LoginMeta {
+        fn query(&self, _sql: &str, _params: &[SqlVal]) -> anyhow::Result<Vec<SqlRow>> {
+            Ok(Vec::new())
+        }
+
+        fn query_opt(&self, sql: &str, params: &[SqlVal]) -> anyhow::Result<Option<SqlRow>> {
+            let reads_hash = sql.contains("FROM settings")
+                && matches!(params, [SqlVal::Text(key)] if key == SETTING_PASSWORD_HASH);
+            Ok(self
+                .password_hash
+                .as_ref()
+                .filter(|_| reads_hash)
+                .map(|hash| SqlRow(vec![SqlVal::Blob(hash.clone().into_bytes())])))
+        }
+    }
+
+    impl MetaTx for &LoginMeta {
+        fn execute(&mut self, _sql: &str, _params: &[SqlVal]) -> anyhow::Result<usize> {
+            Ok(0)
+        }
+
+        fn execute_batch(&mut self, _sql: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Meta for LoginMeta {
+        fn read<F, R>(&self, f: F) -> anyhow::Result<R>
+        where
+            F: FnOnce(&dyn MetaRead) -> anyhow::Result<R>,
+        {
+            f(&self)
+        }
+
+        fn tx<F, R>(&self, f: F) -> anyhow::Result<R>
+        where
+            F: FnOnce(&mut dyn MetaTx) -> anyhow::Result<R>,
+        {
+            let mut tx = self;
+            f(&mut tx)
+        }
+    }
+
+    #[test]
+    fn audit_33_unsupported_hash_formats_reject_every_candidate() {
+        let salt = base64url_encode(&[3u8; 16]);
+        let digest = sha256_hex(LOGIN_PASSWORD.as_bytes());
+        for stored in [
+            argon2_shaped_hash(),
+            LOGIN_PASSWORD.to_owned(),
+            format!("sha512${digest}"),
+            format!("pbkdf2_sha512$100${salt}${salt}"),
+            format!("SHA256${digest}"),
+            digest,
+            "sha256".to_owned(),
+            "pbkdf2_sha256".to_owned(),
+        ] {
+            assert_rejects_every_candidate(&stored);
+        }
+    }
+
+    #[test]
+    fn audit_33_malformed_supported_hashes_reject_every_candidate() {
+        let salt = base64url_encode(&[3u8; 16]);
+        let dk = base64url_encode(&pbkdf2_hmac_sha256(
+            LOGIN_PASSWORD.as_bytes(),
+            &[3u8; 16],
+            100,
+            32,
+        ));
+        for rest in [
+            String::new(),
+            "100".to_owned(),
+            format!("100${salt}"),
+            format!("100${salt}$"),
+            format!("100${salt}${dk}$"),
+            format!("100${salt}${dk}${dk}"),
+            format!("100${salt}$!{dk}"),
+            format!("100$!{salt}${dk}"),
+            format!("0${salt}${dk}"),
+            format!("-100${salt}${dk}"),
+            format!("many${salt}${dk}"),
+            format!("2000001${salt}${dk}"),
+            format!("${salt}${dk}"),
+        ] {
+            assert_rejects_every_candidate(&format!("pbkdf2_sha256${rest}"));
+        }
+
+        let digest = sha256_hex(LOGIN_PASSWORD.as_bytes());
+        for rest in [
+            "",
+            LOGIN_PASSWORD,
+            &digest[..63],
+            &format!("{digest}0"),
+            &format!("{digest}$"),
+        ] {
+            assert_rejects_every_candidate(&format!("sha256${rest}"));
+        }
+    }
+
+    #[test]
+    fn audit_33_supported_hash_formats_still_verify() {
+        for stored in [
+            hash_password_pbkdf2(LOGIN_PASSWORD, &CryptoIdGen, 100),
+            sha256_login_hash(LOGIN_PASSWORD),
+        ] {
+            assert!(verify_password(&stored, LOGIN_PASSWORD), "{stored:?}");
+            assert!(!verify_password(&stored, "horse batterz"), "{stored:?}");
+            assert!(!verify_password(&stored, &stored), "{stored:?}");
+        }
+    }
+
+    #[test]
+    fn audit_33_login_hash_prefers_the_hash_secret() {
+        let hash = hash_password_pbkdf2(LOGIN_PASSWORD, &CryptoIdGen, 100);
+        let login = login_hash_from_secrets(Some(&hash), Some("other password")).unwrap();
+        assert_eq!(login, hash);
+        assert!(verify_password(&login, LOGIN_PASSWORD));
+        assert!(!verify_password(&login, "other password"));
+    }
+
+    #[test]
+    fn audit_33_login_hash_uses_the_only_secret_set() {
+        let hash = hash_password_pbkdf2(LOGIN_PASSWORD, &CryptoIdGen, 100);
+        assert_eq!(login_hash_from_secrets(Some(&hash), None), Some(hash));
+
+        let login = login_hash_from_secrets(None, Some(LOGIN_PASSWORD)).unwrap();
+        assert_eq!(login, sha256_login_hash(LOGIN_PASSWORD));
+        assert!(verify_password(&login, LOGIN_PASSWORD));
+        assert!(!verify_password(&login, &login));
+    }
+
+    #[test]
+    fn audit_33_unsupported_hash_secret_locks_login_despite_a_password() {
+        for unsupported in [argon2_shaped_hash(), " ".to_owned()] {
+            let login = login_hash_from_secrets(Some(&unsupported), Some(LOGIN_PASSWORD)).unwrap();
+            assert_eq!(login, unsupported);
+            assert_rejects_every_candidate(&login);
+        }
+    }
+
+    #[test]
+    fn audit_33_empty_hash_secret_leaves_the_password_in_effect() {
+        let login = login_hash_from_secrets(Some(""), Some(LOGIN_PASSWORD)).unwrap();
+        assert!(verify_password(&login, LOGIN_PASSWORD));
+        assert!(!verify_password(&login, ""));
+    }
+
+    #[test]
+    fn audit_33_password_that_looks_like_a_hash_is_still_a_password() {
+        for text in [
+            sha256_login_hash(LOGIN_PASSWORD),
+            hash_password_pbkdf2(LOGIN_PASSWORD, &CryptoIdGen, 100),
+        ] {
+            let login = login_hash_from_secrets(None, Some(&text)).unwrap();
+            assert!(verify_password(&login, &text), "{text:?}");
+            assert!(!verify_password(&login, LOGIN_PASSWORD), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn audit_33_no_login_hash_without_a_secret() {
+        for unset in [None, Some("")] {
+            assert_eq!(login_hash_from_secrets(unset, None), None);
+            assert_eq!(login_hash_from_secrets(unset, Some("")), None);
+        }
+    }
+
+    #[test]
+    fn audit_33_login_rejects_the_unsupported_stored_string() {
+        let login = |configured: Option<&str>, stored: Option<&str>, password: &str| {
+            handle_login(
+                &LoginMeta {
+                    password_hash: stored.map(str::to_owned),
+                },
+                &WorkerConfig {
+                    auth_mode: AuthMode::Password,
+                    password_hash: configured.map(str::to_owned),
+                    ..WorkerConfig::default()
+                },
+                &SystemClock,
+                &CryptoIdGen,
+                "10.0.0.1",
+                None,
+                LoginRequest {
+                    password: password.to_owned(),
+                    label: None,
+                },
+            )
+        };
+
+        let supported = sha256_login_hash(LOGIN_PASSWORD);
+        let unsupported = argon2_shaped_hash();
+        for (configured, stored) in [(true, false), (false, true)] {
+            let try_login = |hash: &str, password: &str| {
+                login(configured.then_some(hash), stored.then_some(hash), password)
+            };
+            assert!(matches!(try_login(&supported, LOGIN_PASSWORD), Ok(Some(_))));
+            for password in [unsupported.as_str(), LOGIN_PASSWORD] {
+                let err = try_login(&unsupported, password)
+                    .expect_err("an unsupported login hash must reject every password");
+                assert_eq!((err.status, err.error), (401, "invalid_password"));
+            }
+        }
     }
 }

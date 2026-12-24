@@ -62,15 +62,13 @@ pub fn worker_config_from_env(env: &worker::Env) -> auth::WorkerConfig {
     if let Some(s) = env_opt_str(env, "PIKA_SINGLE_USER") {
         cfg.single_user = s;
     }
-    if let Ok(v) = env
-        .secret("PIKA_AUTH_PASSWORD_HASH")
-        .or_else(|_| env.secret("PIKA_AUTH_PASSWORD"))
+    let hash_secret = env.secret("PIKA_AUTH_PASSWORD_HASH").ok().map(|v| v.to_string());
+    let password_secret = env.secret("PIKA_AUTH_PASSWORD").ok().map(|v| v.to_string());
+    if let Some(hash) =
+        auth::login_hash_from_secrets(hash_secret.as_deref(), password_secret.as_deref())
     {
-        let s = v.to_string();
-        if !s.is_empty() {
-            cfg.password_hash = Some(s);
-            cfg.auth_mode = auth::AuthMode::Password;
-        }
+        cfg.password_hash = Some(hash);
+        cfg.auth_mode = auth::AuthMode::Password;
     }
     if let Ok(v) = env.var("PIKA_AUTH_MODE")
         && let Some(m) = auth::AuthMode::from_env_str(&v.to_string())

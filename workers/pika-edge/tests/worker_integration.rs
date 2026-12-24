@@ -1748,7 +1748,7 @@ async fn group12_spec_contract_parity_regressions() {
 async fn group13_tier5_iteration6_gaps_remediation() {
     let mut h = WorkerHarness::new(WorkerConfig {
         auth_mode: AuthMode::Password,
-        password_hash: Some("secret123456".into()),
+        password_hash: Some(pbkdf2_hash("secret123456")),
         nodes_enabled: true,
         relay_enabled: true,
         ..Default::default()

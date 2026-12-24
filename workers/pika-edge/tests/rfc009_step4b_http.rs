@@ -14,7 +14,7 @@ mod common;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use common::{WorkerHarness, json_body};
+use common::{WorkerHarness, json_body, pbkdf2_hash};
 use pika_backend::auth::{AuthMode, WorkerConfig, mint_owner_token};
 use pika_backend::handlers::ingest_core_err_api;
 use pika_backend::platform::IsolateCaps;
@@ -335,7 +335,7 @@ async fn step4b_routing_trailing_slashes_auth_internal_and_webhooks() {
 async fn step4b_four_stage_order_preflight_csrf_and_feature_flags() {
     let mut h = WorkerHarness::new(WorkerConfig {
         auth_mode: AuthMode::Password,
-        password_hash: Some("secret-pass".into()),
+        password_hash: Some(pbkdf2_hash("secret-pass")),
         nodes_enabled: true,
         visitor_analytics_enabled: false,
         ..Default::default()
