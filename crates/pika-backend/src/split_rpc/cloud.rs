@@ -4155,8 +4155,94 @@ pub struct CloudMemoryReadRpcReq {
     pub query: Option<String>,
 }
 
+/// Typed refusal of a Cloud memory call. It leaves the `Meta::tx` closure as `Err`, so the whole
+/// transaction, including its `private_memory` latch, rolls back.
+#[derive(Debug)]
+struct CloudMemoryRefusal(CloudDoRpcError);
+
+impl std::fmt::Display for CloudMemoryRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "cloud memory refused: {} {}", self.0.status, self.0.code)
+    }
+}
+
+impl std::error::Error for CloudMemoryRefusal {}
+
+fn refuse_cloud_memory(err: CloudDoRpcError) -> anyhow::Error {
+    anyhow::Error::new(CloudMemoryRefusal(err))
+}
+
+fn cloud_memory_tx_result<T>(res: anyhow::Result<T>) -> CloudDoRpcResult<T> {
+    match res {
+        Ok(val) => CloudDoRpcResult::ok(val),
+        Err(e) => CloudDoRpcResult::err(match e.downcast::<CloudMemoryRefusal>() {
+            Ok(CloudMemoryRefusal(refusal)) => refusal,
+            Err(e) => CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()),
+        }),
+    }
+}
+
+/// Requires `tools.memory`, then latches `data_access_mode = 'private_memory'` for a Cloud memory
+/// call (`RFC-010` §4.3.3). Every refusal is an `Err` that rolls the caller's transaction back.
+fn latch_private_memory_tx(
+    tx: &mut dyn MetaTx,
+    conversation_id: &str,
+    now_ms: i64,
+    tainted_message: &str,
+) -> anyhow::Result<CloudConversationRow> {
+    // Lifecycle, seal, and taint verdicts outrank a disabled tool; the latch below reports them.
+    if let Some(row) = catalog::get_cloud_conversation(tx, conversation_id)?
+        && !CloudToolsConfig::parse_json(&row.tools_json).memory
+        && row.lifecycle_state == CloudLifecycleState::Active
+        && row
+            .data_access_mode
+            .can_transition_to(CloudDataAccessMode::PrivateMemory)
+        && !catalog::is_cloud_seal_pending(tx, &row.id)?
+    {
+        return Err(refuse_cloud_memory(
+            CloudDoRpcError::new(403, "cloud_memory_disabled")
+                .with_message("memory tool is disabled for this conversation"),
+        ));
+    }
+
+    let refusal = match catalog::latch_cloud_data_access_mode(
+        tx,
+        conversation_id,
+        CloudDataAccessMode::PrivateMemory,
+        now_ms,
+    )? {
+        LatchDataAccessOutcome::Latched(row) => {
+            anyhow::ensure!(
+                CloudToolsConfig::parse_json(&row.tools_json).memory,
+                "private_memory latched while the memory tool is disabled"
+            );
+            return Ok(*row);
+        }
+        LatchDataAccessOutcome::Tainted { .. } => {
+            CloudDoRpcError::new(403, "memory_tainted").with_message(tainted_message)
+        }
+        LatchDataAccessOutcome::Deleted {
+            conversation_id,
+            init_nonce,
+        } => CloudDoRpcError::new(410, "conversation_deleted").with_details(json!({
+            "conversationId": conversation_id,
+            "initNonce": init_nonce,
+        })),
+        LatchDataAccessOutcome::Sealed => CloudDoRpcError::new(409, "conversation_sealed"),
+        LatchDataAccessOutcome::SealPending => {
+            CloudDoRpcError::new(409, "conversation_seal_pending")
+        }
+        LatchDataAccessOutcome::NotActive(_) => {
+            CloudDoRpcError::new(409, "conversation_initializing")
+        }
+        LatchDataAccessOutcome::NotFound => CloudDoRpcError::new(404, "not_found"),
+    };
+    Err(refuse_cloud_memory(refusal))
+}
+
 /// Atomically latches `data_access_mode = 'private_memory'` BEFORE returning `user`-scope memory
 /// notes (`<= 20` notes AND `<= 64 KiB` serialized JSON) inside a single `PikaDO` transaction.
+/// A refused read commits nothing.
 pub fn do_cloud_conv_memory_read<M: Meta>(
     meta: &M,
     clock: &dyn Clock,
@@ -4168,58 +4254,16 @@ pub fn do_cloud_conv_memory_read<M: Meta>(
     let now_ms = clock.now_ms();
     let res = meta.tx(|tx| {
         let mut t = tx.tagged_tx(QueryTag::MemoryRw);
-        match catalog::latch_cloud_data_access_mode(
+        latch_private_memory_tx(
             &mut t,
             &req.conversation_id,
-            CloudDataAccessMode::PrivateMemory,
             now_ms,
-        )? {
-            LatchDataAccessOutcome::Latched(row) => {
-                let tools = CloudToolsConfig::parse_json(&row.tools_json);
-                if !tools.memory {
-                    return Ok(Err(CloudDoRpcError::new(403, "cloud_memory_disabled")
-                        .with_message("memory tool is disabled for this conversation")));
-                }
-                match read_cloud_user_memory_bounded_tx(&t, req.query.as_deref()) {
-                    Ok(val) => Ok(Ok(val)),
-                    Err(e) => Ok(Err(CloudDoRpcError::from_api(e.error))),
-                }
-            }
-            LatchDataAccessOutcome::Tainted { .. } => Ok(Err(CloudDoRpcError::new(
-                403,
-                "memory_tainted",
-            )
-            .with_message("cannot read private memory after external tools were used"))),
-            LatchDataAccessOutcome::Deleted {
-                conversation_id,
-                init_nonce,
-            } => Ok(Err(CloudDoRpcError::new(410, "conversation_deleted")
-                .with_details(json!({
-                    "conversationId": conversation_id,
-                    "initNonce": init_nonce,
-                })))),
-            LatchDataAccessOutcome::Sealed => {
-                Ok(Err(CloudDoRpcError::new(409, "conversation_sealed")))
-            }
-            LatchDataAccessOutcome::SealPending => {
-                Ok(Err(CloudDoRpcError::new(409, "conversation_seal_pending")))
-            }
-            LatchDataAccessOutcome::NotActive(_) => Ok(Err(CloudDoRpcError::new(
-                409,
-                "conversation_initializing",
-            ))),
-            LatchDataAccessOutcome::NotFound => {
-                Ok(Err(CloudDoRpcError::new(404, "not_found")))
-            }
-        }
+            "cannot read private memory after external tools were used",
+        )?;
+        read_cloud_user_memory_bounded_tx(&t, req.query.as_deref())
+            .map_err(|e| refuse_cloud_memory(CloudDoRpcError::from_api(e.error)))
     });
-    match res {
-        Ok(Ok(val)) => CloudDoRpcResult::ok(val),
-        Ok(Err(err)) => CloudDoRpcResult::err(err),
-        Err(e) => CloudDoRpcResult::err(
-            CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()),
-        ),
-    }
+    cloud_memory_tx_result(res)
 }
 
 /// Strictly create-only Cloud memory save DTO (`RFC-010` §4.3.3):
@@ -4330,6 +4374,7 @@ pub struct CloudMemoryCreateRpcResp {
 /// dedup (`{ noteId, created: false }`), enforces `<= 10/hr` rate limit (`429`) and `<= 100` live
 /// cloud archival note cap (`422`), creates a new `user`-scope `archival` note (`provenance="cloud"`,
 /// `node_id="__cloud__"`), and records `cloud_memory_saves` inside ONE `PikaDO` transaction.
+/// A refused save commits nothing; a dedup hit is a success and keeps the latch.
 pub fn do_cloud_conv_memory_create<M: Meta>(
     meta: &M,
     clock: &dyn Clock,
@@ -4342,58 +4387,21 @@ pub fn do_cloud_conv_memory_create<M: Meta>(
     let now_ms = clock.now_ms();
     let res = meta.tx(|tx| {
         let mut t = tx.tagged_tx(QueryTag::IngestCommit);
-        let row = match catalog::latch_cloud_data_access_mode(
+        let row = latch_private_memory_tx(
             &mut t,
             &req.conversation_id,
-            CloudDataAccessMode::PrivateMemory,
             now_ms,
-        )? {
-            LatchDataAccessOutcome::Latched(row) => row,
-            LatchDataAccessOutcome::Tainted { .. } => {
-                return Ok(Err(CloudDoRpcError::new(403, "memory_tainted")
-                    .with_message("cannot write private memory after external tools were used")));
-            }
-            LatchDataAccessOutcome::Deleted {
-                conversation_id,
-                init_nonce,
-            } => {
-                return Ok(Err(CloudDoRpcError::new(410, "conversation_deleted")
-                    .with_details(json!({
-                        "conversationId": conversation_id,
-                        "initNonce": init_nonce,
-                    }))));
-            }
-            LatchDataAccessOutcome::Sealed => {
-                return Ok(Err(CloudDoRpcError::new(409, "conversation_sealed")));
-            }
-            LatchDataAccessOutcome::SealPending => {
-                return Ok(Err(CloudDoRpcError::new(409, "conversation_seal_pending")));
-            }
-            LatchDataAccessOutcome::NotActive(_) => {
-                return Ok(Err(CloudDoRpcError::new(
-                    409,
-                    "conversation_initializing",
-                )));
-            }
-            LatchDataAccessOutcome::NotFound => {
-                return Ok(Err(CloudDoRpcError::new(404, "not_found")));
-            }
-        };
-
-        let tools = CloudToolsConfig::parse_json(&row.tools_json);
-        if !tools.memory {
-            return Ok(Err(CloudDoRpcError::new(403, "cloud_memory_disabled")
-                .with_message("memory tool is disabled for this conversation")));
-        }
+            "cannot write private memory after external tools were used",
+        )?;
 
         // Permanent dedup checked BEFORE rate limit and cap (`replay: "safe"`).
         if let Some(existing) =
             catalog::get_cloud_memory_save(&t, &row.id, &req.task_id)?
         {
-            return Ok(Ok(CloudMemoryCreateRpcResp {
+            return Ok(CloudMemoryCreateRpcResp {
                 note_id: existing.note_id,
                 created: false,
-            }));
+            });
         }
 
         let recent_saves = catalog::count_cloud_memory_saves_since(
@@ -4402,25 +4410,23 @@ pub fn do_cloud_conv_memory_create<M: Meta>(
             now_ms.saturating_sub(CLOUD_MEMORY_RATE_WINDOW_MS),
         )?;
         if recent_saves >= CLOUD_MEMORY_MAX_SAVES_PER_HOUR {
-            return Ok(Err(CloudDoRpcError::new(429, "rate_limited").with_message(
-                format!(
+            return Err(refuse_cloud_memory(
+                CloudDoRpcError::new(429, "rate_limited").with_message(format!(
                     "cloud memory_save limit reached ({CLOUD_MEMORY_MAX_SAVES_PER_HOUR} per hour)"
-                ),
-            )));
+                )),
+            ));
         }
 
         let live_cloud_notes = catalog::count_live_cloud_archival_notes(&t)?;
         if live_cloud_notes >= MAX_CLOUD_ARCHIVAL_NOTES {
-            return Ok(Err(CloudDoRpcError::new(
-                422,
-                "cloud_memory_limit_reached",
-            )
-            .with_message(format!(
-                "maximum of {MAX_CLOUD_ARCHIVAL_NOTES} live cloud archival memory notes reached"
-            ))));
+            return Err(refuse_cloud_memory(
+                CloudDoRpcError::new(422, "cloud_memory_limit_reached").with_message(format!(
+                    "maximum of {MAX_CLOUD_ARCHIVAL_NOTES} live cloud archival memory notes reached"
+                )),
+            ));
         }
 
-        let note = match create_cloud_archival_note_tx(
+        let note = create_cloud_archival_note_tx(
             &mut t,
             id_gen,
             now_ms,
@@ -4429,10 +4435,8 @@ pub fn do_cloud_conv_memory_create<M: Meta>(
             &req.title,
             req.hook.as_deref(),
             &req.body,
-        ) {
-            Ok(n) => n,
-            Err(e) => return Ok(Err(CloudDoRpcError::from_api(e.error))),
-        };
+        )
+        .map_err(|e| refuse_cloud_memory(CloudDoRpcError::from_api(e.error)))?;
 
         catalog::insert_cloud_memory_save(
             &mut t,
@@ -4443,19 +4447,12 @@ pub fn do_cloud_conv_memory_create<M: Meta>(
                 created_at: now_ms,
             },
         )?;
-        Ok(Ok(CloudMemoryCreateRpcResp {
+        Ok(CloudMemoryCreateRpcResp {
             note_id: note.id,
             created: true,
-        }))
+        })
     });
-
-    match res {
-        Ok(Ok(resp)) => CloudDoRpcResult::ok(resp),
-        Ok(Err(err)) => CloudDoRpcResult::err(err),
-        Err(e) => CloudDoRpcResult::err(
-            CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()),
-        ),
-    }
+    cloud_memory_tx_result(res)
 }
 
 // ============================================================================
