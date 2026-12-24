@@ -646,16 +646,11 @@ fn enqueue_post_ingest_jobs<M, O, Z, T>(
             None,
         ));
     }
+    // Never queue `FlushHot` here: searches scan `search_hot` directly, and a job per batch would
+    // write one split per batch. The alarm tick flushes at `flush_hot_bytes` or after
+    // `IDLE_FLUSH_HOT_MS` without writes.
     if has_hot {
         let _ = env.meta.tx(|tx| Ok(record_search_hot_activity(tx, now)?));
-        effects.queued_jobs.push((
-            JobMessage::FlushHot {
-                uid: env.uid.to_owned(),
-                force_all: false,
-                req_id: Some(env.req_id.to_owned()),
-            },
-            None,
-        ));
         effects.push_alarm(now + IDLE_FLUSH_HOT_MS);
     }
 }
