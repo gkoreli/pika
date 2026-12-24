@@ -167,7 +167,7 @@ Message ids are server-generated and URL-safe, carrying 72 random bits plus a co
 
 - **Three room kinds (`RelayRoom.kind`):**
   1. **`workspace`** (`#ws-<slug>`, `workspaceId` set): 1:1 managed Chatroom automatically created and deleted with a server-authoritative **Workspace** (`/api/v1/workspaces`). Membership mirrors coding Agents assigned to that Workspace via `PUT /api/v1/workspaces/agents/:nodeId/:agentId`.
-  2. **`project`** (`#proj-<slug>-<hash>`, `projectKey` set): automatic Project Peer Room linking coding Agents sharing the same canonical `projectKey` (visible in Chatrooms UI when active members `>= 2` or messages/unread exist; auto-archived with `archivedAt` when empty, revived on next peer).
+  2. **`project`** (`#proj-<slug>-<hash>`, `projectKey` set): automatic Project Peer Room linking coding Agents sharing the same canonical `projectKey` (visible in Chatrooms UI when active members `>= 2` or messages/unread exist; when the last active member leaves, auto-archived with `archivedAt` if it has messages or live room notes, else deleted at once; an archived room is revived with its notes when active members `>= 2` again, or deleted with them after 30 days).
   3. **`custom`** (`#*`): explicit user-created rooms via `/relay join`, `/relay represent`, or `POST /api/v1/relay/rooms`.
 - **Managed room guards & reserved prefixes:**
   - Creating custom rooms with reserved prefixes `ws-` or `proj-` returns `403 { error: "reserved_room_prefix" }`.

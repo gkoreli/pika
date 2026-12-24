@@ -1,6 +1,7 @@
 use std::collections::{BTreeSet, HashSet};
 
 use pika_core::catalog;
+use pika_core::memory_search::MemoryScope;
 use pika_core::sql_params;
 use pika_core::traits::{IdGen, Meta, MetaRead, MetaReadExt, MetaTx, SqlVal};
 use pika_core::util::{self, format_iso_ms};
@@ -155,11 +156,17 @@ pub(super) fn reconcile_project_room_tx(
                 "SELECT 1 FROM relay_room_messages WHERE room = ?1 LIMIT 1",
                 sql_params!(&room_name),
             )?;
+        // Peers can share room notes without ever posting: live notes are content too.
+        let has_content = has_messages
+            || tx.exists(
+                "SELECT 1 FROM memory_notes WHERE scope_key = ?1 AND deleted_at IS NULL LIMIT 1",
+                sql_params!(MemoryScope::room(&room_name).key),
+            )?;
         tx.execute(
             "DELETE FROM relay_room_members WHERE room = ?1",
             sql_params!(&room_name),
         )?;
-        if !has_messages {
+        if !has_content {
             tx.execute(
                 "DELETE FROM relay_rooms WHERE name = ?1",
                 sql_params!(&room_name),
