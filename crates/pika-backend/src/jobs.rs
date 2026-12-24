@@ -489,8 +489,24 @@ pub(crate) async fn run_compact_step<M: Meta, O: Objects>(
     })
 }
 
+/// Memory class whose permit [`run_job`] holds for the whole job; `None` for jobs that do no bulk
+/// work here.
+fn job_mem_class(msg: &JobMessage) -> Option<MemOpClass> {
+    match msg {
+        JobMessage::Seal { .. } => Some(MemOpClass::QueueSealSlice),
+        JobMessage::FlushHot { .. } => Some(MemOpClass::QueueFlushHot),
+        JobMessage::CompactSplits { .. } => Some(MemOpClass::QueueCompactSplits),
+        JobMessage::RepriceChunk { .. } => Some(MemOpClass::QueueReprice),
+        JobMessage::SweepGc { .. } => Some(MemOpClass::QueueSweepGc),
+        JobMessage::CloudMaintenance { .. } => None,
+    }
+}
+
 /// Runs a single background job with unified [`IsolateCaps`] admission and durable `attempt_count`
 /// half-split / 3-strike quarantine (`RFC-007` §3.1.3 & §3.3).
+///
+/// The memory permit is acquired BEFORE [`begin_job_attempt`], so [`CoreError::MemPoolBusy`] never
+/// burns an attempt; every failure after admission still counts as a strike.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_job<M: Meta, O: Objects>(
     cfg: &EngineConfig,
@@ -504,6 +520,9 @@ pub async fn run_job<M: Meta, O: Objects>(
     msg: &JobMessage,
 ) -> CoreResult<JobRunOutcome> {
     validate_uid(msg.uid()).map_err(|e| CoreError::BadRequest(e.to_string()))?;
+    let _permit = job_mem_class(msg)
+        .map(|class| caps.try_acquire(class))
+        .transpose()?;
     let now_ms = clock.now_ms();
 
     let halved = match begin_job_attempt(meta, now_ms, msg)? {
@@ -519,7 +538,6 @@ pub async fn run_job<M: Meta, O: Objects>(
 
     let outcome = match msg {
         JobMessage::Seal { uid, stream_id, .. } => {
-            let _permit = caps.try_acquire(MemOpClass::QueueSealSlice)?;
             let slice_bytes = if halved {
                 (MAX_SEAL_SLICE_BYTES / 2).max(1)
             } else {
@@ -546,7 +564,6 @@ pub async fn run_job<M: Meta, O: Objects>(
             JobRunOutcome::Seal(outcome)
         }
         JobMessage::FlushHot { uid, force_all, .. } => {
-            let _permit = caps.try_acquire(MemOpClass::QueueFlushHot)?;
             let mut effective_cfg = cfg.clone();
             if halved {
                 effective_cfg.flush_hot_bytes = (cfg.flush_hot_bytes / 2).max(64 * 1024);
@@ -568,7 +585,6 @@ pub async fn run_job<M: Meta, O: Objects>(
             }
         }
         JobMessage::CompactSplits { uid, .. } => {
-            let _permit = caps.try_acquire(MemOpClass::QueueCompactSplits)?;
             let mut effective_cfg = cfg.clone();
             if halved {
                 effective_cfg.fan_in = (cfg.fan_in / 2).max(2);
@@ -588,7 +604,6 @@ pub async fn run_job<M: Meta, O: Objects>(
         JobMessage::RepriceChunk {
             target_price_gen, ..
         } => {
-            let _permit = caps.try_acquire(MemOpClass::QueueReprice)?;
             let res = meta
                 .tx(|tx| {
                     reprice_chunk(tx, codec, prices, *target_price_gen, cfg.reprice_batch_limit)
@@ -598,7 +613,6 @@ pub async fn run_job<M: Meta, O: Objects>(
             JobRunOutcome::RepriceChunk(res)
         }
         JobMessage::SweepGc { .. } => {
-            let _permit = caps.try_acquire(MemOpClass::QueueSweepGc)?;
             let stats = sweep_gc(cfg, meta, objs, clock, DEFAULT_GC_BATCH_LIMIT).await?;
             JobRunOutcome::SweepGc(stats)
         }
