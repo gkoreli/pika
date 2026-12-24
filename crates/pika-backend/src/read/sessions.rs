@@ -436,10 +436,14 @@ pub fn handle_list_sessions<M: Meta>(
             push_cond(" AND s.last_at <= ?N", to.into());
         }
         if let Some(q) = query.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            push_cond(
-                " AND (s.title LIKE ?N OR s.project LIKE ?N OR s.id LIKE ?N)",
-                format!("%{q}%").into(),
-            );
+            // The stored title is unredacted, so only the owner may filter on it: for any other
+            // scope a match would reveal text that the response scrubs.
+            let clause = if scope == ReadScope::Owner {
+                " AND (s.title LIKE ?N OR s.project LIKE ?N OR s.id LIKE ?N)"
+            } else {
+                " AND (s.project LIKE ?N OR s.id LIKE ?N)"
+            };
+            push_cond(clause, format!("%{q}%").into());
         }
         if let Some((last_at, ref id)) = cursor_key {
             let (i1, i2) = (idx, idx + 1);
