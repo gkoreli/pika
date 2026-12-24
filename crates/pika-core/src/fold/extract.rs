@@ -20,9 +20,9 @@ use super::parse::{
     MEMORY_CALLS_TYPE, ParsedUsage, ROOM_MEMORY_CUSTOM_TYPE, SESSION_KIND_CUSTOM_TYPE,
     SPOKESMAN_CUSTOM_TYPE, SUMMARY_CHARS, SessionLineFact, TEXT_BYTES, TIMING_CUSTOM_TYPE,
     TOOL_CALL_BYTES, TOOL_RESULT_BYTES, TailLineFacts, USER_TEXT_CHARS, append_tool_args_doc,
-    build_user_fact, calls_contain_private_tool, cut_to, encode_tail_facts, is_arena_tool,
-    is_memory_tool, is_private_tool, pricing_state_for, push_doc_draft, session_id_from_file,
-    str_field, strip_marker, usage_tuple_opt,
+    build_user_fact, cut_to, encode_tail_facts, is_arena_tool, is_memory_tool, is_private_tool,
+    pricing_state_for, push_doc_draft, session_id_from_file, str_field, strip_marker,
+    usage_tuple_opt,
 };
 use super::reducer::tool_summary_from_json;
 use crate::EngineConfig;
@@ -686,49 +686,80 @@ enum ToolDocInput {
 
 const MAX_EXTRACTED_NESTED_CALL_IDS: usize = 64;
 
+#[derive(Default)]
+struct NestedCallsScan {
+    is_mem: bool,
+    is_arena: bool,
+    ids: Vec<String>,
+}
+
+impl NestedCallsScan {
+    /// Classifies every call of one raw `nestedCalls` value, whatever its size, without a DOM.
+    ///
+    /// Fail-closed: a value that cannot be scanned may record a private call, so it counts as memory.
+    fn inspect(&mut self, raw: &str) {
+        if !self.scan(raw) {
+            self.is_mem = true;
+        }
+    }
+
+    /// Returns `false` unless `raw` is `null` or an object whose `calls`, when present and not
+    /// `null`, is an array of objects whose names are strings.
+    fn scan(&mut self, raw: &str) -> bool {
+        if raw == "null" {
+            return true;
+        }
+        let mut calls_ok = true;
+        let is_obj = for_each_obj_field(raw, |k, calls| {
+            if k != "calls" || calls == "null" {
+                return;
+            }
+            let is_array = for_each_array_elem(calls, |call| {
+                let is_call = for_each_obj_field(call, |k, v| match k {
+                    "name" => match decode_opt_str(Some(v), 256) {
+                        Some(name) => {
+                            self.is_mem |= is_memory_tool(&name);
+                            self.is_arena |= is_arena_tool(&name);
+                        }
+                        None => calls_ok = false,
+                    },
+                    "id" => self.push_id(v),
+                    _ => {}
+                });
+                calls_ok &= is_call;
+            });
+            calls_ok &= is_array;
+        });
+        is_obj && calls_ok
+    }
+
+    fn push_id(&mut self, raw_id: &str) {
+        if self.ids.len() < MAX_EXTRACTED_NESTED_CALL_IDS
+            && let Some(id) = decode_opt_tool_call_id(Some(raw_id))
+            && !id.is_empty()
+            && !self.ids.contains(&id)
+        {
+            self.ids.push(id);
+        }
+    }
+}
+
 fn extract_nested_private_and_ids(
     details_raw: Option<&str>,
     nested_calls_raw: Option<&str>,
 ) -> (bool, bool, Vec<String>) {
-    let mut is_mem = false;
-    let mut is_arena = false;
-    let mut ids: Vec<String> = Vec::new();
-    let mut inspect_nc = |raw: &str| {
-        let Some(nc) = raw_small_value(raw, RAW_META_MAX_BYTES) else {
-            return;
-        };
-        let (has_mem, has_arena) = calls_contain_private_tool(&nc);
-        is_mem |= has_mem;
-        is_arena |= has_arena;
-        if let Some(calls) = nc.get("calls").and_then(Value::as_array) {
-            for call in calls {
-                if ids.len() >= MAX_EXTRACTED_NESTED_CALL_IDS {
-                    break;
-                }
-                if let Some(raw_id) = call.get("id").and_then(Value::as_str) {
-                    let canon = redact::truncate_tool_call_id(raw_id);
-                    if !canon.is_empty() && !ids.iter().any(|existing| existing == canon) {
-                        ids.push(canon.to_owned());
-                    }
-                }
-            }
-        }
-    };
+    let mut scan = NestedCallsScan::default();
     if let Some(details) = details_raw {
-        let mut inner_nc: Option<&str> = None;
-        if for_each_obj_field(details, |k, v| {
+        let _ = for_each_obj_field(details, |k, v| {
             if k == "nestedCalls" {
-                inner_nc = Some(v);
+                scan.inspect(v);
             }
-        }) && let Some(raw_nc) = inner_nc
-        {
-            inspect_nc(raw_nc);
-        }
+        });
     }
     if let Some(raw_nc) = nested_calls_raw {
-        inspect_nc(raw_nc);
+        scan.inspect(raw_nc);
     }
-    (is_mem, is_arena, ids)
+    (scan.is_mem, scan.is_arena, scan.ids)
 }
 
 #[allow(clippy::too_many_arguments)]
