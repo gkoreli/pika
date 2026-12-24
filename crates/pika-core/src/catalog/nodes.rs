@@ -474,6 +474,15 @@ pub fn get_node_by_token_hash(r: &dyn MetaRead, token_hash: &str) -> Result<Opti
     )
 }
 
+/// Retry window after a redemption in which the same `(ticket, nodePublicKey)` gets the stored
+/// join response again. The response holds the node credential, so it must not outlive the window.
+pub const JOIN_IDEMPOTENCY_MS: i64 = 60 * 1000;
+
+/// First instant after the retry window (inclusive end) of a ticket claimed at `claimed_at`.
+pub fn join_response_clear_at(claimed_at: i64) -> i64 {
+    claimed_at.saturating_add(JOIN_IDEMPOTENCY_MS + 1)
+}
+
 sql_table_row! {
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct JoinTicketRow => "join_tickets" (insert) {
@@ -519,11 +528,35 @@ pub fn claim_join_ticket(
     )
 }
 
+/// Deletes expired tickets, except claimed ones whose retry window is still open.
 pub fn prune_expired_join_tickets(tx: &mut dyn MetaTx, now_ms: i64) -> Result<usize> {
     tx.execute(
-        "DELETE FROM join_tickets WHERE expires_at <= ?1 AND (claimed_at IS NULL OR claimed_at + 60000 <= ?1)",
-        sql_params!(now_ms),
+        "DELETE FROM join_tickets WHERE expires_at <= ?1 AND (claimed_at IS NULL OR claimed_at < ?2)",
+        sql_params!(now_ms, now_ms.saturating_sub(JOIN_IDEMPOTENCY_MS)),
     )
+}
+
+/// Clears the stored response of every claimed ticket whose retry window has passed, whatever its
+/// expiry. The claimed row stays until it expires, so reuse is still `ticket_already_used`.
+pub fn clear_lapsed_join_responses(tx: &mut dyn MetaTx, now_ms: i64) -> Result<usize> {
+    tx.execute(
+        "UPDATE join_tickets SET claimed_response_json = NULL
+         WHERE claimed_response_json IS NOT NULL AND claimed_at < ?1",
+        sql_params!(now_ms.saturating_sub(JOIN_IDEMPOTENCY_MS)),
+    )
+}
+
+/// When the next stored join response is due for clearing; `None` when none is stored.
+pub fn next_join_response_clear_at(r: &dyn MetaRead) -> Result<Option<i64>> {
+    let oldest = r
+        .query_opt(
+            "SELECT MIN(claimed_at) FROM join_tickets WHERE claimed_response_json IS NOT NULL",
+            &[],
+        )?
+        .map(|row| row.get_opt_i64(0))
+        .transpose()?
+        .flatten();
+    Ok(oldest.map(join_response_clear_at))
 }
 
 sql_table_row! {

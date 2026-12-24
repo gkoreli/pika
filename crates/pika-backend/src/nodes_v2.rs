@@ -2,8 +2,8 @@
 //! and RFC-005 Phase 2 owner-only TURN/ICE issuance.
 
 use pika_core::catalog::{
-    JoinTicketRow, NodeRow, claim_join_ticket, consume_rate_limit, get_join_ticket, get_node_by_id,
-    insert_join_ticket, insert_node, prune_expired_join_tickets,
+    JOIN_IDEMPOTENCY_MS, JoinTicketRow, NodeRow, claim_join_ticket, consume_rate_limit,
+    get_join_ticket, get_node_by_id, insert_join_ticket, insert_node, prune_expired_join_tickets,
 };
 use pika_core::traits::{Clock, IdGen, Meta, SqlVal};
 use pika_core::util::{base64_decode, base64url_encode, format_iso_ms, sha256_hex};
@@ -11,11 +11,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::auth::{
-    AuthError, DEFAULT_STUN_URL, JOIN_IDEMPOTENCY_MS, JOIN_TICKET_MAX_ACTIVE, JOIN_TICKET_PREFIX,
-    JOIN_TICKET_TTL_MS, NODE_TOKEN_PREFIX, OwnerPrincipal, RL_RTC_ICE, RTC_ICE_MAX_PER_HOUR,
-    RTC_ICE_TTL_SECS, RTC_ICE_WINDOW_MS, uuid_v4,
+    AuthError, DEFAULT_STUN_URL, JOIN_TICKET_MAX_ACTIVE, JOIN_TICKET_PREFIX, JOIN_TICKET_TTL_MS,
+    NODE_TOKEN_PREFIX, OwnerPrincipal, RL_RTC_ICE, RTC_ICE_MAX_PER_HOUR, RTC_ICE_TTL_SECS,
+    RTC_ICE_WINDOW_MS, uuid_v4,
 };
 use crate::crypto::{hmac_sha1, verify_p256_spki_sha256};
+
+// Redemption and maintenance share the catalog's window; the public `auth` name must not drift.
+const _: () = assert!(crate::auth::JOIN_IDEMPOTENCY_MS == JOIN_IDEMPOTENCY_MS);
 
 fn random_bytes(id_gen: &dyn IdGen, out: &mut [u8]) {
     let mut offset = 0usize;
@@ -346,7 +349,8 @@ pub fn verify_join_possession_signature(
 
 /// Redeems a `pkt_<43_chars>` join ticket (`POST /api/node/join`, RFC-004 §3.1.2):
 /// - Verifies P-256 ECDSA possession signature over `SHA-256("pika-node/1 join" || ticket || spki_der)`
-/// - Provides 60 s idempotent retry for identical `(ticket, nodePublicKey)`
+/// - Provides 60 s idempotent retry for identical `(ticket, nodePublicKey)`; the stored response
+///   holds the credential, so the caller schedules maintenance to clear it once the window ends
 /// - Mints a unified `pkn_` credential + `nodeId` + optional `adminClient`
 pub fn redeem_join_ticket<M: Meta>(
     meta: &M,

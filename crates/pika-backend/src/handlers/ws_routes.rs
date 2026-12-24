@@ -1,3 +1,4 @@
+use pika_core::catalog::join_response_clear_at;
 use pika_core::traits::{Meta, Objects, ZstdCodec};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -51,6 +52,7 @@ fn new_ws_attachment(conn_id: String, kind: WsKind, now: i64, hello_done: bool) 
 pub(super) fn handle_node_join_route<M, O, Z, T>(
     env: &DispatchEnv<'_, '_, M, O, Z, T>,
     req: &HttpRequest,
+    effects: &mut DispatchEffects,
 ) -> HttpResponse
 where
     M: Meta,
@@ -59,7 +61,12 @@ where
     T: TurnHttpClient,
 {
     let body: JoinNodeRequest = or_ret!(parse_json_body(req));
-    redeem_join_ticket(env.meta, env.clock, env.id_gen, body)
+    let joined = redeem_join_ticket(env.meta, env.clock, env.id_gen, body);
+    if joined.is_ok() {
+        // `PikaDO` has no periodic tick: wake maintenance to clear the stored credential.
+        effects.push_alarm(join_response_clear_at(env.clock.now_ms()));
+    }
+    joined
         .map_or_else(map_auth_err, |v| ok_json(&v))
         .with_no_store()
 }

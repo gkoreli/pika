@@ -264,6 +264,9 @@ pub fn ws_maintenance_tick(tx: &mut dyn MetaTx, now_ms: i64) -> CoreResult<WsMai
         "DELETE FROM auth_sessions WHERE expires_at <= ?1",
         sql_params!(now_ms),
     )?;
+    // A stored join response holds the node credential: it goes as soon as its retry window ends.
+    catalog::prune_expired_join_tickets(tx, now_ms)?;
+    catalog::clear_lapsed_join_responses(tx, now_ms)?;
     let _ = catalog::expire_bot_webhook_deliveries(tx, now_ms)?;
     tx.execute(
         "DELETE FROM bot_webhook_deliveries \
@@ -603,6 +606,7 @@ pub fn plan_alarm_jobs<M: Meta>(
                 tombstone_cutoff,
             )?
             .map(|ts| ts.saturating_add(cfg.tombstone_rewrite_age_ms));
+            let next_join_clear = catalog::next_join_response_clear_at(r)?;
 
             let next = [
                 future_intent,
@@ -613,6 +617,7 @@ pub fn plan_alarm_jobs<M: Meta>(
                 future_lease,
                 future_dead_upto,
                 future_dead_doc,
+                next_join_clear,
             ]
             .into_iter()
             .flatten()
@@ -811,6 +816,9 @@ pub async fn run_alarm_tick<M: Meta, O: Objects>(
                 if let Some(ts) = min_opt_i64(r, sql)? {
                     consider(ts.saturating_add(offset));
                 }
+            }
+            if let Some(ts) = catalog::next_join_response_clear_at(r)? {
+                consider(ts);
             }
             if ws_pruned.active_ws_count > 0 {
                 consider(now_ms.saturating_add(ws_state::HEARTBEAT_MS));

@@ -92,18 +92,20 @@ pub use cloud::{
 };
 pub use ddl::{CATALOG_SCHEMA_SQL, NON_DERIVED_TABLES, REINDEX_CLEAR_TABLES};
 pub use nodes::{
-    DEFAULT_SWEEP_ARCHIVED_ROOMS_LIMIT, JoinTicketRow, NodeRow, OwnerTokenRow,
+    DEFAULT_SWEEP_ARCHIVED_ROOMS_LIMIT, JOIN_IDEMPOTENCY_MS, JoinTicketRow, NodeRow, OwnerTokenRow,
     PendingNodeDeleteRow, PkceCodeRow, RateLimitRow, channels_for_owner_token, check_rate_limit,
-    claim_join_ticket, consume_rate_limit, delete_node_channel, delete_node_channels_for_conn,
-    delete_owner_token, delete_pending_node_delete, delete_rate_limit, delete_relay_presence,
-    get_join_ticket, get_node_by_id, get_node_by_token_hash, get_node_channel,
-    get_owner_token_by_hash, get_rate_limit, get_relay_presence, insert_join_ticket, insert_node,
-    insert_owner_token, insert_pending_node_delete, insert_pkce_code, list_pending_node_deletes,
-    list_relay_remembered, mark_relay_conn_offline, mark_relay_presence_offline,
-    online_conns_for_token_hash, prune_expired_join_tickets, prune_expired_pkce_codes,
-    prune_rate_limits_with_prefix, prune_relay_remembered, record_rate_limit_hit,
-    sweep_expired_archived_project_rooms, sweep_expired_archived_project_rooms_bounded,
-    take_pkce_code, touch_owner_token, upsert_node_channel, upsert_relay_presence,
+    claim_join_ticket, clear_lapsed_join_responses, consume_rate_limit, delete_node_channel,
+    delete_node_channels_for_conn, delete_owner_token, delete_pending_node_delete,
+    delete_rate_limit, delete_relay_presence, get_join_ticket, get_node_by_id,
+    get_node_by_token_hash, get_node_channel, get_owner_token_by_hash, get_rate_limit,
+    get_relay_presence, insert_join_ticket, insert_node, insert_owner_token,
+    insert_pending_node_delete, insert_pkce_code, join_response_clear_at,
+    list_pending_node_deletes, list_relay_remembered, mark_relay_conn_offline,
+    mark_relay_presence_offline, next_join_response_clear_at, online_conns_for_token_hash,
+    prune_expired_join_tickets, prune_expired_pkce_codes, prune_rate_limits_with_prefix,
+    prune_relay_remembered, record_rate_limit_hit, sweep_expired_archived_project_rooms,
+    sweep_expired_archived_project_rooms_bounded, take_pkce_code, touch_owner_token,
+    upsert_node_channel, upsert_relay_presence,
 };
 pub use schema::{
     SCHEMA_USER_VERSION, SETTING_CATALOG_REV, SETTING_DERIVED_GENERATION, SETTING_FLUSHED_HOT_SEQ,

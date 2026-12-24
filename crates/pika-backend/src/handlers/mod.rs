@@ -807,7 +807,9 @@ where
             };
             (ws_routes::handle_node_ws_connect(env, node, req, &mut effects), effects)
         }
-        RouteId::NodeJoin => (ws_routes::handle_node_join_route(env, req), effects),
+        RouteId::NodeJoin => {
+            (ws_routes::handle_node_join_route(env, req, &mut effects), effects)
+        }
         RouteId::NodeIngestStageLine => (ingest::handle_stage_line_route(env, req).await, effects),
         RouteId::NodeIngestBatch => {
             let PreflightAuth::Node(ref node) = passed.auth else {
