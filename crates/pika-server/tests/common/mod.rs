@@ -23,7 +23,7 @@ pub type WsStream = tokio_tungstenite::WebSocketStream<
 >;
 
 pub fn test_config(dir: &TempDir) -> ServerConfig {
-    let mut cfg = ServerConfig::new(dir.path());
+    let mut cfg = ServerConfig::new(dir.path()).unwrap();
     cfg.auth = AuthMode::None;
     cfg.prices = None;
     cfg.nodes.enabled = true;

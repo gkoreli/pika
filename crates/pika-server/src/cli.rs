@@ -262,8 +262,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 public_origin,
                 ..NodesConfig::default()
             };
-            let vault_key = config::env_non_empty("PIKA_VAULT_KEY")
-                .or_else(|| config::ensure_local_vault_key(&cli.data_dir));
+            let vault_key = Some(config::resolve_vault_key(&cli.data_dir)?);
             let config = ServerConfig {
                 bind,
                 base_path: config::normalize_base_path(&base_path)?,

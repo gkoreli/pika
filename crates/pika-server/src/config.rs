@@ -1,14 +1,18 @@
 //! Configuration types and parsers for the native `pika` standalone adapter.
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use pika_backend::auth::{
     AuthMode as BackendAuthMode, BackendConfig, CookieSecure as BackendCookieSecure,
 };
+use pika_core::traits::{Clock, IdGen};
 use pika_core::util::sha256_hex;
+
+use crate::runtime::{SystemClock, UlidIdGen};
 
 pub const DEFAULT_BIND: &str = "127.0.0.1:7171";
 pub const DEFAULT_DATA_DIR: &str = "./pika-data";
@@ -181,16 +185,17 @@ pub fn origin_of(url: &str) -> Option<String> {
 }
 
 impl ServerConfig {
-    pub fn new(data_dir: impl Into<PathBuf>) -> Self {
+    /// Defaults plus the environment. Fails when the vault key cannot be loaded or saved.
+    pub fn new(data_dir: impl Into<PathBuf>) -> Result<Self> {
         let data_dir: PathBuf = data_dir.into();
-        let vault_key = env_non_empty("PIKA_VAULT_KEY").or_else(|| ensure_local_vault_key(&data_dir));
+        let vault_key = Some(resolve_vault_key(&data_dir)?);
         let prices = match std::env::var("PIKA_PRICES") {
             Ok(raw) => price_source(&raw),
             Err(_) => Some(crate::model_catalog::DEFAULT_PRICE_SOURCE.into()),
         };
         let catalog_ttl =
             crate::model_catalog::parse_catalog_ttl_hours(env_non_empty("PIKA_CATALOG_TTL_HOURS").as_deref());
-        Self {
+        Ok(Self {
             bind: DEFAULT_BIND.into(),
             base_path: "/".into(),
             data_dir,
@@ -214,7 +219,7 @@ impl ServerConfig {
             telemetry_net_usd_enabled: env_flag_enabled("PIKA_TELEMETRY_NET_USD"),
             allowed_uids: env_non_empty("PIKA_ALLOWED_UIDS")
                 .and_then(|raw| pika_backend::auth::parse_allowed_uids(&raw)),
-        }
+        })
     }
 
     /// The base path as a prefix to join paths onto: empty for `/`.
@@ -279,26 +284,78 @@ pub fn env_non_empty(name: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-/// Loads or creates a `0600` 32-byte random hex vault key under `<data_dir>/vault.key`
+/// The vault master key: `PIKA_VAULT_KEY` when set, without touching `vault.key`, else the local file.
+pub fn resolve_vault_key(data_dir: &Path) -> Result<String> {
+    if let Err(std::env::VarError::NotUnicode(_)) = std::env::var("PIKA_VAULT_KEY") {
+        bail!("PIKA_VAULT_KEY is not valid UTF-8");
+    }
+    match env_non_empty("PIKA_VAULT_KEY") {
+        Some(key) => Ok(key),
+        None => ensure_local_vault_key(data_dir),
+    }
+}
+
+/// Loads `<data_dir>/vault.key`, creating it with a random 32-byte hex key only when it does not exist,
 /// so standalone native `pika` servers encrypt synced secrets out of the box when `PIKA_VAULT_KEY` is unset.
-pub fn ensure_local_vault_key(data_dir: &std::path::Path) -> Option<String> {
+///
+/// An existing file is never modified, and the returned key is always one read back from the file:
+/// secrets encrypted with a replaced or unsaved key could not be decrypted again.
+pub fn ensure_local_vault_key(data_dir: &Path) -> Result<String> {
     let key_path = data_dir.join("vault.key");
-    if let Ok(existing) = std::fs::read_to_string(&key_path) {
-        let trimmed = existing.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_owned());
+    let text = match std::fs::read_to_string(&key_path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            create_vault_key(data_dir, &key_path)
+                .with_context(|| format!("creating vault key {}", key_path.display()))?;
+            std::fs::read_to_string(&key_path)
         }
+        read => read,
     }
-    let _ = std::fs::create_dir_all(data_dir);
-    let hex_key = pika_backend::vault::generate_vault_key_hex().ok()?;
-    if std::fs::write(&key_path, format!("{hex_key}\n")).is_ok() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
-        }
+    .with_context(|| format!("reading vault key {}", key_path.display()))?;
+    let key = text.trim();
+    if key.is_empty() {
+        bail!(
+            "vault key {} is empty; restore it from a backup, or delete it to start with a new key \
+             that cannot decrypt the secrets already stored",
+            key_path.display()
+        );
     }
-    Some(hex_key)
+    Ok(key.to_owned())
+}
+
+/// Publishes a new key at `key_path` complete and synced, or leaves the file another process put there.
+fn create_vault_key(data_dir: &Path, key_path: &Path) -> Result<()> {
+    std::fs::create_dir_all(data_dir)?;
+    let key = pika_backend::vault::generate_vault_key_hex().map_err(|e| anyhow!("{}", e.message))?;
+    let tmp_path = data_dir.join(format!("vault.key.{}.tmp", UlidIdGen.next_ulid(SystemClock.now_ms())));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file =
+        options.open(&tmp_path).with_context(|| format!("creating {}", tmp_path.display()))?;
+
+    let published = file
+        .write_all(format!("{key}\n").as_bytes())
+        .and_then(|()| file.sync_all())
+        .with_context(|| format!("writing {}", tmp_path.display()))
+        // Unlike a rename, a hard link never replaces an existing file.
+        .and_then(|()| match std::fs::hard_link(&tmp_path, key_path) {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(()),
+            linked => linked.with_context(|| format!("linking {}", tmp_path.display())),
+        });
+    drop(file);
+    let removed = std::fs::remove_file(&tmp_path)
+        .with_context(|| format!("removing temporary key file {}", tmp_path.display()));
+    match (published, removed) {
+        (Err(e), Err(cleanup)) => return Err(e.context(format!("{cleanup:#}"))),
+        (published, removed) => published.and(removed)?,
+    }
+
+    #[cfg(unix)]
+    std::fs::File::open(data_dir)
+        .and_then(|dir| dir.sync_all())
+        .with_context(|| format!("syncing {}", data_dir.display()))?;
+    Ok(())
 }
 
 pub fn env_csv(name: &str) -> Vec<String> {

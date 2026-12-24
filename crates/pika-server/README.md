@@ -86,6 +86,7 @@ Every command opens the data directory and creates it if needed. Use the same `-
 | — | `PIKA_TURN_KEY_ID` / `PIKA_TURN_API_TOKEN` | none | Cloudflare Realtime TURN credentials for `POST /api/v1/rtc/ice-servers` (preferred when both are set). |
 | — | `PIKA_TURN_URLS` / `PIKA_TURN_SECRET` | none | Optional self-hosted `coturn` comma-separated TURN URLs and HMAC-SHA1 shared secret for `POST /api/v1/rtc/ice-servers` when Cloudflare TURN is unset. |
 | — | `PIKA_TAIL_INGEST_SECRET` | none | Shared secret authenticating `POST /__internal/tail-ingest` (`X-Pika-Tail-Secret`) from `workers/pika-tail`. |
+| — | `PIKA_VAULT_KEY` | `<data-dir>/vault.key` | Master key that encrypts stored provider and webhook secrets. When set, `vault.key` is neither read nor created. Secrets stored under another key cannot be decrypted, so to move an existing server to this variable, set it to the content of `vault.key`. |
 | — | `PIKA_TELEMETRY_NET_USD` | off | Set to `1` after reconciling one live Cloudflare billing cycle to enable Net USD cards in `GET /api/v1/telemetry`. |
 
 Flags win over environment variables. `PIKA_DEBUG=1` turns on debug logging. In `password` mode the password comes from `--password-file`, else `--password`, else `pika password set`; the server logs when a configured password overrides a stored one. Prefer `pika password set` or a password file over `--password` and `PIKA_PASSWORD`, which other users can see in the process list or the container's configuration.
@@ -334,27 +335,33 @@ Nodes let you run headless `AgentSession` SDK workers, inspect `BrowserTab` / `D
 <data-dir>/
 ├── users/
 │   └── default.sqlite   Per-user SQLite in WAL mode (with -wal and -shm while open)
-└── objects/             Content-addressed compressed segments, blobs, and search index files
+├── objects/             Content-addressed compressed segments, blobs, and search index files
+└── vault.key            Master key for stored secrets, mode 0600 (absent when PIKA_VAULT_KEY is set)
 ```
 
 `users/<uid>.sqlite` holds the per-user catalog, active tail chunks, derived projections, auth state, node credentials (`nodes`), owner tokens (`owner_tokens`), join tickets (`join_tickets`), telemetry rollups/anomalies, relay state, and memory notes. `objects/` holds compressed immutable segments, request blocks, oversized lines, and search index splits. Objects are immutable; deleting sessions or projects tombstones and garbage-collects unreferenced objects.
 
+`vault.key` decrypts the provider and webhook secrets stored in the databases. `pika serve` creates it when it does not exist and never changes it afterwards. If the file is empty or unreadable, or a new one cannot be saved, the server refuses to start and names the file. If it is missing, the server starts with a new key, and the secrets stored under the old one cannot be decrypted: put the old file back, or enter those secrets again. With `PIKA_VAULT_KEY` set, the server uses that value and ignores the file.
+
 ### Backup
 
-For an online backup, pause session and project deletions until both commands finish. Back up each user SQLite database first, then copy `objects/`:
+For an online backup, pause session and project deletions until all commands finish. Back up each user SQLite database first, then copy `objects/` and `vault.key`:
 
 ```bash
 sqlite3 /srv/pika/users/default.sqlite ".backup '/backups/pika/users/default.sqlite'"
 rsync -a /srv/pika/objects/ /backups/pika/objects/
+install -m 600 /srv/pika/vault.key /backups/pika/vault.key
 ```
 
 Copy in that order: while deletions are paused, an object copy taken after the database snapshot includes every object that snapshot references. A concurrent deletion could remove one before it is copied. For a backup without that coordination, stop the server and avoid CLI deletions until the copy finishes. Do not copy `users/<uid>.sqlite` with `cp` while the server runs; use `.backup` or stop the server first. The Docker image has no `sqlite3`, so with Docker either bind-mount the data directory and run the commands on the host, or stop the container and copy the volume.
 
+The backup must include `vault.key`, or the value of `PIKA_VAULT_KEY` if you set it: without the key, the stored provider and webhook secrets are lost. Keep it as confidential as the database, because it decrypts those secrets.
+
 ### Restore
 
 1. Stop the server.
-2. Put the backed-up `users/` and `objects/` into the data directory, and delete any `-wal` and `-shm` files left by the old database.
-3. Start the server.
+2. Put the backed-up `users/`, `objects/`, and `vault.key` into the data directory, and delete any `-wal` and `-shm` files left by the old database. Keep `vault.key` at mode 0600 and readable by the server's user.
+3. Start the server, with the same `PIKA_VAULT_KEY` as before if you set one. Without the old key, it cannot decrypt the restored provider and webhook secrets.
 
 Devices that uploaded after the backup get a gap answer and resend from the server's length, as long as the session or journal file still exists on the device and pika still tracks it (an open stream, or one that is resumed later). Model requests already removed from a device's spool are not resent.
 

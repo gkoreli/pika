@@ -20,7 +20,7 @@ use tokio_tungstenite::tungstenite::Message;
 #[tokio::test]
 async fn node_ws_roundtrip_origin_check_and_out_of_process_revocation() {
     let dir = TempDir::new().unwrap();
-    let mut cfg = ServerConfig::new(dir.path());
+    let mut cfg = ServerConfig::new(dir.path()).unwrap();
     cfg.auth = AuthMode::Password;
     cfg.password = Some("ws-test-password-123".into());
     cfg.prices = None;
@@ -106,7 +106,7 @@ async fn node_ws_roundtrip_origin_check_and_out_of_process_revocation() {
 #[tokio::test]
 async fn relay_ws_delivers_queued_message() {
     let dir = TempDir::new().unwrap();
-    let mut cfg = ServerConfig::new(dir.path());
+    let mut cfg = ServerConfig::new(dir.path()).unwrap();
     cfg.auth = AuthMode::None;
     cfg.prices = None;
     cfg.relay.enabled = true;
@@ -227,7 +227,7 @@ async fn cli_rfc008_ambiguous_project_delete_and_reindex_preserves_identity() {
     let dir = TempDir::new().unwrap();
     let data = dir.path().to_str().unwrap();
 
-    let mut cfg = ServerConfig::new(dir.path());
+    let mut cfg = ServerConfig::new(dir.path()).unwrap();
     cfg.auth = AuthMode::None;
     cfg.prices = None;
     let rt = ServerRuntime::open(cfg).unwrap();
@@ -304,7 +304,7 @@ async fn cli_rfc008_ambiguous_project_delete_and_reindex_preserves_identity() {
     pika_cli_ok(bin, data, &["delete", "project", &key_a, "--yes"]);
     pika_cli_ok(bin, data, &["reindex"]);
 
-    let mut cfg2 = ServerConfig::new(dir.path());
+    let mut cfg2 = ServerConfig::new(dir.path()).unwrap();
     cfg2.auth = AuthMode::None;
     cfg2.prices = None;
     let rt2 = ServerRuntime::open(cfg2).unwrap();
