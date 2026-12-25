@@ -3704,6 +3704,18 @@ if (( sync_only == 1 )); then
   exit 0
 fi
 
+# Every `wrangler deploy` below builds the Worker, which takes its revision from the environment.
+if [[ -z "${PIKA_REVISION:-}" ]]; then
+  PIKA_REVISION="$(git -C "$worker_dir" rev-parse --verify HEAD 2>/dev/null || true)"
+  PIKA_REVISION="${PIKA_REVISION:-${GITHUB_SHA:-}}"
+fi
+if [[ -n "$PIKA_REVISION" ]]; then
+  export PIKA_REVISION
+else
+  unset PIKA_REVISION
+  echo "deploy-edge: no PIKA_REVISION, git commit, or GITHUB_SHA found; building the Worker without a revision"
+fi
+
 if (( skip_web_build == 0 )); then
   echo "deploy-edge: building web UI (${web_dist_dir} from ${web_build_root})"
   pnpm --dir "$web_build_root" run build:web

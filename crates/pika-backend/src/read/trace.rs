@@ -15,9 +15,11 @@ use pika_core::redact::json::{decode_json_string_chunk, is_secret_field_value_wi
 use pika_core::redact::{PIKA_RULES, PikaScope, REDACTED};
 use pika_core::requests::{FIRST_TOKEN_KINDS, MAX_TIME_MS};
 use pika_core::traits::{Clock, Meta, Objects, SqlVal, ZstdCodec};
-use pika_core::util::{cut_chars, one_line as trace_one_line, sha256_hex};
-use serde::{Deserialize, Serialize};
+use pika_core::util::{cut_chars, one_line as trace_one_line};
+use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::Value;
+use serde_json::value::RawValue;
+use sha2::{Digest, Sha256};
 
 use crate::platform::IsolateCaps;
 use crate::split_rpc::json_serialized_len;
@@ -101,8 +103,17 @@ pub struct TraceChildSnapshot {
     pub last_at: Option<i64>,
     pub entry_count: i64,
     pub tokens: [i64; 4],
+    #[serde(deserialize_with = "deserialize_exact_f64")]
     pub cost: f64,
     pub title: String,
+}
+
+/// Reads back the very number that was written: `serde_json` alone may be off in the last digit, and then a plan
+/// from the split RPC would differ from one read at once.
+fn deserialize_exact_f64<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    let raw = Box::<RawValue>::deserialize(d)?;
+    let val = raw.get().parse::<f64>().ok().filter(|v| v.is_finite());
+    val.ok_or_else(|| de::Error::custom("expected a finite number"))
 }
 
 /// Compact SQLite metadata snapshot collected inside `PikaDO` so `EdgeWorker` can execute
@@ -116,6 +127,7 @@ pub struct TracePlanSnapshot {
     pub entry_count: i64,
     pub last_at_raw: i64,
     pub children: Vec<TraceChildSnapshot>,
+    /// Raised by every write to any session, so it is not part of the trace's `ETag`.
     pub catalog_rev: u64,
     pub derived_gen_hex: String,
 }
@@ -386,26 +398,57 @@ pub fn collect_trace_plan_snapshot<M: Meta>(
     .map_err(ReadError::from_err)?
 }
 
-fn build_trace_etag(session_id: &str, plan: &TracePlanSnapshot, wants_gzip: bool) -> String {
-    let child_entry_sum: i64 = plan.children.iter().map(|c| c.entry_count).sum();
-    let child_last_max: Option<i64> = plan.children.iter().filter_map(|c| c.last_at).max();
-    let etag_hash = &sha256_hex(
-        format!(
-            "{session_id}:{}:{}:{}:{}:{}:{child_entry_sum}:{child_last_max:?}:{}",
-            plan.pin.stream_key,
-            plan.catalog_rev,
-            plan.entry_count,
-            plan.last_at_raw,
-            plan.children.len(),
-            plan.derived_gen_hex,
-        )
-        .as_bytes(),
-    )[..24];
-    if wants_gzip {
+/// Package version and build revision, if one was given.
+type BuildIdentity<'a> = (&'a str, Option<&'a str>);
+
+/// The running build, since another one may derive a different trace from the same rows. Two builds of one version
+/// without `PIKA_REVISION`, such as local ones, look the same.
+fn build_identity() -> BuildIdentity<'static> {
+    (env!("CARGO_PKG_VERSION"), option_env!("PIKA_REVISION"))
+}
+
+struct HashWriter(Sha256);
+
+impl Write for HashWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Hashes everything the owner's trace depends on, all of it in the plan, and nothing that a write to an unrelated
+/// session changes. The inputs are serialized as one tuple, so no text in them can pass for a boundary.
+fn build_trace_etag(
+    build: BuildIdentity<'_>,
+    session_id: &str,
+    plan: &TracePlanSnapshot,
+    wants_gzip: bool,
+) -> Result<String, ReadError> {
+    let inputs = (
+        build,
+        session_id,
+        &plan.pin.stream_key,
+        plan.pin.snapshot_end_off,
+        // A truncated trace cuts sealed data by section and the tail by line.
+        plan.pin.sealed_len,
+        plan.entry_count,
+        plan.last_at_raw,
+        &plan.children,
+        &plan.derived_gen_hex,
+    );
+    let mut hasher = HashWriter(Sha256::new());
+    serde_json::to_writer(&mut hasher, &inputs)
+        .map_err(|_| ReadError::new(500, "internal_error"))?;
+    let etag_hash = hex::encode(&hasher.0.finalize()[..12]);
+    Ok(if wants_gzip {
         format!("\"{etag_hash}-gzip\"")
     } else {
         format!("\"{etag_hash}\"")
-    }
+    })
 }
 
 // ============================================================================
@@ -1540,8 +1583,13 @@ pub async fn handle_session_trace_with_plan<M: ReadPinMeta, O: Objects>(
 ) -> Result<TraceResponse, ReadError> {
     let redact = scope != ReadScope::Owner;
     let wants_gzip = scope == ReadScope::Owner && accepts_gzip(accept_encoding);
-    let etag_val = build_trace_etag(session_id, &plan, wants_gzip);
-    if scope == ReadScope::Owner
+    // Only the owner gets a tag.
+    let etag = if scope == ReadScope::Owner {
+        Some(build_trace_etag(build_identity(), session_id, &plan, wants_gzip)?)
+    } else {
+        None
+    };
+    if let Some(etag_val) = &etag
         && let Some(inm) = if_none_match
         && inm.split(',').any(|t| {
             let tag = t.trim();
@@ -1550,7 +1598,7 @@ pub async fn handle_session_trace_with_plan<M: ReadPinMeta, O: Objects>(
     {
         return Ok(TraceResponse {
             status: 304,
-            etag: Some(etag_val),
+            etag,
             cache_control: Some("no-cache"),
             vary_accept_encoding: true,
             gzip_encoded: false,
@@ -1613,7 +1661,7 @@ pub async fn handle_session_trace_with_plan<M: ReadPinMeta, O: Objects>(
             .map_err(|_| ReadError::new(500, "internal_error"))?;
         return Ok(TraceResponse {
             status: 200,
-            etag: Some(etag_val),
+            etag,
             cache_control: Some("no-cache"),
             vary_accept_encoding: true,
             gzip_encoded: true,
@@ -1627,12 +1675,77 @@ pub async fn handle_session_trace_with_plan<M: ReadPinMeta, O: Objects>(
 
     Ok(TraceResponse {
         status: 200,
-        etag: (scope == ReadScope::Owner).then_some(etag_val),
+        etag,
         cache_control: (scope == ReadScope::Owner).then_some("no-cache"),
         vary_accept_encoding: scope == ReadScope::Owner,
         gzip_encoded: false,
         body: raw_bytes,
     })
+}
+
+#[cfg(test)]
+mod trace_etag_tests {
+    use std::collections::BTreeSet;
+
+    use pika_core::read_pin::ReadPin;
+
+    use super::*;
+
+    fn plan() -> TracePlanSnapshot {
+        TracePlanSnapshot {
+            pin: ReadPin {
+                sid: 1,
+                stream_id: 1,
+                stream_key: "session:s".to_owned(),
+                scope: ReadScope::Owner,
+                pin_deadline_ms: 0,
+                sealed_len: 100,
+                sealed_seq: 2,
+                snapshot_end_off: 150,
+                segments: Vec::new(),
+                inline_tail: None,
+                tail_chunks: Vec::new(),
+                memory_calls: BTreeSet::new(),
+                arena_calls: BTreeSet::new(),
+            },
+            priced_chunks: Vec::new(),
+            started_at: Some(1),
+            last_at: Some(2),
+            entry_count: 3,
+            last_at_raw: 2,
+            children: Vec::new(),
+            catalog_rev: 7,
+            derived_gen_hex: "00".to_owned(),
+        }
+    }
+
+    fn tag(build: BuildIdentity<'_>) -> String {
+        build_trace_etag(build, "s", &plan(), false).unwrap()
+    }
+
+    #[test]
+    fn audit_14_build_version_and_revision_change_the_tag() {
+        let tags = [
+            tag(("1.0.0", Some("abc"))),
+            tag(("1.0.1", Some("abc"))),
+            tag(("1.0.0", Some("abd"))),
+            tag(("1.0.0", None)),
+        ];
+        assert_eq!(tags.iter().collect::<BTreeSet<_>>().len(), tags.len(), "{tags:?}");
+        assert_eq!(tag(("1.0.0", Some("abc"))), tags[0]);
+    }
+
+    #[test]
+    fn audit_14_build_version_and_revision_stay_apart() {
+        assert_ne!(tag(("1", Some("23"))), tag(("12", Some("3"))));
+    }
+
+    #[test]
+    fn audit_14_build_in_use_has_the_package_version() {
+        let (version, revision) = build_identity();
+        assert_eq!(version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(revision, option_env!("PIKA_REVISION"));
+    }
 }
 
 #[cfg(test)]

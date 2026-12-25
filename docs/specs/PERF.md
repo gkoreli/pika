@@ -106,8 +106,8 @@ without one, each of serde's small writes ran the compressor and a trace took se
 The trace has no response cap: it grows linearly with the session, at about 340 bytes of JSON per record (about 85
 bytes gzipped on this generated text). A 5,000-entry session has about 4,500 records and a 1.5 MB trace (370 KiB
 gzipped); a 20,000-entry session has about 18,000 records and a 6.1 MB trace (1.5 MB gzipped), which takes about
-140 ms. A live view polls the trace every 3 s, so each response carries an `ETag` from a fingerprint query (the
-session's and its children's entry counts and times, its request count, and the reindex generation; see the spec),
+140 ms. A live view polls the trace every 3 s, so each response carries an `ETag` hashed from the read plan (the
+session's lengths, entry count, and last time, its children's rows, the derived generation, and the build; see the spec),
 and a poll of an unchanged session gets `304 Not Modified` in under 0.5 ms without building the trace. Arguments are
 summarized from a borrowed parse that decodes only the strings a summary uses, and blob-stored lines are decompressed
 only up to 4 MiB; with these, the 5,000-entry trace takes the same time as before (p50 32 ms against 33 ms through
