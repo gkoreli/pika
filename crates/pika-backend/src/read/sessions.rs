@@ -1,6 +1,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use pika_core::catalog::{HIDDEN_SESSION_IDS_SQL, chunk_params, placeholders};
+use pika_core::catalog::{
+    HIDDEN_SESSION_IDS_SQL, PRIVATE_SESSION_LINK_PREDICATE, chunk_params, placeholders,
+};
 use pika_core::fold::TITLE_CHARS;
 use pika_core::read_pin::ReadScope;
 use pika_core::redact::PikaScope;
@@ -206,6 +208,10 @@ fn summary_from_row(r: &SqlRow, names: &HashMap<String, String>) -> anyhow::Resu
 }
 
 fn hidden_by_tx(tx: &dyn MetaRead, id: &str) -> anyhow::Result<Option<String>> {
+    let private_link_sql = format!(
+        "SELECT 1 FROM sessions s JOIN session_links l ON l.sid = s.sid \
+         WHERE s.id = ?1 AND {PRIVATE_SESSION_LINK_PREDICATE}"
+    );
     let mut seen = HashSet::new();
     let mut current = Some(id.to_owned());
     while let Some(cid) = current.take() {
@@ -216,13 +222,7 @@ fn hidden_by_tx(tx: &dyn MetaRead, id: &str) -> anyhow::Result<Option<String>> {
             "SELECT 1 FROM hidden_sessions WHERE id = ?1",
             sql_params!(&cid),
         )?;
-        let private_link = tx.exists(
-            "SELECT 1 FROM sessions s JOIN session_links l ON l.sid = s.sid \
-             WHERE s.id = ?1 \
-               AND (l.agent_type IN ('memory-dream', 'foreman-arena') \
-                    OR (l.data IS NOT NULL AND json_valid(l.data) AND json_extract(l.data, '$.foremanArena') = 1))",
-            sql_params!(&cid),
-        )?;
+        let private_link = tx.exists(&private_link_sql, sql_params!(&cid))?;
         if flagged || private_link {
             return Ok(Some(cid));
         }

@@ -842,6 +842,10 @@ CREATE INDEX IF NOT EXISTS session_links_parent ON session_links(parent_session_
 CREATE INDEX IF NOT EXISTS session_links_herder ON session_links(herder_run_id, herder_step_key);
 CREATE INDEX IF NOT EXISTS session_links_dream ON session_links(sid) WHERE agent_type = 'memory-dream';
 CREATE INDEX IF NOT EXISTS session_links_arena ON session_links(sid) WHERE agent_type = 'foreman-arena';
+-- The condition of `private_session_sql!(arena_flag)`, term for term. Without `json_valid`, malformed
+-- link data would fail this statement and every insert.
+CREATE INDEX IF NOT EXISTS session_links_arena_flag ON session_links(sid)
+    WHERE json_valid(data) AND json_extract(data, '$.foremanArena') = 1;
 
 CREATE TABLE IF NOT EXISTS herder_runs (
     rid INTEGER PRIMARY KEY,

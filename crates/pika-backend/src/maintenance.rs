@@ -1063,10 +1063,11 @@ pub async fn reindex_user<M: Meta, O: Objects>(
         }
 
         let private_roots: Vec<String> = tx.query_col(
-            "SELECT s.id FROM session_links l JOIN sessions s USING (sid) \
-             WHERE l.agent_type IN ('memory-dream', 'foreman-arena') \
-                OR (l.data IS NOT NULL AND json_valid(l.data) AND json_extract(l.data, '$.foremanArena') = 1) \
-             ORDER BY s.sid ASC",
+            concat!(
+                "SELECT id FROM sessions WHERE id IN (",
+                pika_core::private_session_sql!(root_ids),
+                ") ORDER BY sid ASC"
+            ),
             &[],
         )?;
         for sid_str in private_roots {

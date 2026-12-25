@@ -11,34 +11,94 @@ use crate::traits::{MetaRead, MetaReadExt, MetaTx, assert_bind_limit};
 
 use super::{assert_priced_calls_bound, chunk_params, tuple_placeholders};
 
+/// The one definition of a private session, as SQL text over `session_links` alias `l`: its link
+/// has the agent type `memory-dream` or `foreman-arena`, or valid JSON data whose `foremanArena`
+/// SQLite compares equal to 1 (`true`, `1`, `1.0`, but not `"true"`). Every statement that hides
+/// private sessions is built from these arms; a statement with its own copy could miss a change
+/// and expose them. A macro, because `concat!` takes only literals.
+///
+/// - `dream`, `arena_agent`, `arena_flag`: the three conditions, one for each partial index of
+///   `session_links`. `arena_flag` must repeat the condition of `session_links_arena_flag`
+///   (`ddl.rs`) term for term, or SQLite does not use that index.
+/// - `arena`, `link`: Arena links and private links as one condition, for lookups that start from
+///   one session. A set must not use them: no index serves the `OR`.
+/// - `root_ids`: the ids of all private sessions, without their descendants.
+/// - `hidden_ids`: the ids of all hidden sessions: `hidden_sessions`, the private sessions, and
+///   all descendants of both, cycles included.
+#[macro_export]
+macro_rules! private_session_sql {
+    (dream) => {
+        "l.agent_type = 'memory-dream'"
+    };
+    (arena_agent) => {
+        "l.agent_type = 'foreman-arena'"
+    };
+    (arena_flag) => {
+        "json_valid(l.data) AND json_extract(l.data, '$.foremanArena') = 1"
+    };
+    (arena) => {
+        concat!(
+            "(",
+            $crate::private_session_sql!(arena_agent),
+            " OR (",
+            $crate::private_session_sql!(arena_flag),
+            "))"
+        )
+    };
+    (link) => {
+        concat!(
+            "(",
+            $crate::private_session_sql!(dream),
+            " OR ",
+            $crate::private_session_sql!(arena),
+            ")"
+        )
+    };
+    // `CROSS JOIN` fixes the order of the join in SQLite. With a plain `JOIN` the planner walks
+    // all of `sessions` and looks up the link of each, and ignores the partial indexes.
+    (root_ids) => {
+        concat!(
+            "SELECT s.id FROM session_links l CROSS JOIN sessions s ON s.sid = l.sid WHERE ",
+            $crate::private_session_sql!(dream),
+            " UNION SELECT s.id FROM session_links l CROSS JOIN sessions s ON s.sid = l.sid WHERE ",
+            $crate::private_session_sql!(arena_agent),
+            " UNION SELECT s.id FROM session_links l CROSS JOIN sessions s ON s.sid = l.sid WHERE ",
+            $crate::private_session_sql!(arena_flag)
+        )
+    };
+    (hidden_ids) => {
+        concat!(
+            "WITH RECURSIVE _hs(id) AS (
+    SELECT id FROM hidden_sessions
+    UNION ",
+            $crate::private_session_sql!(root_ids),
+            "
+    UNION
+    SELECT c.id FROM sessions c JOIN _hs h ON c.parent_session_id = h.id
+) SELECT id FROM _hs"
+        )
+    };
+}
+
 /// SQL predicate on `session_links` alias `l` identifying private agent roots
-/// (`memory-dream`, `foreman-arena`, or `foremanArena: true`).
-pub const PRIVATE_SESSION_LINK_PREDICATE: &str = "(l.agent_type IN ('memory-dream', 'foreman-arena') \
-    OR (l.data IS NOT NULL AND json_valid(l.data) AND json_extract(l.data, '$.foremanArena') = 1))";
+/// (`memory-dream`, `foreman-arena`, or `foremanArena: true`), for lookups of one session.
+pub const PRIVATE_SESSION_LINK_PREDICATE: &str = private_session_sql!(link);
 
 /// SQL predicate on `session_links` alias `l` identifying Foreman Arena worker roots
-/// (`agentType: "foreman-arena"` or `foremanArena: true`).
-pub const ARENA_SESSION_LINK_PREDICATE: &str = "(l.agent_type = 'foreman-arena' \
-    OR (l.data IS NOT NULL AND json_valid(l.data) AND json_extract(l.data, '$.foremanArena') = 1))";
+/// (`agentType: "foreman-arena"` or `foremanArena: true`), for lookups of one session.
+pub const ARENA_SESSION_LINK_PREDICATE: &str = private_session_sql!(arena);
 
 /// Cycle-safe recursive SQL subquery returning all hidden external session IDs (`sessions.id`):
 /// explicit `hidden_sessions` roots, `memory-dream` & `foreman-arena` (`foremanArena: true`)
 /// linked sessions, and all descendants thereof.
-pub const HIDDEN_SESSION_IDS_SQL: &str = "WITH RECURSIVE _hs(id) AS (
-    SELECT id FROM hidden_sessions
-    UNION
-    SELECT s.id FROM session_links l JOIN sessions s ON s.sid = l.sid
-    WHERE l.agent_type IN ('memory-dream', 'foreman-arena')
-       OR (l.data IS NOT NULL AND json_valid(l.data) AND json_extract(l.data, '$.foremanArena') = 1)
-    UNION
-    SELECT c.id FROM sessions c JOIN _hs h ON c.parent_session_id = h.id
-) SELECT id FROM _hs";
+pub const HIDDEN_SESSION_IDS_SQL: &str = private_session_sql!(hidden_ids);
 
 /// Returns `true` iff `ext_id` (or any cycle-safe `parent_session_id` ancestor) is in
 /// `hidden_sessions` or has a `memory-dream` / `foreman-arena` (`foremanArena: true`) link.
 pub fn is_session_hidden(r: &dyn MetaRead, ext_id: &str) -> Result<bool> {
     r.exists(
-        "WITH RECURSIVE anc(id) AS (
+        concat!(
+            "WITH RECURSIVE anc(id) AS (
             SELECT ?1
             UNION
             SELECT s.parent_session_id FROM sessions s JOIN anc a ON s.id = a.id
@@ -49,11 +109,12 @@ pub fn is_session_hidden(r: &dyn MetaRead, ext_id: &str) -> Result<bool> {
             OR EXISTS(
                 SELECT 1 FROM sessions s
                 JOIN session_links l ON l.sid = s.sid
-                WHERE s.id = anc.id
-                  AND (l.agent_type IN ('memory-dream', 'foreman-arena')
-                       OR (l.data IS NOT NULL AND json_valid(l.data) AND json_extract(l.data, '$.foremanArena') = 1))
+                WHERE s.id = anc.id AND ",
+            private_session_sql!(link),
+            "
             )
-         LIMIT 1",
+         LIMIT 1"
+        ),
         sql_params!(ext_id),
     )
 }
@@ -62,7 +123,8 @@ pub fn is_session_hidden(r: &dyn MetaRead, ext_id: &str) -> Result<bool> {
 /// `memory-dream` `session_links` row.
 pub fn is_session_dream(r: &dyn MetaRead, sid: i64) -> Result<bool> {
     r.exists(
-        "WITH RECURSIVE anc(id) AS (
+        concat!(
+            "WITH RECURSIVE anc(id) AS (
             SELECT id FROM sessions WHERE sid = ?1
             UNION
             SELECT s.parent_session_id FROM sessions s JOIN anc a ON s.id = a.id
@@ -71,8 +133,11 @@ pub fn is_session_dream(r: &dyn MetaRead, sid: i64) -> Result<bool> {
          SELECT 1 FROM anc
          JOIN sessions s ON s.id = anc.id
          JOIN session_links l ON l.sid = s.sid
-         WHERE l.agent_type = 'memory-dream'
-         LIMIT 1",
+         WHERE ",
+            private_session_sql!(dream),
+            "
+         LIMIT 1"
+        ),
         sql_params!(sid),
     )
 }
@@ -81,7 +146,8 @@ pub fn is_session_dream(r: &dyn MetaRead, sid: i64) -> Result<bool> {
 /// has a `memory-dream` `session_links` row.
 pub fn is_session_dream_by_id(r: &dyn MetaRead, ext_id: &str) -> Result<bool> {
     r.exists(
-        "WITH RECURSIVE anc(id) AS (
+        concat!(
+            "WITH RECURSIVE anc(id) AS (
             SELECT ?1
             UNION
             SELECT s.parent_session_id FROM sessions s JOIN anc a ON s.id = a.id
@@ -90,8 +156,11 @@ pub fn is_session_dream_by_id(r: &dyn MetaRead, ext_id: &str) -> Result<bool> {
          SELECT 1 FROM anc
          JOIN sessions s ON s.id = anc.id
          JOIN session_links l ON l.sid = s.sid
-         WHERE l.agent_type = 'memory-dream'
-         LIMIT 1",
+         WHERE ",
+            private_session_sql!(dream),
+            "
+         LIMIT 1"
+        ),
         sql_params!(ext_id),
     )
 }
@@ -100,7 +169,8 @@ pub fn is_session_dream_by_id(r: &dyn MetaRead, ext_id: &str) -> Result<bool> {
 /// private unsearchable agent subtree (`memory-dream` or `foreman-arena` / `foremanArena: true`).
 pub fn is_session_unsearchable(r: &dyn MetaRead, sid: i64) -> Result<bool> {
     r.exists(
-        "WITH RECURSIVE anc(id) AS (
+        concat!(
+            "WITH RECURSIVE anc(id) AS (
             SELECT id FROM sessions WHERE sid = ?1
             UNION
             SELECT s.parent_session_id FROM sessions s JOIN anc a ON s.id = a.id
@@ -109,9 +179,11 @@ pub fn is_session_unsearchable(r: &dyn MetaRead, sid: i64) -> Result<bool> {
          SELECT 1 FROM anc
          JOIN sessions s ON s.id = anc.id
          JOIN session_links l ON l.sid = s.sid
-         WHERE l.agent_type IN ('memory-dream', 'foreman-arena')
-            OR (l.data IS NOT NULL AND json_valid(l.data) AND json_extract(l.data, '$.foremanArena') = 1)
-         LIMIT 1",
+         WHERE ",
+            private_session_sql!(link),
+            "
+         LIMIT 1"
+        ),
         sql_params!(sid),
     )
 }
@@ -120,7 +192,8 @@ pub fn is_session_unsearchable(r: &dyn MetaRead, sid: i64) -> Result<bool> {
 /// belongs to a private unsearchable agent subtree (`memory-dream` or `foreman-arena`).
 pub fn is_session_unsearchable_by_id(r: &dyn MetaRead, ext_id: &str) -> Result<bool> {
     r.exists(
-        "WITH RECURSIVE anc(id) AS (
+        concat!(
+            "WITH RECURSIVE anc(id) AS (
             SELECT ?1
             UNION
             SELECT s.parent_session_id FROM sessions s JOIN anc a ON s.id = a.id
@@ -129,9 +202,11 @@ pub fn is_session_unsearchable_by_id(r: &dyn MetaRead, ext_id: &str) -> Result<b
          SELECT 1 FROM anc
          JOIN sessions s ON s.id = anc.id
          JOIN session_links l ON l.sid = s.sid
-         WHERE l.agent_type IN ('memory-dream', 'foreman-arena')
-            OR (l.data IS NOT NULL AND json_valid(l.data) AND json_extract(l.data, '$.foremanArena') = 1)
-         LIMIT 1",
+         WHERE ",
+            private_session_sql!(link),
+            "
+         LIMIT 1"
+        ),
         sql_params!(ext_id),
     )
 }
@@ -140,7 +215,8 @@ pub fn is_session_unsearchable_by_id(r: &dyn MetaRead, ext_id: &str) -> Result<b
 /// is a Foreman Arena worker session (`agentType: "foreman-arena"` or `foremanArena: true`).
 pub fn is_session_arena_by_id(r: &dyn MetaRead, ext_id: &str) -> Result<bool> {
     r.exists(
-        "WITH RECURSIVE anc(id) AS (
+        concat!(
+            "WITH RECURSIVE anc(id) AS (
             SELECT ?1
             UNION
             SELECT s.parent_session_id FROM sessions s JOIN anc a ON s.id = a.id
@@ -149,9 +225,11 @@ pub fn is_session_arena_by_id(r: &dyn MetaRead, ext_id: &str) -> Result<bool> {
          SELECT 1 FROM anc
          JOIN sessions s ON s.id = anc.id
          JOIN session_links l ON l.sid = s.sid
-         WHERE l.agent_type = 'foreman-arena'
-            OR (l.data IS NOT NULL AND json_valid(l.data) AND json_extract(l.data, '$.foremanArena') = 1)
-         LIMIT 1",
+         WHERE ",
+            private_session_sql!(arena),
+            "
+         LIMIT 1"
+        ),
         sql_params!(ext_id),
     )
 }

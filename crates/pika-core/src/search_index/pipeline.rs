@@ -47,17 +47,8 @@ const SEARCH_HOT_SQL_PAGE_LIMIT: usize = 16;
 pub const MAX_SEARCH_PLAN_HOT_JSON_BYTES: usize = 2 * 1024 * 1024;
 
 const CURSOR_PREFIX: &str = "cur:";
-const HIDDEN_FILTER_SQL: &str = " AND s.id NOT IN (
-    WITH RECURSIVE _hs(id) AS (
-        SELECT id FROM hidden_sessions
-        UNION
-        SELECT s2.id FROM session_links l JOIN sessions s2 ON s2.sid = l.sid
-        WHERE l.agent_type IN ('memory-dream', 'foreman-arena')
-           OR (l.data IS NOT NULL AND json_valid(l.data) AND json_extract(l.data, '$.foremanArena') = 1)
-        UNION
-        SELECT c2.id FROM sessions c2 JOIN _hs h ON c2.parent_session_id = h.id
-    ) SELECT id FROM _hs
-)";
+const HIDDEN_FILTER_SQL: &str =
+    concat!(" AND s.id NOT IN (", crate::private_session_sql!(hidden_ids), ")");
 
 #[inline]
 fn non_empty(s: Option<&str>) -> Option<&str> {

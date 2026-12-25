@@ -200,6 +200,7 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "relay_presence_remembered",
         "session_links_dream",
         "session_links_arena",
+        "session_links_arena_flag",
         "idx_session_arena_matches_order",
         "idx_bots_node",
         "idx_bot_automations_bot",
