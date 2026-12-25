@@ -27,7 +27,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
-use pika_core::traits::{Clock, Meta, SqlVal};
+use pika_core::traits::{Clock, Meta, MetaRead, MetaTx, SqlVal};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -71,7 +71,21 @@ impl VaultError {
             message: message.into(),
         }
     }
+
+    /// Takes back a `VaultError` that passed through [`Meta::tx`]; any other error is the store's.
+    fn from_tx(err: anyhow::Error) -> Self {
+        err.downcast::<Self>()
+            .unwrap_or_else(|e| Self::new(500, "db_error", format!("write settings failed: {e}")))
+    }
 }
+
+impl std::fmt::Display for VaultError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for VaultError {}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EncryptedSecret {
@@ -306,25 +320,53 @@ pub fn generate_vault_key_hex() -> Result<String, VaultError> {
     Ok(hex::encode(raw))
 }
 
+/// Runs `f` in one transaction and rolls it back when `f` fails.
+///
+/// Every change of a vault record reads the record, builds the next one, and stores it in the same
+/// call, so that writes that run at the same time start from each other's result and none is lost.
+/// `f` must read through its transaction: [`Meta::read`] may use another connection.
+fn vault_tx<M: Meta, R>(
+    meta: &M,
+    f: impl FnOnce(&mut dyn MetaTx) -> Result<R, VaultError>,
+) -> Result<R, VaultError> {
+    meta.tx(|tx| f(tx).map_err(anyhow::Error::new))
+        .map_err(VaultError::from_tx)
+}
+
+fn query_setting(r: &dyn MetaRead, key: &str) -> anyhow::Result<Option<String>> {
+    let rows = r.query(
+        "SELECT value FROM settings WHERE key = ?1",
+        &[SqlVal::Text(key.to_owned())],
+    )?;
+    Ok(rows
+        .into_iter()
+        .next()
+        .and_then(|row| row.0.into_iter().next())
+        .and_then(|v| match v {
+            SqlVal::Text(s) => Some(s),
+            _ => None,
+        }))
+}
+
 fn read_setting_json<M: Meta, T: for<'de> Deserialize<'de>>(
     meta: &M,
     key: &str,
 ) -> Result<Option<T>, VaultError> {
-    let raw: Option<String> = meta
-        .read(|r| {
-            let rows = r.query(
-                "SELECT value FROM settings WHERE key = ?1",
-                &[SqlVal::Text(key.to_owned())],
-            )?;
-            Ok(rows
-                .into_iter()
-                .next()
-                .and_then(|row| row.0.into_iter().next())
-                .and_then(|v| match v {
-                    SqlVal::Text(s) => Some(s),
-                    _ => None,
-                }))
-        })
+    parse_setting_json(key, meta.read(|r| query_setting(r, key)))
+}
+
+fn read_setting_json_tx<T: for<'de> Deserialize<'de>>(
+    tx: &dyn MetaRead,
+    key: &str,
+) -> Result<Option<T>, VaultError> {
+    parse_setting_json(key, query_setting(tx, key))
+}
+
+fn parse_setting_json<T: for<'de> Deserialize<'de>>(
+    key: &str,
+    raw: anyhow::Result<Option<String>>,
+) -> Result<Option<T>, VaultError> {
+    let raw = raw
         .map_err(|e| VaultError::new(500, "db_error", format!("read settings failed: {e}")))?;
     match raw {
         Some(text) => serde_json::from_str(&text)
@@ -334,21 +376,19 @@ fn read_setting_json<M: Meta, T: for<'de> Deserialize<'de>>(
     }
 }
 
-fn write_setting_json<M: Meta, T: Serialize>(
-    meta: &M,
+fn write_setting_json_tx<T: Serialize>(
+    tx: &mut dyn MetaTx,
     key: &str,
     value: &T,
 ) -> Result<(), VaultError> {
     let serialized = serde_json::to_string(value)
         .map_err(|e| VaultError::new(500, "serialize_error", e.to_string()))?;
-    meta.tx(|tx| {
-        tx.execute(
-            "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
-            &[SqlVal::Text(key.to_owned()), SqlVal::Text(serialized)],
-        )?;
-        Ok(())
-    })
-    .map_err(|e| VaultError::new(500, "db_error", format!("write settings failed: {e}")))
+    tx.execute(
+        "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+        &[SqlVal::Text(key.to_owned()), SqlVal::Text(serialized)],
+    )
+    .map_err(VaultError::from_tx)?;
+    Ok(())
 }
 
 pub fn load_magpie_record<M: Meta>(meta: &M) -> Result<Option<MagpieVaultRecord>, VaultError> {
@@ -453,54 +493,28 @@ fn evaluate_magpie_cloud_status(
     (true, None, None)
 }
 
-fn write_magpie_and_clear_legacy_cloud<M: Meta>(
-    meta: &M,
+fn write_magpie_and_clear_legacy_cloud(
+    tx: &mut dyn MetaTx,
     next: &MagpieVaultRecord,
     now_ms: i64,
 ) -> Result<(), VaultError> {
-    let legacy = load_magpie_cloud_record(meta)?;
-    let cleared_legacy = legacy.and_then(|prev| {
-        if prev.base_url.is_some() || prev.encrypted_api_key.is_some() {
-            Some(MagpieCloudVaultRecord {
-                version: 1,
-                revision: prev.revision.saturating_add(1),
-                base_url: None,
-                encrypted_api_key: None,
-                key_hint: None,
-                updated_at: now_ms,
-            })
-        } else {
-            None
-        }
-    });
-    let next_json = serde_json::to_string(next)
-        .map_err(|e| VaultError::new(500, "serialize_error", e.to_string()))?;
-    let legacy_json = cleared_legacy
-        .as_ref()
-        .map(serde_json::to_string)
-        .transpose()
-        .map_err(|e| VaultError::new(500, "serialize_error", e.to_string()))?;
-
-    meta.tx(|tx| {
-        tx.execute(
-            "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
-            &[
-                SqlVal::Text(MAGPIE_RECORD_KEY.to_owned()),
-                SqlVal::Text(next_json),
-            ],
-        )?;
-        if let Some(cleared) = legacy_json {
-            tx.execute(
-                "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
-                &[
-                    SqlVal::Text(MAGPIE_CLOUD_RECORD_KEY.to_owned()),
-                    SqlVal::Text(cleared),
-                ],
-            )?;
-        }
-        Ok(())
-    })
-    .map_err(|e| VaultError::new(500, "db_error", format!("write settings failed: {e}")))
+    let legacy: Option<MagpieCloudVaultRecord> =
+        read_setting_json_tx(tx, MAGPIE_CLOUD_RECORD_KEY)?;
+    write_setting_json_tx(tx, MAGPIE_RECORD_KEY, next)?;
+    if let Some(prev) = legacy
+        && (prev.base_url.is_some() || prev.encrypted_api_key.is_some())
+    {
+        let cleared = MagpieCloudVaultRecord {
+            version: 1,
+            revision: prev.revision.saturating_add(1),
+            base_url: None,
+            encrypted_api_key: None,
+            key_hint: None,
+            updated_at: now_ms,
+        };
+        write_setting_json_tx(tx, MAGPIE_CLOUD_RECORD_KEY, &cleared)?;
+    }
+    Ok(())
 }
 
 pub fn get_magpie_settings_view<M: Meta>(
@@ -569,7 +583,19 @@ pub fn put_magpie_settings<M: Meta, C: Clock + ?Sized>(
     uid: &str,
     req: PutMagpieSettingsRequest,
 ) -> Result<(MagpieVaultRecord, Value), VaultError> {
-    let prev = load_magpie_record(meta)?.unwrap_or_default();
+    let next = vault_tx(meta, |tx| put_magpie_tx(tx, clock, worker_cfg, uid, req))?;
+    let view = get_magpie_settings_view(meta, transport, worker_cfg)?;
+    Ok((next, view))
+}
+
+fn put_magpie_tx<C: Clock + ?Sized>(
+    tx: &mut dyn MetaTx,
+    clock: &C,
+    worker_cfg: &WorkerConfig,
+    uid: &str,
+    req: PutMagpieSettingsRequest,
+) -> Result<MagpieVaultRecord, VaultError> {
+    let prev: MagpieVaultRecord = read_setting_json_tx(tx, MAGPIE_RECORD_KEY)?.unwrap_or_default();
 
     let next_base_url = match req.base_url {
         Some(raw) => {
@@ -665,9 +691,8 @@ pub fn put_magpie_settings<M: Meta, C: Clock + ?Sized>(
         node_overrides: next_overrides,
         updated_at: now,
     };
-    write_magpie_and_clear_legacy_cloud(meta, &next, now)?;
-    let view = get_magpie_settings_view(meta, transport, worker_cfg)?;
-    Ok((next, view))
+    write_magpie_and_clear_legacy_cloud(tx, &next, now)?;
+    Ok(next)
 }
 
 pub fn delete_magpie_settings<M: Meta, C: Clock + ?Sized>(
@@ -676,19 +701,23 @@ pub fn delete_magpie_settings<M: Meta, C: Clock + ?Sized>(
     transport: &dyn WsTransport,
     worker_cfg: &WorkerConfig,
 ) -> Result<(MagpieVaultRecord, Value), VaultError> {
-    let prev = load_magpie_record(meta)?.unwrap_or_default();
-    let now = clock.now_ms();
-    let next = MagpieVaultRecord {
-        version: 1,
-        revision: prev.revision.saturating_add(1),
-        cleared: true,
-        base_url: None,
-        encrypted_api_key: None,
-        key_hint: None,
-        node_overrides: BTreeMap::new(),
-        updated_at: now,
-    };
-    write_magpie_and_clear_legacy_cloud(meta, &next, now)?;
+    let next = vault_tx(meta, |tx| {
+        let prev: MagpieVaultRecord =
+            read_setting_json_tx(tx, MAGPIE_RECORD_KEY)?.unwrap_or_default();
+        let now = clock.now_ms();
+        let next = MagpieVaultRecord {
+            version: 1,
+            revision: prev.revision.saturating_add(1),
+            cleared: true,
+            base_url: None,
+            encrypted_api_key: None,
+            key_hint: None,
+            node_overrides: BTreeMap::new(),
+            updated_at: now,
+        };
+        write_magpie_and_clear_legacy_cloud(tx, &next, now)?;
+        Ok(next)
+    })?;
     let view = get_magpie_settings_view(meta, transport, worker_cfg)?;
     Ok((next, view))
 }
@@ -765,25 +794,28 @@ pub fn ack_node_magpie_sync<M: Meta, C: Clock + ?Sized>(
     node_id: &str,
     ack: MagpieNodeSyncAckRequest,
 ) -> Result<(), VaultError> {
-    let mut statuses = load_magpie_node_statuses(meta)?;
-    let clean_err = ack
-        .error
-        .map(|e| e.trim().chars().take(300).collect::<String>())
-        .filter(|e| !e.is_empty());
-    let clean_url = ack
-        .effective_base_url
-        .and_then(|u| normalize_magpie_origin(&u).ok());
-    statuses.insert(
-        node_id.to_owned(),
-        MagpieNodeSyncStatus {
-            revision: ack.revision,
-            synced_at: clock.now_ms(),
-            model_count: ack.model_count,
-            effective_base_url: clean_url,
-            error: clean_err,
-        },
-    );
-    write_setting_json(meta, MAGPIE_NODE_STATUS_KEY, &statuses)
+    vault_tx(meta, |tx| {
+        let mut statuses: BTreeMap<String, MagpieNodeSyncStatus> =
+            read_setting_json_tx(tx, MAGPIE_NODE_STATUS_KEY)?.unwrap_or_default();
+        let clean_err = ack
+            .error
+            .map(|e| e.trim().chars().take(300).collect::<String>())
+            .filter(|e| !e.is_empty());
+        let clean_url = ack
+            .effective_base_url
+            .and_then(|u| normalize_magpie_origin(&u).ok());
+        statuses.insert(
+            node_id.to_owned(),
+            MagpieNodeSyncStatus {
+                revision: ack.revision,
+                synced_at: clock.now_ms(),
+                model_count: ack.model_count,
+                effective_base_url: clean_url,
+                error: clean_err,
+            },
+        );
+        write_setting_json_tx(tx, MAGPIE_NODE_STATUS_KEY, &statuses)
+    })
 }
 
 // ============================================================================
@@ -929,7 +961,20 @@ pub fn put_magpie_cloud_settings<M: Meta, C: Clock + ?Sized>(
     uid: &str,
     req: PutMagpieCloudSettingsRequest,
 ) -> Result<(MagpieCloudVaultRecord, Value), VaultError> {
-    let prev = load_magpie_cloud_record(meta)?.unwrap_or_default();
+    let next = vault_tx(meta, |tx| put_magpie_cloud_tx(tx, clock, worker_cfg, uid, req))?;
+    let view = get_magpie_cloud_settings_view(meta, worker_cfg)?;
+    Ok((next, view))
+}
+
+fn put_magpie_cloud_tx<C: Clock + ?Sized>(
+    tx: &mut dyn MetaTx,
+    clock: &C,
+    worker_cfg: &WorkerConfig,
+    uid: &str,
+    req: PutMagpieCloudSettingsRequest,
+) -> Result<MagpieCloudVaultRecord, VaultError> {
+    let prev: MagpieCloudVaultRecord =
+        read_setting_json_tx(tx, MAGPIE_CLOUD_RECORD_KEY)?.unwrap_or_default();
 
     let next_base_url = match req.base_url {
         Some(raw) => validate_cloud_https_origin(&raw)
@@ -984,9 +1029,8 @@ pub fn put_magpie_cloud_settings<M: Meta, C: Clock + ?Sized>(
         key_hint: next_key_hint,
         updated_at: clock.now_ms(),
     };
-    write_setting_json(meta, MAGPIE_CLOUD_RECORD_KEY, &next)?;
-    let view = get_magpie_cloud_settings_view(meta, worker_cfg)?;
-    Ok((next, view))
+    write_setting_json_tx(tx, MAGPIE_CLOUD_RECORD_KEY, &next)?;
+    Ok(next)
 }
 
 pub fn delete_magpie_cloud_settings<M: Meta, C: Clock + ?Sized>(
@@ -994,16 +1038,20 @@ pub fn delete_magpie_cloud_settings<M: Meta, C: Clock + ?Sized>(
     clock: &C,
     worker_cfg: &WorkerConfig,
 ) -> Result<(MagpieCloudVaultRecord, Value), VaultError> {
-    let prev = load_magpie_cloud_record(meta)?.unwrap_or_default();
-    let next = MagpieCloudVaultRecord {
-        version: 1,
-        revision: prev.revision.saturating_add(1),
-        base_url: None,
-        encrypted_api_key: None,
-        key_hint: None,
-        updated_at: clock.now_ms(),
-    };
-    write_setting_json(meta, MAGPIE_CLOUD_RECORD_KEY, &next)?;
+    let next = vault_tx(meta, |tx| {
+        let prev: MagpieCloudVaultRecord =
+            read_setting_json_tx(tx, MAGPIE_CLOUD_RECORD_KEY)?.unwrap_or_default();
+        let next = MagpieCloudVaultRecord {
+            version: 1,
+            revision: prev.revision.saturating_add(1),
+            base_url: None,
+            encrypted_api_key: None,
+            key_hint: None,
+            updated_at: clock.now_ms(),
+        };
+        write_setting_json_tx(tx, MAGPIE_CLOUD_RECORD_KEY, &next)?;
+        Ok(next)
+    })?;
     let view = get_magpie_cloud_settings_view(meta, worker_cfg)?;
     Ok((next, view))
 }
@@ -1303,7 +1351,19 @@ pub fn put_cloud_providers<M: Meta, C: Clock + ?Sized>(
             format!("At most {MAX_CLOUD_PROVIDERS} direct providers are allowed."),
         ));
     }
-    let prev = load_cloud_providers_record(meta)?.unwrap_or_default();
+    vault_tx(meta, |tx| put_cloud_providers_tx(tx, clock, worker_cfg, uid, req))?;
+    get_cloud_providers_view(meta, worker_cfg)
+}
+
+fn put_cloud_providers_tx<C: Clock + ?Sized>(
+    tx: &mut dyn MetaTx,
+    clock: &C,
+    worker_cfg: &WorkerConfig,
+    uid: &str,
+    req: PutCloudProvidersRequest,
+) -> Result<(), VaultError> {
+    let prev: CloudProvidersVaultRecord =
+        read_setting_json_tx(tx, CLOUD_PROVIDERS_RECORD_KEY)?.unwrap_or_default();
     let prev_by_id: BTreeMap<&str, &CloudProviderVaultEntry> = prev
         .providers
         .iter()
@@ -1437,8 +1497,7 @@ pub fn put_cloud_providers<M: Meta, C: Clock + ?Sized>(
         providers: next_entries,
         updated_at: clock.now_ms(),
     };
-    write_setting_json(meta, CLOUD_PROVIDERS_RECORD_KEY, &next)?;
-    get_cloud_providers_view(meta, worker_cfg)
+    write_setting_json_tx(tx, CLOUD_PROVIDERS_RECORD_KEY, &next)
 }
 
 pub fn delete_cloud_providers<M: Meta, C: Clock + ?Sized>(
@@ -1446,14 +1505,17 @@ pub fn delete_cloud_providers<M: Meta, C: Clock + ?Sized>(
     clock: &C,
     worker_cfg: &WorkerConfig,
 ) -> Result<Value, VaultError> {
-    let prev = load_cloud_providers_record(meta)?.unwrap_or_default();
-    let next = CloudProvidersVaultRecord {
-        version: 1,
-        revision: prev.revision.saturating_add(1),
-        providers: Vec::new(),
-        updated_at: clock.now_ms(),
-    };
-    write_setting_json(meta, CLOUD_PROVIDERS_RECORD_KEY, &next)?;
+    vault_tx(meta, |tx| {
+        let prev: CloudProvidersVaultRecord =
+            read_setting_json_tx(tx, CLOUD_PROVIDERS_RECORD_KEY)?.unwrap_or_default();
+        let next = CloudProvidersVaultRecord {
+            version: 1,
+            revision: prev.revision.saturating_add(1),
+            providers: Vec::new(),
+            updated_at: clock.now_ms(),
+        };
+        write_setting_json_tx(tx, CLOUD_PROVIDERS_RECORD_KEY, &next)
+    })?;
     get_cloud_providers_view(meta, worker_cfg)
 }
 
@@ -1635,7 +1697,19 @@ pub fn put_cloud_mcp<M: Meta, C: Clock + ?Sized>(
             format!("At most {MAX_CLOUD_MCP_SERVERS} remote MCP servers are allowed."),
         ));
     }
-    let prev = load_cloud_mcp_record(meta)?.unwrap_or_default();
+    vault_tx(meta, |tx| put_cloud_mcp_tx(tx, clock, worker_cfg, uid, req))?;
+    get_cloud_mcp_view(meta, worker_cfg)
+}
+
+fn put_cloud_mcp_tx<C: Clock + ?Sized>(
+    tx: &mut dyn MetaTx,
+    clock: &C,
+    worker_cfg: &WorkerConfig,
+    uid: &str,
+    req: PutCloudMcpRequest,
+) -> Result<(), VaultError> {
+    let prev: CloudMcpVaultRecord =
+        read_setting_json_tx(tx, CLOUD_MCP_RECORD_KEY)?.unwrap_or_default();
     let prev_by_id: BTreeMap<&str, &CloudMcpVaultEntry> =
         prev.servers.iter().map(|s| (s.id.as_str(), s)).collect();
 
@@ -1741,8 +1815,7 @@ pub fn put_cloud_mcp<M: Meta, C: Clock + ?Sized>(
         servers: next_servers,
         updated_at: clock.now_ms(),
     };
-    write_setting_json(meta, CLOUD_MCP_RECORD_KEY, &next)?;
-    get_cloud_mcp_view(meta, worker_cfg)
+    write_setting_json_tx(tx, CLOUD_MCP_RECORD_KEY, &next)
 }
 
 pub fn delete_cloud_mcp<M: Meta, C: Clock + ?Sized>(
@@ -1750,14 +1823,17 @@ pub fn delete_cloud_mcp<M: Meta, C: Clock + ?Sized>(
     clock: &C,
     worker_cfg: &WorkerConfig,
 ) -> Result<Value, VaultError> {
-    let prev = load_cloud_mcp_record(meta)?.unwrap_or_default();
-    let next = CloudMcpVaultRecord {
-        version: 1,
-        revision: prev.revision.saturating_add(1),
-        servers: Vec::new(),
-        updated_at: clock.now_ms(),
-    };
-    write_setting_json(meta, CLOUD_MCP_RECORD_KEY, &next)?;
+    vault_tx(meta, |tx| {
+        let prev: CloudMcpVaultRecord =
+            read_setting_json_tx(tx, CLOUD_MCP_RECORD_KEY)?.unwrap_or_default();
+        let next = CloudMcpVaultRecord {
+            version: 1,
+            revision: prev.revision.saturating_add(1),
+            servers: Vec::new(),
+            updated_at: clock.now_ms(),
+        };
+        write_setting_json_tx(tx, CLOUD_MCP_RECORD_KEY, &next)
+    })?;
     get_cloud_mcp_view(meta, worker_cfg)
 }
 
