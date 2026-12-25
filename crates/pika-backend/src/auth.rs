@@ -2,10 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use pika_core::catalog::{
     JoinTicketRow, OwnerTokenRow, PkceCodeRow, check_rate_limit, delete_owner_token,
-    delete_rate_limit, get_blob_setting, get_node_by_token_hash, get_owner_token_by_hash,
-    insert_join_ticket, insert_owner_token, insert_pkce_code, prune_expired_join_tickets,
-    prune_expired_pkce_codes, prune_rate_limits_with_prefix, record_rate_limit_hit,
-    refund_rate_limit_hit, set_blob_setting, take_pkce_code, touch_owner_token,
+    delete_rate_limit, delete_setting, get_blob_setting, get_node_by_token_hash,
+    get_owner_token_by_hash, insert_join_ticket, insert_owner_token, insert_pkce_code,
+    prune_expired_join_tickets, prune_expired_pkce_codes, prune_rate_limits_with_prefix,
+    record_rate_limit_hit, refund_rate_limit_hit, set_blob_setting, take_pkce_code,
+    touch_owner_token,
 };
 use pika_core::traits::{Clock, IdGen, Meta, MetaTx, SqlVal};
 use pika_core::util::{
@@ -23,6 +24,9 @@ pub const NODE_TOKEN_PREFIX: &str = "pkn_";
 pub const JOIN_TICKET_PREFIX: &str = "pkt_";
 pub const SESSION_COOKIE_NAME: &str = "pika_session";
 pub const SETTING_PASSWORD_HASH: &str = "password_hash";
+pub const SETTING_PASSWORD_FINGERPRINT: &str = "password_fingerprint";
+/// PBKDF2 iterations of every hash that is stored: the login hash and the password fingerprint.
+const STORED_HASH_ITERATIONS: u32 = 100_000;
 pub const MIN_PASSWORD_CHARS: usize = 12;
 pub const SETTING_PKCE_CSRF_SECRET: &str = "worker_pkce_csrf_secret";
 pub const RL_LOGIN_GLOBAL: &str = "login:global";
@@ -459,7 +463,7 @@ pub fn set_stored_password<M: Meta>(
     if password.chars().count() < MIN_PASSWORD_CHARS {
         anyhow::bail!("the password needs at least {MIN_PASSWORD_CHARS} characters");
     }
-    let hash = hash_password_pbkdf2(password, id_gen, 100_000);
+    let hash = hash_password_pbkdf2(password, id_gen, STORED_HASH_ITERATIONS);
     meta.tx(|tx| {
         set_blob_setting(tx, SETTING_PASSWORD_HASH, hash.as_bytes())?;
         let revoked = tx.execute("DELETE FROM auth_sessions", &[])?;
@@ -479,6 +483,59 @@ pub fn clear_stored_password<M: Meta>(meta: &M) -> anyhow::Result<Option<usize>>
         )?;
         let revoked = tx.execute("DELETE FROM auth_sessions", &[])?;
         Ok(Some(revoked))
+    })
+}
+
+/// What browsers log in with: the configured password or, without one, the stored login hash.
+/// Has no `Debug`, so that it cannot end up in a log.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub enum LoginSecret {
+    Configured(String),
+    Stored(String),
+}
+
+impl LoginSecret {
+    /// Includes the kind, so that secrets of different kinds differ even when their texts are equal.
+    fn fingerprint_input(&self) -> String {
+        match self {
+            Self::Configured(password) => format!("configured:{password}"),
+            Self::Stored(hash) => format!("stored:{hash}"),
+        }
+    }
+
+    /// A salted fingerprint to recognize this secret by later. As slow to compute as a login hash.
+    pub fn fingerprint(&self, id_gen: &dyn IdGen) -> String {
+        hash_password_pbkdf2(&self.fingerprint_input(), id_gen, STORED_HASH_ITERATIONS)
+    }
+
+    /// Whether `fingerprint` was computed from this secret. As slow as a password check.
+    pub fn matches_fingerprint(&self, fingerprint: &str) -> bool {
+        verify_password(fingerprint, &self.fingerprint_input())
+    }
+}
+
+/// The fingerprint of the login secret that the sessions belong to. A value that is not UTF-8 is
+/// returned in a form that matches no secret.
+pub fn password_fingerprint<M: Meta>(meta: &M) -> anyhow::Result<Option<String>> {
+    meta.read(|r| {
+        Ok(get_blob_setting(r, SETTING_PASSWORD_FINGERPRINT)?
+            .map(|b| String::from_utf8_lossy(&b).into_owned()))
+    })
+}
+
+/// Revokes every browser session and, in the same transaction, stores the `fingerprint` of the
+/// login secret now in effect, or removes it when there is none. Returns how many were revoked.
+pub fn revoke_sessions_for_new_secret<M: Meta>(
+    meta: &M,
+    fingerprint: Option<&str>,
+) -> anyhow::Result<usize> {
+    meta.tx(|tx| {
+        let revoked = tx.execute("DELETE FROM auth_sessions", &[])?;
+        match fingerprint {
+            Some(value) => set_blob_setting(tx, SETTING_PASSWORD_FINGERPRINT, value.as_bytes())?,
+            None => delete_setting(tx, SETTING_PASSWORD_FINGERPRINT)?,
+        }
+        Ok(revoked)
     })
 }
 

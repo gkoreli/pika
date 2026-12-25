@@ -404,7 +404,7 @@ Any other stored or configured hash rejects every login, including one that subm
 - **Retirement:** the 0.1 HMAC cookie `pika_auth` is no longer accepted; users log in again.
 - **Password change:** when the login secret differs from the one the native server used at its previous start, startup revokes every session in the transaction that stores the new fingerprint. Edge does not compare its secret between deployments.
   - The fingerprint is the setting `password_fingerprint` in each user database: a salted `pbkdf2_sha256` string, at the strength of a stored login hash, computed over the kind of the secret (configured or stored) and the secret itself, which is the configured password or the stored hash string. Neither the password nor a fast hash of it is stored.
-  - A missing fingerprint counts as a change, and so does switching between a configured and a stored password. `pika password set` and `pika password clear` revoke the sessions themselves and leave the fingerprint, so the next start revokes once more.
+  - A missing fingerprint counts as a change, and so does switching between a configured and a stored password. `pika password set` and `pika password clear` revoke the sessions themselves and leave the fingerprint, so the next start without a configured password revokes once more. A user database without any login secret loses its sessions and its fingerprint. A start that is refused because no password is configured changes neither.
 - **Cookie attributes:** `HttpOnly; SameSite=Lax; Path=<base>/` (or `/`); `Max-Age`. `Secure` follows `--cookie-secure` / `PIKA_COOKIE_SECURE`:
   - `auto` (default): set when the request arrived over HTTPS, as reported by a trusted proxy;
   - `always`;

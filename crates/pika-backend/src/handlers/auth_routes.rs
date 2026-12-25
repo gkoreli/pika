@@ -125,7 +125,12 @@ where
     Z: ZstdCodec,
     T: TurnHttpClient,
 {
-    let closed_sid = handle_logout(env.meta, req.header("cookie")).ok().flatten();
+    let clear = clear_cookie_hdr(req, env.worker_cfg, env.uid);
+    let closed_sid = match handle_logout(env.meta, req.header("cookie")) {
+        Ok(sid) => sid,
+        // The session is still valid, so its sockets stay open; this browser forgets it anyway.
+        Err(e) => return map_auth_err(e).with_header("set-cookie", clear).with_no_store(),
+    };
     if let Some(sid) = closed_sid {
         close_conns_by_tag(
             env.meta,
@@ -135,7 +140,6 @@ where
             "logged_out",
         );
     }
-    let clear = clear_cookie_hdr(req, env.worker_cfg, env.uid);
     ok_json(&json!({ "authenticated": env.worker_cfg.auth_mode != AuthMode::Password }))
         .with_header("set-cookie", clear)
         .with_no_store()

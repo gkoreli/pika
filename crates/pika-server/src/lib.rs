@@ -14,13 +14,17 @@ pub mod runtime;
 pub mod users;
 pub mod ws;
 
+use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use pika_backend::auth::{BackendConfig, clear_login_counters};
+use pika_backend::auth::{
+    BackendConfig, LoginSecret, clear_login_counters, password_fingerprint,
+    revoke_sessions_for_new_secret, stored_password_hash,
+};
 pub use pika_backend::maintenance::ReindexStats;
 use pika_backend::model_catalog::{ModelCatalogCache, RefreshOutcome};
 use pika_core::model_catalog::DEFAULT_MODEL_CATALOG_TTL_SECONDS;
@@ -28,7 +32,7 @@ use pika_core::pricing::PriceTable;
 use pika_core::{DEFAULT_UID, EngineConfig, validate_uid};
 use tokio::sync::Semaphore;
 
-use crate::config::ServerConfig;
+use crate::config::{AuthMode, ServerConfig};
 use crate::http::AppState;
 use crate::jobs::JobScheduler;
 use crate::meta::RusqliteMeta;
@@ -101,8 +105,9 @@ impl ServerRuntime {
             config.prices.clone(),
             config.catalog_ttl,
         )?);
-        let users = Arc::new(UserRegistry::new(&config.data_dir));
-        clear_all_login_counters(&users)?;
+        let users = UserRegistry::new(&config.data_dir);
+        let fingerprint = prepare_logins(&users, config.auth, configured_password)?;
+        let users = Arc::new(users.with_password_fingerprint(fingerprint));
         let jobs = JobScheduler::start(
             Arc::clone(&config),
             engine_config.clone(),
@@ -178,15 +183,84 @@ impl ServerRuntime {
     }
 }
 
-/// Deletes the login counters of every user database, one open database at a time.
-fn clear_all_login_counters(users: &UserRegistry) -> Result<()> {
+/// The fingerprint work of one start. Computing and checking one are both slow by design, so
+/// databases with the same secret share a fingerprint, and equal stored ones are checked once.
+#[derive(Default)]
+struct Fingerprints {
+    current: HashMap<LoginSecret, String>,
+    checked: HashMap<(LoginSecret, String), bool>,
+}
+
+impl Fingerprints {
+    fn matches(&mut self, secret: &LoginSecret, stored: String) -> bool {
+        let matches = *self
+            .checked
+            .entry((secret.clone(), stored.clone()))
+            .or_insert_with(|| secret.matches_fingerprint(&stored));
+        if matches {
+            self.current.entry(secret.clone()).or_insert(stored);
+        }
+        matches
+    }
+
+    /// The fingerprint to store for `secret`: one that matched it, or else a new one.
+    fn current(&mut self, secret: &LoginSecret) -> &str {
+        self.current
+            .entry(secret.clone())
+            .or_insert_with(|| secret.fingerprint(&UlidIdGen))
+    }
+}
+
+/// Deletes the login counters of every user database and, in password mode, revokes the sessions
+/// of those whose login secret is not the one of the previous start. One database is open at a
+/// time. Returns the fingerprint of the configured password, for databases that do not exist yet.
+fn prepare_logins(
+    users: &UserRegistry,
+    auth: AuthMode,
+    configured_password: Option<&str>,
+) -> Result<Option<String>> {
+    let configured = configured_password
+        .filter(|_| auth == AuthMode::Password)
+        .map(|password| LoginSecret::Configured(password.to_owned()));
+    let mut fingerprints = Fingerprints::default();
     for uid in users.known_uids()? {
         let path = users.db_path(&uid);
-        RusqliteMeta::open(&path)
-            .and_then(|meta| clear_login_counters(&meta))
+        let meta = RusqliteMeta::open(&path)
+            .and_then(|meta| clear_login_counters(&meta).map(|_| meta))
             .with_context(|| format!("clearing the login counters in {}", path.display()))?;
+        if auth == AuthMode::Password {
+            let revoked = revoke_if_secret_changed(&meta, configured.as_ref(), &mut fingerprints)
+                .with_context(|| format!("comparing the login secret in {}", path.display()))?;
+            if revoked > 0 {
+                tracing::info!(
+                    "the login secret of user {uid:?} changed: signed out {revoked} browser sessions"
+                );
+            }
+        }
     }
-    Ok(())
+    Ok(configured.map(|secret| fingerprints.current(&secret).to_owned()))
+}
+
+/// Revokes every session unless the fingerprint matches the secret in effect. A missing
+/// fingerprint is a change, and so is a missing secret: nobody could log in with it.
+fn revoke_if_secret_changed(
+    meta: &RusqliteMeta,
+    configured: Option<&LoginSecret>,
+    fingerprints: &mut Fingerprints,
+) -> Result<usize> {
+    let secret = match configured {
+        Some(secret) => Some(secret.clone()),
+        None => stored_password_hash(meta)?.map(LoginSecret::Stored),
+    };
+    let Some(secret) = secret else {
+        return revoke_sessions_for_new_secret(meta, None);
+    };
+    if let Some(stored) = password_fingerprint(meta)?
+        && fingerprints.matches(&secret, stored)
+    {
+        return Ok(0);
+    }
+    revoke_sessions_for_new_secret(meta, Some(fingerprints.current(&secret)))
 }
 
 /// Reindexes a single local user database via `pika_backend::maintenance::reindex_user`.

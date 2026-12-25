@@ -842,21 +842,24 @@ fn into_axum_response(resp: HttpResponse, is_head: bool) -> Response {
 /// handling `Ctrl-C` / `SIGTERM` graceful shutdown.
 pub async fn serve(config: ServerConfig) -> Result<()> {
     let configured_password = config.resolve_configured_password()?;
-    let runtime = ServerRuntime::open_with_password(config, configured_password.as_deref())?;
-
-    if runtime.config.auth == AuthMode::Password && configured_password.is_none() {
-        let default_user = runtime.users.get_or_open(DEFAULT_UID)?;
-        if stored_password_hash(default_user.meta.as_ref())?.is_none() {
+    // Opening the runtime revokes the sessions of a changed login secret, so a start that can still
+    // be refused, or that finds another server at its address, must end before that.
+    if config.auth == AuthMode::Password && configured_password.is_none() {
+        let default_user = UserRegistry::new(&config.data_dir).get_or_open(DEFAULT_UID)?;
+        let stored = stored_password_hash(default_user.meta.as_ref())
+            .with_context(|| format!("reading the stored password of user {DEFAULT_UID:?}"))?;
+        if stored.is_none() {
             return Err(NoPassword.into());
         }
     }
+    let listener = TcpListener::bind(&config.bind)
+        .await
+        .with_context(|| format!("binding {}", config.bind))?;
+    let addr = listener.local_addr().context("reading listener address")?;
 
+    let runtime = ServerRuntime::open_with_password(config, configured_password.as_deref())?;
     runtime.start_pricing_refresh();
     let state = runtime.app_state();
-    let listener = TcpListener::bind(&runtime.config.bind)
-        .await
-        .with_context(|| format!("binding {}", runtime.config.bind))?;
-    let addr = listener.local_addr().context("reading listener address")?;
 
     tracing::info!(
         "pika {} listening on http://{}{} (data {}, auth {})",

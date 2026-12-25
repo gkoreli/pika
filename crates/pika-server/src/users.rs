@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
+use pika_backend::auth::{password_fingerprint, revoke_sessions_for_new_secret};
 use pika_backend::platform::IsolateCaps;
 use pika_backend::telemetry_api::TelemetryState;
 use pika_backend::ws_hub::WS_CLOSE_GOING_AWAY;
@@ -41,6 +42,7 @@ pub struct UserRegistry {
     data_dir: PathBuf,
     max_open_users: usize,
     idle_ttl: Duration,
+    password_fingerprint: Option<String>,
     users: Mutex<HashMap<String, UserEntry>>,
     init_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
@@ -59,9 +61,17 @@ impl UserRegistry {
             data_dir: data_dir.into(),
             max_open_users: max_open_users.max(1),
             idle_ttl,
+            password_fingerprint: None,
             users: Mutex::new(HashMap::new()),
             init_locks: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Sets the fingerprint of the configured login password, for databases that have none when
+    /// they are opened: those created after the startup comparison.
+    pub fn with_password_fingerprint(mut self, fingerprint: Option<String>) -> Self {
+        self.password_fingerprint = fingerprint;
+        self
     }
 
     pub fn db_path(&self, uid: &str) -> PathBuf {
@@ -143,6 +153,18 @@ impl UserRegistry {
         count
     }
 
+    /// Opens or creates the database of `uid`. With a configured password it has a fingerprint
+    /// before the first login, so that the next start can tell that nothing changed.
+    fn open_meta(&self, uid: &str) -> Result<RusqliteMeta> {
+        let meta = RusqliteMeta::open(&self.db_path(uid))?;
+        if let Some(fingerprint) = self.password_fingerprint.as_deref()
+            && password_fingerprint(&meta)?.is_none()
+        {
+            revoke_sessions_for_new_secret(&meta, Some(fingerprint))?;
+        }
+        Ok(meta)
+    }
+
     /// Synchronously gets or lazily opens/initializes the `UserHandle` for `uid`.
     pub fn get_or_open(&self, uid: &str) -> Result<Arc<UserHandle>> {
         validate_uid(uid).map_err(|e| anyhow!("invalid uid {uid:?}: {e}"))?;
@@ -163,9 +185,8 @@ impl UserRegistry {
             if let Some(existing) = self.get_if_loaded(uid) {
                 Ok(existing)
             } else {
-                let db_path = self.db_path(uid);
                 let meta = Arc::new(
-                    RusqliteMeta::open(&db_path)
+                    self.open_meta(uid)
                         .with_context(|| format!("opening user store for {uid:?}"))?,
                 );
                 let handle = Arc::new(UserHandle {
