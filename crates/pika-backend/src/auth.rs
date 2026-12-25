@@ -63,7 +63,7 @@ pub fn parse_allowed_uids(raw: &str) -> Option<BTreeSet<String>> {
     (!set.is_empty()).then_some(set)
 }
 
-fn random_bytes(id_gen: &dyn IdGen, out: &mut [u8]) {
+pub(crate) fn random_bytes(id_gen: &dyn IdGen, out: &mut [u8]) {
     let mut offset = 0usize;
     while offset < out.len() {
         let block = id_gen.random_u128().to_le_bytes();

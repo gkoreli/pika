@@ -332,16 +332,16 @@ async fn audit_13_auto_visitors_have_a_country_only_when_cloudflare_agrees_with_
 #[tokio::test]
 async fn audit_13_cloudflare_visitors_are_the_cloudflare_address_and_country() {
     let got = origins_after_views(VisitorAnalytics::Cloudflare, true).await;
-    // The views without a single valid address share one visitor.
+    // A view without a single valid address has no visitor.
     let expected = [
-        ("", (2, 2)),
+        ("", (2, 1)),
         ("DE", (2, 1)),
         ("FR", (1, 1)),
-        ("IT", (1, 1)),
-        ("NL", (1, 1)),
+        ("IT", (1, 0)),
+        ("NL", (1, 0)),
         ("SE", (1, 1)),
     ];
-    assert_eq!(got, origins(&expected, 5));
+    assert_eq!(got, origins(&expected, 4));
 }
 
 #[test]

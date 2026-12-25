@@ -23,6 +23,9 @@ use pika_core::traits::IdGen;
 /// Maximum concurrent outbound R2 connections per Cloudflare Worker isolate (`RFC-007` / CF limit).
 pub const R2_FETCH_CONCURRENCY: usize = 6;
 
+/// Maximum anonymous page views that are recorded at a time; another one answers `429`.
+pub const VISITOR_WRITE_CONCURRENCY: usize = 4;
+
 /// Default raw batch cap for `POST /api/node/ingest/batch` (`8 MiB`, RFC-007 §3.1.2).
 pub const MAX_BATCH_RAW_BYTES: usize = 8 * 1024 * 1024;
 
@@ -591,12 +594,14 @@ impl Drop for Acquire {
 /// - `mem_pool`: single weighted FIFO byte reservoir (`16 MiB` `PikaDO`, `80 MiB` `EdgeWorker` / `QueueWorker`)
 /// - `r2_fetch`: `Semaphore(6)` preserving Cloudflare Workers' 6-concurrent-outbound-connection cap
 /// - `commit_batch`: `Semaphore(1)` preserving `PikaDO`'s `max_concurrent_commits = 1` invariant
+/// - `visitor_writes`: `Semaphore(4)` bounding anonymous page views that are recorded at a time
 #[derive(Clone)]
 pub struct IsolateCaps {
     pub role: IsolateRole,
     pub mem_pool: IsolateMemoryPool,
     pub r2_fetch: Semaphore,
     pub commit_batch: Semaphore,
+    pub visitor_writes: Semaphore,
 }
 
 impl IsolateCaps {
@@ -606,6 +611,7 @@ impl IsolateCaps {
             mem_pool: IsolateMemoryPool::for_role(role),
             r2_fetch: Semaphore::new(R2_FETCH_CONCURRENCY),
             commit_batch: Semaphore::new(1),
+            visitor_writes: Semaphore::new(VISITOR_WRITE_CONCURRENCY),
         }
     }
 
@@ -615,6 +621,7 @@ impl IsolateCaps {
             mem_pool: IsolateMemoryPool::new(capacity_bytes),
             r2_fetch: Semaphore::new(R2_FETCH_CONCURRENCY),
             commit_batch: Semaphore::new(1),
+            visitor_writes: Semaphore::new(VISITOR_WRITE_CONCURRENCY),
         }
     }
 

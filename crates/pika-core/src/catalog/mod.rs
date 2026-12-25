@@ -21,6 +21,7 @@ mod sessions;
 mod streams;
 #[cfg(test)]
 mod tests;
+mod visitors;
 
 /// Result of a SQL-bounded GC/cleanup sweep (`RFC-010` §4.1.3).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,6 +161,10 @@ pub use streams::{
     list_tail_chunks_range, max_tail_chunk_seq, plan_tail_chunk_splits, quarantine_stream,
     record_stream_seal_attempt, reset_stream_seal_attempt, update_stream_head,
     update_stream_ingest, update_stream_seal,
+};
+pub use visitors::{
+    RL_VISITOR_PREFIX, VISITOR_LIMIT_WINDOW_MS, VisitorDay, get_visitor_day,
+    prune_visitor_counters, prune_visitor_days, set_visitor_day,
 };
 
 pub const MAX_ENCODED_ROW_BYTES: usize = 512 * 1024;

@@ -1,3 +1,5 @@
+use std::net::IpAddr;
+
 use pika_core::read_pin::ReadScope;
 use pika_core::traits::{Meta, Objects, ZstdCodec};
 use pika_core::util::encode_path_segment;
@@ -12,7 +14,7 @@ use crate::query::{
     parse_statistics_query, parse_turns_query_params, parse_updates_since, parse_usage_query,
 };
 use crate::read::{
-    VisitorViewRequest, handle_arena_matches, handle_facets, handle_get_session,
+    ReadError, VisitorViewRequest, handle_arena_matches, handle_facets, handle_get_session,
     handle_herder_run_detail_bytes, handle_herder_runs, handle_list_sessions,
     handle_record_visitor_view, handle_search, handle_session_entries_bytes,
     handle_session_export, handle_session_image, handle_session_raw, handle_session_trace,
@@ -430,6 +432,16 @@ where
     None
 }
 
+/// Whether `addr` is a Tailscale address. Views from there are the owner's own.
+fn is_tailnet(addr: IpAddr) -> bool {
+    match addr {
+        // 100.64.0.0/10
+        IpAddr::V4(v4) => matches!(v4.octets(), [100, 64..=127, ..]),
+        // fd7a:115c:a1e0::/48
+        IpAddr::V6(v6) => matches!(v6.segments(), [0xfd7a, 0x115c, 0xa1e0, ..]),
+    }
+}
+
 pub(super) async fn handle_public_routes<M, O, Z, T>(
     env: &DispatchEnv<'_, '_, M, O, Z, T>,
     mount_base: &str,
@@ -481,13 +493,25 @@ where
             Ok(v) => v,
             Err(_) => return HttpResponse::err(400, "bad_request"),
         };
+        if let Err(e) = body.validate() {
+            return map_read_err(e);
+        }
         let origin = visitor_origin(&req.headers, req.peer_ip.as_deref(), env.worker_cfg);
+        if origin.addr.is_some_and(is_tailnet) {
+            return HttpResponse::empty(204);
+        }
+        let Some(_permit) = env.caps.visitor_writes.try_acquire() else {
+            return map_read_err(ReadError {
+                retry_after_secs: Some(1),
+                ..ReadError::new(429, "rate_limited")
+            });
+        };
         return match handle_record_visitor_view(
             env.meta,
             env.clock,
+            env.id_gen,
             origin.country,
             origin.addr,
-            req.header("user-agent"),
             body,
         ) {
             Ok(()) => HttpResponse::empty(204),

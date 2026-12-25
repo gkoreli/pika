@@ -275,7 +275,9 @@ pub fn ws_maintenance_tick(tx: &mut dyn MetaTx, now_ms: i64) -> CoreResult<WsMai
         tx,
         "ws:%",
         now_ms.saturating_sub(ws_state::RATE_WINDOW_MS),
-    )?;
+    )? + catalog::prune_visitor_counters(tx, now_ms)?;
+    // Also while visitor analytics is off: what it stored before still has to go.
+    catalog::prune_visitor_days(tx, now_ms)?;
 
     // Retention pruning for expired auth sessions, expired/old bot webhook deliveries, and old bot runs.
     const BOT_DELIVERY_RETENTION_MS: i64 = 7 * 86_400 * 1_000;

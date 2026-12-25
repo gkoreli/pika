@@ -1,13 +1,25 @@
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 
-use pika_core::catalog;
-use pika_core::traits::{Clock, Meta, SqlVal};
-use pika_core::util::{format_iso_ms, parse_iso_ms, sha256_hex, valid_project};
+use pika_core::catalog::{
+    self, RL_VISITOR_PREFIX, VISITOR_LIMIT_WINDOW_MS, VisitorDay, check_rate_limit,
+    record_rate_limit_hit,
+};
+use pika_core::sql_params;
+use pika_core::traits::{Clock, IdGen, Meta, MetaRead, MetaReadExt, MetaTx, SqlVal};
+use pika_core::util::{hmac_sha256, parse_iso_ms, valid_project};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::auth::random_bytes;
+use crate::client_addr::limiter_key;
+
 use super::{DAY_MS, ReadError, bad_read, date_iso_day, is_session_hidden_tx, load_published_projects_tx};
+
+const CLIENT_VIEWS_PER_MINUTE: i64 = 60;
+const TOTAL_VIEWS_PER_MINUTE: i64 = 6_000;
+/// Rows of a day other than the overflow bucket, which has the last of the 20,000 slots.
+const MAX_DAY_GROUPS: i64 = 19_999;
 
 fn normalize_visitor_country(raw: &str) -> Option<&str> {
     let s = raw.trim();
@@ -136,39 +148,130 @@ pub enum VisitorViewRequest {
     },
 }
 
+impl VisitorViewRequest {
+    pub fn validate(&self) -> Result<(), ReadError> {
+        let valid = match self {
+            Self::Gallery { project } => project.as_ref().is_none_or(|p| valid_project(p)),
+            Self::Session { session_id } => {
+                !session_id.is_empty()
+                    && session_id.len() <= 1024
+                    && !session_id.chars().any(char::is_control)
+            }
+        };
+        if valid { Ok(()) } else { Err(bad_read("invalid_body")) }
+    }
+}
+
+/// A new key for `day`. The day can have rows already, from a build that did not count them.
+fn start_visitor_day(
+    r: &dyn MetaRead,
+    id_gen: &dyn IdGen,
+    day: String,
+) -> anyhow::Result<VisitorDay> {
+    let mut key = [0u8; 32];
+    random_bytes(id_gen, &mut key);
+    let groups = r.query_count(
+        "SELECT COUNT(*) FROM visitor_views \
+         WHERE day = ?1 AND (country <> '' OR project <> '' OR visitor <> x'')",
+        sql_params!(&day),
+    )?;
+    Ok(VisitorDay { day, key, groups })
+}
+
+/// The counter a client's views are limited by. The text before the limiter key keeps its digest
+/// different from the visitor digest, so that a counter does not name the visitor's rows.
+fn client_counter(today: &VisitorDay, addr: Option<IpAddr>) -> String {
+    match addr {
+        Some(addr) => {
+            let message = format!("limit:{}", limiter_key(addr));
+            let digest = hex::encode(hmac_sha256(&today.key, message.as_bytes()));
+            format!("{RL_VISITOR_PREFIX}client:{digest}")
+        }
+        None => format!("{RL_VISITOR_PREFIX}unknown"),
+    }
+}
+
+/// Adds a view to its group, or to the overflow bucket when the group is new and the day is full.
+/// `visitor` is `None` without a known address.
+fn add_view(
+    tx: &mut dyn MetaTx,
+    today: &mut VisitorDay,
+    country: &str,
+    project: &str,
+    visitor: Option<[u8; 32]>,
+) -> anyhow::Result<()> {
+    let is_bucket = country.is_empty() && project.is_empty() && visitor.is_none();
+    let group = sql_params!(&today.day, country, project, visitor.map(|v| v.to_vec()));
+    let counted = tx.execute(
+        "UPDATE visitor_views SET views = views + 1 \
+         WHERE day = ?1 AND country = ?2 AND project = ?3 AND visitor = COALESCE(?4, x'')",
+        group,
+    )?;
+    if counted > 0 {
+        return Ok(());
+    }
+    if is_bucket || today.groups >= MAX_DAY_GROUPS {
+        tx.execute(
+            "INSERT INTO visitor_views (day, country, project, visitor, views) \
+             VALUES (?1, '', '', x'', 1) \
+             ON CONFLICT(day, country, project, visitor) DO UPDATE SET views = views + 1",
+            sql_params!(&today.day),
+        )?;
+        return Ok(());
+    }
+    tx.execute(
+        "INSERT INTO visitor_views (day, country, project, visitor, views) \
+         VALUES (?1, ?2, ?3, COALESCE(?4, x''), 1)",
+        group,
+    )?;
+    today.groups += 1;
+    catalog::set_visitor_day(tx, today)
+}
+
+/// Records one valid view. A view over a limit is refused with 429 and writes nothing.
 pub fn handle_record_visitor_view<M: Meta>(
     meta: &M,
     clock: &dyn Clock,
+    id_gen: &dyn IdGen,
     country_hdr: Option<&str>,
     client_ip: Option<IpAddr>,
-    user_agent: Option<&str>,
     req: VisitorViewRequest,
 ) -> Result<(), ReadError> {
-    let valid = match &req {
-        VisitorViewRequest::Gallery { project } => project.as_ref().is_none_or(|p| valid_project(p)),
-        VisitorViewRequest::Session { session_id } => {
-            !session_id.is_empty()
-                && session_id.len() <= 1024
-                && !session_id.chars().any(char::is_control)
-        }
-    };
-    if !valid {
-        return Err(bad_read("invalid_body"));
-    }
-
-    let now = clock.now_ms();
-    let day = format_iso_ms(now).chars().take(10).collect::<String>();
     let country: String = country_hdr
         .and_then(normalize_visitor_country)
         .unwrap_or("")
         .to_owned();
-    // Visitors without a known address are digested as loopback, so only the User-Agent tells them apart.
-    let digest_ip = client_ip.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
-    let visitor_seed = format!("{}:{}:{}", day, digest_ip, user_agent.unwrap_or(""));
-    let visitor_digest = sha256_hex(visitor_seed.as_bytes());
-    let visitor_blob = visitor_digest.as_bytes()[..16].to_vec();
 
-    meta.tx(|tx| {
+    let refused_for_ms = meta.tx(|tx| {
+        // Read inside the transaction: views commit in the order of their days, so none brings back
+        // a day that has already been replaced.
+        let now = clock.now_ms();
+        let day = date_iso_day(now);
+        let stored = catalog::get_visitor_day(tx)?.filter(|d| d.day == day);
+        let is_new_day = stored.is_none();
+        let mut today = match stored {
+            Some(today) => today,
+            None => start_visitor_day(tx, id_gen, day)?,
+        };
+
+        // The client comes first, so that a refused client takes nothing from the total.
+        let client = client_counter(&today, client_ip);
+        let total = format!("{RL_VISITOR_PREFIX}total");
+        for (key, max) in [(&client, CLIENT_VIEWS_PER_MINUTE), (&total, TOTAL_VIEWS_PER_MINUTE)] {
+            let refused = check_rate_limit(tx, key, now, VISITOR_LIMIT_WINDOW_MS, max)?;
+            if refused.is_some() {
+                return Ok(refused);
+            }
+        }
+        if is_new_day {
+            catalog::set_visitor_day(tx, &today)?;
+        }
+        record_rate_limit_hit(tx, &client, now, VISITOR_LIMIT_WINDOW_MS)?;
+        if record_rate_limit_hit(tx, &total, now, VISITOR_LIMIT_WINDOW_MS)?.count == 1 {
+            // Once per window of the total, so at most two windows' worth of counters exist.
+            catalog::prune_visitor_counters(tx, now)?;
+        }
+
         let published = load_published_projects_tx(tx)?;
         let project = match &req {
             VisitorViewRequest::Gallery { project: None } => Some(String::new()),
@@ -205,19 +308,18 @@ pub fn handle_record_visitor_view<M: Meta>(
                 }),
         };
         let Some(project) = project else {
-            return Ok(());
+            return Ok(None);
         };
-        tx.execute(
-            "INSERT INTO visitor_views (day, country, project, visitor, views) VALUES (?1, ?2, ?3, ?4, 1) ON CONFLICT(day, country, project, visitor) DO UPDATE SET views = views + 1",
-            &[
-                SqlVal::Text(day),
-                SqlVal::Text(country),
-                SqlVal::Text(project),
-                SqlVal::Blob(visitor_blob),
-            ],
-        )?;
-        Ok(())
+        let visitor = client_ip.map(|ip| hmac_sha256(&today.key, ip.to_string().as_bytes()));
+        add_view(tx, &mut today, &country, &project, visitor)?;
+        Ok(None)
     })
     .map_err(ReadError::from_err)?;
-    Ok(())
+    match refused_for_ms {
+        None => Ok(()),
+        Some(ms) => Err(ReadError {
+            retry_after_secs: Some(ms.max(1).unsigned_abs().div_ceil(1_000)),
+            ..ReadError::new(429, "rate_limited")
+        }),
+    }
 }
