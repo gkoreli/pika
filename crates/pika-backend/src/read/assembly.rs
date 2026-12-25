@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use pika_core::EngineConfig;
 use pika_core::catalog::SegmentRow;
@@ -32,7 +32,7 @@ use crate::platform::IsolateCaps;
 
 use super::{ReadError, acquire_scope_read_permit, map_mem_pool_err, map_object_err};
 
-/// Maximum single `.pdx` sidecar size fetched in 1 `objs.get_all` subrequest (`512 KiB`, `RFC-009` §6.1 `4A.4`).
+/// Maximum single `.pdx` sidecar size fetched whole in 1 `objs.get_stream` subrequest (`512 KiB`, `RFC-009` §6.1 `4A.4`).
 pub(super) const PDX_SINGLE_GET_ALL_CAP: u64 = 512 * 1024;
 /// Maximum retained inline spokesman rewrite text bytes during `/turns` & `/updates` assembly (`2 MiB`).
 const MAX_INLINE_SPOKESMAN_BYTES: usize = 2 * 1024 * 1024;
@@ -44,6 +44,8 @@ const MAX_UPDATES_OLDER_INLINE_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_TRACE_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
 /// Bounded concurrent R2 Range GETs for batched `.pjl` footer & block fetches (`wasm32`-clean).
 const R2_FETCH_CONCURRENCY: usize = 6;
+/// Bytes of the whole `.pdx` sidecars held when `R2_FETCH_CONCURRENCY` of them are opened together (`3 MiB`).
+const PDX_FETCH_WINDOW_BYTES: usize = R2_FETCH_CONCURRENCY * PDX_SINGLE_GET_ALL_CAP as usize;
 /// Maximum uncompressed `.pjl` frame size eligible for concurrent block prefetch (`2 MiB`).
 const MAX_BATCH_CONCURRENT_FRAME_RAW_BYTES: u32 = 2 * 1024 * 1024;
 const TRACE_TRUNCATED_STOP_SENTINEL: &str = "__pika_trace_truncated_stop__";
@@ -374,10 +376,15 @@ pub(super) async fn open_pdx_source<O: Objects>(
     seg: &SegmentRow,
 ) -> Result<PdxSource, ReadError> {
     if seg.pdx_bytes <= PDX_SINGLE_GET_ALL_CAP {
-        let bytes = objs
-            .get_all(&seg.sidecar)
-            .await
-            .map_err(|e| map_object_err(e, "read_unavailable"))?;
+        // Reserving the size in the row keeps the buffer exact, while `get_all` may double it. An object that is
+        // longer than its row says is still read to its end.
+        let mut bytes = Vec::with_capacity(seg.pdx_bytes as usize);
+        objs.get_stream(&seg.sidecar, &mut |chunk| {
+            bytes.extend_from_slice(chunk);
+            Ok(())
+        })
+        .await
+        .map_err(|e| map_object_err(e, "read_unavailable"))?;
         let header = decode_pdx_header(&bytes).map_err(map_mem_pool_err)?;
         Ok(PdxSource {
             key: seg.sidecar.clone(),
@@ -408,6 +415,49 @@ pub(super) async fn open_pdx_source<O: Objects>(
             bytes: None,
         })
     }
+}
+
+/// How many sidecars a read of `seg_count` segments opens together. Below `24 MiB` the permit first grows by what they
+/// hold; a pool without room for that makes the read sequential and never fails it.
+fn pdx_fetch_window(caps: &IsolateCaps, permit: &mut MemPermit, seg_count: usize) -> usize {
+    if seg_count <= 1 {
+        return 1;
+    }
+    if permit.bytes() < 24 * 1024 * 1024 {
+        // The pool counts a refused upgrade as a shed request, so it is only asked for what it has.
+        let has_room = caps.mem_pool.available_bytes() >= PDX_FETCH_WINDOW_BYTES;
+        if !has_room || permit.try_upgrade_to(permit.bytes() + PDX_FETCH_WINDOW_BYTES).is_err() {
+            return 1;
+        }
+    }
+    R2_FETCH_CONCURRENCY
+}
+
+/// Opens the sidecars of `segs` together, at most `R2_FETCH_CONCURRENCY` of them, and returns them in order. Each keeps
+/// its own error, which counts only when its segment is used.
+async fn open_pdx_window<'a, O: Objects>(
+    objs: &O,
+    segs: impl Iterator<Item = &'a SegmentRow>,
+) -> VecDeque<Result<PdxSource, ReadError>> {
+    let futs: Vec<_> = segs
+        .take(R2_FETCH_CONCURRENCY)
+        .map(|seg| open_pdx_source(objs, seg))
+        .collect();
+    join_bounded(futs, R2_FETCH_CONCURRENCY).await.into()
+}
+
+/// Takes the source of the first of `segs` from `opened`. When that is used up, the next `window` of `segs` are opened
+/// first, so that no more than one window of sidecars is ever held.
+async fn next_pdx_source<O: Objects>(
+    objs: &O,
+    segs: &[SegmentRow],
+    window: usize,
+    opened: &mut VecDeque<Result<PdxSource, ReadError>>,
+) -> Result<PdxSource, ReadError> {
+    if opened.is_empty() {
+        *opened = open_pdx_window(objs, segs.iter().take(window)).await;
+    }
+    opened.pop_front().expect("a window holds at least one segment")
 }
 
 pub(super) async fn load_pdx_section<O: Objects>(
@@ -583,6 +633,7 @@ fn cap_legacy_turn_inline_text(mut t: PdxTurn) -> PdxTurn {
 /// Window-scoped `AssemblyMode::Turns` assembler (`RFC-009` §6.1 `4A.5`):
 /// - Acquires `MemPermit` BEFORE reading `priced_chunks` or `.pdx` sidecars.
 /// - Runs `TurnSpillMode::SealPdx` across BOTH `.pdx` and unsealed tail (zero `raw_by_seq`!).
+/// - Opens up to `R2_FETCH_CONCURRENCY` sidecars together, but folds and drops them one by one in segment order.
 /// - Drops `entries`, `model_calls`, `usage_events`, and `owner_trace` strings per segment.
 /// - Skips `SectionTag::ToolCalls` completely; decodes ONLY `SectionTag::SpokesmanRewrites` on
 ///   trailing segments once `/turns` has closed `max_turns + 1` turns.
@@ -623,8 +674,11 @@ pub(super) async fn assemble_turns_window<M: ReadPinMeta, O: Objects>(
     };
 
     let seg_count = pin.segments.len();
-    for (seg_idx, seg) in pin.segments.iter().enumerate() {
-        let src = open_pdx_source(env.objs, seg).await?;
+    let fetch_window = pdx_fetch_window(env.caps, &mut permit, seg_count);
+    let mut opened = VecDeque::new();
+    for seg_idx in 0..seg_count {
+        let src =
+            next_pdx_source(env.objs, &pin.segments[seg_idx..], fetch_window, &mut opened).await?;
 
         // Fast path for trailing segments once `/turns` has closed `max_turns + 1` turns:
         // decode ONLY `SectionTag::SpokesmanRewrites`!
@@ -1210,7 +1264,9 @@ pub(super) async fn assemble_turns_window<M: ReadPinMeta, O: Objects>(
                 all_candidates.drain(..drop_n);
             }
             // Reload `<= 2 KiB` inline text for any surviving older turn evicted under the `2 MiB` cap!
-            let mut segs_to_reload: HashMap<usize, HashSet<u32>> = HashMap::new();
+            // The main pass fetches each sidecar once. This is a second read of some, only after more than `2 MiB` of
+            // older text: keeping it would break the memory bound, and which turns survive is known only now.
+            let mut segs_to_reload: BTreeMap<usize, HashSet<u32>> = BTreeMap::new();
             for c in &all_candidates {
                 if c.inline_text_evicted
                     && let Some(seg_idx) = c.owner_seg_idx
@@ -1218,9 +1274,12 @@ pub(super) async fn assemble_turns_window<M: ReadPinMeta, O: Objects>(
                     segs_to_reload.entry(seg_idx).or_default().insert(c.turn.idx);
                 }
             }
-            for (seg_idx, want_idxs) in segs_to_reload {
-                if let Some(seg) = pin.segments.get(seg_idx) {
-                    let src = open_pdx_source(env.objs, seg).await?;
+            let segs_to_reload: Vec<(usize, HashSet<u32>)> = segs_to_reload.into_iter().collect();
+            for wave in segs_to_reload.chunks(fetch_window) {
+                let segs = wave.iter().map(|&(seg_idx, _)| &pin.segments[seg_idx]);
+                let sources = open_pdx_window(env.objs, segs).await;
+                for (src, (_, want_idxs)) in sources.into_iter().zip(wave) {
+                    let src = src?;
                     if let Some(PdxSection::Turns(turns)) =
                         load_pdx_section(&src, env.codec, env.objs, SectionTag::Turns).await?
                     {
@@ -1317,6 +1376,7 @@ fn extract_tokens_before_streaming(line: &str) -> Option<i64> {
 /// Segment-bounded `AssemblyMode::Trace` assembler (`RFC-009` §6.1 `4A.5`):
 /// - Zero `raw_by_seq`, zero `final_text`, incremental `PdxToolCall.arguments = None` drop per segment.
 /// - Collapses `spokesman_rewrites` to `(seq, target_entry_id)` (admitting empty `""` spilled sentinels).
+/// - Opens up to `R2_FETCH_CONCURRENCY` sidecars together, but folds and drops them one by one in segment order.
 /// - Drops `Vec<PdxEntryMeta>` & `PdxUsageEvent` per segment after extracting `position`,
 ///   `sealed_timing_seqs`, `compactions`, `branch_summaries`, and per-turn `cost`.
 /// - Enforces incremental `est_bytes <= MAX_TRACE_PAYLOAD_BYTES (16 MiB)` per segment setting
@@ -1358,11 +1418,16 @@ pub(super) async fn assemble_trace_data<M: ReadPinMeta, O: Objects>(
     let mut turns_truncated = false;
 
     let seg_count = pin.segments.len();
-    for (seg_idx, seg) in pin.segments.iter().enumerate() {
+    let fetch_window = pdx_fetch_window(env.caps, &mut permit, seg_count);
+    let mut opened = VecDeque::new();
+    for seg_idx in 0..seg_count {
         if turns_truncated && records_truncated {
             break;
         }
-        let src = open_pdx_source(env.objs, seg).await?;
+        // A trace past half of its cap may end soon, so nothing more is fetched ahead that it might not use.
+        let half_full = est_turns_bytes.saturating_add(est_records_bytes) >= MAX_TRACE_PAYLOAD_BYTES / 2;
+        let window = if half_full { 1 } else { fetch_window };
+        let src = next_pdx_source(env.objs, &pin.segments[seg_idx..], window, &mut opened).await?;
 
         // 1. `OwnerTraceSummaries`: load `assistant_facts`, `compaction_tokens`, `tool_summaries`.
         let mut seg_compaction_tokens: HashMap<u32, Option<i64>> = HashMap::new();
@@ -1715,6 +1780,9 @@ pub(super) async fn assemble_trace_data<M: ReadPinMeta, O: Objects>(
             last_checkpoint = Some(cp);
         }
     }
+
+    // A truncated trace leaves the rest of its last window unused.
+    drop(opened);
 
     // 7. Batched & deduplicated `.pjl` block reads for `sealed_timing_seqs` (`seq_bounds = Some((seq, seq))`,
     //    `off_bounds = Some((off, off + 1))` — NEVER `start_off = 0`!).

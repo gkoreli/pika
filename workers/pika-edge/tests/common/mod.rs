@@ -180,6 +180,13 @@ pub struct MemoryObjectsState {
     pub aborted_multiparts: Vec<(String, String)>,
     pub delete_batch_calls: Vec<Vec<String>>,
     pub range_get_calls: Vec<(String, u64, u64)>,
+    /// Keys read with `get_stream`, in the order in which the reads started.
+    pub stream_get_calls: Vec<String>,
+    /// Reads (`get_range` and `get_stream`) that have started and not answered yet.
+    pub reads_in_flight: usize,
+    pub peak_reads_in_flight: usize,
+    /// Makes each read yield to the executor once before it answers, so that concurrent reads overlap.
+    pub yield_reads: bool,
     pub multipart_calls: Vec<(String, Vec<usize>)>,
     pub fail_next_delete: bool,
     pub fail_next_put: bool,
@@ -199,6 +206,29 @@ impl MemoryTestObjects {
     pub fn insert(&self, key: impl Into<String>, data: Vec<u8>) { self.lock().objects.insert(key.into(), data); }
     pub fn get_bytes(&self, key: &str) -> Option<Vec<u8>> { self.lock().objects.get(key).cloned() }
     pub fn len(&self) -> usize { self.lock().objects.len() }
+
+    /// Counts a read as in flight until the returned guard is dropped.
+    async fn start_read(&self) -> ReadInFlight<'_> {
+        let yields = {
+            let mut st = self.lock();
+            st.reads_in_flight += 1;
+            st.peak_reads_in_flight = st.peak_reads_in_flight.max(st.reads_in_flight);
+            st.yield_reads
+        };
+        let read = ReadInFlight(self);
+        if yields {
+            tokio::task::yield_now().await;
+        }
+        read
+    }
+}
+
+struct ReadInFlight<'a>(&'a MemoryTestObjects);
+
+impl Drop for ReadInFlight<'_> {
+    fn drop(&mut self) {
+        self.0.lock().reads_in_flight -= 1;
+    }
 }
 
 impl Objects for MemoryTestObjects {
@@ -256,8 +286,9 @@ impl Objects for MemoryTestObjects {
         if start > end_exclusive {
             return Err(ObjectsError::InvalidInput(format!("invalid range {start}..{end_exclusive}")));
         }
-        let mut st = self.lock();
-        st.range_get_calls.push((key.to_owned(), start, end_exclusive));
+        self.lock().range_get_calls.push((key.to_owned(), start, end_exclusive));
+        let _read = self.start_read().await;
+        let st = self.lock();
         let bytes = st.objects.get(key).ok_or_else(|| ObjectsError::NotFound(key.to_owned()))?;
         let len = bytes.len() as u64;
         if start > len {
@@ -270,6 +301,8 @@ impl Objects for MemoryTestObjects {
     where
         F: FnMut(&[u8]) -> Result<()> + pika_core::traits::MaybeSend,
     {
+        self.lock().stream_get_calls.push(key.to_owned());
+        let _read = self.start_read().await;
         let bytes = self.lock().objects.get(key).cloned().ok_or_else(|| ObjectsError::NotFound(key.to_owned()))?;
         for chunk in bytes.chunks(16 * 1024) {
             on_chunk(chunk).map_err(ObjectsError::Transient)?;
