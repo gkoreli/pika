@@ -25,7 +25,8 @@ use serde_json::Value;
 pub(super) struct Span {
     /// Where the text that makes `start..end` a credential starts: the whole match, from the field's name, the scheme or
     /// the URL before the value; `start` when nothing before it counts. A window may not be cut after `context` and
-    /// before `end`. A value found by its JSON key has `start` here: only [`discover`] finds those, in uncut text.
+    /// before `end`. For a value found by its JSON key this is its opening quote: the key may be in an earlier window,
+    /// since what is carried from one to the next remembers it.
     pub(super) context: usize,
     pub(super) start: usize,
     pub(super) end: usize,
@@ -38,12 +39,12 @@ impl Span {
         Self { context: start, start, end, kind, reached_eof: false }
     }
 
-    const fn with_context(self, context: usize) -> Self {
+    pub(super) const fn with_context(self, context: usize) -> Self {
         Self { context, ..self }
     }
 
     /// The span in the text that the one it was found in starts at `by` of.
-    const fn offset(self, by: usize) -> Self {
+    pub(super) const fn offset(self, by: usize) -> Self {
         Self { context: self.context + by, start: self.start + by, end: self.end + by, ..self }
     }
 }
@@ -97,7 +98,7 @@ fn name_byte(c: u8) -> bool {
 }
 
 /// The bytes of [`SECRET_CH`].
-fn secret_byte(c: u8) -> bool {
+pub(super) fn secret_byte(c: u8) -> bool {
     c.is_ascii_alphanumeric() || b"_-./+=~!@#%^&*".contains(&c)
 }
 
@@ -570,6 +571,11 @@ struct Encoded {
 /// A retained span protects an image or an explicit reference from both rules and learned values.
 pub(super) const KEEP_SPAN: &str = "KEEP";
 
+/// How many strings inside strings are read as JSON, the text itself included.
+pub(super) const MAX_JSON_DEPTH: usize = 32;
+/// The highest container that is parsed, in containers inside containers.
+pub(super) const MAX_JSON_HEIGHT: usize = 32;
+
 /// Finds JSON source with one forward scan and bounded candidate parsing, including inside non-JSON syntax.
 /// Serialized strings can contain another JSON document; the depth bound keeps even hostile nesting linear.
 pub(super) fn find(s: &str, known: &mut Known) -> Discovery {
@@ -584,10 +590,10 @@ pub(super) fn discover(s: &str, known: &mut Known, depth: usize, cut: bool, frag
     }
     let mut leaves = Vec::new();
     let mut quoted = Vec::new();
-    if depth < 32 && s.contains('"') {
+    if depth < MAX_JSON_DEPTH && s.contains('"') {
         let mut consumed = 0;
         for (at, end, height) in json_candidates(s) {
-            if at < consumed || height > 32 { continue; }
+            if at < consumed || height > MAX_JSON_HEIGHT { continue; }
             if let Ok(value) = serde_json::from_str::<Value>(&s[at..end]) {
                 let mut pos = at;
                 // Standalone quoted arguments still need their surrounding assignment/header context.
@@ -844,16 +850,17 @@ fn open_keys(s: &str, found: &mut Vec<Span>) {
     }
 }
 
-/// Returns the start offset of the first `KEY_HEADER` at `header.start() > 0` that is NOT covered
-/// by a complete (`!reached_eof`) span in sorted disjoint `rule_spans` AND whose [`key_lines_end`]
-/// scan genuinely reached `buf.len()`. Used in `!at_eof` streaming windows to clamp `commit_end`
-/// without clamping unconditionally on adversarial repeated headers.
-pub(super) fn open_key_clamp_start(buf: &str, rule_spans: &[Span]) -> Option<usize> {
+/// Returns the start offset of the first `KEY_HEADER` that is NOT covered by a complete
+/// (`!reached_eof`) span in sorted disjoint `rule_spans` AND whose [`key_lines_end`] scan genuinely
+/// reached `buf.len()`. One at the start of the window is passed over; `buf` starts at the window's
+/// byte `origin`. Used in `!at_eof` streaming windows to clamp `commit_end` without clamping
+/// unconditionally on adversarial repeated headers.
+pub(super) fn open_key_clamp_start(buf: &str, origin: usize, rule_spans: &[Span]) -> Option<usize> {
     if !buf.contains("PRIVATE KEY") {
         return None;
     }
     for header in KEY_HEADER.find_iter(buf) {
-        if header.start() == 0 {
+        if origin + header.start() == 0 {
             continue;
         }
         let idx = rule_spans.partition_point(|f| f.end <= header.start());
@@ -1373,6 +1380,45 @@ impl Known {
             .is_some_and(|m| m.ac.is_match(s.as_bytes()))
     }
 
+    /// Where the first value starts in `text` that is known through the text's end and longer than what is left of it.
+    /// One that `text` has less of than the matcher's prefix is not looked for. `prev` is the byte before `text`;
+    /// `spend` is told how many bytes were compared.
+    pub(super) fn open_echo(
+        &self,
+        text: &str,
+        prev: Option<u8>,
+        spend: impl Fn(usize) -> StoreResult<()>,
+    ) -> StoreResult<Option<usize>> {
+        let Some(matcher) = self.echo_matcher() else { return Ok(None) };
+        let b = text.as_bytes();
+        let mut first: Option<usize> = None;
+        for m in matcher.ac.find_overlapping_iter(b) {
+            let (start, rest) = (m.start(), &b[m.start()..]);
+            let before = if start > 0 { Some(b[start - 1]) } else { prev };
+            if first.is_some_and(|f| f <= start)
+                || before.is_some_and(|c| c.is_ascii_alphanumeric()) && rest[0].is_ascii_alphanumeric()
+            {
+                continue;
+            }
+            let entries = match &matcher.pat_entries[m.pattern().as_usize()] {
+                HashBucket::One(entry) => std::slice::from_ref(entry),
+                HashBucket::Many(entries) => entries,
+            };
+            for &entry in entries {
+                let v = self.entries[entry].0.as_bytes();
+                if v.len() > rest.len() {
+                    let same = v.iter().zip(rest).take_while(|(x, y)| x == y).count();
+                    spend(same)?;
+                    if same == rest.len() {
+                        first = Some(start);
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(first)
+    }
+
     pub(super) fn learn(&mut self, v: &str, kind: &'static str) {
         if v.chars().count() < MIN_KNOWN || v.contains("[REDACTED") {
             return;
@@ -1442,7 +1488,7 @@ pub(super) fn append_known_echoes(
     text: &str,
     rule_spans: &[Span],
     known: &Known,
-    offsets: Option<&[usize]>,
+    place: Option<&dyn Fn(usize) -> usize>,
     last_committed_byte: Option<u8>,
     max_entry_len: Option<usize>,
     found: &mut Vec<Span>,
@@ -1450,7 +1496,7 @@ pub(super) fn append_known_echoes(
     let Some(matcher) = known.echo_matcher() else {
         return;
     };
-    let prev = if offsets.is_none() { last_committed_byte } else { None };
+    let prev = last_committed_byte;
     let text_bytes = text.as_bytes();
     for m in matcher.ac.find_overlapping_iter(text_bytes) {
         let start = m.start();
@@ -1469,7 +1515,7 @@ pub(super) fn append_known_echoes(
             {
                 return;
             }
-            let (a, b) = offsets.map_or((start, end), |map| (map[start], map[end]));
+            let (a, b) = place.map_or((start, end), |place| (place(start), place(end)));
             if stands_alone(text_bytes, start, end, prev) && !is_protected(rule_spans, a, b) {
                 found.push(Span::new(a, b, kind));
             }
@@ -1513,7 +1559,8 @@ pub(super) fn apply(s: &str, rules: &Discovery, known: &Known) -> Option<String>
     let mut found = rules.spans.clone();
     append_known_echoes(s, &rules.spans, known, None, None, None, &mut found);
     for encoded in &rules.encoded {
-        append_known_echoes(&encoded.text, &rules.spans, known, Some(&encoded.offsets), None, None, &mut found);
+        let place = |at: usize| encoded.offsets[at];
+        append_known_echoes(&encoded.text, &rules.spans, known, Some(&place), None, None, &mut found);
     }
     if !found.iter().any(|f| f.kind != KEEP_SPAN) {
         return None;
