@@ -3,6 +3,7 @@ use pika_core::traits::{Meta, Objects, ZstdCodec};
 use pika_core::util::encode_path_segment;
 
 use crate::auth::TurnHttpClient;
+use crate::client_addr::visitor_origin;
 use crate::jobs::JobMessage;
 use crate::maintenance::request_search_busy_flush;
 use crate::query::{
@@ -21,8 +22,8 @@ use crate::read::{
 
 use super::DispatchEnv;
 use super::http::{
-    DispatchEffects, HttpRequest, HttpResponse, client_ip, is_single_segment, map_read_err,
-    ok_json, or_ret_some, parse_json_body, pct_decode, resp_read, strip_api_prefix,
+    DispatchEffects, HttpRequest, HttpResponse, is_single_segment, map_read_err, ok_json,
+    or_ret_some, parse_json_body, pct_decode, resp_read, strip_api_prefix,
 };
 
 async fn dispatch_session_read_route<M, O, Z, T>(
@@ -480,15 +481,12 @@ where
             Ok(v) => v,
             Err(_) => return HttpResponse::err(400, "bad_request"),
         };
+        let origin = visitor_origin(&req.headers, req.peer_ip.as_deref(), env.worker_cfg);
         return match handle_record_visitor_view(
             env.meta,
             env.clock,
-            if env.worker_cfg.trust_proxy {
-                req.header("cf-ipcountry")
-            } else {
-                None
-            },
-            &client_ip(req, env.worker_cfg),
+            origin.country,
+            origin.addr,
             req.header("user-agent"),
             body,
         ) {

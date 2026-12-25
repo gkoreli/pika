@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr};
 
 use pika_core::catalog;
 use pika_core::traits::{Clock, Meta, SqlVal};
@@ -139,7 +140,7 @@ pub fn handle_record_visitor_view<M: Meta>(
     meta: &M,
     clock: &dyn Clock,
     country_hdr: Option<&str>,
-    client_ip: &str,
+    client_ip: Option<IpAddr>,
     user_agent: Option<&str>,
     req: VisitorViewRequest,
 ) -> Result<(), ReadError> {
@@ -161,7 +162,9 @@ pub fn handle_record_visitor_view<M: Meta>(
         .and_then(normalize_visitor_country)
         .unwrap_or("")
         .to_owned();
-    let visitor_seed = format!("{}:{}:{}", day, client_ip, user_agent.unwrap_or(""));
+    // Visitors without a known address are digested as loopback, so only the User-Agent tells them apart.
+    let digest_ip = client_ip.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let visitor_seed = format!("{}:{}:{}", day, digest_ip, user_agent.unwrap_or(""));
     let visitor_digest = sha256_hex(visitor_seed.as_bytes());
     let visitor_blob = visitor_digest.as_bytes()[..16].to_vec();
 

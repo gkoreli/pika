@@ -9,6 +9,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use pika_backend::auth::{
     AuthMode as BackendAuthMode, BackendConfig, CookieSecure as BackendCookieSecure,
 };
+use pika_backend::client_addr::VisitorSource;
 use pika_core::traits::{Clock, IdGen};
 use pika_core::util::sha256_hex;
 
@@ -258,6 +259,12 @@ impl ServerConfig {
             public_origin: self.nodes.public_origin.clone(),
             revision,
             visitor_analytics_enabled: self.visitor_analytics != VisitorAnalytics::Off,
+            visitor_source: match self.visitor_analytics {
+                VisitorAnalytics::Off | VisitorAnalytics::Auto => VisitorSource::Auto,
+                VisitorAnalytics::Direct => VisitorSource::Direct,
+                VisitorAnalytics::Proxy => VisitorSource::Proxy,
+                VisitorAnalytics::Cloudflare => VisitorSource::Cloudflare,
+            },
             nodes_enabled: self.nodes.enabled,
             nodes_insecure: self.nodes.insecure,
             relay_enabled: self.relay.enabled,

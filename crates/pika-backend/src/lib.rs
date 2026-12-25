@@ -6,6 +6,7 @@
 pub mod api_error;
 pub mod auth;
 pub mod bots;
+pub mod client_addr;
 pub mod cloud_auth;
 pub mod crypto;
 pub mod handlers;

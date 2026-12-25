@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::{Host, Url};
 
+use crate::client_addr::{VisitorSource, limiter_key, parse_addr};
 use crate::platform::MAX_BATCH_RAW_BYTES;
 
 pub const OWNER_TOKEN_PREFIX: &str = "pko_";
@@ -148,9 +149,13 @@ pub struct WorkerConfig {
     pub session_ttl_ms: i64,
     pub cookie_secure: CookieSecure,
     pub trust_proxy: bool,
+    /// `CF-Connecting-IP` names the client. Only for a server that Cloudflare alone can reach:
+    /// other proxies pass the header through from the client.
+    pub trust_cf_connecting_ip: bool,
     pub public_origin: Option<String>,
     pub revision: Option<String>,
     pub visitor_analytics_enabled: bool,
+    pub visitor_source: VisitorSource,
     pub nodes_enabled: bool,
     pub nodes_insecure: bool,
     pub relay_enabled: bool,
@@ -223,9 +228,11 @@ impl Default for WorkerConfig {
             session_ttl_ms: 30 * 86_400 * 1000,
             cookie_secure: CookieSecure::Auto,
             trust_proxy: true,
+            trust_cf_connecting_ip: false,
             public_origin: None,
             revision: None,
             visitor_analytics_enabled: true,
+            visitor_source: VisitorSource::Auto,
             nodes_enabled: true,
             nodes_insecure: false,
             relay_enabled: true,
@@ -860,13 +867,9 @@ pub fn handle_login<M: Meta>(
     };
     let stored_hash = stored_hash.as_str();
     let now = clock.now_ms();
-    let ip_key = if client_ip.is_empty() {
-        "unknown"
-    } else {
-        client_ip
-    }
-    .to_owned();
-    let ip_rl_key = format!("{RL_LOGIN_IP_PREFIX}{ip_key}");
+    // Callers pass a resolved address; without one the attempt could not be counted.
+    let client_addr = parse_addr(client_ip).ok_or_else(|| AuthError::new(500, "internal_error"))?;
+    let ip_rl_key = format!("{RL_LOGIN_IP_PREFIX}{}", limiter_key(client_addr));
 
     let blocked = meta
         .read(|tx| {
@@ -941,7 +944,7 @@ pub fn handle_login<M: Meta>(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.chars().take(160).collect::<String>());
-    let ip_store = Some(ip_key.clone());
+    let ip_store = Some(client_addr.to_string());
     let sid_clone = id_hash.clone();
 
     meta.tx(|tx| {

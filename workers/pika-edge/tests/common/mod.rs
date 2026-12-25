@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use anyhow::{Result, anyhow};
 use flate2::Compression;
 use flate2::write::GzEncoder;
+use pika_backend::client_addr::VisitorSource;
 use pika_backend::crypto::test_p256_keypair_and_sign;
 use pika_backend::handlers::{
     DispatchEffects, HandlerContext, HttpRequest, HttpResponse, handle_http_request_with_ctx,
@@ -625,7 +626,12 @@ impl WorkerHarness {
         );
         assets.insert("assets/index.js", "application/javascript; charset=utf-8", b"export const ok = true;".to_vec());
         Self {
-            worker_cfg,
+            // As `worker_config_from_env` sets them.
+            worker_cfg: WorkerConfig {
+                trust_cf_connecting_ip: true,
+                visitor_source: VisitorSource::Cloudflare,
+                ..worker_cfg
+            },
             engine_cfg: EngineConfig::default(),
             meta: SqliteTestMeta::in_memory().expect("sqlite in-memory"),
             objs: MemoryTestObjects::default(),

@@ -10,6 +10,7 @@ use crate::auth::{
     AuthError, NoopTurnHttpClient, TurnHttpClient, WorkerConfig, build_clear_session_cookie,
     check_api_v1_origin_csrf, session_cookie_path,
 };
+use crate::client_addr::client_addr;
 use crate::jobs::JobMessage;
 use crate::memory::MemoryError;
 use crate::platform::{BodyDecodeError, ModelCatalogProvider, ModelCatalogSnapshot};
@@ -346,28 +347,7 @@ pub(super) fn client_ip_from_parts(
     peer_ip: Option<&str>,
     cfg: &WorkerConfig,
 ) -> String {
-    if cfg.trust_proxy {
-        if let Some(ip) = header_value(headers, "cf-connecting-ip")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return ip.to_owned();
-        }
-        if let Some(xff) = header_value(headers, "x-forwarded-for")
-            && let Some(ip) = xff
-                .split(',')
-                .rev()
-                .map(str::trim)
-                .find(|s| !s.is_empty())
-        {
-            return ip.to_owned();
-        }
-    }
-    peer_ip
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("127.0.0.1")
-        .to_owned()
+    client_addr(headers, peer_ip, cfg).to_string()
 }
 
 pub(super) fn client_ip(req: &HttpRequest, cfg: &WorkerConfig) -> String {

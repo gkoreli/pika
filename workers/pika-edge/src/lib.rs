@@ -55,7 +55,12 @@ fn env_bool_default_false(env: &worker::Env, name: &str) -> bool {
 
 #[cfg(target_arch = "wasm32")]
 pub fn worker_config_from_env(env: &worker::Env) -> auth::WorkerConfig {
-    let mut cfg = auth::WorkerConfig::default();
+    // Cloudflare sets `CF-Connecting-IP` on every request that reaches a Worker.
+    let mut cfg = auth::WorkerConfig {
+        trust_cf_connecting_ip: true,
+        visitor_source: pika_backend::client_addr::VisitorSource::Cloudflare,
+        ..Default::default()
+    };
     if let Ok(v) = env.var("PIKA_BASE_PATH") {
         cfg.base_path = ui::normalize_base(&v.to_string());
     }

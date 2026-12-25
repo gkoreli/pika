@@ -710,6 +710,15 @@ fn extract_headers(map: &HeaderMap) -> Vec<(String, String)> {
     let mut cookies = Vec::new();
     for (name, val) in map {
         let Ok(s) = val.to_str() else {
+            // The backend decides by how many lines these headers have and which one is last, so a
+            // dropped line would let a client's own line pass for the proxy's.
+            if matches!(
+                name.as_str(),
+                "x-forwarded-for" | "cf-connecting-ip" | "cf-ipcountry"
+            ) {
+                let lossy = String::from_utf8_lossy(val.as_bytes()).into_owned();
+                out.push((name.as_str().to_owned(), lossy));
+            }
             continue;
         };
         if name.as_str().eq_ignore_ascii_case("cookie") {
