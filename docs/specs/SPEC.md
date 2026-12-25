@@ -422,13 +422,13 @@ Any other stored or configured hash rejects every login, including one that subm
 - **CSRF:** state-changing `/api/v1` routes use only POST or PATCH with a JSON body (`{}` when there is nothing to send) or DELETE, and never GET. The JSON extractor rejects form posts with 415. This includes deleting and hiding sessions and deleting projects.
 
 ### Login rate limiting
-Kept in memory, so a restart resets it.
+The counters are rows of `rate_limits` in the user's database. The native server deletes them in every user database at startup, before it accepts requests, so a restart resets both limits; a database it cannot clear stops the startup.
 - **Per client IP:** at most 5 failed logins in a sliding 15 minutes. Further attempts get 429 `{ error: "too_many_attempts", retryAfter: <seconds> }` with a `Retry-After` header, without checking the password. A successful login clears that IP's failures.
 - **Global:** at most 100 failed logins per hour across all IPs. Past that, everyone gets the same 429 until the window frees.
   - **Lockout:** this means anyone can block new logins for up to an hour by sending wrong passwords from many addresses. Existing sessions keep working (only `POST login` is refused), and ingest and pairing are unaffected. Restarting the server clears every login and pairing limit. To recover, use a browser that is still logged in, or restart pika, then block the offending addresses at the reverse proxy.
 - **Client IP:** an IPv4 address, also when it arrives IPv4-mapped (`::ffff:a.b.c.d`); for IPv6, the address's /64. The pairing limit counts clients the same way. Each limit tracks at most 10,000 clients; when that many have live entries, a new client gets the same 429 until one expires.
-- **Counting:** an attempt counts as failed before its password is checked, and a correct password takes it back. A request cancelled during the check still counts.
-- **Password checks:** the native server runs at most 2 at once. A login waits up to 5 s for one, then gets 429 `too_many_attempts` with `retryAfter: 1`. A check whose request was cancelled keeps its slot until the check finishes.
+- **Counting:** an attempt counts as failed before its password is checked, and a correct password takes it back. On the native server, a request cancelled during the check still counts and creates no session, even with the correct password.
+- **Password checks:** the native server runs at most 2 at once. A login waits up to 5 s for one, then gets 429 `too_many_attempts` with `retryAfter: 1` and is not counted. A check whose request was cancelled keeps its slot until the check finishes.
 
 ## Nodes & Join Tickets
 

@@ -103,9 +103,9 @@ pub use nodes::{
     list_pending_node_deletes, list_relay_remembered, mark_relay_conn_offline,
     mark_relay_presence_offline, next_join_response_clear_at, online_conns_for_token_hash,
     prune_expired_join_tickets, prune_expired_pkce_codes, prune_rate_limits_with_prefix,
-    prune_relay_remembered, record_rate_limit_hit, sweep_expired_archived_project_rooms,
-    sweep_expired_archived_project_rooms_bounded, take_pkce_code, touch_owner_token,
-    upsert_node_channel, upsert_relay_presence,
+    prune_relay_remembered, record_rate_limit_hit, refund_rate_limit_hit,
+    sweep_expired_archived_project_rooms, sweep_expired_archived_project_rooms_bounded,
+    take_pkce_code, touch_owner_token, upsert_node_channel, upsert_relay_presence,
 };
 pub use schema::{
     SCHEMA_USER_VERSION, SETTING_CATALOG_REV, SETTING_DERIVED_GENERATION, SETTING_FLUSHED_HOT_SEQ,

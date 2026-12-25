@@ -2,6 +2,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use axum::Router;
@@ -35,10 +36,11 @@ use pika_backend::ui::{UiAsset, UiAssetStore, content_type_for_path};
 use pika_backend::ws_hub::NODE_MAX_FRAME_BYTES;
 use pika_core::catalog::SegmentRow;
 use pika_core::read_pin::{InlineChunkSnap, PinnedTailChunk, ReadPin, ReadPinMeta, ReadScope};
-use pika_core::traits::{CountedMeta, QueryTagCounters};
+use pika_core::traits::{CountedMeta, Meta, MetaRead, MetaTx, QueryTagCounters};
 use pika_core::{CoreError, CoreResult, DEFAULT_UID, EngineConfig};
 use rust_embed::RustEmbed;
 use tokio::net::TcpListener;
+use tokio::sync::{Semaphore, oneshot};
 
 use crate::config::{AuthMode, ServerConfig};
 use crate::jobs::JobScheduler;
@@ -48,6 +50,9 @@ use crate::objects::LocalObjects;
 use crate::runtime::{RealZstd, SystemClock, UlidIdGen};
 use crate::users::{UserHandle, UserRegistry};
 use crate::{NoPassword, ServerRuntime};
+
+/// How long a login waits for a password check to end before it is refused.
+const PASSWORD_CHECK_WAIT: Duration = Duration::from_secs(5);
 
 /// The web UI build embedded into release binaries (read from disk in debug builds).
 #[derive(RustEmbed)]
@@ -144,6 +149,36 @@ impl ReadPinMeta for OwnedNativeReadPinMeta {
     }
 }
 
+/// The metadata store as one request's handler sees it. With `request` set, a transaction commits
+/// only while that request is still served: a login dropped during its password check stores no
+/// session and stays counted.
+struct RequestMeta<'a> {
+    inner: CountedMeta<'a, RusqliteMeta>,
+    /// Closed when the request's future ends or is dropped.
+    request: Option<oneshot::Sender<()>>,
+}
+
+impl Meta for RequestMeta<'_> {
+    fn read<F, R>(&self, f: F) -> Result<R>
+    where
+        F: FnOnce(&dyn MetaRead) -> Result<R>,
+    {
+        self.inner.read(f)
+    }
+
+    fn tx<F, R>(&self, f: F) -> Result<R>
+    where
+        F: FnOnce(&mut dyn MetaTx) -> Result<R>,
+    {
+        self.inner.tx(|tx| {
+            let out = f(tx)?;
+            let dropped = self.request.as_ref().is_some_and(oneshot::Sender::is_closed);
+            anyhow::ensure!(!dropped, "the request was dropped before its transaction ended");
+            Ok(out)
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<ServerConfig>,
@@ -153,6 +188,7 @@ pub struct AppState {
     pub users: Arc<UserRegistry>,
     pub jobs: JobScheduler,
     pub model_catalog: Arc<ModelCatalogState>,
+    pub password_checks: Arc<Semaphore>,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -432,7 +468,7 @@ async fn dispatch(State(state): State<AppState>, req: Request) -> Response {
 
     // RFC-009 §6.2 #4: Pre-body Stage 1-3 preflight offloaded to `spawn_blocking` so SQLite auth
     // and rate-limit checks never starve Tokio async worker threads.
-    let preflight = {
+    let mut preflight = {
         let cfg_p = Arc::clone(&state.backend_config);
         let user_p = Arc::clone(&user);
         let counters_p = Arc::clone(&counters);
@@ -589,6 +625,34 @@ async fn dispatch(State(state): State<AppState>, req: Request) -> Response {
         peer_ip,
     };
 
+    let checks_password = state.config.auth == AuthMode::Password
+        && matches!(
+            &preflight,
+            PreflightOutcome::Proceed(passed) if passed.route.id == RouteId::OwnerLogin
+        );
+    let password_check = if checks_password {
+        let permit = Arc::clone(&state.password_checks).acquire_owned();
+        match tokio::time::timeout(PASSWORD_CHECK_WAIT, permit).await {
+            Ok(Ok(permit)) => Some(permit),
+            Ok(Err(_)) => {
+                tracing::error!("the password check semaphore is closed");
+                return into_axum_response(HttpResponse::err(500, "internal_error"), is_head);
+            }
+            // Refused before the handler runs, so the attempt is not counted.
+            Err(_) => {
+                let busy = ApiError::from(AuthError::too_many(1)).with_no_store();
+                preflight = PreflightOutcome::ShortCircuit(busy.into_http_response());
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    // `_serving` lives as long as this future, so dropping the request closes `request`.
+    let (request, _serving) = oneshot::channel();
+    let request = password_check.is_some().then_some(request);
+
     // Offload Stage-4 request execution (sync SQLite, zstd, PBKDF2 password verify, redaction)
     // onto Tokio's blocking pool so async worker threads remain responsive under load.
     let prices = state.model_catalog.price_snapshot().table;
@@ -602,7 +666,12 @@ async fn dispatch(State(state): State<AppState>, req: Request) -> Response {
     let rt_handle = tokio::runtime::Handle::current();
 
     let exec_res = tokio::task::spawn_blocking(move || {
-        let timed_meta = CountedMeta::new(user_h.meta.as_ref(), Arc::clone(&counters_h));
+        // Held by the task, not the request: the check goes on when the request is cancelled.
+        let _password_check = password_check;
+        let timed_meta = RequestMeta {
+            inner: CountedMeta::new(user_h.meta.as_ref(), Arc::clone(&counters_h)),
+            request,
+        };
         let turn_client = UreqTurnClient;
         // Compute `db_size_bytes()` lazily ONLY for `GET /api/v1/telemetry`.
         let db_size_bytes = if is_telemetry_route {

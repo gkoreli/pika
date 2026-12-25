@@ -5,9 +5,9 @@ use pika_core::catalog::{
     delete_rate_limit, get_blob_setting, get_node_by_token_hash, get_owner_token_by_hash,
     insert_join_ticket, insert_owner_token, insert_pkce_code, prune_expired_join_tickets,
     prune_expired_pkce_codes, prune_rate_limits_with_prefix, record_rate_limit_hit,
-    set_blob_setting, take_pkce_code, touch_owner_token,
+    refund_rate_limit_hit, set_blob_setting, take_pkce_code, touch_owner_token,
 };
-use pika_core::traits::{Clock, IdGen, Meta, SqlVal};
+use pika_core::traits::{Clock, IdGen, Meta, MetaTx, SqlVal};
 use pika_core::util::{
     base64_decode, base64url_encode, constant_time_eq, escape_html, hmac_sha256, sha256_hex,
 };
@@ -845,6 +845,47 @@ pub struct LoginRequest {
     pub label: Option<String>,
 }
 
+enum LoginAttempt {
+    /// Counted in both limits, in the global window that started at `global_window_start_ms`.
+    Counted { global_window_start_ms: i64 },
+    /// One limit is exhausted; nothing was counted.
+    Refused { retry_after_secs: u64 },
+}
+
+/// Counts a login attempt in the client's and the global limit, unless one of them is exhausted.
+fn count_login_attempt(
+    tx: &mut dyn MetaTx,
+    ip_rl_key: &str,
+    now: i64,
+) -> anyhow::Result<LoginAttempt> {
+    let ip_max = i64::from(LOGIN_IP_MAX_ATTEMPTS);
+    let global_max = i64::from(LOGIN_GLOBAL_MAX_ATTEMPTS);
+    for (key, window_ms, max) in [
+        (ip_rl_key, LOGIN_IP_WINDOW_MS, ip_max),
+        (RL_LOGIN_GLOBAL, LOGIN_GLOBAL_WINDOW_MS, global_max),
+    ] {
+        if let Some(ms) = check_rate_limit(tx, key, now, window_ms, max)? {
+            return Ok(LoginAttempt::Refused {
+                retry_after_secs: ms_to_retry_after_secs(ms),
+            });
+        }
+    }
+    prune_rate_limits_with_prefix(tx, "login:ip:%", now.saturating_sub(LOGIN_IP_WINDOW_MS))?;
+    record_rate_limit_hit(tx, ip_rl_key, now, LOGIN_IP_WINDOW_MS)?;
+    let global = record_rate_limit_hit(tx, RL_LOGIN_GLOBAL, now, LOGIN_GLOBAL_WINDOW_MS)?;
+    Ok(LoginAttempt::Counted {
+        global_window_start_ms: global.window_start_ms,
+    })
+}
+
+/// Deletes every login counter, so that a restart of the native server lifts both login limits.
+pub fn clear_login_counters<M: Meta>(meta: &M) -> anyhow::Result<usize> {
+    meta.tx(|tx| prune_rate_limits_with_prefix(tx, "login:%", i64::MAX))
+}
+
+/// Checks a password login and stores its session. The attempt counts as failed before the
+/// password is checked, so parallel requests cannot get more guesses than the limits allow; only a
+/// stored session takes it back.
 pub fn handle_login<M: Meta>(
     meta: &M,
     cfg: &WorkerConfig,
@@ -871,67 +912,17 @@ pub fn handle_login<M: Meta>(
     let client_addr = parse_addr(client_ip).ok_or_else(|| AuthError::new(500, "internal_error"))?;
     let ip_rl_key = format!("{RL_LOGIN_IP_PREFIX}{}", limiter_key(client_addr));
 
-    let blocked = meta
-        .read(|tx| {
-            if let Some(ms) = check_rate_limit(
-                tx,
-                &ip_rl_key,
-                now,
-                LOGIN_IP_WINDOW_MS,
-                i64::from(LOGIN_IP_MAX_ATTEMPTS),
-            )? {
-                return Ok(Some(ms_to_retry_after_secs(ms)));
-            }
-            if let Some(ms) = check_rate_limit(
-                tx,
-                RL_LOGIN_GLOBAL,
-                now,
-                LOGIN_GLOBAL_WINDOW_MS,
-                i64::from(LOGIN_GLOBAL_MAX_ATTEMPTS),
-            )? {
-                return Ok(Some(ms_to_retry_after_secs(ms)));
-            }
-            Ok(None)
-        })
-        .map_err(|_| AuthError::new(500, "internal_error"))?;
-    if let Some(retry_after) = blocked {
-        return Err(AuthError::too_many(retry_after));
-    }
+    let global_window_start_ms = match meta
+        .tx(|tx| count_login_attempt(tx, &ip_rl_key, now))
+        .map_err(|_| AuthError::new(500, "internal_error"))?
+    {
+        LoginAttempt::Counted { global_window_start_ms } => global_window_start_ms,
+        LoginAttempt::Refused { retry_after_secs } => {
+            return Err(AuthError::too_many(retry_after_secs));
+        }
+    };
 
     if !verify_password(stored_hash, &body.password) {
-        let retry_opt = meta
-            .tx(|tx| {
-                if let Some(ms) = check_rate_limit(
-                    tx,
-                    &ip_rl_key,
-                    now,
-                    LOGIN_IP_WINDOW_MS,
-                    i64::from(LOGIN_IP_MAX_ATTEMPTS),
-                )? {
-                    return Ok(Some(ms_to_retry_after_secs(ms)));
-                }
-                if let Some(ms) = check_rate_limit(
-                    tx,
-                    RL_LOGIN_GLOBAL,
-                    now,
-                    LOGIN_GLOBAL_WINDOW_MS,
-                    i64::from(LOGIN_GLOBAL_MAX_ATTEMPTS),
-                )? {
-                    return Ok(Some(ms_to_retry_after_secs(ms)));
-                }
-                let _ = prune_rate_limits_with_prefix(
-                    tx,
-                    "login:ip:%",
-                    now.saturating_sub(LOGIN_IP_WINDOW_MS),
-                )?;
-                record_rate_limit_hit(tx, &ip_rl_key, now, LOGIN_IP_WINDOW_MS)?;
-                record_rate_limit_hit(tx, RL_LOGIN_GLOBAL, now, LOGIN_GLOBAL_WINDOW_MS)?;
-                Ok(None)
-            })
-            .map_err(|_| AuthError::new(500, "internal_error"))?;
-        if let Some(retry) = retry_opt {
-            return Err(AuthError::too_many(retry));
-        }
         return Err(AuthError::new(401, "invalid_password"));
     }
 
@@ -949,6 +940,7 @@ pub fn handle_login<M: Meta>(
 
     meta.tx(|tx| {
         delete_rate_limit(tx, &ip_rl_key)?;
+        refund_rate_limit_hit(tx, RL_LOGIN_GLOBAL, global_window_start_ms)?;
         tx.execute(
             "INSERT INTO auth_sessions (id_hash, created_at, last_seen_at, expires_at, user_agent, ip) VALUES (?1, ?2, ?2, ?3, ?4, ?5)",
             &[

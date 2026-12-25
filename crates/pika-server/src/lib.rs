@@ -20,12 +20,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use pika_backend::auth::BackendConfig;
+use pika_backend::auth::{BackendConfig, clear_login_counters};
 pub use pika_backend::maintenance::ReindexStats;
 use pika_backend::model_catalog::{ModelCatalogCache, RefreshOutcome};
 use pika_core::model_catalog::DEFAULT_MODEL_CATALOG_TTL_SECONDS;
 use pika_core::pricing::PriceTable;
 use pika_core::{DEFAULT_UID, EngineConfig, validate_uid};
+use tokio::sync::Semaphore;
 
 use crate::config::ServerConfig;
 use crate::http::AppState;
@@ -40,6 +41,9 @@ use crate::users::UserRegistry;
 pub const REVISION: &str = env!("PIKA_REVISION_SHORT");
 
 const PRICE_CHECK_EVERY: Duration = Duration::from_secs(60 * 60);
+
+/// Password checks are slow by design; this many may run at once in the whole process.
+const MAX_PASSWORD_CHECKS: usize = 2;
 
 /// Returned by `pika serve` in `AuthMode::Password` when no password is configured (exit status 2).
 #[derive(Debug)]
@@ -62,6 +66,8 @@ pub struct ServerRuntime {
     pub users: Arc<UserRegistry>,
     pub jobs: JobScheduler,
     pub model_catalog: Arc<ModelCatalogState>,
+    /// One permit per running password check, shared by every user and router.
+    pub password_checks: Arc<Semaphore>,
 }
 
 impl ServerRuntime {
@@ -96,6 +102,7 @@ impl ServerRuntime {
             config.catalog_ttl,
         )?);
         let users = Arc::new(UserRegistry::new(&config.data_dir));
+        clear_all_login_counters(&users)?;
         let jobs = JobScheduler::start(
             Arc::clone(&config),
             engine_config.clone(),
@@ -113,6 +120,7 @@ impl ServerRuntime {
             users,
             jobs,
             model_catalog,
+            password_checks: Arc::new(Semaphore::new(MAX_PASSWORD_CHECKS)),
         })
     }
 
@@ -125,6 +133,7 @@ impl ServerRuntime {
             users: Arc::clone(&self.users),
             jobs: self.jobs.clone(),
             model_catalog: Arc::clone(&self.model_catalog),
+            password_checks: Arc::clone(&self.password_checks),
         }
     }
 
@@ -167,6 +176,17 @@ impl ServerRuntime {
         self.users.shutdown();
         self.jobs.shutdown().await;
     }
+}
+
+/// Deletes the login counters of every user database, one open database at a time.
+fn clear_all_login_counters(users: &UserRegistry) -> Result<()> {
+    for uid in users.known_uids()? {
+        let path = users.db_path(&uid);
+        RusqliteMeta::open(&path)
+            .and_then(|meta| clear_login_counters(&meta))
+            .with_context(|| format!("clearing the login counters in {}", path.display()))?;
+    }
+    Ok(())
 }
 
 /// Reindexes a single local user database via `pika_backend::maintenance::reindex_user`.

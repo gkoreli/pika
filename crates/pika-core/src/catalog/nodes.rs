@@ -203,6 +203,31 @@ pub fn consume_rate_limit(
     Ok(None)
 }
 
+/// Gives back one hit of `key` that was recorded in the window starting at `window_start_ms`.
+/// A window that started at another time never held that hit and stays as it is. Giving back the
+/// only hit removes the row, so it does not keep an empty window open.
+pub fn refund_rate_limit_hit(
+    tx: &mut dyn MetaTx,
+    key: &str,
+    window_start_ms: i64,
+) -> Result<()> {
+    let Some(row) = get_rate_limit(tx, key)? else {
+        return Ok(());
+    };
+    if row.window_start_ms != window_start_ms {
+        return Ok(());
+    }
+    if row.count <= 1 {
+        delete_rate_limit(tx, key)?;
+    } else {
+        tx.execute(
+            "UPDATE rate_limits SET count = count - 1 WHERE key = ?1",
+            sql_params!(key),
+        )?;
+    }
+    Ok(())
+}
+
 pub fn delete_rate_limit(tx: &mut dyn MetaTx, key: &str) -> Result<usize> {
     tx.execute("DELETE FROM rate_limits WHERE key = ?1", sql_params!(key))
 }
