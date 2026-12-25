@@ -8,7 +8,8 @@ use pika_core::catalog::{
     record_rate_limit_hit, refund_rate_limit_hit, set_blob_setting, take_pkce_code,
     touch_owner_token,
 };
-use pika_core::traits::{Clock, IdGen, Meta, MetaTx, SqlVal};
+use pika_core::sql_params;
+use pika_core::traits::{Clock, IdGen, Meta, MetaRead, MetaReadExt, MetaTx, SqlVal};
 use pika_core::util::{
     base64_decode, base64url_encode, constant_time_eq, escape_html, hmac_sha256, sha256_hex,
 };
@@ -903,31 +904,90 @@ pub struct LoginRequest {
 }
 
 enum LoginAttempt {
-    /// Counted in both limits, in the global window that started at `global_window_start_ms`.
+    /// Counted in both limits, and in the global counter's window that started at
+    /// `global_window_start_ms`.
     Counted { global_window_start_ms: i64 },
-    /// One limit is exhausted; nothing was counted.
+    /// A limit is exhausted; nothing was written.
     Refused { retry_after_secs: u64 },
 }
 
+/// The `rate_limits` key of one attempt that counts in the login limit `limit_key`. Its row has
+/// count 1 and the time of the attempt as `window_start_ms`.
+fn login_attempt_key(limit_key: &str, attempt_id: &str) -> String {
+    format!("{limit_key}#{attempt_id}")
+}
+
+/// The bounds, from and below, of the keys of all attempts in `limit_key`: `$` is the character
+/// after `#`. No limit key contains `#`, so the range holds no attempt of another limit.
+fn login_attempt_range(limit_key: &str) -> [SqlVal; 2] {
+    [format!("{limit_key}#").into(), format!("{limit_key}$").into()]
+}
+
+/// How long the attempts in `limit_key` still use up its `max` per `window_ms`, if they do: until
+/// the `max`-th newest is `window_ms` old. An attempt from the future counts, so a clock that goes
+/// back does not open the limit.
+fn check_login_attempts(
+    r: &dyn MetaRead,
+    limit_key: &str,
+    now: i64,
+    window_ms: i64,
+    max: i64,
+) -> anyhow::Result<Option<i64>> {
+    let [from, below] = login_attempt_range(limit_key);
+    // The `+` keeps the index on window_start_ms, which spans every limiter, out of the plan: only
+    // the rows of this limit are read.
+    let decisive: Option<i64> = r.query_scalar(
+        "SELECT window_start_ms FROM rate_limits WHERE key >= ?1 AND key < ?2 \
+         ORDER BY +window_start_ms DESC LIMIT 1 OFFSET ?3",
+        &[from, below, SqlVal::Int(max - 1)],
+    )?;
+    Ok(decisive
+        .map(|time| window_ms.saturating_sub(now.saturating_sub(time)))
+        .filter(|remaining_ms| *remaining_ms > 0))
+}
+
 /// Counts a login attempt in the client's and the global limit, unless one of them is exhausted.
+///
+/// The rows of the single attempts make both intervals slide. An earlier build that shares the
+/// database knows only the fixed-window counters under the limit keys themselves, so these are
+/// still written, and refuse as well.
 fn count_login_attempt(
     tx: &mut dyn MetaTx,
     ip_rl_key: &str,
+    attempt_id: &str,
     now: i64,
 ) -> anyhow::Result<LoginAttempt> {
     let ip_max = i64::from(LOGIN_IP_MAX_ATTEMPTS);
     let global_max = i64::from(LOGIN_GLOBAL_MAX_ATTEMPTS);
+    let mut longest_wait_ms = None;
     for (key, window_ms, max) in [
         (ip_rl_key, LOGIN_IP_WINDOW_MS, ip_max),
         (RL_LOGIN_GLOBAL, LOGIN_GLOBAL_WINDOW_MS, global_max),
     ] {
-        if let Some(ms) = check_rate_limit(tx, key, now, window_ms, max)? {
-            return Ok(LoginAttempt::Refused {
-                retry_after_secs: ms_to_retry_after_secs(ms),
-            });
-        }
+        longest_wait_ms = longest_wait_ms
+            .max(check_login_attempts(tx, key, now, window_ms, max)?)
+            .max(check_rate_limit(tx, key, now, window_ms, max)?);
     }
+    if let Some(ms) = longest_wait_ms {
+        return Ok(LoginAttempt::Refused {
+            retry_after_secs: ms_to_retry_after_secs(ms),
+        });
+    }
+
+    // Each kind of attempt goes after its own window. The first pattern also matches the counters
+    // of the clients; the global counter stays.
     prune_rate_limits_with_prefix(tx, "login:ip:%", now.saturating_sub(LOGIN_IP_WINDOW_MS))?;
+    prune_rate_limits_with_prefix(
+        tx,
+        "login:global#%",
+        now.saturating_sub(LOGIN_GLOBAL_WINDOW_MS),
+    )?;
+    for key in [ip_rl_key, RL_LOGIN_GLOBAL] {
+        tx.execute(
+            "INSERT INTO rate_limits (key, count, window_start_ms) VALUES (?1, 1, ?2)",
+            sql_params!(login_attempt_key(key, attempt_id), now),
+        )?;
+    }
     record_rate_limit_hit(tx, ip_rl_key, now, LOGIN_IP_WINDOW_MS)?;
     let global = record_rate_limit_hit(tx, RL_LOGIN_GLOBAL, now, LOGIN_GLOBAL_WINDOW_MS)?;
     Ok(LoginAttempt::Counted {
@@ -935,7 +995,24 @@ fn count_login_attempt(
     })
 }
 
-/// Deletes every login counter, so that a restart of the native server lifts both login limits.
+/// Clears the client's failures and takes the successful attempt itself out of the global limit.
+fn take_back_login_attempt(
+    tx: &mut dyn MetaTx,
+    ip_rl_key: &str,
+    attempt_id: &str,
+    global_window_start_ms: i64,
+) -> anyhow::Result<()> {
+    tx.execute(
+        "DELETE FROM rate_limits WHERE key >= ?1 AND key < ?2",
+        &login_attempt_range(ip_rl_key),
+    )?;
+    delete_rate_limit(tx, &login_attempt_key(RL_LOGIN_GLOBAL, attempt_id))?;
+    delete_rate_limit(tx, ip_rl_key)?;
+    refund_rate_limit_hit(tx, RL_LOGIN_GLOBAL, global_window_start_ms)
+}
+
+/// Deletes every login attempt and counter, so that a restart of the native server lifts both
+/// login limits.
 pub fn clear_login_counters<M: Meta>(meta: &M) -> anyhow::Result<usize> {
     meta.tx(|tx| prune_rate_limits_with_prefix(tx, "login:%", i64::MAX))
 }
@@ -968,9 +1045,10 @@ pub fn handle_login<M: Meta>(
     // Callers pass a resolved address; without one the attempt could not be counted.
     let client_addr = parse_addr(client_ip).ok_or_else(|| AuthError::new(500, "internal_error"))?;
     let ip_rl_key = format!("{RL_LOGIN_IP_PREFIX}{}", limiter_key(client_addr));
+    let attempt_id = id_gen.next_ulid(now);
 
     let global_window_start_ms = match meta
-        .tx(|tx| count_login_attempt(tx, &ip_rl_key, now))
+        .tx(|tx| count_login_attempt(tx, &ip_rl_key, &attempt_id, now))
         .map_err(|_| AuthError::new(500, "internal_error"))?
     {
         LoginAttempt::Counted { global_window_start_ms } => global_window_start_ms,
@@ -996,8 +1074,7 @@ pub fn handle_login<M: Meta>(
     let sid_clone = id_hash.clone();
 
     meta.tx(|tx| {
-        delete_rate_limit(tx, &ip_rl_key)?;
-        refund_rate_limit_hit(tx, RL_LOGIN_GLOBAL, global_window_start_ms)?;
+        take_back_login_attempt(tx, &ip_rl_key, &attempt_id, global_window_start_ms)?;
         tx.execute(
             "INSERT INTO auth_sessions (id_hash, created_at, last_seen_at, expires_at, user_agent, ip) VALUES (?1, ?2, ?2, ?3, ?4, ?5)",
             &[

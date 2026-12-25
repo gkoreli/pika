@@ -183,6 +183,21 @@ impl LoginServer {
     }
 }
 
+/// Removes the rows of single attempts, `<limit>#<id>`, and returns how many each limit had. What
+/// is left are the counters.
+fn take_attempts(rows: &mut Counters) -> BTreeMap<String, usize> {
+    let mut attempts = BTreeMap::new();
+    rows.retain(|key, (count, _)| {
+        let Some((limit, _)) = key.split_once('#') else {
+            return true;
+        };
+        assert_eq!(*count, 1, "{key}");
+        *attempts.entry(limit.to_owned()).or_default() += 1;
+        false
+    });
+    attempts
+}
+
 /// Polls `cond`; the generous deadline only keeps a broken server from hanging the test.
 async fn wait_until(what: &str, cond: impl Fn() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(120);
@@ -255,8 +270,11 @@ async fn audit_12_parallel_wrong_logins_from_many_addresses_stay_within_the_glob
 
     // A login that one limit refuses is counted in neither.
     let mut rows = srv.rows("default");
+    let mut attempts = take_attempts(&mut rows);
     assert_eq!(rows.remove(RL_LOGIN_GLOBAL).unwrap().0, 100);
     assert_eq!(rows.values().map(|row| row.0).collect::<Vec<_>>(), [1; 20]);
+    assert_eq!(attempts.remove(RL_LOGIN_GLOBAL), Some(20));
+    assert_eq!(attempts, rows.into_keys().map(|key| (key, 1)).collect());
     srv.rt.shutdown().await;
 }
 
@@ -276,8 +294,12 @@ async fn audit_12_a_login_takes_back_its_own_attempt_only() {
 
     assert_eq!(srv.login(CLIENT, &password()).await.status, 200);
     expected.remove(CLIENT_KEY);
+    expected.retain(|key, _| !key.starts_with(&format!("{CLIENT_KEY}#")));
     assert_eq!(srv.rows("default"), expected);
     assert_eq!(expected[OTHER_CLIENT_KEY].0, 1);
+    // The client's failures stay in the global limit.
+    let attempts = [(OTHER_CLIENT_KEY.to_owned(), 1), (RL_LOGIN_GLOBAL.to_owned(), 5)];
+    assert_eq!(take_attempts(&mut expected), BTreeMap::from(attempts));
     srv.rt.shutdown().await;
 }
 
@@ -517,8 +539,11 @@ async fn audit_12_at_most_two_checks_run_and_only_checked_logins_are_counted() {
     // Whether a waiting login gets a check in time depends on the machine; its counting does not.
     let guesses = count_rejected_guesses(logins).await;
     let mut rows = srv.rows("default");
+    let mut attempts = take_attempts(&mut rows);
     assert_eq!(rows.remove(RL_LOGIN_GLOBAL).unwrap().0, guesses as i64);
     assert_eq!(rows.len(), guesses);
+    assert_eq!(attempts.remove(RL_LOGIN_GLOBAL), Some(guesses));
+    assert_eq!(attempts, rows.into_keys().map(|key| (key, 1)).collect());
     assert_eq!(srv.free_checks(), 2);
     srv.rt.shutdown().await;
 }
@@ -586,10 +611,13 @@ async fn audit_12_parallel_correct_and_wrong_logins_leave_only_the_failures() {
         }
     }
 
-    let mut counts: BTreeMap<_, _> =
-        srv.rows("default").into_iter().map(|(key, row)| (key, row.0)).collect();
+    let mut rows = srv.rows("default");
+    let mut attempts = take_attempts(&mut rows);
+    let mut counts: BTreeMap<_, _> = rows.into_iter().map(|(key, row)| (key, row.0)).collect();
     assert_eq!(counts.remove(RL_LOGIN_GLOBAL), Some(20));
-    assert_eq!(counts, failed.into_iter().map(|key| (key, 1)).collect());
+    assert_eq!(counts, failed.iter().map(|key| (key.clone(), 1)).collect());
+    assert_eq!(attempts.remove(RL_LOGIN_GLOBAL), Some(20));
+    assert_eq!(attempts, failed.into_iter().map(|key| (key, 1)).collect());
     srv.rt.shutdown().await;
 }
 
@@ -601,8 +629,11 @@ async fn audit_12_parallel_wrong_logins_from_one_ipv6_network_get_five_guesses()
         .map(|i| srv.spawn_login(&format!("[2001:db8:0:1::{i:x}]:1000"), "wrong"))
         .collect();
     assert_eq!(count_rejected_guesses(logins).await, 5);
-    let counts: Vec<_> = srv.rows("default").into_values().map(|row| row.0).collect();
+    let mut rows = srv.rows("default");
+    let attempts: Vec<_> = take_attempts(&mut rows).into_values().collect();
+    let counts: Vec<_> = rows.into_values().map(|row| row.0).collect();
     assert_eq!(counts, [5, 5], "one client and the global counter");
+    assert_eq!(attempts, [5, 5], "one client and the global limit");
     srv.rt.shutdown().await;
 }
 
@@ -680,7 +711,7 @@ async fn audit_12_each_limit_holds_until_its_window_ends() {
         ((5, ip - 1), (5, 0), Some(1)),
         ((0, 0), (100, 0), Some(3_600)),
         ((4, 0), (100, global - 1), Some(1)),
-        ((5, 0), (100, 0), Some(900)),
+        ((5, 0), (100, 0), Some(3_600)),
         ((4, 0), (99, 0), None),
         ((5, ip), (5, ip), None),
         ((4, 0), (100, global), None),
@@ -737,7 +768,10 @@ async fn audit_12_an_attempt_prunes_only_ended_client_counters() {
         (RL_LOGIN_GLOBAL.to_owned(), (4, ended)),
         ("rtc_ice".to_owned(), (3, ended)),
     ]);
-    assert_eq!(srv.rows("default"), expected);
+    let mut rows = srv.rows("default");
+    let attempts = [(CLIENT_KEY.to_owned(), 1), (RL_LOGIN_GLOBAL.to_owned(), 1)];
+    assert_eq!(take_attempts(&mut rows), BTreeMap::from(attempts));
+    assert_eq!(rows, expected);
     srv.rt.shutdown().await;
 }
 
