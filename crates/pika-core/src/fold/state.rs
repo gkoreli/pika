@@ -1,14 +1,16 @@
+use anyhow::{Context, anyhow, bail};
 use serde_json::Value;
 
 use super::extract::{CompactLink, synthesize_compact_link_json};
 use super::parse::{FOLD_TEXT_INLINE_LIMIT, str_field, string_field};
+use super::session::{move_child_count, named_parent, retract_unsearchable_subtree};
 use crate::catalog::{self, FOLD_MAX_BYTES, assert_fold_bound};
 use crate::pdx::{
     HerderFoldCheckpoint, PdxFoldCheckpoint, RunProgressState, SessionFoldCheckpoint,
 };
 use crate::redact::json::escaped_json_len;
 use crate::sql_params;
-use crate::traits::{MetaRead, MetaTx};
+use crate::traits::{MetaRead, MetaReadExt, MetaTx};
 use crate::util::{
     basename, canonicalize_project_root, cut_bytes, cut_chars, is_canonical_project_key,
     local_project_key, repo_project_key, valid_project, valid_repository,
@@ -278,6 +280,10 @@ impl Room {
 /// Reads the full link of a child session from `session_links`. The checkpoint holds a compact one
 /// if the full one was too large, or none, and neither may decide about the parent, the project, or
 /// the row. Without a stored copy, the link of the checkpoint stays.
+///
+/// An earlier build that had dropped the link lost the parent too at the next header line, so the
+/// parent is taken from the full link again. When that changes it, the caller has to move the child
+/// count, write the row, and retract what a private parent keeps out of the search index.
 pub(super) fn restore_session_link(
     r: &dyn MetaRead,
     sid: i64,
@@ -288,6 +294,7 @@ pub(super) fn restore_session_link(
     {
         s.link = Some(data);
         s.herder_run_id = s.herder_run_id.take().or(herder_run_id);
+        s.parent_session_id = named_parent(s);
     }
     Ok(())
 }
@@ -464,18 +471,22 @@ pub(super) fn recompute_herder_meta_fields(
 }
 
 /// Refreshes metadata-only changes (`kind`, `project`, `project_key`, `repository`, `repo`) when `lines.is_empty() && meta_changed`.
-/// The row of a child session also gets its stored link back.
+/// The row of a child session also gets its stored link and the parent that it names back.
 pub fn refresh_stream_meta(
     tx: &mut dyn MetaTx,
     stream_id: i64,
     meta_json: Option<&str>,
     fold: &mut FoldState,
+    now_ms: i64,
 ) -> CoreResult<()> {
     match fold {
         FoldState::Session(s) => {
+            let prev_parent = s.parent_session_id.clone();
             restore_session_link(tx, stream_id, s)?;
             recompute_session_meta_fields(tx, meta_json, s)?;
-            write_session_meta(tx, stream_id, s)?;
+            if write_session_meta(tx, stream_id, prev_parent.as_deref(), s)? {
+                retract_unsearchable_subtree(tx, &s.session_id, now_ms)?;
+            }
         }
         FoldState::Herder(h) => {
             recompute_herder_meta_fields(tx, meta_json, h)?;
@@ -488,11 +499,14 @@ pub fn refresh_stream_meta(
     Ok(())
 }
 
+/// Writes the row after [`restore_session_link`], and the child counts of the parent before it and
+/// of the one now. Returns whether the row has another parent than before.
 fn write_session_meta(
     tx: &mut dyn MetaTx,
     sid: i64,
+    prev_parent: Option<&str>,
     s: &SessionFoldCheckpoint,
-) -> CoreResult<()> {
+) -> CoreResult<bool> {
     tx.execute(
         "UPDATE sessions SET kind = ?2, project = ?3, project_key = ?4, repository = ?5,
             link = COALESCE(?6, link), herder_run_id = COALESCE(?7, herder_run_id)
@@ -507,31 +521,63 @@ fn write_session_meta(
             s.herder_run_id.as_deref(),
         ),
     )?;
-    Ok(())
+    if !s.is_child_link {
+        return Ok(false);
+    }
+    let parent = s.parent_session_id.as_deref();
+    move_child_count(tx, prev_parent, parent)?;
+    let moved = tx.execute(
+        "UPDATE sessions SET parent_session_id = ?2
+         WHERE sid = ?1 AND parent_session_id IS NOT ?2",
+        sql_params!(sid, parent),
+    )?;
+    Ok(moved > 0)
 }
 
 /// Repairs a child session whose link an earlier build dropped: its row and its checkpoint get the
-/// link back from `session_links`, and the project that follows from it. Nothing is written when the
-/// stored copy is gone or the checkpoint cannot be read.
+/// link back from `session_links`, and the project and the parent that follow from it. The counts of
+/// the parents and the search index follow as after a link line. The child of a deleted parent is
+/// not deleted here, but by the next batch.
+///
+/// `StorageInconsistency` means that this session cannot be restored and that nothing was written.
+/// After any other error the transaction must be rolled back.
 pub fn restore_dropped_session_link(tx: &mut dyn MetaTx, sid: i64) -> CoreResult<()> {
-    let broken =
-        |what: &str| CoreError::StorageInconsistency(format!("link of session {sid}: {what}"));
-    let stream = catalog::get_stream_by_id(tx, sid)?.ok_or_else(|| broken("no stream"))?;
-    let bytes = stream.fold.ok_or_else(|| broken("no checkpoint"))?;
-    let mut fold = FoldState::decode(&bytes)
-        .map_err(|e| broken(&format!("the checkpoint cannot be read: {e}")))?;
-    let FoldState::Session(s) = &mut fold else {
-        return Err(broken("the checkpoint is not one of a session"));
-    };
-    restore_session_link(tx, sid, s)?;
-    if s.link.is_none() {
-        return Err(broken("no stored copy"));
-    }
-    recompute_session_meta_fields(tx, stream.meta.as_deref(), s)?;
-    let row = s.clone();
-    let bytes = fold.encode_bounded()?;
+    let (prev_parent, row, bytes) = read_restored_session(tx, sid)
+        .map_err(|e| CoreError::StorageInconsistency(format!("link of session {sid}: {e:#}")))?;
 
-    write_session_meta(tx, sid, &row)?;
+    let moved = write_session_meta(tx, sid, prev_parent.as_deref(), &row)?;
     tx.execute("UPDATE streams SET fold = ?2 WHERE id = ?1", sql_params!(sid, bytes.as_slice()))?;
+    if moved && catalog::is_session_unsearchable(tx, sid)? {
+        let now_ms = sqlite_now_ms(tx)?;
+        retract_unsearchable_subtree(tx, &row.session_id, now_ms)?;
+    }
     Ok(())
+}
+
+/// The parent that a session had without its link, and its row and its checkpoint with it.
+fn read_restored_session(
+    r: &dyn MetaRead,
+    sid: i64,
+) -> anyhow::Result<(Option<String>, SessionFoldCheckpoint, Vec<u8>)> {
+    let stream = catalog::get_stream_by_id(r, sid)?.context("no stream")?;
+    let bytes = stream.fold.context("no checkpoint")?;
+    let mut fold =
+        FoldState::decode(&bytes).map_err(|e| anyhow!("the checkpoint cannot be read: {e}"))?;
+    let FoldState::Session(s) = &mut fold else {
+        bail!("the checkpoint is not one of a session");
+    };
+    let prev_parent = s.parent_session_id.clone();
+    restore_session_link(r, sid, s)?;
+    if s.link.is_none() {
+        bail!("no stored copy");
+    }
+    recompute_session_meta_fields(r, stream.meta.as_deref(), s)?;
+    let row = s.clone();
+    Ok((prev_parent, row, fold.encode_bounded()?))
+}
+
+/// The time for a pass that is given no clock.
+fn sqlite_now_ms(r: &dyn MetaRead) -> CoreResult<i64> {
+    r.query_scalar("SELECT CAST(strftime('%s', 'now') AS INTEGER) * 1000", &[])?
+        .ok_or_else(|| CoreError::Internal(anyhow!("SQLite tells no time")))
 }

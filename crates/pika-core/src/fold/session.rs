@@ -179,12 +179,18 @@ pub fn fold_session_lines_with_prices(
         .map_err(|_| CoreError::Internal(anyhow!("stream_id {stream_id} exceeds u32")))?;
     // First, because all that follows takes the link for the full one: a header line would replace
     // the stored copy of a missing link, and make a private session public.
-    restore_session_link(tx, stream_id, fold)?;
     let prev_parent = fold.parent_session_id.clone();
+    restore_session_link(tx, stream_id, fold)?;
+    move_child_count(tx, prev_parent.as_deref(), fold.parent_session_id.as_deref())?;
     let prev_recorded_cost = fold.recorded_cost;
     let mut inline_estimated_delta = 0.0f64;
     let was_private_link = private_link_json(fold.link.as_deref());
-    let mut unsearchable = catalog::is_session_unsearchable(tx, stream_id)?;
+    let mut unsearchable = if fold.parent_session_id == prev_parent {
+        catalog::is_session_unsearchable(tx, stream_id)?
+    } else {
+        // The row still has the parent from before the link came back.
+        is_unsearchable_or_ancestor(tx, fold)?
+    };
 
     let existing_arena_head = catalog::get_session_arena_head(tx, stream_id)?;
     let batch_has_arena = lines.iter().any(|l| {
@@ -1004,9 +1010,10 @@ pub fn fold_session_lines_with_prices(
     Ok(())
 }
 
-fn fold_set_parent(tx: &mut dyn MetaTx, fold: &mut SessionFoldCheckpoint) -> CoreResult<()> {
+/// The parent that the link names or, when it names none, the last header that named one.
+pub(super) fn named_parent(fold: &SessionFoldCheckpoint) -> Option<String> {
     let link_val: Option<Value> = fold.link.as_deref().and_then(|l| serde_json::from_str(l).ok());
-    let new_parent = link_val
+    link_val
         .as_ref()
         .and_then(|l| string_field(l, "parentSessionId"))
         .or_else(|| {
@@ -1019,16 +1026,31 @@ fn fold_set_parent(tx: &mut dyn MetaTx, fold: &mut SessionFoldCheckpoint) -> Cor
             fold.header_parent
                 .as_deref()
                 .and_then(session_id_from_file)
-        });
-    if new_parent == fold.parent_session_id {
+        })
+}
+
+/// Counts a child for its new parent instead of the old one. A parent that is not recorded has no
+/// count; it counts its children when it arrives.
+pub(super) fn move_child_count(
+    tx: &mut dyn MetaTx,
+    old: Option<&str>,
+    new: Option<&str>,
+) -> CoreResult<()> {
+    if old == new {
         return Ok(());
     }
-    if let Some(old) = &fold.parent_session_id {
+    if let Some(old) = old {
         catalog::adjust_session_child_count(tx, old, -1)?;
     }
-    if let Some(new_p) = &new_parent {
-        catalog::adjust_session_child_count(tx, new_p, 1)?;
+    if let Some(new) = new {
+        catalog::adjust_session_child_count(tx, new, 1)?;
     }
+    Ok(())
+}
+
+fn fold_set_parent(tx: &mut dyn MetaTx, fold: &mut SessionFoldCheckpoint) -> CoreResult<()> {
+    let new_parent = named_parent(fold);
+    move_child_count(tx, fold.parent_session_id.as_deref(), new_parent.as_deref())?;
     fold.parent_session_id = new_parent;
     Ok(())
 }

@@ -1,6 +1,6 @@
 //! A session link that does not fit into the checkpoint of its stream survives every later batch,
-//! and a link that an earlier build dropped comes back from the stored copy. Until then its session
-//! is no top-level session for dreams.
+//! and a link that an earlier build dropped comes back from the stored copy, with the parent that it
+//! names. Until then its session is no top-level session for dreams.
 
 mod common;
 
@@ -14,14 +14,16 @@ use pika_backend::maintenance::{
     AlarmPlan, AlarmTickReport, StepFailure, plan_alarm_jobs, reindex_user, restore_dropped_links,
     run_alarm_tick,
 };
-use pika_core::catalog::{self, FOLD_MAX_BYTES, SETTING_CATALOG_REV};
+use pika_core::catalog::{self, FOLD_MAX_BYTES, HIDDEN_SESSION_IDS_SQL, SETTING_CATALOG_REV};
 use pika_core::fold::{
     ARENA_AGENT_TYPE, FoldState, MEMORY_DREAM_AGENT_TYPE, compute_session_project,
-    session_id_from_file, str_field,
+    restore_dropped_session_link, session_id_from_file, str_field,
 };
 use pika_core::pdx::{PdxFoldCheckpoint, SessionFoldCheckpoint, encode_fold_checkpoint};
+use pika_core::redact::RULES_VERSION;
+use pika_core::search_seam::{DocKey, SearchDoc, SearchKind, add_search_docs};
 use pika_core::traits::{Clock, Meta, MetaRead, MetaTx, SqlRow, SqlVal};
-use pika_core::util::local_project_key;
+use pika_core::util::{local_project_key, xxh3_64};
 use serde_json::{Value, json};
 
 const UID: &str = "default";
@@ -33,6 +35,8 @@ const PARENT: &str = "parent-1";
 const TS: &str = "2026-06-01T10:00:00Z";
 const LEASE: &str = "/api/node/agent/memory/dream/lease";
 const KIB: usize = 1024;
+/// 2026-06-01T12:00:00Z, the day of the ingested sessions.
+const NOW_MS: i64 = 1_780_315_200_000;
 
 // =========================================================================
 // Helpers
@@ -108,8 +112,7 @@ fn long_task() -> String {
 impl Fixture {
     async fn new() -> Self {
         let mut h = WorkerHarness::none_auth();
-        // 2026-06-01T12:00:00Z, the day of the ingested sessions.
-        h.clock.set(1_780_315_200_000);
+        h.clock.set(NOW_MS);
         let (node, token) = h.create_node("link-dev", true, None).await;
         Self { h, node, auth: format!("Bearer {token}") }
     }
@@ -201,6 +204,81 @@ impl Fixture {
             &sid,
         );
         self.h.exec("UPDATE sessions SET parent_session_id = 'other-parent' WHERE sid = ?1", &sid);
+    }
+
+    fn set_checkpoint(&self, id: &str, fold: SessionFoldCheckpoint) {
+        let bytes = encode_fold_checkpoint(&PdxFoldCheckpoint::Session(fold)).unwrap();
+        let params = [SqlVal::Int(self.sid(id)), SqlVal::Blob(bytes)];
+        self.h.exec("UPDATE streams SET fold = ?2 WHERE id = ?1", &params);
+    }
+
+    /// Leaves a child as an earlier build does that has dropped its link and then reads another
+    /// header line without a parent: only an earlier header can name one now. The stored copy of
+    /// the link is untouched.
+    fn lose_parent(&self, id: &str) {
+        self.drop_link(id);
+        let mut fold = self.checkpoint(id);
+        let old = fold.parent_session_id.take();
+        let new = fold.header_parent.as_deref().and_then(session_id_from_file);
+        for (parent, delta) in [(&old, -1), (&new, 1)] {
+            if let Some(parent) = parent {
+                self.h.exec(
+                    "UPDATE sessions SET child_count = MAX(0, child_count + ?2) WHERE id = ?1",
+                    &[text(parent), SqlVal::Int(delta)],
+                );
+            }
+        }
+        fold.parent_session_id = new.clone();
+        self.set_checkpoint(id, fold);
+        self.h.exec(
+            "UPDATE sessions SET parent_session_id = ?2 WHERE id = ?1",
+            &[text(id), new.map_or(SqlVal::Null, |new| text(&new))],
+        );
+    }
+
+    /// Records one more message, which is in the search index even if the session is private: an
+    /// earlier build that has lost the parent does not know that.
+    async fn append_indexed(&mut self, id: &str, body: &str) {
+        self.append(id, &[user_msg("indexed", TS, body)]).await;
+        let sid = self.sid(id);
+        let sql = "SELECT line_count - 1 FROM streams WHERE id = ?1";
+        let seq = u32::try_from(self.h.query_i64(sql, &[SqlVal::Int(sid)])).unwrap();
+        let doc = SearchDoc {
+            key: DocKey { at_ms: 1_000, sid: u32::try_from(sid).unwrap(), seq, part: 0 },
+            rules_ver: RULES_VERSION,
+            kind: SearchKind::User,
+            entry_id: None,
+            text_xxh3: xxh3_64(body.as_bytes()),
+            scrubbed_text: body.to_owned(),
+        };
+        self.h.meta.tx(|tx| add_search_docs(tx, &[doc])).unwrap();
+    }
+
+    /// `sessions.child_count`.
+    fn child_count(&self, id: &str) -> i64 {
+        self.h.query_i64("SELECT child_count FROM sessions WHERE id = ?1", &[text(id)])
+    }
+
+    fn is_recorded(&self, id: &str) -> bool {
+        self.h.query_i64("SELECT COUNT(*) FROM sessions WHERE id = ?1", &[text(id)]) > 0
+    }
+
+    fn is_hidden(&self, id: &str) -> bool {
+        self.h.query_i64(&format!("SELECT ?1 IN ({HIDDEN_SESSION_IDS_SQL})"), &[text(id)]) > 0
+    }
+
+    /// All that a restore may write.
+    fn written(&self) -> String {
+        let tables = [
+            "SELECT * FROM sessions ORDER BY sid",
+            "SELECT id, hex(fold) FROM streams ORDER BY id",
+            "SELECT * FROM index_dead_upto ORDER BY sid",
+            "SELECT * FROM index_dead_doc ORDER BY sid, seq, part",
+            "SELECT hex(value) FROM settings WHERE key = 'tombstone_gen'",
+        ];
+        let rows = self.h.meta.read(|r| tables.iter().map(|sql| r.query(sql, &[])).collect());
+        let rows: Vec<Vec<SqlRow>> = rows.unwrap();
+        format!("{rows:#?}")
     }
 
     async fn tick(&self) -> AlarmTickReport {
@@ -806,6 +884,12 @@ async fn audit_36_lease_leaves_out_a_child_without_its_link() {
     dropped(&mut f, "lost-orphan").await;
     f.h.exec("UPDATE sessions SET parent_session_id = NULL WHERE id = 'lost-orphan'", &[]);
     assert_eq!(f.leased().await, set(&["root", "fork", "no-parent"]));
+
+    assert_eq!(f.plan().link_failures, []);
+    assert_eq!(f.leased().await, set(&["root", "fork", "no-parent"]), "after the pass");
+    for id in ["lost", "lost-orphan"] {
+        assert_eq!(f.stored(id).parent.as_deref(), Some(PARENT), "{id}");
+    }
 }
 
 // =========================================================================
@@ -1076,4 +1160,339 @@ async fn audit_36_pass_stays_within_its_bounds_and_ends() {
     assert!(log[0].0.contains("FROM settings"), "{log:?}");
     let children = "s1200".to_owned().."s2400".to_owned();
     assert_eq!(f.leased().await.range(children).count(), 0);
+}
+
+// =========================================================================
+// Parents that were lost with a link
+// =========================================================================
+
+/// What gives a session its link back.
+#[derive(Clone, Copy, Debug)]
+enum Restore {
+    Pass(Maintenance),
+    Message,
+    Header,
+    Metadata,
+}
+
+const EVERY_RESTORE: [Restore; 5] = [
+    Restore::Pass(Maintenance::NativeTick),
+    Restore::Pass(Maintenance::AlarmPlan),
+    Restore::Message,
+    Restore::Header,
+    Restore::Metadata,
+];
+
+impl Restore {
+    async fn run(self, f: &mut Fixture, id: &str) {
+        match self {
+            Self::Pass(by) => {
+                // It walks once only.
+                f.h.exec("DELETE FROM settings WHERE key = 'worker_link_restore_cursor'", &[]);
+                assert_eq!(by.run(f).await, [], "{self:?}");
+            }
+            Self::Message => f.append(id, &[user_msg("later", TS, "zanzibar again")]).await,
+            Self::Header => f.append(id, &[header(id, CWD, None)]).await,
+            Self::Metadata => {
+                let sql = "SELECT COALESCE(MAX(length(meta)), 0) FROM streams";
+                let note = "n".repeat(usize::try_from(f.h.query_i64(sql, &[])).unwrap() + 1);
+                f.send(id, &[], Some(json!({ "note": note }))).await;
+            }
+        }
+    }
+}
+
+/// Records a session with one entry.
+async fn root(f: &mut Fixture, id: &str) {
+    f.append(id, &[header(id, CWD, None), user_msg("m", TS, "words")]).await;
+}
+
+#[tokio::test]
+async fn audit_36_restored_link_brings_its_parent_back() {
+    for by in EVERY_RESTORE {
+        let mut f = Fixture::new().await;
+        root(&mut f, PARENT).await;
+        f.child("sibling", &link_data(2 * KIB, "task")).await;
+        f.child("child", &link_data(20 * KIB, &long_task())).await;
+        let before = f.stored("child");
+        assert_eq!((before.parent.as_deref(), f.child_count(PARENT)), (Some(PARENT), 2));
+        f.lose_parent("child");
+        assert_eq!((f.stored("child").parent, f.child_count(PARENT)), (None, 1), "{by:?}");
+
+        for round in 0..3 {
+            by.run(&mut f, "child").await;
+            assert_eq!(f.stored("child"), before, "{by:?}: round {round}");
+            let fold = f.checkpoint("child");
+            assert_eq!(fold.parent_session_id.as_deref(), Some(PARENT), "{by:?}: round {round}");
+            assert_eq!(f.child_count(PARENT), 2, "{by:?}: round {round}");
+            assert_eq!(f.leased().await, set(&[PARENT]), "{by:?}: round {round}");
+        }
+        // The parent counts its children itself.
+        f.append(PARENT, &[user_msg("m1", TS, "words")]).await;
+        assert_eq!(f.child_count(PARENT), 2, "{by:?}");
+    }
+}
+
+/// The parent may be named by its file only.
+#[tokio::test]
+async fn audit_36_restored_link_brings_the_parent_of_its_file_back() {
+    for by in EVERY_RESTORE {
+        let mut f = Fixture::new().await;
+        root(&mut f, PARENT).await;
+        let mut data = link_data(20 * KIB, "task");
+        data.as_object_mut().unwrap().remove("parentSessionId");
+        f.child("child", &data).await;
+        f.lose_parent("child");
+        by.run(&mut f, "child").await;
+        assert_eq!(f.stored("child").parent.as_deref(), Some(PARENT), "{by:?}");
+        assert_eq!(f.child_count(PARENT), 1, "{by:?}");
+    }
+}
+
+#[tokio::test]
+async fn audit_36_child_of_a_hidden_parent_is_hidden_again() {
+    for by in EVERY_RESTORE {
+        let mut f = Fixture::new().await;
+        root(&mut f, PARENT).await;
+        root(&mut f, "other").await;
+        let link = link_line(&link_data(20 * KIB, &long_task()));
+        f.append("child", &[header("child", CWD, None), link, user_msg("m0", TS, "zanzibar")]).await;
+        let resp = f.h.patch_json(&format!("/api/v1/sessions/{PARENT}"), vec![], json!({ "hidden": true })).await;
+        assert_eq!(resp.status, 200, "{}", body_str(&resp));
+        assert!(f.is_hidden("child"));
+        f.lose_parent("child");
+        assert!(!f.is_hidden("child"), "{by:?}: the case needs a child that is not hidden");
+        assert_eq!(search_hits(&mut f, "/api/node/agent", "zanzibar").await, 1, "{by:?}");
+
+        by.run(&mut f, "child").await;
+        assert!(f.is_hidden("child"), "{by:?}");
+        assert_eq!(status(&mut f, "/api/node/agent", "child").await, 404, "{by:?}");
+        assert_eq!(search_hits(&mut f, "/api/node/agent", "zanzibar").await, 0, "{by:?}");
+        assert_eq!(f.leased().await, set(&["other"]), "{by:?}");
+        // The owner still finds it.
+        assert!(search_hits(&mut f, "/api/v1", "zanzibar").await > 0, "{by:?}");
+    }
+}
+
+/// A private parent keeps its whole family out of the search index, also what an earlier build has
+/// put there in the meantime.
+#[tokio::test]
+async fn audit_36_child_of_a_private_parent_leaves_the_search_index() {
+    for by in EVERY_RESTORE {
+        for flushed in [false, true] {
+            let what = format!("{by:?}, flushed: {flushed}");
+            let mut f = Fixture::new().await;
+            f.child(PARENT, &json!({ "agentType": MEMORY_DREAM_AGENT_TYPE })).await;
+            f.child("child", &link_data(20 * KIB, &long_task())).await;
+            f.child("grandchild", &json!({ "kind": "subagent", "parentSessionId": "child" })).await;
+            for id in ["child", "grandchild"] {
+                f.append_indexed(id, "zanzibar").await;
+            }
+            if flushed {
+                f.h.clock.advance(60 * 60_000);
+                f.tick().await;
+                assert_eq!(f.h.query_i64("SELECT COUNT(*) FROM search_hot", &[]), 0, "{what}");
+            }
+            f.lose_parent("child");
+            assert_eq!(search_hits(&mut f, "/api/v1", "zanzibar").await, 2, "{what}");
+
+            by.run(&mut f, "child").await;
+            assert_eq!(search_hits(&mut f, "/api/v1", "zanzibar").await, 0, "{what}");
+            assert_eq!(search_hits(&mut f, "/api/node/agent", "zanzibar").await, 0, "{what}");
+            // Their age decides when the text leaves the splits.
+            let oldest = f.h.query_i64("SELECT MIN(at) FROM index_dead_upto", &[]);
+            assert!(oldest >= NOW_MS, "{what}: a tombstone of {oldest}");
+            assert!(f.is_hidden("child") && f.is_hidden("grandchild"), "{what}");
+            assert_eq!(f.leased().await, set(&[]), "{what}");
+        }
+    }
+}
+
+/// After the link was dropped, the parent of an earlier header took the place of the right one.
+#[tokio::test]
+async fn audit_36_restored_link_replaces_the_parent_of_a_header() {
+    for by in EVERY_RESTORE {
+        let mut f = Fixture::new().await;
+        root(&mut f, PARENT).await;
+        f.child("dream", &json!({ "agentType": MEMORY_DREAM_AGENT_TYPE })).await;
+        let link = link_line(&link_data(20 * KIB, &long_task()));
+        let lines = [header("child", CWD, Some("dream")), link, user_msg("m0", TS, "words")];
+        f.append("child", &lines).await;
+        let before = f.stored("child");
+        f.lose_parent("child");
+        assert_eq!(f.stored("child").parent.as_deref(), Some("dream"), "{by:?}");
+        assert_eq!((f.child_count("dream"), f.child_count(PARENT)), (1, 0), "{by:?}");
+
+        by.run(&mut f, "child").await;
+        assert_eq!(f.stored("child"), before, "{by:?}");
+        assert_eq!((f.child_count("dream"), f.child_count(PARENT)), (0, 1), "{by:?}");
+        // The batch that brings the right parent back is already indexed as one of its child.
+        let hits = usize::from(matches!(by, Restore::Message));
+        assert_eq!(search_hits(&mut f, "/api/v1", "zanzibar").await, hits, "{by:?}");
+    }
+}
+
+#[tokio::test]
+async fn audit_36_child_whose_link_names_no_parent_is_leased_as_before() {
+    for by in EVERY_RESTORE {
+        let mut f = Fixture::new().await;
+        let link = json!({ "kind": "subagent", "agentType": "worker", "notes": "n".repeat(20 * KIB) });
+        f.child("no-parent", &link).await;
+        let before = f.stored("no-parent");
+        assert_eq!(f.leased().await, set(&["no-parent"]));
+        f.drop_link("no-parent");
+        assert_eq!(f.leased().await, set(&[]), "{by:?}: while the link is missing");
+        by.run(&mut f, "no-parent").await;
+        assert_eq!(f.stored("no-parent"), before, "{by:?}");
+        assert_eq!(before.parent, None);
+        assert_eq!(f.leased().await, set(&["no-parent"]), "{by:?}");
+    }
+}
+
+#[tokio::test]
+async fn audit_36_lost_parent_that_is_not_recorded_yet() {
+    for by in EVERY_RESTORE {
+        let mut f = Fixture::new().await;
+        f.child("child", &link_data(20 * KIB, "task")).await;
+        f.lose_parent("child");
+        by.run(&mut f, "child").await;
+        assert_eq!(f.stored("child").parent.as_deref(), Some(PARENT), "{by:?}");
+        assert_eq!(f.leased().await, set(&[]), "{by:?}");
+        root(&mut f, PARENT).await;
+        assert_eq!(f.child_count(PARENT), 1, "{by:?}");
+        assert_eq!(f.leased().await, set(&[PARENT]), "{by:?}");
+    }
+}
+
+#[tokio::test]
+async fn audit_36_lost_parent_that_is_the_session_itself() {
+    for by in EVERY_RESTORE {
+        let mut f = Fixture::new().await;
+        for id in ["child", "control"] {
+            let mut data = link_data(20 * KIB, "task");
+            data["parentSessionId"] = json!(id);
+            f.child(id, &data).await;
+        }
+        let before = f.stored("child");
+        f.lose_parent("child");
+        by.run(&mut f, "child").await;
+        assert_eq!(f.stored("child"), before, "{by:?}");
+        assert_eq!(f.leased().await, set(&[]), "{by:?}");
+        for id in ["child", "control"] {
+            f.append(id, &[user_msg("m9", TS, "words")]).await;
+        }
+        assert_eq!(f.child_count("child"), f.child_count("control"), "{by:?}");
+    }
+}
+
+/// Ingest deletes the child of a deleted parent. The pass gives the link and the parent back, and
+/// leaves the deletion to the next batch.
+#[tokio::test]
+async fn audit_36_lost_parent_that_is_deleted() {
+    for by in EVERY_RESTORE {
+        let mut f = Fixture::new().await;
+        root(&mut f, PARENT).await;
+        f.child("child", &link_data(20 * KIB, "task")).await;
+        let before = f.stored("child");
+        f.lose_parent("child");
+        let resp = f.h.delete(&format!("/api/v1/sessions/{PARENT}")).await;
+        assert_eq!(resp.status, 200, "{}", body_str(&resp));
+        assert!(f.is_recorded("child"), "{by:?}: the case needs a child that was not deleted");
+
+        by.run(&mut f, "child").await;
+        if matches!(by, Restore::Pass(_)) {
+            assert_eq!(f.stored("child"), before, "{by:?}");
+            assert_eq!(f.leased().await, set(&[]), "{by:?}");
+            f.append("child", &[user_msg("m9", TS, "words")]).await;
+        }
+        assert!(!f.is_recorded("child"), "{by:?}");
+        let sql = "SELECT COUNT(*) FROM deleted_streams WHERE key = 'session:child'";
+        assert_eq!(f.h.query_i64(sql, &[]), 1, "{by:?}");
+    }
+}
+
+/// A restore of what is right already writes the same rows again, and no count or tombstone.
+#[tokio::test]
+async fn audit_36_second_restore_changes_nothing() {
+    let mut f = Fixture::new().await;
+    f.child(PARENT, &json!({ "agentType": MEMORY_DREAM_AGENT_TYPE })).await;
+    for id in ["child", "sound"] {
+        f.child(id, &link_data(20 * KIB, &long_task())).await;
+    }
+    let restore = |f: &Fixture, id: &str| {
+        let sid = f.sid(id);
+        f.h.meta.tx(|tx| Ok(restore_dropped_session_link(tx, sid)?)).unwrap();
+        f.written()
+    };
+    let sound = f.written();
+    assert_eq!(restore(&f, "sound"), sound, "nothing was dropped");
+    f.append_indexed("child", "zanzibar").await;
+    f.lose_parent("child");
+    let once = restore(&f, "child");
+    assert_eq!(f.child_count(PARENT), 2);
+    assert_eq!(search_hits(&mut f, "/api/v1", "zanzibar").await, 0);
+    assert_eq!(restore(&f, "child"), once);
+}
+
+/// A write that fails takes the ones before it back, and the pass tries again.
+#[tokio::test]
+async fn audit_36_failed_write_undoes_the_restore() {
+    for by in BOTH {
+        let mut f = Fixture::new().await;
+        f.child(PARENT, &json!({ "agentType": MEMORY_DREAM_AGENT_TYPE })).await;
+        f.child("child", &link_data(20 * KIB, "task")).await;
+        let child = f.stored("child");
+        f.lose_parent("child");
+        // The other steps of a tick write too, but not these.
+        let rows = |f: &Fixture| (f.stored("child"), f.checkpoint("child"), f.child_count(PARENT));
+        let lost = rows(&f);
+        for (table, event) in [("streams", "UPDATE OF fold"), ("index_dead_upto", "INSERT")] {
+            f.h.exec(
+                &format!(
+                    "CREATE TRIGGER broken BEFORE {event} ON {table}
+                     BEGIN SELECT RAISE(ABORT, 'broken by the test'); END"
+                ),
+                &[],
+            );
+            for _ in 0..2 {
+                let failures = by.run(&f).await;
+                assert_eq!(failures.len(), 1, "{by:?}, {table}: {failures:?}");
+                assert!(failures[0].message.contains("broken by the test"), "{by:?}: {failures:?}");
+                assert_eq!(rows(&f), lost, "{by:?}, {table}");
+            }
+            f.h.exec("DROP TRIGGER broken", &[]);
+        }
+        assert_eq!(by.run(&f).await, [], "{by:?}");
+        assert_eq!(f.stored("child"), child, "{by:?}");
+        assert_eq!(f.child_count(PARENT), 1, "{by:?}");
+    }
+}
+
+/// A child whose checkpoint has no room for the parent is reported like any other that cannot be
+/// restored: nothing of it is written, and the pass goes on.
+#[tokio::test]
+async fn audit_36_parent_without_room_in_the_checkpoint_changes_nothing() {
+    for by in BOTH {
+        let mut f = Fixture::new().await;
+        root(&mut f, "other").await;
+        let mut data = link_data(12 * KIB, "task");
+        data["parentSessionId"] = json!("p".repeat(5 * KIB));
+        f.append("full", &[header("full", CWD, Some("other")), link_line(&data)]).await;
+        f.lose_parent("full");
+        let mut fold = f.checkpoint("full");
+        fold.models = (0..56).map(|n| format!("model-{n:02}-{}", "m".repeat(240))).collect();
+        f.set_checkpoint("full", fold);
+        let child = dropped(&mut f, "child").await;
+        let (full, checkpoint) = (f.stored("full"), f.checkpoint("full"));
+        assert_eq!((full.parent.as_deref(), f.child_count("other")), (Some("other"), 1));
+
+        let failures = by.run(&f).await;
+        assert_eq!(failures.len(), 1, "{by:?}: {failures:?}");
+        assert_eq!(failures[0].code, "storage_inconsistency", "{by:?}: {failures:?}");
+        assert_eq!((f.stored("full"), f.checkpoint("full")), (full, checkpoint), "{by:?}");
+        assert_eq!(f.child_count("other"), 1, "{by:?}");
+        assert_eq!(f.stored("child"), child, "{by:?}");
+        assert_eq!(by.run(&f).await, [], "{by:?}: the pass does not come back to it");
+        assert_eq!(f.leased().await, set(&["other"]), "{by:?}");
+    }
 }

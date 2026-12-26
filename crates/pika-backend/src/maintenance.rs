@@ -876,7 +876,11 @@ pub fn restore_dropped_links<M: Meta>(meta: &M) -> CoreResult<LinkRestoreRun> {
                 }
                 match restore_dropped_session_link(tx, sid) {
                     Ok(()) => run.restored += 1,
-                    Err(err) => run.failures.push(StepFailure::new(STEP_LINKS, &err)),
+                    // Only this one says that nothing of the session was written.
+                    Err(err @ CoreError::StorageInconsistency(_)) => {
+                        run.failures.push(StepFailure::new(STEP_LINKS, &err));
+                    }
+                    Err(err) => return Err(err.into()),
                 }
             }
             cursor = sid;

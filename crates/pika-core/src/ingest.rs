@@ -2203,7 +2203,7 @@ pub fn commit_batch_for_caller(
             // Zero new lines appended.
             retire_chunk_objects(&stream.chunks, &mut retired_unused);
             if meta_changed {
-                fold::refresh_stream_meta(tx, sr.id, effective_meta, &mut fold)?;
+                fold::refresh_stream_meta(tx, sr.id, effective_meta, &mut fold, now_ms)?;
                 let fold_bytes = fold.encode_bounded()?;
                 catalog::update_stream_ingest(
                     tx,
