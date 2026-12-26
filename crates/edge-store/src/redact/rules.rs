@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::io::Write;
@@ -12,7 +13,8 @@ use super::guards::{
     hidden_in_url, image_url_end, key_at, name_marker, names_fold, names_pattern, no_ids,
     not_a_slug, not_a_variable, secret_field, secret_name, secret_value,
 };
-use super::json::{json_candidates, json_leaves, json_offsets, json_prefix_leaves};
+use super::json::{JsonLeaf, json_candidates, json_leaves, json_offsets, json_prefix_leaves};
+use super::strings::Strings;
 use super::window::{PlainSource, Sink, VerifyBudget, discover_stream, scrub_stream};
 use super::{MAX_SCOPE_BYTES, MIN_KNOWN, REDACTED, STREAM_SMALL_STRING_BYTES};
 use crate::util::xxh3_64;
@@ -47,6 +49,11 @@ impl Span {
     /// ends it, and the other finds of one tell by themselves.
     pub(super) fn is_open(&self, len: usize) -> bool {
         self.reached_eof || self.end == len && self.kind != "PRIVATE_KEY"
+    }
+
+    /// What stands for a credential in the redacted text.
+    pub(super) fn marker(&self) -> Cow<'static, str> {
+        if self.kind.is_empty() { REDACTED.into() } else { format!("[REDACTED:{}]", self.kind).into() }
     }
 
     /// The span in the text that the one it was found in starts at `by` of.
@@ -386,6 +393,21 @@ pub struct TokenRule {
     pub markers: &'static [&'static str],
 }
 
+impl TokenRule {
+    /// Whether each match has one of the markers in it, and none has a line's end. The spelling of the pattern has to show
+    /// it: it starts with a marker, and there is nothing in it that may stand for a line's end.
+    fn stays_in_line(&self) -> bool {
+        let after = |marker: &&str| self.pattern.strip_prefix(regex::escape(marker).as_str());
+        let marked = self.markers.iter().filter(|m| m.len() > 1).filter_map(after).any(|rest| !rest.starts_with(['*', '?', '{']));
+        let pattern = self.pattern.replace("(?:", "(");
+        let mut escapes = pattern.split('\\').skip(1);
+        marked
+            && !pattern.contains(|c: char| c.is_control() || c == '|')
+            && !["(?", "[^", "[:"].iter().any(|part| pattern.contains(part))
+            && escapes.all(|rest| rest.starts_with(|c: char| c.is_ascii_punctuation() || "dwb".contains(c)))
+    }
+}
+
 /// Says whether the start of a token a cut left at a text's end (`all`: marker and value; `value`: after the marker)
 /// is a credential's start rather than a name, for prefixes a product adds whose values have a narrower alphabet.
 pub type CutGuard = fn(all: &str, value: &str) -> bool;
@@ -416,9 +438,14 @@ pub struct RuleSet {
     all_fold_mask: u128,
     valid_rules_mask: u128,
     unfiltered_rules: Vec<usize>,
+    /// Finds all markers of the rules, in any case, and the starts of what is kept.
+    any_ac: AhoCorasick,
     /// A token's marker, as the rules have them, and its first characters through the text's end.
     cut_token: Regex,
     cut_guard: Option<CutGuard>,
+    /// Whether no rule but the one for private keys finds anything that goes on after the end of a line, or that the text
+    /// after that line decides.
+    pub(super) in_lines: bool,
     /// Built for the first text that is read in windows.
     open: OnceLock<OpenStages>,
 }
@@ -519,6 +546,12 @@ impl RuleSet {
             }
         }
 
+        let any_ac = AhoCorasickBuilder::new()
+            .match_kind(MatchKind::Standard)
+            .ascii_case_insensitive(true)
+            .kind(Some(AhoCorasickKind::DFA))
+            .build(exact_patterns.iter().chain(&fold_patterns).map(String::as_str).chain([IMAGE_URL, MARKER]))
+            .unwrap();
         let all_exact_mask = exact_pat_masks.iter().fold(0u128, |acc, &m| acc | m);
         let all_fold_mask = fold_pat_masks.iter().fold(0u128, |acc, &m| acc | m);
         let exact_ac = (!exact_patterns.is_empty()).then(|| {
@@ -549,8 +582,10 @@ impl RuleSet {
             all_fold_mask,
             valid_rules_mask,
             unfiltered_rules,
+            any_ac,
             cut_token,
             cut_guard,
+            in_lines: extra_rules.iter().all(TokenRule::stays_in_line),
             open: OnceLock::new(),
         }
     }
@@ -578,6 +613,22 @@ impl RuleSet {
         self.open().any.find(s).map(|m| m.start())
     }
 
+    /// Where there may be something to find in `s`; anywhere if it is not read in `parts`, since each rule looks for its
+    /// markers itself.
+    pub(super) fn hits(&self, s: &str, parts: bool) -> Hits {
+        let mut places: Vec<(usize, usize)> = Vec::new();
+        let all = !parts || !self.unfiltered_rules.is_empty();
+        if !all {
+            for m in self.any_ac.find_overlapping_iter(s) {
+                // the matches are sorted by their ends, and a part of the text with this one in it has the last one too
+                if places.last().is_none_or(|&(start, _)| start < m.start()) {
+                    places.push((m.start(), m.end()));
+                }
+            }
+        }
+        Hits { all, places }
+    }
+
     #[inline]
     fn may_match_any_rule(&self, s: &str) -> bool {
         if !self.unfiltered_rules.is_empty() {
@@ -588,11 +639,31 @@ impl RuleSet {
     }
 }
 
+/// The start of an image's URL, and of what stands for a credential that was replaced.
+const IMAGE_URL: &str = "data:image/";
+const MARKER: &str = "[REDACTED";
+
+/// The places of the markers in a text: one search of it, instead of one for each string in it and each gap between two.
+pub(super) struct Hits {
+    /// Whether the places are not known, or there are rules without markers.
+    all: bool,
+    /// Sorted by their starts and by their ends.
+    places: Vec<(usize, usize)>,
+}
+
+impl Hits {
+    /// Whether a rule may match in the text from `from` to `to`, read by itself, or something in it is kept.
+    pub(super) fn within(&self, from: usize, to: usize) -> bool {
+        let next = self.places.partition_point(|&(start, _)| start < from);
+        self.all || self.places.get(next).is_some_and(|&(_, end)| end <= to)
+    }
+}
+
 /// Saved discovery, including decoded JSON strings and their source offsets for cross-text echoes.
 #[derive(Default)]
 pub(super) struct Discovery {
-    spans: Vec<Span>,
-    encoded: Vec<Encoded>,
+    pub(super) spans: Vec<Span>,
+    pub(super) encoded: Vec<Encoded>,
 }
 
 impl Discovery {
@@ -601,9 +672,9 @@ impl Discovery {
     }
 }
 
-struct Encoded {
-    text: String,
-    offsets: Vec<usize>,
+pub(super) struct Encoded {
+    pub(super) text: String,
+    pub(super) offsets: Vec<usize>,
 }
 
 /// A retained span protects an image or an explicit reference from both rules and learned values.
@@ -661,44 +732,129 @@ pub(super) fn discover(s: &str, known: &mut Known, depth: usize, cut: bool, frag
     for leaf in leaves {
         discover_plain(s, last, leaf.start, known, &mut out, false);
         last = leaf.end;
-        let raw = &s[leaf.start..leaf.end];
-        let mut offsets = json_offsets(raw, &leaf.text, leaf.start);
-        let content_end = leaf.end - usize::from(leaf.complete);
-        if !leaf.complete { *offsets.last_mut().unwrap() = content_end; }
-        let secret = secret_field(&leaf.key, &leaf.text);
-        if leaf.image || data_url(&leaf.text) || is_marker(&leaf.text) || contextual_identifier(&leaf.key, &leaf.text) {
-            out.spans.push(Span::new(leaf.start + 1, content_end, KEEP_SPAN));
-            continue;
-        }
-        let child = discover(&leaf.text, known, depth + 1, !leaf.complete || cut && leaf.text.contains(['{', '[']), !leaf.complete);
-        let reference = field_reference(&leaf.text) || !leaf.complete && field_placeholder_prefix(&leaf.text);
-        if secret_name(&leaf.key) && reference && !child.redacts() {
-            out.spans.push(Span::new(leaf.start + 1, content_end, KEEP_SPAN));
-            continue;
-        }
-        if secret {
-            if leaf.complete { known.learn_field(&leaf.key, &leaf.text); }
-            if leaf.text != REDACTED {
-                out.spans.push(Span::new(leaf.start + 1, content_end, if leaf.complete { "" } else { "SECRET" }));
-            }
-        } else {
-            append_remapped_child(&mut out, child, &offsets);
-            out.encoded.push(Encoded { text: leaf.text, offsets });
-        }
+        discover_leaf(s, leaf, known, depth, cut, &mut out);
     }
     discover_plain(s, last, s.len(), known, &mut out, fragment);
     for leaf in quoted {
-        let offsets = json_offsets(&s[leaf.start..leaf.end], &leaf.text, leaf.start);
-        // Unescaped strings were already scanned with their original context above.
-        if s[leaf.start..leaf.end].contains('\\') {
-            let child = discover(&leaf.text, known, depth + 1, false, false);
-            append_remapped_child(&mut out, child, &offsets);
-        }
-        out.encoded.push(Encoded { text: leaf.text, offsets });
+        discover_quoted(s, leaf, known, depth, &mut out);
     }
     out.spans = first_and_longest(out.spans);
     // A leaf reaching EOF already handled its decoded tail (including image/reference protection).
     if cut && last != s.len() { with_cut_tail(s, known.rules, out) } else { out }
+}
+
+/// Reads a string of JSON in `s` by itself, as the value of its key.
+pub(super) fn discover_leaf(s: &str, leaf: JsonLeaf, known: &mut Known, depth: usize, cut: bool, out: &mut Discovery) {
+    let raw = &s[leaf.start..leaf.end];
+    let mut offsets = json_offsets(raw, &leaf.text, leaf.start);
+    let content_end = leaf.end - usize::from(leaf.complete);
+    if !leaf.complete { *offsets.last_mut().unwrap() = content_end; }
+    let secret = secret_field(&leaf.key, &leaf.text);
+    if leaf.image || data_url(&leaf.text) || is_marker(&leaf.text) || contextual_identifier(&leaf.key, &leaf.text) {
+        out.spans.push(Span::new(leaf.start + 1, content_end, KEEP_SPAN));
+        return;
+    }
+    let child = discover(&leaf.text, known, depth + 1, !leaf.complete || cut && leaf.text.contains(['{', '[']), !leaf.complete);
+    let reference = field_reference(&leaf.text) || !leaf.complete && field_placeholder_prefix(&leaf.text);
+    if secret_name(&leaf.key) && reference && !child.redacts() {
+        out.spans.push(Span::new(leaf.start + 1, content_end, KEEP_SPAN));
+        return;
+    }
+    if secret {
+        if leaf.complete { known.learn_field(&leaf.key, &leaf.text); }
+        if leaf.text != REDACTED {
+            out.spans.push(Span::new(leaf.start + 1, content_end, if leaf.complete { "" } else { "SECRET" }));
+        }
+    } else {
+        append_remapped_child(out, child, &offsets);
+        out.encoded.push(Encoded { text: leaf.text, offsets });
+    }
+}
+
+/// Reads a quoted word of `s`, which was read with the text around it already, for what its escapes hide there.
+pub(super) fn discover_quoted(s: &str, leaf: JsonLeaf, known: &mut Known, depth: usize, out: &mut Discovery) {
+    let offsets = json_offsets(&s[leaf.start..leaf.end], &leaf.text, leaf.start);
+    // Unescaped strings were already scanned with their original context above.
+    if s[leaf.start..leaf.end].contains('\\') {
+        let child = discover(&leaf.text, known, depth + 1, false, false);
+        append_remapped_child(out, child, &offsets);
+    }
+    out.encoded.push(Encoded { text: leaf.text, offsets });
+}
+
+/// Learns from `s` what [`find`] does, in the same order, and says no more of it: without spans there are no places to
+/// map from the strings inside strings back to `s`, and no decoded text to keep.
+pub(super) fn learn_text(s: &str, known: &mut Known) {
+    learn(s, known, 0);
+}
+
+fn learn(s: &str, known: &mut Known, depth: usize) {
+    if data_url(s) {
+        return;
+    }
+    let mut strings = Strings::new(s);
+    if depth < MAX_JSON_DEPTH && s.contains('"') && !strings.run(s.len()) {
+        discover(s, known, depth, false, false);
+        return;
+    }
+    let hits = known.rules.hits(s, strings.found().iter().any(|string| strings.is_leaf(string)));
+    let mut last = 0;
+    for string in strings.found().iter().filter(|string| strings.is_leaf(string)) {
+        learn_plain(s, last, string.start, &hits, known);
+        last = string.end;
+        let key = strings.key(string);
+        let secret = secret_name(&key);
+        // without escapes there is no JSON in it, and the text shows what it says
+        if !secret && !string.escaped && !hits.within(string.start, string.end) {
+            continue;
+        }
+        let text = strings.text(string);
+        if strings.is_image(string) || data_url(&text) || is_marker(&text) {
+            continue;
+        }
+        if !secret {
+            learn(&text, known, depth + 1);
+            continue;
+        }
+        if contextual_identifier(&key, &text) {
+            continue;
+        }
+        if !field_reference(&text) {
+            learn(&text, known, depth + 1);
+        } else if !discover(&text, known, depth + 1, false, false).redacts() {
+            continue;
+        }
+        if secret_field(&key, &text) {
+            known.learn_field(&key, &text);
+        }
+    }
+    learn_plain(s, last, s.len(), &hits, known);
+    for string in strings.found().iter().filter(|string| string.escaped && !strings.is_leaf(string)) {
+        learn(&strings.text(string), known, depth + 1);
+    }
+}
+
+/// [`discover_plain`] for [`learn`].
+fn learn_plain(s: &str, start: usize, end: usize, hits: &Hits, known: &mut Known) {
+    if !hits.within(start, end) {
+        return;
+    }
+    let mut last = start;
+    for (at, _) in s[start..end].match_indices(IMAGE_URL) {
+        let at = start + at;
+        if at < last { continue; }
+        if let Some(len) = image_url_end(&s[at..end]) {
+            learn_rules(&s[last..at], known);
+            last = at + len;
+        }
+    }
+    learn_rules(&s[last..end], known);
+}
+
+fn learn_rules(text: &str, known: &mut Known) {
+    for f in find_rules(text, known.rules, &[], None) {
+        known.learn(&text[f.start..f.end], f.kind);
+    }
 }
 
 fn append_remapped_child(out: &mut Discovery, child: Discovery, offsets: &[usize]) {
@@ -781,9 +937,16 @@ pub(super) fn find_plain_spans_with(
     first_and_longest(spans)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many bytes the rules have searched.
+    pub(super) static SEARCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// What the rules find in plain text, where they overlap the first to start and of those the longest.
 fn find_rules(s: &str, set: &RuleSet, decided: &[(usize, Option<usize>)], prev: Option<u8>) -> Vec<Span> {
+    #[cfg(test)]
+    SEARCHED.set(SEARCHED.get() + s.len());
     let mut found = Vec::new();
     if s.len() < 3 {
         return found;
@@ -1540,13 +1703,49 @@ pub(super) fn append_known_echoes(
     max_entry_len: Option<usize>,
     found: &mut Vec<Span>,
 ) {
+    let within = Echoes { until: text.len(), last_committed_byte, max_entry_len };
+    append_echoes(text, rule_spans, known, place, within, found);
+}
+
+/// [`append_known_echoes`] for the values that start before `until` in a text that is all there.
+pub(super) fn append_known_echoes_until(
+    text: &str,
+    until: usize,
+    rule_spans: &[Span],
+    known: &Known,
+    place: Option<&dyn Fn(usize) -> usize>,
+    found: &mut Vec<Span>,
+) {
+    let within = Echoes { until, last_committed_byte: None, max_entry_len: None };
+    append_echoes(text, rule_spans, known, place, within, found);
+}
+
+/// Which known values are looked for in a text.
+struct Echoes {
+    until: usize,
+    last_committed_byte: Option<u8>,
+    max_entry_len: Option<usize>,
+}
+
+fn append_echoes(
+    text: &str,
+    rule_spans: &[Span],
+    known: &Known,
+    place: Option<&dyn Fn(usize) -> usize>,
+    Echoes { until, last_committed_byte: prev, max_entry_len }: Echoes,
+    found: &mut Vec<Span>,
+) {
     let Some(matcher) = known.echo_matcher() else {
         return;
     };
-    let prev = last_committed_byte;
     let text_bytes = text.as_bytes();
-    for m in matcher.ac.find_overlapping_iter(text_bytes) {
+    // the matcher tells by the start of a value
+    let searched = &text_bytes[..until.saturating_add(KNOWN_AC_PREFIX_BYTES).min(text.len())];
+    for m in matcher.ac.find_overlapping_iter(searched) {
         let start = m.start();
+        if start >= until {
+            continue;
+        }
         let mut emit_if_match = |entry_idx: usize| {
             let (v, kind) = &known.entries[entry_idx];
             if max_entry_len.is_some_and(|cap| v.len() > cap) {
@@ -1629,7 +1828,7 @@ pub(super) fn stands_alone(s: &[u8], a: usize, b: usize, last_committed_byte: Op
 
 pub(super) fn discover_text_windowed(s: &str, known: &mut Known) -> StoreResult<()> {
     if s.len() <= STREAM_SMALL_STRING_BYTES {
-        let _ = find(s, known);
+        learn_text(s, known);
         return known.check_limit();
     }
     discover_stream(PlainSource::new(s), known)

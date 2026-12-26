@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::sync::LazyLock;
 
+use aho_corasick::{AhoCorasick, AhoCorasickKind};
 use regex::Regex;
 
 use super::rules::{REDACTION_MARKERS, Span};
@@ -126,7 +127,11 @@ pub(super) fn names_pattern() -> String {
 }
 
 pub(super) fn name_marker(lower: &str) -> bool {
-    SECRET_NAMES.iter().any(|(_, marker)| lower.contains(marker)) || lower.contains("authori") || lower.contains("cookie")
+    static MARKERS: LazyLock<AhoCorasick> = LazyLock::new(|| {
+        let markers = SECRET_NAMES.iter().map(|(_, marker)| *marker).chain(["authori", "cookie"]);
+        AhoCorasick::builder().kind(Some(AhoCorasickKind::DFA)).build(markers).unwrap()
+    });
+    MARKERS.is_match(lower)
 }
 
 pub(super) fn names_fold() -> Vec<String> {

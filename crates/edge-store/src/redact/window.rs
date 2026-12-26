@@ -6,9 +6,10 @@
 use std::cell::Cell;
 use std::io::Write;
 
-use super::embedded::{Ahead, Embedded, OpenText, Reading};
+use super::embedded::{Ahead, Embedded, Open, OpenText, Reading};
 use super::json::{decode_json_string_chunk, write_bytes};
 use super::keys::{KeyWindow, Keys, Long, Rest};
+use super::prefix::Prefix;
 use super::rules::{
     KEEP_SPAN, Known, RuleSet, Span, Stage, append_known_echoes, apply, cut_header, find, first_and_longest,
     is_protected,
@@ -276,6 +277,8 @@ struct Cuts {
     /// For a stage of a match, by how many strings the text is inside and the stage's index: how far into the source
     /// its run is known to go on, in a match that then comes to nothing. A run over many windows is read ahead once.
     idle: Vec<(usize, usize, usize)>,
+    /// What the text through the last cut leaves open, and where the window starts in the source that was cut there.
+    open: Option<(usize, Open)>,
 }
 
 /// A window, and how much of it is to be committed.
@@ -320,6 +323,11 @@ pub(super) fn after_images(text: &str, from: usize, spans: &[Span]) -> usize {
 }
 
 impl Cuts {
+    /// What the text leaves open through the last cut, that of the window that starts at `from` in the source.
+    fn open(&mut self, from: usize) -> Option<Open> {
+        self.open.take().filter(|&(at, _)| at == from).map(|(_, open)| open)
+    }
+
     /// Moves the end of what the window `w` is to commit to where the next window can start: before the context of
     /// every credential whose value goes on after it, in the text and in the strings inside it, outside all that has to
     /// stay whole, and at no escape. A secret field's value that goes on is not split from what names it in
@@ -366,8 +374,11 @@ impl Cuts {
             if let Some((start, _)) = reading.whole_at(cut) {
                 cut = start;
             }
+            self.open = None;
             if cut <= buf.len() {
-                cut = w.json.whole_escapes(&buf[..cut]);
+                let open;
+                (cut, open) = w.json.whole_escapes_from(&buf[..cut], &reading.marks);
+                self.open = open.map(|open| (read - buf.len(), open));
             }
             if cut == settled {
                 return Ok(cut);
@@ -851,7 +862,7 @@ pub(super) fn discover_stream<S: DecodedSource>(src: S, known: &mut Known) -> St
         }
         reading.finds.iter().filter(|f| f.end <= commit_end).for_each(|f| f.learn(known));
         known.check_limit()?;
-        json.feed(&buf[..commit_end])?;
+        json.feed_open(&buf[..commit_end], cuts.open(from))?;
         buf.drain(..commit_end);
     }
 
@@ -1377,7 +1388,7 @@ pub(super) fn scrub_stream<S: DecodedSource>(
 
         emit_redacted_window_spans(&buf, commit_end, &merged, sink, out)?;
         last_committed_byte = Some(buf.as_bytes()[commit_end - 1]);
-        json.feed(&buf[..commit_end])?;
+        json.feed_open(&buf[..commit_end], cuts.open(src.read - buf.len()))?;
         buf.drain(..commit_end);
     }
 
@@ -2084,7 +2095,9 @@ impl<S: PullSource> WindowScrubState<S> {
             self.last_committed_byte = Some(b);
         }
         if !matches!(pending.after, AfterWindowEmit::Finish) {
-            self.json.feed(&self.buf[..pending.drain_end.min(self.buf.len())])?;
+            // a window that is cut in another way has another length
+            let open = self.cuts.open(self.src.read - self.buf.len());
+            self.json.feed_open(&self.buf[..pending.drain_end.min(self.buf.len())], open)?;
         }
         if pending.drain_end >= self.buf.len() {
             self.buf.clear();
@@ -2551,7 +2564,8 @@ impl PrefixCollector {
 }
 
 /// The first `max_chars` characters of `full` after `strip_marker`, redacted before they are counted. A text of up to
-/// [`STREAM_SMALL_STRING_BYTES`] is read whole, as [`super::Scope::apply_text`] reads it, and a longer one in windows.
+/// [`STREAM_SMALL_STRING_BYTES`] is read as [`super::Scope::apply_text`] reads it, but only as far as those characters
+/// depend on it ([`Prefix`]), and a longer one in windows.
 pub(super) fn scrub_text_windowed_prefix_inner(
     full: &str,
     known: &Known,
@@ -2570,12 +2584,23 @@ pub(super) fn scrub_text_windowed_prefix_inner(
     if input.is_empty() {
         return Ok(String::new());
     }
-    let mut collector = PrefixCollector::new(max_chars, one_line);
     if input.len() <= STREAM_SMALL_STRING_BYTES {
+        // no character has more than four bytes, so this is enough unless what comes first is redacted or blank
+        let mut prefix = Prefix::new(input, known, max_chars.saturating_mul(4));
+        loop {
+            let mut collector = PrefixCollector::new(max_chars, one_line);
+            match prefix.read(|piece| collector.push_str(piece)) {
+                Some(true) => return Ok(collector.out),
+                Some(false) => {}
+                None => break,
+            }
+        }
+        let mut collector = PrefixCollector::new(max_chars, one_line);
         let found = find(input, &mut known.scratch());
         collector.push_str(apply(input, &found, known).as_deref().unwrap_or(input));
         return Ok(collector.out);
     }
+    let mut collector = PrefixCollector::new(max_chars, one_line);
     let budget = VerifyBudget::new(input.len().saturating_mul(4).saturating_add(65_536));
     let mut state = WindowScrubState::new(PlainPullSource::new(0, input.len()));
 
@@ -2595,7 +2620,8 @@ mod tests {
     use super::*;
     use std::sync::LazyLock;
     use super::super::RuleSet;
-    use super::super::rules::find_plain_spans;
+    use super::super::embedded::SCANNED;
+    use super::super::rules::{SEARCHED, find_plain_spans, learn_text};
     static STD_RULES: LazyLock<RuleSet> = LazyLock::new(RuleSet::standard);
 
     fn make_b64_lines(num_lines: usize, line_len: usize, seed: usize) -> String {
@@ -5734,6 +5760,719 @@ mod tests {
                 let grows = short.iter().zip(&long).any(|(short, long)| *long > 1.4 * short);
                 assert!(!grows, "{case}, {levels} strings deep: {short:?}, then {long:?} bytes read for each");
             }
+        }
+    }
+
+    /// Writes the JSON of tool calls: records in a list, as an API returns them.
+    struct Records(u64);
+
+    impl Records {
+        /// splitmix64: the same records on every run
+        fn below(&mut self, n: usize) -> usize {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            ((z ^ (z >> 31)) % n as u64) as usize
+        }
+
+        fn word(&mut self) -> &'static str {
+            const WORDS: [&str; 16] = [
+                "file", "change", "server", "client", "request", "index", "segment", "window", "buffer", "cursor", "record",
+                "column", "handler", "module", "release", "the",
+            ];
+            WORDS[self.below(WORDS.len())]
+        }
+
+        fn record(&mut self) -> serde_json::Value {
+            serde_json::json!({
+                "id": self.below(1_000_000),
+                "name": format!("{} {}", self.word(), self.word()),
+                "path": format!("src/{}/{}.rs", self.word(), self.word()),
+                "status": self.word(),
+                "tags": [self.word(), self.word(), self.word()],
+                "metrics": { "count": self.below(10_000), "ratio": self.below(1000) as f64 / 1000.0 },
+                "owner": { "login": self.word(), "team": { "members": [{ "id": self.below(99), "role": self.word() }] } },
+                "active": self.below(2) == 0,
+                "parent": null,
+            })
+        }
+
+        /// Valid nested JSON of about `len` bytes.
+        fn dense(&mut self, len: usize) -> serde_json::Value {
+            let (mut items, mut size) = (Vec::new(), 40);
+            while size < len {
+                let item = self.record();
+                size += item.to_string().len() + 1;
+                items.push(item);
+            }
+            serde_json::json!({ "total": items.len(), "items": items })
+        }
+
+        /// JSON of about `len` bytes whose strings are JSON, whose strings are JSON again.
+        fn stringified(&mut self, len: usize) -> String {
+            let (mut items, mut size) = (Vec::new(), 40);
+            while size < len {
+                let inner = self.dense(900).to_string();
+                let middle = serde_json::json!({ "event": self.word(), "attempt": self.below(9), "payload": inner });
+                let item = serde_json::json!({ "id": self.below(1_000_000), "body": middle.to_string() });
+                size += item.to_string().len() + 1;
+                items.push(item);
+            }
+            serde_json::json!({ "messages": items }).to_string()
+        }
+    }
+
+    /// The first `max_chars` characters of the whole text, scrubbed.
+    fn cut_after_all(text: &str, known: &Known, max_chars: usize, one_line: bool) -> String {
+        let found = find(text, &mut known.scratch());
+        let mut collector = PrefixCollector::new(max_chars, one_line);
+        collector.push_str(apply(text, &found, known).as_deref().unwrap_or(text));
+        collector.out
+    }
+
+    #[test]
+    fn audit_43_a_prefix_searches_a_quarter_of_json_in_json_strings_at_most() {
+        let none = Known::new(&STD_RULES);
+        let text = Records(43).stringified(200 * 1024);
+        let command = format!("curl https://api.example.org/v1 -d '{}' | jq .", Records(43).dense(200 * 1024));
+        for (case, text) in [
+            ("strings in a list", text.clone()),
+            ("all of it in one string", serde_json::json!({ "result": Records(43).stringified(120 * 1024) }).to_string()),
+            ("a shell command", command),
+        ] {
+            assert!((120 * 1024..=STREAM_SMALL_STRING_BYTES).contains(&text.len()), "{case}: {} bytes", text.len());
+            for one_line in [false, true] {
+                let expected = cut_after_all(&text, &none, 160, one_line);
+                SEARCHED.set(0);
+                assert_eq!(scrub_text_windowed_prefix_inner(&text, &none, 160, None, one_line).unwrap(), expected);
+                let searched = SEARCHED.get();
+                assert!(4 * searched <= text.len(), "{case}: the rules searched {searched} bytes of {}", text.len());
+            }
+        }
+    }
+
+    /// Every `step`th way to ask for the start of `text` gives the start of what the whole text becomes.
+    fn assert_prefixes(text: &str, known: &Known, step: usize, at: &str) {
+        let marker = "<!-- rewritten -->\n";
+        let marked = [marker, text].concat();
+        let found = find(text, &mut known.scratch());
+        let scrubbed = apply(text, &found, known).unwrap_or_else(|| text.to_owned());
+        let some = [555, 1_000, 2_345, text.len() / 17, text.len() / 9, text.len() / 3, text.len(), usize::MAX];
+        let ways = (0..=400).flat_map(|n| [(n, false), (n, true)]).skip(text.len() % step).step_by(step);
+        for (i, (max_chars, one_line)) in ways.chain(some.map(|n| (n, true))).chain(some.map(|n| (n, false))).enumerate() {
+            let mut expected = PrefixCollector::new(max_chars, one_line);
+            expected.push_str(&scrubbed);
+            let (strip, full) = if i % 5 == 2 { (Some(marker), marked.as_str()) } else { (None, text) };
+            let out = scrub_text_windowed_prefix_inner(full, known, max_chars, strip, one_line).unwrap();
+            assert_same(&out, &expected.out, &format!("{at}: {max_chars} chars, {strip:?}, one line: {one_line}"));
+        }
+    }
+
+    /// Values learned before: words that rules find nothing in, one over a line's end, one with an escape in JSON.
+    fn learned_before() -> Known {
+        let mut known = Known::new(&STD_RULES);
+        for value in ["plain words\nsome plain", "handler module", "a \"quoted\" word", "é中🦀 pass", &phrase()] {
+            known.learn(value, "SECRET");
+        }
+        known
+    }
+
+    /// Texts whose start is redacted in one way or another, all long enough that the first 400 characters are a small part.
+    fn texts_to_cut() -> Vec<(String, String)> {
+        let mut records = Records(46);
+        let (tail, mixed, kind) = (plain_lines(9_000), mixed(), ["PRIVATE", "KEY"].join(" "));
+        let log = format!("client_secret={mixed} and more");
+        let object = serde_json::json!({
+            "id": 7, "password": phrase(), "log": log, "api_key": ["${TOKEN}", word()], "é中": "a \"quoted\" word\n",
+            "items": records.dense(7_000), "last": "é中🦀 pass",
+        });
+        let object = object.to_string();
+        let mut texts: Vec<(String, String)> = Vec::new();
+        for levels in 0..=4 {
+            texts.push((format!("{levels} strings deep"), inside_strings(&object, levels)));
+            texts.push((format!("{levels} strings deep, among lines"), format!("see {}\n{tail}", inside_strings(&object, levels))));
+        }
+        let mut add = |case: &str, text: String| texts.push((case.to_owned(), text));
+        add("strings in a list", records.stringified(9_000));
+        add("a command", format!("curl -H 'Authorization: Bearer {mixed}{mixed}' -d '{object}' https://api.example.org"));
+        add("a command in JSON", serde_json::json!({ "command": format!("curl -d '{object}'"), "n": object }).to_string());
+        add("broken at its end", format!("{},}}\n{tail}", &object[..object.len() - 1]));
+        add("cut", object[..object.len() * 9 / 10].to_owned());
+        add("cut in a string", inside_strings(&object, 1)[..object.len()].to_owned());
+        add("the wrong bracket", format!("[{object}}} {tail}"));
+        add("a bracket too many", format!("}}]{object}\n{tail}"));
+        add("quotes that do not match", format!("don't say \"{}\" \"{object}\n{tail}", word()));
+        let image = |field: &str| format!(r#"{{"data":"{log}",{field},"n":{object}}}"#);
+        add("an image", image(r#""type":"image""#));
+        add("an image by its type", image(r#""media_type":"image\/png""#));
+        add("no image", image(r#""type":"text""#));
+        let url = format!("data:image/png;base64,{}", make_b64_lines(1, 900, 3).trim());
+        add("a data URL", format!("see {url} and {log}\n{tail}"));
+        add("a data URL in JSON", serde_json::json!({ "url": url, "note": format!("{url} {log}"), "n": tail }).to_string());
+        add("only a data URL", ["data:image/png,", &"q7RtZk29".repeat(1_200)].concat());
+        for value in ["${TOKEN}", "process.env.TOKEN", "src/a.rs:12", "[REDACTED:TOKEN]", "****", "8421 7", &mixed.repeat(2), &"0a".repeat(20)] {
+            let fields = serde_json::json!({ "password": value, "key": value, "secret_id": value, "token": [value, { "n": value }], "to": object });
+            add(&format!("fields with {value}"), fields.to_string());
+        }
+        add("a name twice", format!(r#"{{"password":"{}","password":"${{P}}","n":{object}}}"#, word()));
+        add("an escaped name", format!(r#"{{"pass\u0077ord":"{}","n":{object}}}"#, word()));
+        add("a name of serde_json", format!(r#"{{"$serde_json::private::RawValue":"{{\"password\":\"{}\"}}"}} {object}"#, word()));
+        add("words in quotes", format!("say \"client\\u005fsecret={mixed}\" or \"client_secret={mixed}\"\n{tail}"));
+        for key in [key(&tail[..3_000]), key(&make_b64_lines(30, 64, 1)), format!("-----BEGIN {kind}-----\n{tail}")] {
+            add("a key", format!("see {key}\n{tail}"));
+            add("a key in JSON", format!("{}\n{tail}", serde_json::json!({ "note": key, "log": log })));
+        }
+        for before in (100..=170).step_by(14) {
+            let filler = &plain_lines(before).replace('\n', ", ")[..before];
+            add("a credential over the 160th character", format!("{filler} {log}\n{tail}"));
+            add("a field over the 160th character", serde_json::json!({ "a": filler, "password": phrase(), "n": tail }).to_string());
+            add("a known value over the 160th character", format!("{filler} handler module \"{}\"\n{tail}", phrase()));
+        }
+        add("blanks", format!("  \n\t {} x {}\n{tail}", " \n".repeat(1_500), " ".repeat(700)));
+        texts
+    }
+
+    #[test]
+    fn audit_43_prefixes_of_every_length_are_those_of_the_whole_text() {
+        let (none, known) = (Known::new(&STD_RULES), learned_before());
+        let texts = texts_to_cut();
+        // every length for each text, and some with the other values learned
+        std::thread::scope(|scope| {
+            for thread in 0..4 {
+                let (texts, none, known) = (&texts, &none, &known);
+                scope.spawn(move || {
+                    for (i, (case, text)) in texts.iter().enumerate().skip(thread).step_by(4) {
+                        assert!(text.len() > 6_400 && text.len() <= STREAM_SMALL_STRING_BYTES, "{case}: {} bytes", text.len());
+                        let [first, second] = if i / 4 % 2 == 0 { [none, known] } else { [known, none] };
+                        assert_prefixes(text, first, 1, case);
+                        assert_prefixes(text, second, 9, case);
+                    }
+                });
+            }
+        });
+        let whole = texts.iter().filter(|(_, text)| {
+            SEARCHED.set(0);
+            scrub_text_windowed_prefix_inner(text, &none, 160, None, false).unwrap();
+            SEARCHED.get() > text.len() / 2
+        });
+        let whole: Vec<&str> = whole.map(|(case, _)| case.as_str()).collect();
+        println!("read whole: {whole:?}");
+        assert!(whole.len() < texts.len() / 4, "{} of {} texts are read whole: {whole:?}", whole.len(), texts.len());
+    }
+
+    /// Two texts that are the same for some thousand bytes, but do not start in the same way when they are scrubbed.
+    fn assert_the_end_counts(case: &str, start: &str, ends: [&str; 2], known: &Known) {
+        assert!(start.len() > 4_000, "{case}: {} bytes", start.len());
+        let tail = plain_lines(30_000);
+        let [a, b] = ends.map(|end| [start, end, "\n", &tail].concat());
+        assert_ne!(cut_after_all(&a, known, 160, false), cut_after_all(&b, known, 160, false), "{case}: the end changes nothing");
+        assert_prefixes(&a, known, 19, case);
+        assert_prefixes(&b, known, 19, case);
+    }
+
+    #[test]
+    fn audit_43_a_prefix_waits_for_the_end_of_a_container() {
+        let none = Known::new(&STD_RULES);
+        let items = Records(47).dense(5_000).to_string();
+        let object = format!(r#"{{"password":"{}","items":{items}"#, word());
+        assert_the_end_counts("an object", &object, ["}", ",}"], &none);
+        assert_the_end_counts("one that never ends", &object, ["}", ""], &none);
+        assert_the_end_counts("a number out of range", &format!(r#"{object},"n":1e9"#), ["}", "99}"], &none);
+        let string = |end: &str| inside_strings(&format!("{object}{end}"), 1);
+        let (a, b) = (string("}"), string("]"));
+        let same = object.len();
+        assert_eq!(a[..same], b[..same]);
+        assert_the_end_counts("an object in a string", &a[..same], [&a[same..], &b[same..]], &none);
+    }
+
+    #[test]
+    fn audit_43_a_prefix_waits_for_the_siblings_that_make_an_image() {
+        let none = Known::new(&STD_RULES);
+        let items = Records(48).dense(5_000).to_string();
+        let data = format!(r#""data":"client_secret={}","items":{items}"#, mixed());
+        for (case, start, ends) in [
+            ("a type", format!("{{{data}"), [r#","type":"image"}"#, r#","type":"text"}"#]),
+            ("an escaped type", format!("{{{data}"), [r#","t\u0079pe":"im\u0061ge"}"#, r#","type":"text"}"#]),
+            ("a media type", format!("{{{data}"), [r#","mimeType":"image/png"}"#, r#","mimeType":"text/plain"}"#]),
+            ("a name twice", format!(r#"{{"type":"image",{data}"#), ["}", r#","type":"text"}"#]),
+            ("an object twice", format!(r#"{{"a":{{{data}}}"#), [r#","a":{"type":"image"}}"#, r#","a":{"type":"text"}}"#]),
+        ] {
+            assert_the_end_counts(case, &start, ends, &none);
+        }
+    }
+
+    #[test]
+    fn audit_43_a_prefix_waits_for_the_end_of_a_string_that_its_name_decides() {
+        let none = Known::new(&STD_RULES);
+        let value = |name: &str, value: &str| format!(r#"{{"{name}":"{value}"#);
+        let (long, hex) = ("a7Rk".repeat(1_250), "0a".repeat(2_500));
+        for (case, start, ends) in [
+            ("a reference", value("password", &format!("process.env.{long}")), ["\"}", "!\"}"]),
+            ("a placeholder", value("password", &format!("${{{long}")), ["}\"}", "\"}"]),
+            ("masking", value("password", &"*".repeat(5_000)), ["\"}", "a\"}"]),
+            ("a bare key", value("key", &long), ["\"}", " \"}"]),
+            ("an identifier", value("secret_id", &hex), ["\"}", "z\"}"]),
+            ("a string that never ends", value("password", &long.replace('7', " ")), ["\"}", "\n\"}"]),
+        ] {
+            assert_the_end_counts(case, &start, ends, &none);
+        }
+    }
+
+    #[test]
+    fn audit_43_a_prefix_waits_for_the_end_of_what_starts_in_it() {
+        let none = Known::new(&STD_RULES);
+        let words = format!("{}-", word()).repeat(900);
+        for (case, start, ends) in [
+            ("a key that may be a slug", format!("see {}-{words}", "sk"), ["X", "x"]),
+            ("a password in a URL", format!("see https://user:{words}"), ["@example.org", " example.org"]),
+            ("a password that is the host", format!("see https://user:{words}x@{words}"), ["y", "x"]),
+            ("code after a name", format!("token: {}", "ab1".repeat(1_500)), ["", "("]),
+        ] {
+            assert_the_end_counts(case, &start, ends, &none);
+        }
+        let mut known = Known::new(&STD_RULES);
+        known.learn(&plain_lines(5_000), "SECRET");
+        known.learn(&words, "SECRET");
+        let lines = plain_lines(5_000);
+        assert_the_end_counts("a known value of many lines", &format!("see:{}", &lines[..4_990]), [&lines[4_990..], "x"], &known);
+        let mut two = Known::new(&STD_RULES);
+        two.learn(words.trim_end_matches('-'), "SECRET");
+        two.learn(&format!("{words}x"), "TOKEN");
+        assert_the_end_counts("the longer of two known values", &format!("see {words}"), ["", "x"], &two);
+        // in a string, where the value has escapes in the text
+        let quoted = serde_json::json!({ "note": format!("see:{lines}"), "n": 1 }).to_string();
+        let at = quoted.len() - 20;
+        assert_the_end_counts("a known value in a string", &quoted[..at], [&quoted[at..], &quoted[at..].replacen('w', "v", 1)], &known);
+    }
+
+    #[test]
+    fn audit_43_a_prefix_waits_for_the_end_line_of_a_key() {
+        let none = Known::new(&STD_RULES);
+        let (start, end) = (format!("see {}\n{}", armor("BEGIN"), plain_lines(5_000)), armor("END"));
+        assert_the_end_counts("a key of other lines", &start, [&end, "-----"], &none);
+        // what comes between the two is in quotes, but no JSON
+        assert_the_end_counts("a key with quotes in it", &start.replace("plain", "\"plain\""), [&end, "-----"], &none);
+        let quoted = serde_json::to_string(&start).unwrap();
+        let quoted = format!("{{\"note\":{}", &quoted[..quoted.len() - 1]);
+        assert_the_end_counts("a key in a string", &quoted, [&format!("{end}\"}}"), "\"}"], &none);
+    }
+
+    #[test]
+    fn audit_43_a_prefix_waits_for_the_end_of_a_data_url() {
+        let none = Known::new(&STD_RULES);
+        let url = format!("data:image/png;https://user:{}@example.org/{}", mixed(), "q7RtZk29".repeat(700));
+        assert_the_end_counts("a data URL", &format!("see {url}"), [",", ";"], &none);
+        assert_the_end_counts("only a data URL", &url, [",", ";"], &none);
+        assert_the_end_counts("one in a string", &format!("{{\"url\":\"{url}"), [",\"}", ";\"}"], &none);
+    }
+
+    /// Writes documents of all kinds: fields, references, images, credentials, keys and JSON in strings, spelled with and
+    /// without escapes, and broken.
+    struct Documents(Records);
+
+    impl Documents {
+        fn next(&mut self, n: usize) -> usize {
+            self.0.below(n)
+        }
+
+        fn piece(&mut self) -> String {
+            let url = format!("data:image/png;base64,{}", mixed());
+            let pieces = [
+                word(), phrase(), mixed(), format!("client_secret={}", mixed()), format!("token: \"{}\"", mixed().repeat(2)),
+                format!("https://user:{}@example.org", mixed()), "${TOKEN}".into(), "process.env.TOKEN".into(), "src/a.rs:12".into(),
+                "[REDACTED:TOKEN]".into(), url, "image".into(), "image/png".into(), "0a".repeat(20), "é中🦀 pass".into(),
+                "handler module".into(), armor("BEGIN"), format!("\n{}\n", armor("END")), make_b64_lines(2, 64, 1), "\n \n".into(),
+                "{ [ \"".into(), "a \"quoted\" word".into(), plain_lines(200), format!("password {}", mixed()), "key".into(),
+                format!("to\u{212a}en={}", mixed()), format!("pa\u{17f}\u{17f}word: {}\n", mixed()), "image_uploaded".into(),
+            ];
+            pieces[self.next(pieces.len())].clone()
+        }
+
+        fn string(&mut self, text: &str) -> String {
+            let quoted = serde_json::to_string(text).unwrap();
+            match self.next(6) {
+                0 => quoted.replace(['e', '='], "\\u0065").replace('a', "\\u0061"),
+                _ => quoted,
+            }
+        }
+
+        fn json(&mut self, depth: usize) -> String {
+            const NAMES: [&str; 14] = [
+                "password", "api_key", "key", "max_tokens", "data", "type", "mimeType", "secret_id", "note", "text", "n", "a", "é中", "body",
+            ];
+            match self.next(if depth == 0 { 4 } else { 12 }) {
+                0..=2 => {
+                    let text = self.piece();
+                    self.string(&text)
+                }
+                3 => ["0", "-1.5e3", "true", "null", "12345678901234567890", "0.25"][self.next(6)].into(),
+                4 | 5 => format!("[{}]", (0..self.next(4)).map(|_| self.json(depth - 1)).collect::<Vec<_>>().join(", ")),
+                6 | 7 => {
+                    let text = self.json(depth - 1);
+                    self.string(&text)
+                }
+                8 => {
+                    let text = self.text(depth - 1, 200);
+                    self.string(&text)
+                }
+                _ => {
+                    let field = |_| format!("\"{}\":{}", NAMES[self.next(NAMES.len())], self.json(depth - 1));
+                    format!("{{{}}}", (0..4).map(field).collect::<Vec<_>>().join(","))
+                }
+            }
+        }
+
+        fn text(&mut self, depth: usize, len: usize) -> String {
+            let mut text = String::new();
+            while text.len() < len {
+                text += &if self.next(3) == 0 { self.piece() } else { self.json(depth) };
+                text += [" ", "\n", ", ", "", " -d '"][self.next(5)];
+            }
+            text
+        }
+
+        /// A document of `len` bytes or more: all of it JSON, or only parts of it, and sometimes with an error.
+        fn document(&mut self, len: usize) -> String {
+            let depth = 1 + self.next(4);
+            let mut text = match self.next(3) {
+                0 => {
+                    let mut items = self.json(depth);
+                    while items.len() < len {
+                        items = [items, self.json(depth)].join(",");
+                    }
+                    format!("{{\"items\":[{items}]}}")
+                }
+                1 => format!("{}\n{}", self.text(depth, len / 4), plain_lines(len)),
+                _ => self.text(depth, len),
+            };
+            for _ in 0..self.next(4) / 2 {
+                text = self.string(&text);
+            }
+            if self.next(3) == 0 {
+                let at = floor_char_boundary(&text, self.next(text.len()));
+                match self.next(3) {
+                    0 => drop(text.remove(at)),
+                    1 => text.insert(at, ['"', '\\', '{', ']', '\n'][self.next(5)]),
+                    _ => text.truncate(at.max(len / 2)),
+                }
+            }
+            text
+        }
+    }
+
+    #[test]
+    fn audit_43_prefixes_of_generated_documents_are_those_of_the_whole_text() {
+        let (none, known) = (Known::new(&STD_RULES), learned_before());
+        let mut documents = Documents(Records(43));
+        for round in 0..400 {
+            let text = documents.document([1_000, 3_000, 8_000][round % 3]);
+            let known = if documents.next(2) == 0 { &none } else { &known };
+            let found = find(&text, &mut known.scratch());
+            let scrubbed = apply(&text, &found, known).unwrap_or_else(|| text.clone());
+            for _ in 0..30 {
+                let most = [40, 170, text.len() / 16 + 1][documents.next(3)];
+                let max_chars = documents.next(most);
+                let one_line = documents.next(2) == 0;
+                let mut expected = PrefixCollector::new(max_chars, one_line);
+                expected.push_str(&scrubbed);
+                let out = scrub_text_windowed_prefix_inner(&text, known, max_chars, None, one_line).unwrap();
+                assert_same(&out, &expected.out, &format!("round {round}: {max_chars} chars, one line: {one_line}"));
+            }
+        }
+    }
+
+    #[test]
+    fn audit_43_a_prefix_is_right_with_rules_that_are_not_about_one_line() {
+        use super::super::TokenRule;
+        // one that goes on over a line's end, and one whose marker is somewhere else in the text
+        static OTHER: LazyLock<RuleSet> = LazyLock::new(|| {
+            let rule = |pattern, markers| TokenRule { kind: "API_KEY", pattern, markers };
+            RuleSet::with_extra_token_rules(&[rule(r"zz_\s*[0-9]{8}", &["zz_"]), rule("qq[0-9]{8}", &["there"])], &[], None)
+        });
+        let known = Known::new(&OTHER);
+        let lines = "\n".repeat(5_000);
+        let tail = plain_lines(30_000);
+        for text in [format!("see zz_{lines}12345678\n{tail}"), format!("see qq12345678\n{tail}there")] {
+            assert!(cut_after_all(&text, &known, 60, false).contains("[REDACTED:API_KEY]"));
+            assert_prefixes(&text, &known, 19, "other rules");
+        }
+        for (pattern, markers, expected) in [
+            ("pika_[0-9a-f]{64}", ["pika_"], true),
+            (r"pkt_[A-Za-z0-9_-]+(?:\.[0-9a-f]{64})?", ["pkt_"], true),
+            (r"zz_\s*[0-9]{8}", ["zz_"], false),
+            ("zz_[^a]{8}", ["zz_"], false),
+            ("zz_a|b[0-9]{8}", ["zz_"], false),
+            ("(?s)zz_.{8}", ["zz_"], false),
+            ("zz_(?s:.){8}", ["zz_"], false),
+            ("zz_[[:space:]]", ["zz_"], false),
+            (r"zz_\x0a", ["zz_"], false),
+            ("zz_\n", ["zz_"], false),
+            ("zz_?[0-9]{8}", ["zz_"], false),
+            ("[0-9]{8}zz_", ["zz_"], false),
+            ("z[0-9]", ["z"], false),
+        ] {
+            let markers: &'static [&'static str] = Box::leak(Box::new(markers));
+            let rules = RuleSet::with_extra_token_rules(&[TokenRule { kind: "TOKEN", pattern, markers }], &[], None);
+            assert_eq!(rules.in_lines, expected, "{pattern}");
+        }
+        assert!(STD_RULES.in_lines);
+    }
+
+    #[test]
+    fn audit_43_learning_alone_learns_the_same_in_the_same_order() {
+        let mut documents = Documents(Records(44));
+        let mut texts: Vec<String> = texts_to_cut().into_iter().map(|(_, text)| text).collect();
+        texts.extend((0..300).map(|round| documents.document([300, 2_000, 6_000][round % 3])));
+        let (mut found, mut learned) = (0, Known::new(&STD_RULES));
+        let mut whole = Known::new(&STD_RULES);
+        for (i, text) in texts.iter().enumerate() {
+            // the one scope by itself, and one over all of them, where the kind of a value is that of the first
+            let (mut by_find, mut alone) = (Known::new(&STD_RULES), Known::new(&STD_RULES));
+            find(text, &mut by_find);
+            learn_text(text, &mut alone);
+            assert_eq!(alone.entries(), by_find.entries(), "text {i}");
+            found += alone.entries().len();
+            find(text, &mut whole);
+            learn_text(text, &mut learned);
+        }
+        assert!(found > 500, "{found} values");
+        assert_eq!((learned.entries(), learned.total_bytes), (whole.entries(), whole.total_bytes));
+
+        // a scope takes no more values at the same place
+        let value = |i: usize| format!("{} {i} {}", phrase(), "wordy ".repeat(i % 700));
+        let mut last = 0;
+        for text in (0..80).map(|n| (0..20).map(|i| serde_json::json!({ "password": value(20 * n + i) })).collect::<Vec<_>>()) {
+            let text = serde_json::json!({ "note": serde_json::Value::from(text).to_string() }).to_string();
+            find(&text, &mut whole);
+            learn_text(&text, &mut learned);
+            assert_eq!(learned.check_limit().is_ok(), whole.check_limit().is_ok());
+            last = text.len();
+        }
+        assert!(learned.check_limit().is_err() && last < STREAM_SMALL_STRING_BYTES);
+        assert_eq!((learned.entries(), learned.total_bytes), (whole.entries(), whole.total_bytes));
+    }
+
+    #[test]
+    fn audit_43_a_window_that_goes_on_from_a_mark_reads_what_one_from_its_start_does() {
+        let mut documents = Documents(Records(45));
+        for round in 0..60 {
+            let text = documents.document(30_000);
+            let mut json = Embedded::new();
+            json.feed(&text[..floor_char_boundary(&text, documents.next(2_000))]).unwrap();
+            let rest = &text[floor_char_boundary(&text, 2_000)..];
+            let mut json = if documents.next(2) == 0 { Embedded::new() } else { json };
+            let reading = json.read(rest, &STD_RULES, true).unwrap();
+            for _ in 0..8 {
+                let cut = floor_char_boundary(rest, documents.next(rest.len() + 1));
+                let (whole, open) = json.whole_escapes_from(&rest[..cut], &reading.marks);
+                assert_eq!(whole, json.whole_escapes(&rest[..cut]), "round {round}, {cut} bytes");
+                // the start of an escape that is dropped may need more than nothing to end
+                assert!(open.is_some() == (whole == cut) || cut == 0, "round {round}, {cut} bytes");
+            }
+            let cut = json.whole_escapes(&rest[..floor_char_boundary(rest, rest.len() * 2 / 3)]);
+            let (_, open) = json.whole_escapes_from(&rest[..cut], &reading.marks);
+            let mut again = Embedded::new();
+            std::mem::swap(&mut again, &mut json);
+            let states = [open, None].map(|open| {
+                let mut json = again.copy();
+                json.feed_open(&rest[..cut], open).unwrap();
+                let next = json.read(&rest[cut..], &STD_RULES, false).unwrap();
+                let spans: Vec<_> = next.spans.iter().map(|f| (f.context, f.start, f.end, f.kind)).collect();
+                (json.size(), spans)
+            });
+            assert_eq!(states[0], states[1], "round {round}");
+        }
+    }
+
+    #[test]
+    #[ignore = "measures time: for a release build and one thread"]
+    fn audit_43_bench_a_prefix_takes_half_of_the_time_of_the_whole_text_at_most() {
+        const ROUNDS: usize = 25;
+        let none = Known::new(&STD_RULES);
+        let command = format!("curl https://api.example.org/v1 -d '{}'", Records(49).dense(200 * 1024));
+        for (case, text) in [("JSON in JSON strings", Records(49).stringified(200 * 1024)), ("a shell command", command)] {
+            let prefix = || scrub_text_windowed_prefix_inner(&text, &none, 160, None, true).unwrap();
+            let whole = || cut_after_all(&text, &none, 160, true);
+            let time = |times: usize, run: &dyn Fn() -> String| {
+                let started = std::time::Instant::now();
+                (0..times).for_each(|_| drop(std::hint::black_box(run())));
+                started.elapsed().as_secs_f64() * 1e3 / times as f64
+            };
+            // each sample is long enough that other load hits both alike
+            let samples = |run: &dyn Fn() -> String| (8.0 / time(3, run)).ceil() as usize;
+            assert_eq!(prefix(), whole());
+            let (prefixes, wholes) = (samples(&prefix), samples(&whole));
+            let mut times = [Vec::new(), Vec::new()];
+            for _ in 0..ROUNDS {
+                times[0].push(time(prefixes, &prefix));
+                times[1].push(time(wholes, &whole));
+            }
+            let [prefix, whole] = times.map(|mut times| {
+                times.sort_by(f64::total_cmp);
+                times[ROUNDS / 2]
+            });
+            println!("{case}: {prefix:.3} ms for the prefix, {whole:.3} ms for the whole text, {:.3} of it", prefix / whole);
+            assert!(prefix <= whole / 2.0, "{case}: {prefix:.3} ms of {whole:.3} ms");
+        }
+    }
+
+    #[test]
+    fn audit_43_windows_scan_each_byte_of_dense_json_two_and_a_half_times_at_most() {
+        let secret = |i: usize| format!("client_{}={}{i}", "secret", mixed());
+        let mut records = Records(44);
+        let mut value = records.dense(1024 * 1024);
+        for (i, item) in value["items"].as_array_mut().unwrap().iter_mut().enumerate().step_by(97) {
+            item["name"] = secret(i).into();
+            item["password"] = format!("{} {i}", phrase()).into();
+        }
+        let text = value.to_string();
+        let share = || SCANNED.replace(0) as f64 / text.len() as f64;
+
+        let mut learned = Known::new(&STD_RULES);
+        SCANNED.set(0);
+        discover_stream(PlainSource::new(&text), &mut learned).unwrap();
+        let discovered = share();
+        let mut whole = Known::new(&STD_RULES);
+        find(&text, &mut whole);
+        assert!(whole.entries().len() > 20);
+        assert_eq!(learned.entries(), whole.entries());
+
+        let none = Known::new(&STD_RULES);
+        SCANNED.set(0);
+        let expected = buffered(&text, &none).0;
+        assert_eq!(share(), 0.0, "the whole text is not read in windows");
+        assert!(push_scrub(&text, &none).1 == expected);
+        let pushed = share();
+        assert!(pull_scrub(&text, &none).1 == expected);
+        let pulled = share();
+        println!("bytes scanned for each byte of text: discovery {discovered:.3}, push {pushed:.3}, pull {pulled:.3}");
+        assert!(discovered <= 2.5, "{discovered:.3} bytes scanned for each byte of text");
+    }
+
+    /// The names of a rule match `ſ` for `s` and the Kelvin sign for `k`, but the rule is asked only where one of its
+    /// markers is in the text in ASCII, and that one may be anywhere in it.
+    #[test]
+    fn audit_43_a_prefix_waits_for_the_marker_that_lets_a_rule_read_a_name() {
+        let none = Known::new(&STD_RULES);
+        let (secret, tail) = (mixed().repeat(2), plain_lines(9_000));
+        let mut wrong = Vec::new();
+        for name in ["pa\u{17f}\u{17f}word", "client_\u{17f}ecret", "to\u{212a}en", "api_\u{212a}ey", "\u{212a}ey"] {
+            let text = format!("see {name}={secret} here\n{tail}a password, a secret, a token and a key\n{tail}");
+            let command = format!("curl -d '{}' https://api.example.org\n{text}", serde_json::json!({ "n": 1 }));
+            for (case, text) in [
+                ("lines", text.clone()),
+                ("a string", inside_strings(&text, 1)),
+                ("a string in a string", inside_strings(&text, 2)),
+                ("a command before it", command),
+            ] {
+                for (max_chars, one_line) in [(100, false), (160, true)] {
+                    let expected = cut_after_all(&text, &none, max_chars, one_line);
+                    assert!(!expected.contains(&secret) && expected.contains("[REDACTED:SECRET]"), "{name}, {case}");
+                    let out = scrub_text_windowed_prefix_inner(&text, &none, max_chars, None, one_line).unwrap();
+                    if out != expected {
+                        let shown = if out.contains(&secret) { "shows the secret" } else { "is not that of the whole text" };
+                        wrong.push(format!("{name:?}, {case}: the start of {max_chars} characters {shown}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// How much of `text` the rules search for its first 160 characters, which are those of the whole text.
+    fn searched_share(case: &str, text: &str, known: &Known) -> f64 {
+        assert!((175 * 1024..=230 * 1024).contains(&text.len()), "{case}: {} bytes", text.len());
+        let expected = cut_after_all(text, known, 160, true);
+        SEARCHED.set(0);
+        assert_eq!(scrub_text_windowed_prefix_inner(text, known, 160, None, true).unwrap(), expected, "{case}");
+        SEARCHED.get() as f64 / text.len() as f64
+    }
+
+    #[test]
+    fn audit_43_a_prefix_searches_a_quarter_at_most_however_deep_the_strings_are() {
+        let none = Known::new(&STD_RULES);
+        let mut texts: Vec<(String, String)> = Vec::new();
+        // each level doubles the escapes, so the innermost JSON is shorter
+        for (levels, len) in [(1, 160), (2, 125), (3, 85), (4, 52)] {
+            texts.push((format!("{levels} strings deep"), inside_strings(&Records(50).dense(len * 1024).to_string(), levels)));
+        }
+        let strings: Vec<String> = (50..205).map(|seed| Records(seed).dense(900).to_string()).collect();
+        let literal = serde_json::to_string(&Records(51).dense(155 * 1024).to_string()).unwrap();
+        texts.push(("all of it a string".into(), literal));
+        texts.push(("only strings".into(), serde_json::json!(strings).to_string()));
+        texts.push(("on many lines".into(), serde_json::to_string_pretty(&serde_json::json!({ "items": strings })).unwrap()));
+        // what comes first is redacted, so the characters are further on in the text
+        let messages: serde_json::Value = serde_json::from_str(&Records(53).stringified(185 * 1024)).unwrap();
+        let key = format!("{}\n{}", armor("BEGIN"), make_b64_lines(20, 64, 1));
+        for (case, note) in [("a long credential", format!("client_secret={}", mixed().repeat(300))), ("a key without an end", key)] {
+            let mut messages = messages.clone();
+            messages["messages"][0]["body"] = serde_json::json!({ "note": note, "n": 1 }).to_string().into();
+            texts.push((case.into(), messages.to_string()));
+        }
+        for (case, text) in &texts {
+            for known in [&none, &learned_before()] {
+                let share = searched_share(case, text, known);
+                assert!(share <= 0.25, "{case}: the rules searched {share:.3} of the text");
+            }
+        }
+    }
+
+    /// Whether an object is an image is known at its end, and what the names of the ones around it stand for at theirs.
+    /// Neither takes a search by the rules, and here the first record is no image in any case.
+    #[test]
+    fn audit_43_a_prefix_searches_a_quarter_at_most_when_another_record_is_an_image_or_is_named_like_one() {
+        let none = Known::new(&STD_RULES);
+        let messages: serde_json::Value = serde_json::from_str(&Records(53).stringified(185 * 1024)).unwrap();
+        let with = |change: &dyn Fn(&mut Vec<serde_json::Value>)| {
+            let mut messages = messages.clone();
+            change(messages["messages"].as_array_mut().unwrap());
+            messages.to_string()
+        };
+        // no image at all: the type of one is `image` and nothing more
+        let events = with(&|items| items.iter_mut().for_each(|item| item["type"] = "image_uploaded".into()));
+        let block = serde_json::json!({ "type": "image", "mimeType": "image/png", "data": make_b64_lines(1, 900, 3).trim() });
+        let image = with(&|items| items.push(block.clone()));
+        let mut wrong = Vec::new();
+        for (case, text) in [("records of type image_uploaded", events), ("an image as the last record", image)] {
+            let share = searched_share(case, &text, &none);
+            if share > 0.25 {
+                wrong.push(format!("{case}: the rules searched {share:.3} of the text for 160 characters"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn audit_43_windows_scan_dense_json_of_other_shapes_two_and_a_half_times_at_most() {
+        const LEN: usize = 1024 * 1024;
+        let mut secrets = Records(54).dense(LEN);
+        for (i, item) in secrets["items"].as_array_mut().unwrap().iter_mut().enumerate() {
+            item["name"] = format!("client_{}={}{i}", "secret", mixed()).into();
+            item["password"] = format!("{} {i}", phrase()).into();
+        }
+        // strings with escapes and brackets in them, some of them longer than what is between two marks
+        let mut code = Records(55).dense(LEN / 16);
+        for (i, item) in code["items"].as_array_mut().unwrap().iter_mut().enumerate() {
+            item["text"] = "let a = f(\"x\", {\"b\": [1, \"c\"]});\n".repeat(i % 300).into();
+        }
+        let numbers: Vec<usize> = (0..LEN / 7).map(|i| i * 7).collect();
+        for (case, text) in [
+            ("on many lines", serde_json::to_string_pretty(&Records(56).dense(LEN / 2)).unwrap()),
+            ("a credential in every record", secrets.to_string()),
+            ("code in strings", code.to_string()),
+            ("numbers", serde_json::json!({ "n": numbers }).to_string()),
+        ] {
+            assert!(text.len() > LEN * 9 / 10, "{case}: {} bytes", text.len());
+            let (mut learned, mut whole) = (Known::new(&STD_RULES), Known::new(&STD_RULES));
+            SCANNED.set(0);
+            discover_stream(PlainSource::new(&text), &mut learned).unwrap();
+            let share = SCANNED.get() as f64 / text.len() as f64;
+            find(&text, &mut whole);
+            assert_eq!(learned.entries().len(), whole.entries().len(), "{case}");
+            assert!(learned.entries() == whole.entries(), "{case}: other values");
+            assert_eq!(!whole.entries().is_empty(), case.starts_with("a credential"), "{case}");
+            assert!(share <= 2.5, "{case}: {share:.3} bytes scanned for each byte of text");
         }
     }
 

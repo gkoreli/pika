@@ -20,7 +20,9 @@ mod embedded;
 pub mod guards;
 pub mod json;
 mod keys;
+mod prefix;
 pub mod rules;
+mod strings;
 mod tokens;
 mod window;
 
@@ -342,8 +344,9 @@ impl<'a> Scope<'a> {
     }
 
     /// Prefix redactor in bounded RAM with zero mid-secret pre-cut: checks `known.check_limit()?`
-    /// upfront and strips `strip_marker` once at byte 0 if present. What is left is read whole up to
-    /// `256 KiB`, exactly as [`Scope::apply_text`] reads it, and above that by the `64 KiB`
+    /// upfront and strips `strip_marker` once at byte 0 if present. What is left is read up to `256 KiB` as
+    /// [`Scope::apply_text`] reads it, with the same result, but the rules stop where nothing that comes later
+    /// can change the characters that are asked for, and above that by the `64 KiB`
     /// overlapping-window redactor (dynamic `4..=32 KiB` overlap, embedded JSON carried from window to
     /// window, private keys read ahead for their `END` line up to `256 KiB` after the header, JSON Web
     /// Tokens of any length, `keep_data_url_skip`, `> 32 KiB` byte-sliced verification). A key without

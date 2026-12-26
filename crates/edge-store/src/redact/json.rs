@@ -11,7 +11,7 @@ pub use super::guards::{field_reference, secret_field};
 
 use super::guards::{contextual_identifier, data_url, secret_name};
 use super::rules::{
-    Known, RuleSet, apply, discover_text_windowed, find, is_marker,
+    Known, RuleSet, apply, discover_text_windowed, find, is_marker, learn_text,
 };
 use super::window::{
     DecodedSource, JsonInnerSource, PlainSource, Sink, VerifyBudget, discover_stream,
@@ -1843,14 +1843,14 @@ enum DiscoverFrame<S> {
 fn discover_object_key(s: &str, k_start: usize, k_end: usize, known: &mut Known, key_buf: &mut String) -> StoreResult<()> {
     let k_raw = &s.as_bytes()[k_start + 1..k_end.saturating_sub(1)];
     if !k_raw.contains(&b'\\') && k_raw.len() <= SMALL_KEY_LIMIT {
-        let _ = find(&s[k_start + 1..k_end.saturating_sub(1)], known);
+        learn_text(&s[k_start + 1..k_end.saturating_sub(1)], known);
         return known.check_limit();
     }
     key_buf.clear();
     let mut kp = 0usize;
     decode_json_string_chunk(k_raw, &mut kp, key_buf, SMALL_KEY_LIMIT);
     if kp >= k_raw.len() {
-        let _ = find(key_buf, known);
+        learn_text(key_buf, known);
         known.check_limit()
     } else {
         discover_stream(JsonInnerSource::new(k_raw), known)
@@ -1924,12 +1924,17 @@ pub(super) fn stream_discover_json_line_with_hook<H: JsonStreamHook>(
                             continue;
                         }
                         if content_mode && !key_truncated && secret_field(key_str, &scratch) {
-                            let found = find(&scratch, known);
-                            if !(field_reference(&scratch) && !found.redacts()) {
+                            let kept = if field_reference(&scratch) {
+                                !find(&scratch, known).redacts()
+                            } else {
+                                learn_text(&scratch, known);
+                                false
+                            };
+                            if !kept {
                                 known.learn_field(key_str, &scratch);
                             }
                         } else {
-                            let _ = find(&scratch, known);
+                            learn_text(&scratch, known);
                         }
                         known.check_limit()?;
                     } else {
@@ -3451,6 +3456,111 @@ mod tests {
         // Inside "data" (content_mode = true): password redacted, key renamed
         assert_eq!(v["data"]["password"], "[REDACTED]");
         assert_eq!(v["data"]["[REDACTED:API_KEY]"], 1);
+    }
+
+    /// Where a string starts and ends, its key, what it says, and whether it is the data of an image.
+    type Leaf = (usize, usize, String, String, bool);
+
+    /// The strings of the JSON in `s` that are read by themselves, and the other quoted words, as a `Value` tells them.
+    fn parsed(s: &str) -> [Vec<Leaf>; 2] {
+        let mut out = [Vec::new(), Vec::new()];
+        let mut consumed = 0;
+        for (at, end, height) in json_candidates(s) {
+            if at < consumed || height > super::super::rules::MAX_JSON_HEIGHT {
+                continue;
+            }
+            if let Ok(value) = serde_json::from_str::<Value>(&s[at..end]) {
+                let word = value.as_str().is_some_and(|v| !v.contains(['{', '[']));
+                let mut leaves = Vec::new();
+                json_leaves(s, &mut at.clone(), "", false, Some(&value), &mut leaves);
+                out[usize::from(word)].extend(leaves.into_iter().map(|l| (l.start, l.end, l.key, l.text, l.image)));
+                consumed = end;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn audit_43_strings_are_found_where_a_value_parses_and_nowhere_else() {
+        use super::super::strings::Strings;
+        let read = |s: &str| {
+            let mut strings = Strings::new(s);
+            strings.run(s.len()).then(|| {
+                let (leaves, words): (Vec<_>, Vec<_>) = strings.found().iter().partition(|l| strings.is_leaf(l));
+                [leaves, words].map(|list| {
+                    let place = |l: &super::super::strings::JsonString| {
+                        (l.start, l.end, strings.key(l).into_owned(), strings.text(l).into_owned(), strings.is_image(l))
+                    };
+                    list.into_iter().map(place).collect::<Vec<_>>()
+                })
+            })
+        };
+        let long = "9".repeat(400);
+        let values = [
+            "0", "-0", "7", "-12", "123456789012345678", "1234567890123456789", "12345678901234567890", "0.5", "1.25e3", "1E+5", "1e-9",
+            "1e308", "1e309", "-1e999", "0e999", "1e99999999999", &long, "01", "-", "-01", "+1", ".5", "1.", "1e", "1e+", "0x1", "1_0",
+            "true", "false", "null", "tru", "truex", "nulll", "True", "NaN", "Infinity", "1 2", "1\u{a0}", "1\u{b}", "1\u{c}",
+            r#""a""#, r#""""#, r#""\"\\\/\b\f\n\r\t""#, r#""\u00e9""#, r#""\u00E9\ud83d\ude00""#, r#""\ud83d""#, r#""\ude00""#,
+            r#""\ud83dx""#, r#""\ud83d\n""#, r#""\ud83d\u0041""#, r#""\ud83d\ud83d""#, r#""\u12""#, r#""\u12g4""#, r#""\u+123""#,
+            r#""\x""#, r#""\""#, "\"a\nb\"", "\"\t\"", "\"\u{7f}\"", "\"\u{0}\"", r#""[""#, r#""\u007b""#, r#""{\"a\":[\"b\"]}""#, "'a'",
+            "[]", "{}", "[ ]", "{ }", "[,]", "[1,]", "[1 ,2]", "[1]]", "[[1]", "{\"a\"}", "{\"a\":}", "{\"a\":1,}", "{,}", "{1:2}", "{\"a\" : 1 }",
+            "{\"a\"::1}", "{\"a\":1 \"b\":2}", "[}", "{]", "{\"a\":[}]}", "", "\\", "[\"a\" \"b\"]", "{\"a\":\"b\":\"c\"}", "\u{feff}1",
+        ];
+        for value in values {
+            for (before, after) in [
+                ("", ""), ("[", "]"), ("[\"x\",", ",\"y\"]"), ("{\"k\":", "}"), ("{\"k\":\"v\",\"l\":", ",\"m\":[\"n\",{\"o\":\"p\"}]} \"q\""),
+                ("say \"", "\" {\"r\":\"s\"}"), ("{\"t\":[\"u\",", ",[\"w\"]]"), ("[[\"z\"],", ""), ("{\"k\":{\"a\\u0062\":", "},\"c\":\"d\"}]"),
+            ] {
+                let text = [before, value, after].concat();
+                assert_eq!(read(&text), Some(parsed(&text)), "{text:?}");
+            }
+        }
+        for height in 29..36 {
+            for (open, close) in [("[", "]"), ("{\"a\":", "}"), ("[\"b\",", ",\"c\"]")] {
+                for text in [
+                    format!("{}\"d\"{}", open.repeat(height), close.repeat(height)),
+                    format!("{}\"d\"{} {{\"e\":\"f\"}}", open.repeat(height), close.repeat(height - 1)),
+                    format!("[{}\"d\"{},{{\"e\":\"f\"}}]", open.repeat(height), close.repeat(height)),
+                ] {
+                    assert_eq!(read(&text), Some(parsed(&text)), "{height} containers of {open:?}");
+                }
+            }
+        }
+        let high = format!("{}{}{}", "[".repeat(31), r#"{"type":"image","data":"x"}"#, "]".repeat(31));
+        let too_high = format!("[{high}]");
+        for (text, images) in [
+            (r#"{"type":"image","data":"x"}"#, 1),
+            (r#"{"data":"x","t\u0079pe":"\u0069mage"}"#, 1),
+            (r#"{"data":"x","type":"\u0069\u006d\u0061\u0067\u0065"}"#, 1),
+            (r#"[{"n":{"media_type":"image/png","data":["x",["y"],{"data":"z"}]}}]"#, 2),
+            (r#"{"mimeType":"image\/png","data":"x"} {"mime_type":"image/","d\u0061ta":"y"}"#, 2),
+            (r#"{"type":["image"],"kind":"image","mimeType":"text/plain","image":"type","data":"x"}"#, 0),
+            (r#"{"type":"image_uploaded","data":"x"} {"type":"image/png","data":"x"} {"mimeType":"image","data":"x"}"#, 0),
+            // of a name that comes twice the last value counts, in the object and around it
+            (r#"{"type":"image","data":"x","type":"text"}"#, 0),
+            (r#"{"type":"text","data":"x","type":"image","data":"y"}"#, 2),
+            (r#"{"a":{"data":"x"},"a":{"type":"image"}}"#, 1),
+            (r#"{"a":{"type":"image","data":"x"},"a":{"type":"text","data":"y"}}"#, 0),
+            (r#"{"a":[1,{"data":"x"}],"a":[{"type":"image","data":"y"},{"type":"image"}]}"#, 2),
+            // what is around it is no JSON, or too high, or never ends
+            (r#"[{"type":"image","data":"x"},] {"data":"y"}"#, 1),
+            (r#"{"a":{"data":"x"},"a":{"type":"image"},"#, 0),
+            (r#"{"b":{"type":"image","data":"x"},"a":[{"type":"image","data":"x"}"#, 2),
+            (r#"{"type":"image","data":"x""#, 0),
+            (&high, 1),
+            (&too_high, 1),
+        ] {
+            let read = read(text);
+            assert_eq!(read, Some(parsed(text)), "{text}");
+            assert_eq!(read.unwrap().iter().flatten().filter(|leaf| leaf.4).count(), images, "{text}");
+        }
+        // serde_json reads a name of its own in its own way
+        for text in [
+            r#"{"$serde_json::private::RawValue":"[1]"}"#,
+            r#"{"a":1,"\u0024serde_json::private::Number":"1"}"#,
+        ] {
+            assert_eq!(read(text), None, "{text}");
+        }
     }
 
     #[test]

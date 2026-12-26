@@ -9,6 +9,7 @@
 //! Whether JSON is valid is known only at its end. Until a window has that, a string in it is read both ways, as the
 //! value of its field and as plain text, and what either way redacts is redacted.
 
+use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -17,6 +18,7 @@ use serde_json::Value;
 use super::guards::{contextual_identifier, data_url, field_reference, image_url_end, secret_field, secret_name};
 use super::json::json_leaves;
 use super::keys::{AHEAD_CHUNK_BYTES, EndLine, Fill, KEY_REACH_BYTES, KeyWindow, open_headers, stray_end};
+use super::strings::string_end;
 use super::rules::{
     KEEP_SPAN, Known, MAX_JSON_DEPTH, MAX_JSON_HEIGHT, RuleSet, Span, append_known_echoes, find_plain_spans,
     find_plain_spans_with, first_and_longest, is_marker, name_byte, secret_byte,
@@ -29,6 +31,8 @@ use crate::{StoreError, StoreResult};
 const MAX_KEY_BYTES: usize = 4 * 1024;
 /// The longest start of a number that is carried; what goes on after a longer one is taken for a number.
 const MAX_SCALAR_BYTES: usize = 512;
+/// How far apart the places are where [`Level::scan`] leaves a [`Mark`].
+const MARK_BYTES: usize = 4 * 1024;
 /// The most that is carried from one window to the next, keys and unfinished escapes together.
 const MAX_CARRIED_BYTES: usize = 64 * 1024;
 
@@ -39,7 +43,7 @@ fn limit(what: &str) -> StoreError {
 // ---- a string's content -----------------------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Stop {
+pub(super) enum Stop {
     /// The text ends here, or in an escape that starts here.
     End,
     /// The string's closing quote is here.
@@ -49,7 +53,7 @@ enum Stop {
 }
 
 /// The character that the escape at `b`'s start stands for and its width; `None` when `b` ends in it.
-fn escape(b: &[u8]) -> Result<Option<(char, usize)>, ()> {
+pub(super) fn escape(b: &[u8]) -> Result<Option<(char, usize)>, ()> {
     let hex = |at: usize| {
         let digits = &b[at.min(b.len())..(at + 4).min(b.len())];
         let mut unit = 0u16;
@@ -90,7 +94,7 @@ fn escape(b: &[u8]) -> Result<Option<(char, usize)>, ()> {
 
 /// Decodes a JSON string's content from `raw`'s start until something stops it, and says where. `push` gets each
 /// piece and where it is in `raw`.
-fn unescape(raw: &str, mut push: impl FnMut(&str, usize)) -> (usize, Stop) {
+pub(super) fn unescape(raw: &str, mut push: impl FnMut(&str, usize)) -> (usize, Stop) {
     let b = raw.as_bytes();
     let mut at = 0;
     loop {
@@ -174,13 +178,16 @@ impl Places {
     /// Makes these the places in the text around the text they are in.
     fn lift(&mut self, around: &Self) {
         let mut moved = Vec::with_capacity(self.moved.len());
+        // both go from left to right, so what is around one run comes after what was around the run before it
+        let mut first = 0;
         for run in 0..=self.moved.len() {
             let (from, place) = self.run(run);
             let next = self.moved.get(run).map_or(self.len, |&(i, _)| i);
+            first += around.moved[first..].iter().take_while(|&&(i, _)| i <= place).count();
             if run > 0 {
-                moved.push((from, around.outer(place)));
+                let (i, outer) = around.run(first);
+                moved.push((from, if place == around.len { around.end } else { outer + (place - i) }));
             }
-            let first = around.moved.partition_point(|&(i, _)| i <= place);
             let inside = around.moved[first..].iter().take_while(|&&(i, _)| i < place + (next - from));
             moved.extend(inside.map(|&(i, outer)| (from + (i - place), outer)));
         }
@@ -188,14 +195,18 @@ impl Places {
     }
 }
 
-/// A part of a string's content, decoded.
+/// A part of a string's content, decoded, or as it is in the text when there are no escapes in it.
 #[derive(Clone, Default)]
-struct Fragment {
-    text: String,
+struct Fragment<'t> {
+    text: Cow<'t, str>,
     places: Places,
 }
 
-impl Fragment {
+impl<'t> Fragment<'t> {
+    fn into_owned(self) -> Fragment<'static> {
+        Fragment { text: self.text.into_owned().into(), places: self.places }
+    }
+
     /// This after `rest`, which has no places of its own.
     fn after(self, rest: &str) -> Self {
         if rest.is_empty() {
@@ -204,11 +215,19 @@ impl Fragment {
         let Places { start, moved, len, end } = self.places;
         let moved = (1..=rest.len()).map(|at| (at, start)).chain(moved.into_iter().map(|(at, place)| (at + rest.len(), place)));
         let places = Places { start, moved: moved.collect(), len: len + rest.len(), end };
-        Self { text: [rest, &self.text].concat(), places }
+        Self { text: [rest, &self.text].concat().into(), places }
     }
 
     /// Decodes the content that starts at `from` in `text`, and says where it stops and why.
-    fn decode(text: &str, from: usize) -> (Self, usize, Stop) {
+    fn decode(text: &'t str, from: usize) -> (Self, usize, Stop) {
+        let b = text.as_bytes();
+        let run = b[from..].iter().take_while(|&&c| c != b'"' && c != b'\\' && c >= 0x20).count();
+        if b.get(from + run).is_none_or(|&c| c != b'\\') {
+            let end = from + run;
+            let places = Places { start: from, moved: Vec::new(), len: run, end };
+            let stop = b.get(end).map_or(Stop::End, |&c| if c == b'"' { Stop::Quote } else { Stop::Bad });
+            return (Self { text: text[from..end].into(), places }, end, stop);
+        }
         let (mut out, mut moved) = (String::new(), Vec::new());
         let mut run = (0, from);
         let (used, stop) = unescape(&text[from..], |piece, at| {
@@ -220,7 +239,7 @@ impl Fragment {
         });
         let end = from + used;
         let places = Places { start: from, moved, len: out.len(), end };
-        (Self { text: out, places }, end, stop)
+        (Self { text: out.into(), places }, end, stop)
     }
 }
 
@@ -346,13 +365,13 @@ struct Container {
 }
 
 /// A JSON string, or the part of one that is in the text at hand.
-struct Part {
+struct Part<'t> {
     /// Its opening quote, when it is in the text.
     quote: Option<usize>,
     /// Where its content starts, and where it ends after the closing quote.
     from: usize,
     end: Option<usize>,
-    inner: Fragment,
+    inner: Fragment<'t>,
     /// Whether it may read otherwise than the text it is in.
     escaped: bool,
     nested: bool,
@@ -362,23 +381,48 @@ struct Part {
     object: Option<usize>,
 }
 
+/// A place between two tokens, and what the text before it leaves open there.
+pub(super) struct Mark {
+    at: usize,
+    level: Level,
+}
+
 /// What [`Level::scan`] saw.
 #[derive(Default)]
-struct Scan {
+struct Scan<'t> {
     containers: Vec<Container>,
     /// The places of the level's frames in `containers`.
     ids: Vec<usize>,
-    parts: Vec<Part>,
+    parts: Vec<Part<'t>>,
     /// How much of the text was read: all, but for an unfinished escape at its end.
     used: usize,
     /// Where the last quoted token ends that ends in the text, whether it is a JSON string or not.
     closed: Option<usize>,
+    /// One about every [`MARK_BYTES`], if [`Keep`] asks for them.
+    marks: Vec<Mark>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many bytes [`Level::scan`] has read.
+    pub(super) static SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Which strings [`Level::scan`] keeps.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Keep {
+    /// Only the one that is open at the end.
+    Open,
+    All,
+    /// All, and it leaves marks.
+    Marked,
 }
 
 impl Level {
     /// Reads on through `text`, splitting it into tokens as `json_candidates` does and checking them as a parser does.
-    /// Keeps all strings, or only the one that is open at the end.
-    fn scan(&mut self, text: &str, all: bool) -> Scan {
+    fn scan<'t>(&mut self, text: &'t str, keep: Keep) -> Scan<'t> {
+        #[cfg(test)]
+        SCANNED.set(SCANNED.get() + text.len());
         let mut scan = Scan {
             containers: (0..self.frames.len())
                 .map(|id| Container { start: None, end: 0, fate: Fate::Open, parent: id.checked_sub(1) })
@@ -387,12 +431,14 @@ impl Level {
             parts: Vec::new(),
             used: text.len(),
             closed: None,
+            marks: Vec::new(),
         };
         let b = text.as_bytes();
+        let mut next_mark = if keep == Keep::Marked { MARK_BYTES } else { usize::MAX };
         let mut at = 0;
         if let Token::String(open) = &self.token {
             let open = open.clone();
-            at = self.string(open, text, None, 0, all, &mut scan);
+            at = self.string(open, text, None, 0, keep, &mut scan);
         }
         while at < b.len() {
             if self.frames.is_empty() {
@@ -400,6 +446,11 @@ impl Level {
                     Some(n) => at += n,
                     None => break,
                 }
+            }
+            // a number may go on where it is cut, so only what ends by itself is before a mark
+            if at >= next_mark && matches!(self.token, Token::None) && b"\"{}[],:".contains(&b[at - 1]) {
+                scan.marks.push(Mark { at, level: Self { last: Some(b[at - 1]), ..self.clone() } });
+                next_mark = at + MARK_BYTES;
             }
             if let Token::Scalar(scalar) = &mut self.token {
                 let scalar = scalar.take();
@@ -415,7 +466,7 @@ impl Level {
                         self.kill(&mut scan);
                     }
                     let open = OpenString { key, valid: true, nested: false, skip: false, gone: false, head: String::new() };
-                    at = self.string(open, text, Some(at), at + 1, all, &mut scan);
+                    at = self.string(open, text, Some(at), at + 1, keep, &mut scan);
                     continue;
                 }
                 (c @ (b'{' | b'['), _) => self.open(c == b'{', at, &mut scan),
@@ -437,14 +488,14 @@ impl Level {
     }
 
     /// The containers around this place are no JSON.
-    fn kill(&mut self, scan: &mut Scan) {
+    fn kill(&mut self, scan: &mut Scan<'_>) {
         self.frames.clear();
         for id in scan.ids.drain(..) {
             scan.containers[id].fate = Fate::Dead;
         }
     }
 
-    fn open(&mut self, object: bool, at: usize, scan: &mut Scan) {
+    fn open(&mut self, object: bool, at: usize, scan: &mut Scan<'_>) {
         if !self.frames.last().is_some_and(Frame::wants_value) {
             self.kill(scan);
         }
@@ -458,7 +509,7 @@ impl Level {
         scan.containers.push(Container { start: Some(at), end: 0, fate: Fate::Open, parent });
     }
 
-    fn close(&mut self, object: bool, end: usize, scan: &mut Scan) {
+    fn close(&mut self, object: bool, end: usize, scan: &mut Scan<'_>) {
         let Some(frame) = self.frames.last() else { return };
         if frame.object != object || !matches!(frame.wants, Wants::First | Wants::Next) {
             return self.kill(scan);
@@ -477,7 +528,7 @@ impl Level {
     }
 
     /// Reads the number or the word at `at`, or the rest of one. Returns where to go on.
-    fn scalar(&mut self, scalar: Option<String>, text: &str, at: usize, scan: &mut Scan) -> usize {
+    fn scalar(&mut self, scalar: Option<String>, text: &str, at: usize, scan: &mut Scan<'_>) -> usize {
         self.token = Token::None;
         let len = text.as_bytes()[at..]
             .iter()
@@ -511,21 +562,27 @@ impl Level {
     }
 
     /// Reads a string's content from `from`. Returns where to go on: the text's end when the string is still open.
-    fn string(
+    fn string<'t>(
         &mut self,
         mut open: OpenString,
-        text: &str,
+        text: &'t str,
         quote: Option<usize>,
         from: usize,
-        all: bool,
-        scan: &mut Scan,
+        keep: Keep,
+        scan: &mut Scan<'t>,
     ) -> usize {
         self.token = Token::None;
         let mut inner = Fragment::default();
         let (mut at, mut stop) = (from, Stop::Bad);
         if open.valid {
-            (inner, at, stop) = Fragment::decode(text, from);
-            open.nested |= inner.text.contains(['{', '[']);
+            // nobody asks what a value says that ends here, unless it is kept
+            match string_end(text.as_bytes(), from).ok().filter(|_| keep == Keep::Open && !open.key) {
+                Some((end, _)) => (at, stop) = (end - 1, Stop::Quote),
+                None => {
+                    (inner, at, stop) = Fragment::decode(text, from);
+                    open.nested |= inner.text.contains(['{', '[']);
+                }
+            }
         }
         if stop == Stop::Bad {
             open.valid = false;
@@ -556,7 +613,7 @@ impl Level {
                 open.head.push_str(&inner.text[..floor_char_boundary(&inner.text, room)]);
             }
         }
-        if open.valid && !open.skip && (all || !closed) {
+        if open.valid && !open.skip && (keep != Keep::Open || !closed) {
             scan.parts.push(Part {
                 quote,
                 from,
@@ -593,7 +650,7 @@ fn advance(levels: &mut Vec<Level>, depth: usize, text: &str) -> usize {
     }
     let mut used = text.len();
     if depth < MAX_JSON_DEPTH {
-        let mut scan = levels[depth].scan(text, false);
+        let mut scan = levels[depth].scan(text, Keep::Open);
         used = scan.used;
         let open = scan.parts.pop();
         if open.as_ref().is_none_or(|part| part.quote.is_some()) {
@@ -616,6 +673,12 @@ pub(super) struct Embedded {
     pending: String,
 }
 
+/// What a part of the text that comes next leaves open: [`Embedded::feed_open`] does not read it again.
+pub(super) struct Open {
+    len: usize,
+    levels: Vec<Level>,
+}
+
 impl Embedded {
     pub(super) fn new() -> Self {
         Self { levels: vec![Level::default()], pending: String::new() }
@@ -623,27 +686,39 @@ impl Embedded {
 
     /// `buf`, the text that comes next, after the start of an escape that was dropped before it ended. The places are
     /// those in `buf`, where that start has none.
-    fn next_text(&self, buf: &str) -> Fragment {
+    fn next_text(&self, buf: &str) -> Fragment<'static> {
         let dropped = self.pending.len();
         let text = [self.pending.as_str(), buf].concat();
         let moved = (1..=dropped).map(|at| (at, 0)).collect();
         let places = Places { start: 0, moved, len: text.len(), end: buf.len() };
-        Fragment { text, places }
+        Fragment { text: text.into(), places }
     }
 
     /// The longest part of `text`, which comes next, that ends in no escape: what is in a string is not cut inside a
     /// character.
     pub(super) fn whole_escapes(&self, text: &str) -> usize {
-        let mut levels = self.levels.clone();
-        if self.pending.is_empty() {
-            return advance(&mut levels, 0, text);
-        }
-        advance(&mut levels, 0, &[self.pending.as_str(), text].concat()).saturating_sub(self.pending.len())
+        self.whole_escapes_from(text, &[]).0
+    }
+
+    /// [`Embedded::whole_escapes`], with what `text` leaves open if it is all of it. `marks` are those of a [`Reading`]
+    /// of the same text, or of one that goes on after it: only what comes after the last of them is read again.
+    pub(super) fn whole_escapes_from(&self, text: &str, marks: &[Mark]) -> (usize, Option<Open>) {
+        let (dropped, mut levels) = (self.pending.len(), self.levels.clone());
+        let used = if dropped > 0 {
+            advance(&mut levels, 0, &[self.pending.as_str(), text].concat())
+        } else if let Some(Mark { at, level }) = marks.iter().rfind(|mark| mark.at <= text.len()) {
+            levels = vec![level.clone()];
+            at + advance(&mut levels, 0, &text[*at..])
+        } else {
+            advance(&mut levels, 0, text)
+        };
+        let open = (used == dropped + text.len()).then_some(Open { len: text.len(), levels });
+        (used.saturating_sub(dropped), open)
     }
 
     /// `buf`, the text that comes next, and what it is in each of the `depth` strings around the window's start. Each
     /// has its places in `buf`. With them, where the innermost of those strings ends that end in `buf`.
-    fn texts(&self, buf: &str, depth: usize) -> (Vec<Fragment>, Option<usize>) {
+    fn texts(&self, buf: &str, depth: usize) -> (Vec<Fragment<'static>>, Option<usize>) {
         let mut texts = vec![self.next_text(buf)];
         let mut ends = None;
         for outer in 0..depth {
@@ -653,6 +728,7 @@ impl Embedded {
             if stop != Stop::End {
                 ends = Some(inner.places.end);
             }
+            let inner = inner.into_owned();
             texts.push(inner);
         }
         (texts, ends)
@@ -660,6 +736,16 @@ impl Embedded {
 
     /// Reads on through `text`, which leaves the window.
     pub(super) fn feed(&mut self, text: &str) -> StoreResult<()> {
+        self.feed_open(text, None)
+    }
+
+    /// [`Embedded::feed`], `open` being what `text` leaves open, if that is known.
+    pub(super) fn feed_open(&mut self, text: &str, open: Option<Open>) -> StoreResult<()> {
+        if let Some(open) = open.filter(|open| open.len == text.len()) {
+            self.levels = open.levels;
+            self.pending.clear();
+            return self.check_carried();
+        }
         self.pending.push_str(text);
         let mut levels = self.levels.clone();
         let used = advance(&mut levels, 0, &self.pending);
@@ -670,6 +756,10 @@ impl Embedded {
         }
         self.levels = levels;
         self.pending.drain(..used);
+        self.check_carried()
+    }
+
+    fn check_carried(&self) -> StoreResult<()> {
         if self.carried_bytes() > MAX_CARRIED_BYTES {
             return Err(limit("the keys around embedded JSON are too long to carry"));
         }
@@ -791,6 +881,11 @@ impl Embedded {
         (self.levels.len(), containers, self.carried_bytes())
     }
 
+    #[cfg(test)]
+    pub(super) fn copy(&self) -> Self {
+        Self { levels: self.levels.clone(), pending: self.pending.clone() }
+    }
+
     fn carried_bytes(&self) -> usize {
         self.pending.len() + self.levels.iter().map(Level::carried_bytes).sum::<usize>()
     }
@@ -817,6 +912,7 @@ impl Embedded {
         let dropped = self.pending.len();
         let decided: Vec<_> = decided.iter().map(|&(at, end)| (at + dropped, end.map(|end| end + dropped))).collect();
         let mut reading = read_text(rules, &self.levels, 0, &text, more, &decided)?;
+        reading.marks.clear();
         reading.lift(&places);
         reading.from = places.outer(reading.from);
         reading.spans.retain(|f| f.end > 0);
@@ -848,7 +944,7 @@ impl Find {
 
 /// A string's content as it is in the window, decoded, for the known values in it.
 struct Decoded {
-    inner: Fragment,
+    inner: Fragment<'static>,
     /// The byte before it.
     before: Option<u8>,
 }
@@ -959,6 +1055,8 @@ pub(super) struct Reading {
     pub(super) starts: Vec<usize>,
     /// The texts that go on after the window with headers of private keys in them that have no END line yet.
     pub(super) keys: Vec<KeyText>,
+    /// Those in the text itself, not in the strings inside it.
+    pub(super) marks: Vec<Mark>,
 }
 
 impl Reading {
@@ -1092,8 +1190,10 @@ fn read_text(
         (strings.read(text, |at| at), strings)
     });
     let strings = matches!(level.token, Token::String(_)) || text.contains('"');
-    let Scan { containers, parts, .. } =
-        if depth < MAX_JSON_DEPTH && strings { level.scan(text, true) } else { Scan::default() };
+    let keep = if depth == 0 && more { Keep::Marked } else { Keep::All };
+    let Scan { containers, parts, marks, .. } =
+        if depth < MAX_JSON_DEPTH && strings { level.scan(text, keep) } else { Scan::default() };
+    out.marks = marks;
     let fate = |id: Option<usize>| match id.map(|id| containers[id].fate) {
         Some(Fate::Open) if !more => Fate::Dead,
         Some(fate) => fate,
@@ -1103,6 +1203,8 @@ fn read_text(
         out.starts.extend(containers.iter().filter(|c| c.fate == Fate::Open).filter_map(|c| c.start));
     }
 
+    // One search for all the strings and the text between them. In what is spelled with escapes it would miss something.
+    let hits = rules.hits(text, !parts.is_empty());
     let mut found = Vec::new();
     // what depends on the end of a container or a string that the window does not have
     let mut doubtful = Vec::new();
@@ -1123,7 +1225,7 @@ fn read_text(
         if matches!(name, Name::TooLong) {
             return Err(limit("a key in embedded JSON is too long"));
         }
-        let (key, value) = (name.secret(), part.inner.text.as_str());
+        let (key, value) = (name.secret(), &*part.inner.text);
         if let (Some(quote), Some(key), false) = (part.quote, key, closed)
             && may_be_secret(key, value)
         {
@@ -1135,7 +1237,11 @@ fn read_text(
         // a string that starts before the window has its own level; its key was seen not to matter
         let inside = if part.quote.is_none() { levels.get(1..).unwrap_or_default() } else { &[] };
         let before = inside.first().and_then(|l| l.last);
-        let mut child = read_text(rules, inside, depth + 1, value, more && !closed, &[])?;
+        let mut child = if closed && !part.escaped && !hits.within(part.from, part.from + value.len()) {
+            Reading::default()
+        } else {
+            read_text(rules, inside, depth + 1, value, more && !closed, &[])?
+        };
         // an image that goes on is not waited for: what is read of the rest is no name and no value
         let goes_on = |f: &&Span| f.kind != KEEP_SPAN || !f.reached_eof;
         let child_spans = if closed { Vec::new() } else { child.spans.iter().filter(goes_on).copied().collect() };
@@ -1146,7 +1252,7 @@ fn read_text(
         let leaf = closed && (parent == Fate::Valid || part.nested);
         let end = part.end.unwrap_or(text.len());
         if leaf {
-            if let Some(quote) = part.quote {
+            if let Some(quote) = part.quote.filter(|&quote| hits.within(last, quote)) {
                 out.plain(rules, text, last..quote, false, decided, prev, &mut found);
             }
             last = end;
@@ -1189,13 +1295,13 @@ fn read_text(
         out.starts.append(&mut child.starts);
         out.secret = child.secret;
         out.keys.append(&mut child.keys);
-        let decoded = Decoded { inner: part.inner, before };
         if closed {
             if part.escaped {
-                out.encoded.push(decoded);
+                out.encoded.push(Decoded { inner: part.inner.into_owned(), before });
             }
         } else {
             out.starts.extend(part.quote);
+            let decoded = Decoded { inner: part.inner.into_owned(), before };
             let rest = text[decoded.inner.places.end..].to_owned();
             out.open.push(OpenText { decoded, escaped: part.escaped, spans: child_spans, from: child.from, rest });
         }
@@ -1215,7 +1321,9 @@ fn read_text(
         }
     }
 
-    out.plain(rules, text, last..text.len(), more, decided, prev, &mut found);
+    if hits.within(last, text.len()) {
+        out.plain(rules, text, last..text.len(), more, decided, prev, &mut found);
+    }
     out.from = last;
     out.keys.extend(key_strings.and_then(|(parts, strings)| KeyText::read(text, last, depth, &parts, strings)));
     if more && containers.iter().any(|c| c.fate == Fate::Open) {
@@ -1344,7 +1452,7 @@ impl Strings {
         let cut = self.rest.len();
         let text = [self.rest.as_str(), text].concat();
         let place = |at: usize| place(at.saturating_sub(cut));
-        let scan = self.level.scan(&text, true);
+        let scan = self.level.scan(&text, Keep::All);
         let mut ends = std::mem::take(&mut self.ends);
         ends.resize(scan.containers.len(), None);
         for part in &scan.parts {
@@ -1379,7 +1487,7 @@ struct Onward<S> {
 }
 
 impl<S> Onward<S> {
-    fn next(&mut self, fill: &mut Fill<'_, S>) -> StoreResult<Option<Fragment>> {
+    fn next(&mut self, fill: &mut Fill<'_, S>) -> StoreResult<Option<Fragment<'static>>> {
         let mut text = String::with_capacity(self.step + 64);
         if self.ended || !fill(&mut self.src, &mut text, self.step)? {
             self.ended = true;
@@ -1388,14 +1496,14 @@ impl<S> Onward<S> {
         self.step = (2 * self.step).min(STREAM_STRING_WINDOW_BYTES);
         let places = Places { start: self.read, moved: Vec::new(), len: text.len(), end: self.read + text.len() };
         self.read += text.len();
-        let mut part = Fragment { text, places };
+        let mut part = Fragment { text: text.into(), places };
         for rest in &mut self.rest {
             let around = part.after(rest);
             let (mut inner, used, stop) = Fragment::decode(&around.text, 0);
             inner.places.lift(&around.places);
-            *rest = around.text[used..].to_owned();
             self.ended |= stop != Stop::End;
-            part = inner;
+            part = inner.into_owned();
+            *rest = around.text[used..].to_owned();
         }
         Ok(Some(part))
     }
@@ -1406,7 +1514,7 @@ impl<S> Onward<S> {
 pub(super) struct After<S> {
     ahead: Onward<S>,
     /// What was read last, and how much of that is behind.
-    part: Fragment,
+    part: Fragment<'static>,
     at: usize,
 }
 
@@ -1416,7 +1524,7 @@ impl<S> After<S> {
         let rest = way.iter().map(|o| o.rest.clone()).collect();
         let ahead = Onward { src, read, rest, ended: false, step: AHEAD_CHUNK_BYTES };
         let places = Places { start: read, end: read, ..Places::default() };
-        Self { ahead, part: Fragment { text: String::new(), places }, at: 0 }
+        Self { ahead, part: Fragment { text: Cow::default(), places }, at: 0 }
     }
 
     /// Starts in the window, at `at` in the part of the text that the window has.
@@ -1431,7 +1539,7 @@ impl<S> After<S> {
             }
             None => {
                 let places = Places { start: from, moved: Vec::new(), len: w.buf.len(), end: w.read };
-                Fragment { text: w.buf.to_owned(), places }
+                Fragment { text: w.buf.to_owned().into(), places }
             }
         };
         Self { part, at, ..Self::new(way, src, w.read) }
