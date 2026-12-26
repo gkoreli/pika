@@ -1,0 +1,571 @@
+//! What is kept of relay events, room messages, and filtered webhook deliveries.
+
+mod common;
+
+use std::sync::Mutex;
+
+use common::{SqliteTestMeta, WorkerHarness, body_str, json_body};
+use pika_backend::maintenance::plan_alarm_jobs;
+use pika_backend::ws_hub::{on_alarm_ws, on_ws_message};
+use pika_core::traits::{Clock, IdGen, Meta, MetaRead, MetaReadExt, MetaTx, SqlRow, SqlVal};
+use pika_core::util::hmac_sha256;
+use serde_json::{Value, json};
+
+const SENDER: &str = "sess-sender";
+const TARGET: &str = "sess-target";
+const ROOM: &str = "eng";
+const OTHER_ROOM: &str = "ops";
+const HOUR_MS: i64 = 3_600_000;
+const DAY_MS: i64 = 24 * HOUR_MS;
+const RELAY_TTL_MS: i64 = 300_000;
+
+// =========================================================================
+// Helpers
+// =========================================================================
+
+/// Two nodes with one online session each, and two empty rooms with [`SENDER`] as a member.
+struct Relay {
+    h: WorkerHarness,
+    sender_cid: String,
+    target_cid: String,
+}
+
+impl Relay {
+    async fn new() -> Self {
+        let mut h = WorkerHarness::rfc008();
+        let sender_cid = connect_session(&mut h, "node-one", SENDER).await;
+        let target_cid = connect_session(&mut h, "node-two", TARGET).await;
+        let mut relay = Self { h, sender_cid, target_cid };
+        for room in [ROOM, OTHER_ROOM] {
+            relay.create_room(room).await;
+        }
+        relay.drain();
+        relay
+    }
+
+    async fn create_room(&mut self, room: &str) {
+        let body = json!({ "name": room, "members": [SENDER] });
+        let resp = self.h.post_json("/api/v1/relay/rooms", vec![], body).await;
+        assert_eq!(resp.status, 200, "{}", body_str(&resp));
+    }
+
+    fn drain(&self) {
+        let _ = (self.h.ws.take_inbox(&self.sender_cid), self.h.ws.take_inbox(&self.target_cid));
+    }
+
+    /// Sends to a room over HTTP: one delivered event and one room message.
+    async fn post_to_room(&mut self, room: &str, text: &str) {
+        let body = json!({ "room": room, "text": text });
+        let resp = self.h.post_json("/api/v1/relay/messages", vec![], body).await;
+        assert_eq!(resp.status, 200, "{}", body_str(&resp));
+        assert_eq!(json_body(&resp)["status"], "delivered");
+    }
+
+    /// Sends over the WebSocket and returns the `sent` frame.
+    fn send(&self, fields: Value) -> Value {
+        let mut frame = json!({ "type": "send", "clientId": "c", "fromSessionId": SENDER });
+        frame.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+        let frames = self.h.send_ws(&self.sender_cid, frame);
+        let sent: Vec<&Value> = frames.iter().filter(|f| f["type"] == "sent").collect();
+        assert_eq!(sent.len(), 1, "{frames:?}");
+        sent[0].clone()
+    }
+
+    /// Sends a direct message, whose event stays queued until it is acknowledged or expires.
+    fn send_direct(&self, text: &str) -> String {
+        let sent = self.send(json!({ "to": TARGET, "text": text }));
+        self.drain();
+        sent["id"].as_str().expect("message id").to_owned()
+    }
+
+    fn ack(&self, message_id: &str) {
+        let frame = json!({ "type": "ack", "sessionId": TARGET, "messageId": message_id });
+        let _ = self.h.send_ws(&self.target_cid, frame);
+    }
+
+    /// The `status` frames that the sender got since the last call.
+    fn statuses(&self) -> Vec<(String, String)> {
+        let field = |f: &Value, key: &str| f[key].as_str().unwrap().to_owned();
+        self.h
+            .ws
+            .take_inbox_json(&self.sender_cid)
+            .iter()
+            .filter(|f| f["type"] == "status")
+            .map(|f| (field(f, "id"), field(f, "status")))
+            .collect()
+    }
+
+    /// Adds `count` events without the send path. Every `queued_every`th one is queued.
+    fn fill_events(&self, count: i64, status: &str, queued_every: Option<i64>) {
+        self.h.exec(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1) \
+             INSERT INTO relay_events \
+             (id, at, from_json, to_json, mentions_json, status, urgent, hops, text) \
+             SELECT 'fill-' || i, 1, '{}', '{}', '[]', \
+             CASE WHEN i % ?3 = 0 THEN 'queued' ELSE ?2 END, 0, 0, 'old' FROM n",
+            &[SqlVal::Int(count), text(status), SqlVal::Int(queued_every.unwrap_or(count + 1))],
+        );
+    }
+
+    /// Adds `count` messages to an empty room without the send path.
+    fn fill_room(&self, room: &str, count: i64) {
+        self.h.exec(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1) \
+             INSERT INTO relay_room_messages \
+             (room, seq, id, from_json, text, mentions_json, notified_json, urgent, hops, at) \
+             SELECT ?2, i, 'fill-' || i, '{}', 'old', '[]', '[]', 0, 0, 1 FROM n",
+            &[SqlVal::Int(count), text(room)],
+        );
+        self.h.exec(
+            "UPDATE relay_rooms SET next_seq = ?1 WHERE name = ?2",
+            &[SqlVal::Int(count + 1), text(room)],
+        );
+    }
+
+    /// `(seq, status)` of every event, the oldest first.
+    fn events(&self) -> Vec<(i64, String)> {
+        self.h
+            .meta
+            .read(|r| {
+                r.query_map("SELECT seq, status FROM relay_events ORDER BY seq", &[], |row| {
+                    Ok((row.col(0)?, row.col(1)?))
+                })
+            })
+            .unwrap()
+    }
+
+    fn event_seqs(&self) -> Vec<i64> {
+        self.events().into_iter().map(|(seq, _)| seq).collect()
+    }
+
+    fn event_status(&self, id: &str) -> Option<String> {
+        self.h.query_opt_str("SELECT status FROM relay_events WHERE id = ?1", &[text(id)])
+    }
+
+    fn room_seqs(&self, room: &str) -> Vec<i64> {
+        self.h
+            .meta
+            .read(|r| {
+                r.query_col(
+                    "SELECT seq FROM relay_room_messages WHERE room = ?1 ORDER BY seq",
+                    &[text(room)],
+                )
+            })
+            .unwrap()
+    }
+
+    async fn room_detail(&mut self, room: &str) -> Value {
+        let resp = self.h.get(&format!("/api/v1/relay/rooms/{room}?limit=200")).await;
+        assert_eq!(resp.status, 200, "{}", body_str(&resp));
+        json_body(&resp)
+    }
+
+    /// Every stored column that a message changes.
+    fn dump(&self) -> Vec<Vec<SqlRow>> {
+        [
+            "SELECT * FROM relay_events ORDER BY seq",
+            "SELECT * FROM relay_room_messages ORDER BY room, seq",
+            "SELECT * FROM relay_rooms ORDER BY name",
+            "SELECT * FROM relay_mailbox ORDER BY seq",
+        ]
+        .iter()
+        .map(|sql| self.h.meta.read(|r| r.query(sql, &[])).unwrap())
+        .collect()
+    }
+}
+
+async fn connect_session(h: &mut WorkerHarness, node: &str, session_id: &str) -> String {
+    let (_, token) = h.create_node(node, true, None).await;
+    let cid = h.connect_relay_v2(&token).await;
+    let session = json!({ "sessionId": session_id, "name": node, "project": "p", "state": "idle" });
+    let _ = h.send_ws(&cid, json!({ "type": "session.upsert", "sessions": [session] }));
+    cid
+}
+
+fn text(s: &str) -> SqlVal {
+    SqlVal::Text(s.to_owned())
+}
+
+fn seqs(range: std::ops::RangeInclusive<i64>) -> Vec<i64> {
+    range.collect()
+}
+
+// =========================================================================
+// Events
+// =========================================================================
+
+#[tokio::test]
+async fn audit_22_the_newest_500_delivered_events_remain() {
+    let mut relay = Relay::new().await;
+    relay.fill_events(499, "delivered", None);
+    relay.post_to_room(ROOM, "the 500th").await;
+    assert_eq!(relay.event_seqs(), seqs(1..=500));
+
+    relay.post_to_room(ROOM, "over HTTP").await;
+    assert_eq!(relay.event_seqs(), seqs(2..=501));
+
+    let sent = relay.send(json!({ "room": ROOM, "text": "over the WebSocket" }));
+    assert_eq!(sent["status"], "delivered");
+    assert_eq!(relay.event_seqs(), seqs(3..=502));
+
+    // A direct message counts as well.
+    relay.send_direct("direct");
+    assert_eq!(relay.event_seqs(), seqs(4..=503));
+
+    let resp = relay.h.get("/api/v1/relay/events?limit=500").await;
+    let items = json_body(&resp)["items"].as_array().unwrap().clone();
+    assert_eq!(items.len(), 500);
+    assert_eq!(items[0]["text"], "direct");
+    assert_eq!(items[499]["text"], "old");
+}
+
+#[tokio::test]
+async fn audit_22_the_newest_500_rejected_events_remain() {
+    let relay = Relay::new().await;
+    relay.fill_events(500, "rejected", None);
+
+    // One rejection is recorded inside the room delivery, the other one on its own.
+    let sent = relay.send(json!({ "room": "no-such-room", "text": "nobody hears this" }));
+    assert_eq!((&sent["status"], &sent["reason"]), (&json!("rejected"), &json!("unknown_room")));
+    assert_eq!(relay.event_seqs(), seqs(2..=501));
+
+    let sent = relay.send(json!({ "to": SENDER, "text": "to myself" }));
+    assert_eq!((&sent["status"], &sent["reason"]), (&json!("rejected"), &json!("self")));
+    assert_eq!(relay.event_seqs(), seqs(3..=502));
+    assert!(relay.events().iter().all(|(_, status)| status == "rejected"));
+}
+
+#[tokio::test]
+async fn audit_22_a_queued_event_stays_until_it_is_acknowledged() {
+    let mut relay = Relay::new().await;
+    let id = relay.send_direct("are you there?");
+    for n in 0..600 {
+        relay.post_to_room(ROOM, &format!("chatter {n}")).await;
+    }
+    let kept: Vec<i64> = [1].into_iter().chain(102..=601).collect();
+    assert_eq!(relay.event_seqs(), kept);
+    assert_eq!(relay.event_status(&id).as_deref(), Some("queued"));
+    relay.drain();
+
+    relay.ack(&id);
+    assert_eq!(relay.statuses(), [(id.clone(), "delivered".to_owned())]);
+    assert_eq!(relay.event_status(&id).as_deref(), Some("delivered"));
+    relay.ack(&id);
+    assert!(relay.statuses().is_empty());
+
+    relay.post_to_room(ROOM, "the next one").await;
+    assert_eq!(relay.event_status(&id), None);
+    assert_eq!(relay.event_seqs(), seqs(103..=602));
+    relay.ack(&id);
+    assert!(relay.statuses().is_empty());
+}
+
+#[tokio::test]
+async fn audit_22_a_queued_event_stays_until_it_expires() {
+    let mut relay = Relay::new().await;
+    let id = relay.send_direct("are you there?");
+    for n in 0..600 {
+        relay.post_to_room(ROOM, &format!("chatter {n}")).await;
+    }
+    assert_eq!(relay.event_status(&id).as_deref(), Some("queued"));
+    relay.drain();
+
+    let now = relay.h.clock.advance(RELAY_TTL_MS);
+    on_alarm_ws(&relay.h.meta, &relay.h.ws, now).unwrap();
+    assert_eq!(relay.statuses(), [(id.clone(), "expired".to_owned())]);
+    assert_eq!(relay.event_status(&id).as_deref(), Some("expired"));
+
+    relay.post_to_room(ROOM, "the next one").await;
+    assert_eq!(relay.event_status(&id), None);
+    assert_eq!(relay.event_seqs(), seqs(103..=602));
+}
+
+// =========================================================================
+// Room messages
+// =========================================================================
+
+#[tokio::test]
+async fn audit_22_a_room_keeps_its_newest_200_messages_and_its_count() {
+    let mut relay = Relay::new().await;
+    relay.fill_room(ROOM, 199);
+    relay.fill_room(OTHER_ROOM, 200);
+    relay.post_to_room(ROOM, "the 200th").await;
+    assert_eq!(relay.room_seqs(ROOM), seqs(1..=200));
+
+    let sent = relay.send(json!({ "room": ROOM, "text": "the 201st" }));
+    assert_eq!(sent["status"], "delivered");
+    assert_eq!(relay.room_seqs(ROOM), seqs(2..=201));
+    assert_eq!(relay.room_seqs(OTHER_ROOM), seqs(1..=200));
+
+    let detail = relay.room_detail(ROOM).await;
+    assert_eq!(detail["messages"].as_array().unwrap().len(), 200);
+    let listed = json_body(&relay.h.get("/api/v1/relay/rooms").await);
+    let in_list = listed["items"].as_array().unwrap().iter().find(|r| r["name"] == ROOM).unwrap();
+    for room in [&detail["room"], in_list] {
+        assert_eq!(room["messageCount"], 201);
+        assert_eq!(room["lastMessage"]["text"], "the 201st");
+        assert_eq!(room["lastMessage"]["id"], sent["id"]);
+    }
+
+    // A new room of the same name starts from nothing.
+    let deleted = relay.h.delete(&format!("/api/v1/relay/rooms/{ROOM}")).await;
+    assert_eq!(deleted.status, 204);
+    relay.create_room(ROOM).await;
+    assert!(relay.room_seqs(ROOM).is_empty());
+    let detail = relay.room_detail(ROOM).await;
+    assert_eq!(detail["room"]["messageCount"], 0);
+    assert!(detail["room"].get("lastMessage").is_none());
+
+    relay.post_to_room(ROOM, "first again").await;
+    assert_eq!(relay.room_seqs(ROOM), [1]);
+    assert_eq!(relay.room_detail(ROOM).await["room"]["messageCount"], 1);
+    assert_eq!(relay.room_seqs(OTHER_ROOM), seqs(1..=200));
+}
+
+// =========================================================================
+// Both
+// =========================================================================
+
+#[tokio::test]
+async fn audit_22_a_backlog_goes_64_rows_at_a_time() {
+    let mut relay = Relay::new().await;
+    relay.fill_events(1_000, "delivered", Some(10));
+    relay.fill_room(ROOM, 1_000);
+
+    let (mut events, mut messages) = (relay.events(), relay.room_seqs(ROOM));
+    let mut removed_by_insert = Vec::new();
+    for n in 1..=30 {
+        relay.post_to_room(ROOM, &format!("new {n}")).await;
+        let new_seq = 1_000 + n;
+        events.push((new_seq, "delivered".to_owned()));
+        messages.push(new_seq);
+
+        let old_events: Vec<i64> = events
+            .iter()
+            .filter(|(seq, status)| *seq <= new_seq - 500 && status != "queued")
+            .map(|(seq, _)| *seq)
+            .take(64)
+            .collect();
+        let old_messages: Vec<i64> =
+            messages.iter().copied().filter(|seq| *seq <= new_seq - 200).take(64).collect();
+        events.retain(|(seq, _)| !old_events.contains(seq));
+        messages.retain(|seq| !old_messages.contains(seq));
+        assert_eq!(relay.events(), events, "insert {n}");
+        assert_eq!(relay.room_seqs(ROOM), messages, "insert {n}");
+        removed_by_insert.push((old_events.len(), old_messages.len()));
+    }
+    assert_eq!(removed_by_insert[0], (64, 64));
+    // Only the event or message that the new one pushes out is left to remove.
+    let (last_events, last_messages) = removed_by_insert[29];
+    assert!(last_events <= 1 && last_messages == 1, "{removed_by_insert:?}");
+
+    let queued_old = (1..=530).filter(|seq| seq % 10 == 0);
+    let kept: Vec<i64> = queued_old.chain(531..=1_030).collect();
+    assert_eq!(relay.event_seqs(), kept);
+    assert_eq!(relay.room_seqs(ROOM), seqs(831..=1_030));
+    assert_eq!(relay.room_detail(ROOM).await["room"]["messageCount"], 1_030);
+}
+
+/// The harness's store, which records every statement that a transaction executes.
+struct Recorder<'a> {
+    inner: &'a SqliteTestMeta,
+    executed: Mutex<Vec<(String, Vec<SqlVal>)>>,
+}
+
+struct RecorderTx<'a, 'b>(&'a mut dyn MetaTx, &'a Recorder<'b>);
+
+impl MetaRead for RecorderTx<'_, '_> {
+    fn query(&self, sql: &str, params: &[SqlVal]) -> anyhow::Result<Vec<SqlRow>> {
+        self.0.query(sql, params)
+    }
+    fn query_opt(&self, sql: &str, params: &[SqlVal]) -> anyhow::Result<Option<SqlRow>> {
+        self.0.query_opt(sql, params)
+    }
+}
+
+impl MetaTx for RecorderTx<'_, '_> {
+    fn execute(&mut self, sql: &str, params: &[SqlVal]) -> anyhow::Result<usize> {
+        self.1.executed.lock().unwrap().push((sql.to_owned(), params.to_vec()));
+        self.0.execute(sql, params)
+    }
+    fn execute_batch(&mut self, sql: &str) -> anyhow::Result<()> {
+        self.0.execute_batch(sql)
+    }
+}
+
+impl Meta for Recorder<'_> {
+    fn read<F, R>(&self, f: F) -> anyhow::Result<R>
+    where
+        F: FnOnce(&dyn MetaRead) -> anyhow::Result<R>,
+    {
+        self.inner.read(f)
+    }
+    fn tx<F, R>(&self, f: F) -> anyhow::Result<R>
+    where
+        F: FnOnce(&mut dyn MetaTx) -> anyhow::Result<R>,
+    {
+        self.inner.tx(|tx| f(&mut RecorderTx(tx, self)))
+    }
+}
+
+#[tokio::test]
+async fn audit_22_both_deletions_search_a_primary_key() {
+    let relay = Relay::new().await;
+    let h = &relay.h;
+    let recorder = Recorder { inner: &h.meta, executed: Mutex::default() };
+    let frame = json!({ "type": "send", "fromSessionId": SENDER, "room": ROOM, "text": "hi" });
+    on_ws_message(&recorder, &h.ws, &h.clock, &h.id_gen, &relay.sender_cid, &frame.to_string())
+        .unwrap();
+
+    let executed = recorder.executed.into_inner().unwrap();
+    for (table, bound) in [("relay_events", "rowid<?"), ("relay_room_messages", "seq<?")] {
+        let deletions: Vec<_> = executed
+            .iter()
+            .filter(|(sql, _)| sql.starts_with(&format!("DELETE FROM {table} ")))
+            .collect();
+        assert_eq!(deletions.len(), 1, "{table}: {executed:?}");
+        let (sql, params) = deletions[0];
+        let plan: Vec<String> = h
+            .meta
+            .read(|r| {
+                r.query_map(&format!("EXPLAIN QUERY PLAN {sql}"), params, |row| row.col(3))
+            })
+            .unwrap();
+        assert!(plan.iter().all(|step| !step.contains("SCAN")), "{table}: {plan:?}");
+        assert!(plan.iter().all(|step| !step.contains("TEMP B-TREE")), "{table}: {plan:?}");
+        assert!(plan.iter().any(|step| step.contains(bound)), "{table}: {plan:?}");
+    }
+}
+
+/// Gives every message the same id as long as the clock stands still.
+struct SameId;
+
+impl IdGen for SameId {
+    fn random_u128(&self) -> u128 {
+        7
+    }
+}
+
+#[tokio::test]
+async fn audit_22_an_insert_that_fails_removes_nothing() {
+    let relay = Relay::new().await;
+    let h = &relay.h;
+    relay.fill_events(1_000, "delivered", None);
+    relay.fill_room(ROOM, 1_000);
+    let id = SameId.next_ulid(h.clock.now_ms());
+    let send = |id_gen: &dyn IdGen, fields: Value| {
+        let mut frame = json!({ "type": "send", "fromSessionId": SENDER, "text": "hi" });
+        frame.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+        on_ws_message(&h.meta, &h.ws, &h.clock, id_gen, &relay.sender_cid, &frame.to_string())
+    };
+
+    // The room message is stored and the old ones are gone when its event is refused.
+    h.exec("UPDATE relay_events SET id = ?1 WHERE seq = 1000", &[text(&id)]);
+    let before = relay.dump();
+    let err = send(&SameId, json!({ "room": ROOM })).unwrap_err();
+    assert!(format!("{err:#}").contains("relay_events.id"), "{err:#}");
+    assert!(relay.dump() == before, "a refused event must leave everything as it was");
+    h.exec("UPDATE relay_events SET id = 'fill-1000' WHERE seq = 1000", &[]);
+
+    // The event is stored and the old ones are gone when its mailbox entry is refused.
+    h.exec(
+        "INSERT INTO relay_mailbox \
+         (id, session_id, from_json, to_json, mentions_json, text, urgent, hops, sent_at) \
+         VALUES (?1, 'someone', '{}', '{}', '[]', 'hi', 0, 0, ?2)",
+        &[text(&id), SqlVal::Int(h.clock.now_ms())],
+    );
+    let before = relay.dump();
+    let err = send(&SameId, json!({ "to": TARGET })).unwrap_err();
+    assert!(format!("{err:#}").contains("relay_mailbox.id"), "{err:#}");
+    assert!(relay.dump() == before, "a refused mailbox entry must leave everything as it was");
+
+    // The same message with an id of its own does remove old rows.
+    send(&h.id_gen, json!({ "room": ROOM })).unwrap();
+    assert_eq!(relay.event_seqs(), seqs(65..=1_001));
+    assert_eq!(relay.room_seqs(ROOM), seqs(65..=1_001));
+}
+
+// =========================================================================
+// Webhook deliveries
+// =========================================================================
+
+/// Posts a signed webhook with event `event` and returns the answer.
+async fn post_webhook(h: &mut WorkerHarness, hook: &Value, event: &str) -> Value {
+    let body = json!({ "note": event }).to_string().into_bytes();
+    let key = hook["secret"].as_str().unwrap();
+    let signature = format!("sha256={}", hex::encode(hmac_sha256(key.as_bytes(), &body)));
+    let headers = vec![
+        ("content-type", "application/json"),
+        ("x-pika-signature-256", signature.as_str()),
+        ("x-pika-event", event),
+    ];
+    let path = format!("/api/public/webhooks/{}", hook["webhook"]["id"].as_str().unwrap());
+    let resp = h.call(&path, "POST", headers, body).await;
+    assert_eq!(resp.status, 202, "{}", body_str(&resp));
+    json_body(&resp)
+}
+
+async fn maintain(h: &mut WorkerHarness, edge: bool) {
+    if edge {
+        plan_alarm_jobs(&h.engine_cfg, &h.meta, h.clock.now_ms(), "default").unwrap();
+    } else {
+        h.run_alarm("default").await;
+    }
+}
+
+#[tokio::test]
+async fn audit_22_a_filtered_webhook_delivery_is_kept_for_7_days() {
+    for edge in [false, true] {
+        let mut h = WorkerHarness::rfc008();
+        let (node_id, token) = h.create_node("hook-host", false, None).await;
+        let bot = json!({ "name": "Reviewer", "hostNodeId": node_id });
+        let bot = json_body(&h.post_json("/api/v1/bots", vec![], bot).await);
+        let hook = h
+            .post_json(
+                &format!("/api/v1/bots/{}/webhooks", bot["bot"]["id"].as_str().unwrap()),
+                vec![],
+                json!({
+                    "name": "Deploys",
+                    "provider": "generic",
+                    "eventFilter": { "events": ["deploy"] },
+                }),
+            )
+            .await;
+        assert_eq!(hook.status, 201, "{}", body_str(&hook));
+        let hook = json_body(&hook);
+
+        let received_at = h.clock.now_ms();
+        let filtered = post_webhook(&mut h, &hook, "comment").await;
+        assert_eq!((&filtered["accepted"], &filtered["reason"]), (&json!(false), &json!("filtered")));
+        let buffered = post_webhook(&mut h, &hook, "deploy").await;
+        assert_eq!(buffered["status"], "buffered");
+        let _ = h.connect_relay_v2(&token).await;
+        let dispatched = post_webhook(&mut h, &hook, "deploy").await;
+        assert_eq!(dispatched["status"], "dispatched");
+
+        let statuses = |h: &WorkerHarness| {
+            [&filtered, &buffered, &dispatched].map(|answer| {
+                h.query_opt_str(
+                    "SELECT status FROM bot_webhook_deliveries WHERE id = ?1",
+                    &[text(answer["deliveryId"].as_str().unwrap())],
+                )
+            })
+        };
+        let some = |status: &str| Some(status.to_owned());
+
+        h.clock.set(received_at + 7 * DAY_MS - HOUR_MS);
+        maintain(&mut h, edge).await;
+        let expected = [some("rejected"), some("buffered"), some("dispatched")];
+        assert_eq!(statuses(&h), expected, "edge: {edge}");
+
+        h.clock.set(received_at + 7 * DAY_MS);
+        maintain(&mut h, edge).await;
+        let expected = [None, some("buffered"), some("dispatched")];
+        assert_eq!(statuses(&h), expected, "edge: {edge}");
+
+        // Accepted deliveries expire just after their 7 days and are deleted by the same run.
+        h.clock.advance(1);
+        maintain(&mut h, edge).await;
+        assert_eq!(statuses(&h), [None, None, None], "edge: {edge}");
+    }
+}

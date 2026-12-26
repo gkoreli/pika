@@ -544,7 +544,7 @@ pub fn ws_maintenance_tick(tx: &mut dyn MetaTx, now_ms: i64) -> CoreResult<WsMai
     let _ = catalog::expire_bot_webhook_deliveries(tx, now_ms)?;
     tx.execute(
         "DELETE FROM bot_webhook_deliveries \
-         WHERE status IN ('acked', 'expired', 'failed') AND received_at <= ?1",
+         WHERE status IN ('acked', 'expired', 'failed', 'rejected') AND received_at <= ?1",
         sql_params!(now_ms.saturating_sub(BOT_DELIVERY_RETENTION_MS)),
     )?;
     tx.execute(

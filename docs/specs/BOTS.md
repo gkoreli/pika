@@ -122,7 +122,7 @@ Canonical trigger kinds (`BotTriggerKind`): `"chat" | "cron" | "interval" | "onc
      - `provider = "github"`: requires `X-Hub-Signature-256: sha256=<hex>`; extracts `X-GitHub-Event` and `X-GitHub-Delivery`.
      - `provider = "generic"`: accepts `X-Pika-Signature-256` or `X-Hub-Signature-256` (`sha256=<hex>`); extracts optional `X-Pika-Event` and `X-Pika-Delivery`.
      - Missing or invalid signature returns `401` with no secret or timing leak.
-   - **Event filtering (`eventFilter`):** optional `events[]`, `actions[]`, and `repos[]` matched against header event, JSON `action`, and `repository.full_name`. Filtered deliveries are recorded with `status = "rejected"` and return `202 { ok: true, accepted: false, reason: "filtered" }`.
+   - **Event filtering (`eventFilter`):** optional `events[]`, `actions[]`, and `repos[]` matched against header event, JSON `action`, and `repository.full_name`. Filtered deliveries are recorded with `status = "rejected"` and return `202 { ok: true, accepted: false, reason: "filtered" }`; maintenance deletes them 7 days after they arrived.
    - **7-day offline buffering & delivery:** accepted deliveries persist in `bot_webhook_deliveries` (`status = "buffered"`, `expires_at = received_at + 7 days`, `node_id = bot.node_id`).
      - If the host node is online on `/api/node/ws`, the server immediately pushes `{ type: "bot_webhook", delivery }` and sets `status = "dispatched"` + `dispatched_at`.
      - If offline, the delivery stays `buffered` (or unacked `dispatched`) and is drained when the node reconnects and calls `GET /api/node/sync/bots`. Expired deliveries (`expires_at < now`) transition to `expired`.

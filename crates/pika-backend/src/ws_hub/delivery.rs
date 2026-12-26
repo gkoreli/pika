@@ -11,6 +11,12 @@ use super::handles::{handle_of_tx, load_session_handles_tx, session_by_handle_tx
 use super::helpers::{enrich_labels, load_device_names, send_json, set_opt, val_str};
 
 const MIN_PREFIX_CHARS: usize = 8;
+/// Newest events that are kept; a queued event stays beyond them until it resolves.
+const KEPT_RELAY_EVENTS: i64 = 500;
+/// Newest messages of each room that are kept.
+const KEPT_ROOM_MESSAGES: i64 = 200;
+/// Old rows that one insert removes at most, so that no single message pays for a long backlog.
+const TRIM_ROWS_PER_INSERT: i64 = 64;
 
 pub(super) struct MailboxRow {
     id: String,
@@ -168,10 +174,12 @@ struct RelayEventInsert<'a> {
     text: &'a str,
 }
 
+/// Records an event and removes the oldest resolved ones beyond [`KEPT_RELAY_EVENTS`]. A queued event
+/// stays: its acknowledgement or expiry reads the row to tell the sender.
 fn insert_relay_event_tx(tx: &mut dyn MetaTx, ev: &RelayEventInsert<'_>) -> anyhow::Result<()> {
-    tx.execute(
+    let seq: i64 = tx.query_scalar(
         "INSERT INTO relay_events (id, at, from_json, to_json, room, mentions_json, status, reason, delivered_at, urgent, reply_to, hops, text) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) RETURNING seq",
         sql_params!(
             ev.id,
             ev.now,
@@ -187,6 +195,12 @@ fn insert_relay_event_tx(tx: &mut dyn MetaTx, ev: &RelayEventInsert<'_>) -> anyh
             ev.hops,
             ev.text,
         ),
+    )?
+    .ok_or_else(|| anyhow::anyhow!("INSERT INTO relay_events returned no seq"))?;
+    tx.execute(
+        "DELETE FROM relay_events WHERE seq IN \
+         (SELECT seq FROM relay_events WHERE seq <= ?1 AND status <> 'queued' ORDER BY seq LIMIT ?2)",
+        sql_params!(seq - KEPT_RELAY_EVENTS, TRIM_ROWS_PER_INSERT),
     )?;
     Ok(())
 }
@@ -594,6 +608,12 @@ pub(super) fn deliver_room_message<M: Meta>(
                 msg.hops,
                 msg.now,
             ),
+        )?;
+        // `next_seq` alone counts the messages of a room; the rows are only its newest ones.
+        tx.execute(
+            "DELETE FROM relay_room_messages WHERE room = ?1 AND seq IN \
+             (SELECT seq FROM relay_room_messages WHERE room = ?1 AND seq <= ?2 ORDER BY seq LIMIT ?3)",
+            sql_params!(target.room, seq - KEPT_ROOM_MESSAGES, TRIM_ROWS_PER_INSERT),
         )?;
         insert_relay_event_tx(
             tx,
