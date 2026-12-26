@@ -1530,16 +1530,13 @@ const SCOPE_REPOSITORIES_SQL: &str = "WITH RECURSIVE repos(repository) AS (
  )
  SELECT repository FROM repos WHERE repository IS NOT NULL";
 
+/// The sessions of a scope with entries past their checkpoint. A dream reads them in the agent
+/// scope, so the set of sessions hidden there is left out. That set is a whole statement with as
+/// many `UNION` terms as a Durable Object accepts: it stands alone in its parentheses.
 macro_rules! scope_sessions_sql {
     ($filter:literal, $limit:literal) => {
         concat!(
-            "WITH RECURSIVE dream(id) AS (
-                 ",
-            pika_core::private_session_sql!(root_ids),
-            "
-                 UNION SELECT c.id FROM sessions c JOIN dream d ON c.parent_session_id = d.id
-             )
-             SELECT s.id, s.title, s.project, s.last_at, s.entry_count - 1 AS to_seq, COALESCE(c.seq, -1) AS checkpoint
+            "SELECT s.id, s.title, s.project, s.last_at, s.entry_count - 1 AS to_seq, COALESCE(c.seq, -1) AS checkpoint
              FROM sessions s
              LEFT JOIN memory_checkpoints c ON c.scope_key = ?1 AND c.session_id = s.id
              WHERE ",
@@ -1547,7 +1544,9 @@ macro_rules! scope_sessions_sql {
             " AND s.entry_count > 0
                AND (s.entry_count - 1) > COALESCE(c.seq, -1)
                AND (s.parent_session_id IS NULL OR s.link IS NULL)
-               AND s.id NOT IN (SELECT id FROM dream)
+               AND s.id NOT IN (",
+            pika_core::private_session_sql!(hidden_ids),
+            ")
              ORDER BY s.last_at, s.id
              LIMIT ",
             $limit
@@ -2144,9 +2143,13 @@ pub fn handle_commit_dream_lease<M: Meta>(
             budget.check(tx)?;
             let index = Index::new(&load_groups(tx, scopes, true)?);
 
+            // A session deleted or hidden since the grant does not fail the commit, but its
+            // checkpoint stays: the agent scope may have refused the dream its entries.
             let mut kept = Vec::new();
             for leased in sessions {
-                if tx.exists("SELECT 1 FROM sessions WHERE id = ?1", sql_params!(&leased.id))? {
+                if tx.exists("SELECT 1 FROM sessions WHERE id = ?1", sql_params!(&leased.id))?
+                    && !catalog::is_session_hidden(tx, &leased.id)?
+                {
                     kept.push(leased);
                 }
             }

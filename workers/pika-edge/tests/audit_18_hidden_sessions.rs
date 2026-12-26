@@ -1087,7 +1087,7 @@ async fn audit_18_statements_fit_the_limits_of_durable_objects() {
     let conn = raw_connection(set_durable_object_limits);
     let queries: Vec<Recorded> =
         rec.take().into_iter().filter(|q| q.sql.contains("session_links")).collect();
-    for part in ["_hs(id)", "dream(id)", "anc(id)", "ORDER BY sid ASC"] {
+    for part in ["_hs(id)", "anc(id)", "ORDER BY sid ASC"] {
         assert!(queries.iter().any(|q| q.sql.contains(part)), "no statement with {part}");
     }
     for Recorded { sql, params, .. } in &queries {
@@ -1438,7 +1438,8 @@ fn audit_18_every_lease_statement_leaves_out_private_sessions() {
         assert_eq!(leased, set_of(&["plain", "plain-fork", "malformed"]), "{what}");
         let excluded = meta.read(|r| id_set(r, OLD_LEASE_EXCLUDED_SQL)).unwrap();
         assert_eq!(leased.union(&excluded).count(), sessions.len(), "{what}: the same set as before");
-        statements.extend(rec.take().into_iter().map(|q| q.sql).filter(|sql| sql.contains("dream(id)")));
+        let is_lease = |sql: &String| sql.contains("_hs(id)") && sql.contains("s.entry_count");
+        statements.extend(rec.take().into_iter().map(|q| q.sql).filter(is_lease));
     }
     assert_eq!(statements.len(), 3, "by project key, by one repository, and by several");
 }
