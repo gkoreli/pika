@@ -14,7 +14,7 @@ use super::rollup::{
     OUTCOME_UNKNOWN, PricedCallTuple, SessionDayAgg, call_outcome, compute_timing_metrics,
     for_each_priced_call_in_chunk, pack_priced_calls_chunks, peek_priced_calls_count,
 };
-use super::state::recompute_session_meta_fields;
+use super::state::{recompute_session_meta_fields, restore_session_link};
 use crate::catalog::{self, SessionCatalogRow, SessionLinkRow, StreamToolCallRow};
 use crate::pdx::{LastLlmTiming, SessionFoldCheckpoint};
 use crate::pricing::{ESTIMATED, PriceTable, UNPRICED};
@@ -177,6 +177,9 @@ pub fn fold_session_lines_with_prices(
 ) -> CoreResult<()> {
     let sid_u32 = u32::try_from(stream_id)
         .map_err(|_| CoreError::Internal(anyhow!("stream_id {stream_id} exceeds u32")))?;
+    // First, because all that follows takes the link for the full one: a header line would replace
+    // the stored copy of a missing link, and make a private session public.
+    restore_session_link(tx, stream_id, fold)?;
     let prev_parent = fold.parent_session_id.clone();
     let prev_recorded_cost = fold.recorded_cost;
     let mut inline_estimated_delta = 0.0f64;

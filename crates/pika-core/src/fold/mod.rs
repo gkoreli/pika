@@ -54,5 +54,5 @@ pub use session::{
 pub use state::{
     FoldState, compute_herder_project_key, compute_herder_repo, compute_session_kind,
     compute_session_project, compute_session_project_for_kind, compute_session_project_key,
-    compute_session_repository, refresh_stream_meta,
+    compute_session_repository, refresh_stream_meta, restore_dropped_session_link,
 };

@@ -1026,6 +1026,13 @@ mod wasm_do {
             if plan.alert_over_22h {
                 console_warn!("pika tombstone GC SLA alert (>22h) for uid={uid}");
             }
+            for failure in &plan.link_failures {
+                console_warn!(
+                    "pika session link not restored for uid={uid}: {}: {}",
+                    failure.code,
+                    failure.message
+                );
+            }
 
             let worker_cfg = crate::worker_config_from_env(&self.env);
             let cloud_queue = if worker_cfg.cloud_conv_any_active() {

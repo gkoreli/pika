@@ -1,17 +1,19 @@
 use serde_json::Value;
 
+use super::extract::{CompactLink, synthesize_compact_link_json};
 use super::parse::{FOLD_TEXT_INLINE_LIMIT, str_field, string_field};
-use crate::CoreResult;
 use crate::catalog::{self, FOLD_MAX_BYTES, assert_fold_bound};
 use crate::pdx::{
     HerderFoldCheckpoint, PdxFoldCheckpoint, RunProgressState, SessionFoldCheckpoint,
 };
+use crate::redact::json::escaped_json_len;
 use crate::sql_params;
 use crate::traits::{MetaRead, MetaTx};
 use crate::util::{
-    basename, canonicalize_project_root, cut_chars, is_canonical_project_key, local_project_key,
-    repo_project_key, valid_project, valid_repository,
+    basename, canonicalize_project_root, cut_bytes, cut_chars, is_canonical_project_key,
+    local_project_key, repo_project_key, valid_project, valid_repository,
 };
+use crate::{CoreError, CoreResult};
 
 // ============================================================================
 // FoldState (< 16 KiB invariant) & Stream Metadata Derivation
@@ -100,7 +102,9 @@ impl FoldState {
 
     /// Serializes `FoldState` for `streams.fold`, enforcing `< FOLD_MAX_BYTES` (`16 KiB`).
     /// Spills `open_turn.user_text` / `open_turn.final_text` to their `PdxSpillRef`s if inline
-    /// text exceeds `FOLD_TEXT_INLINE_LIMIT` or total encoded size approaches 16 KiB.
+    /// text exceeds `FOLD_TEXT_INLINE_LIMIT` or total encoded size approaches 16 KiB. A session
+    /// link that still does not fit is replaced by its compact form and, if that does not fit
+    /// either, left out: `session_links` keeps the full one, and the next fold reads it there.
     pub fn encode_bounded(&mut self) -> CoreResult<Vec<u8>> {
         if let Self::Session(s) = self
             && let Some(turn) = &mut s.open_turn
@@ -140,6 +144,12 @@ impl FoldState {
                     encoded = crate::pdx::encode_fold_checkpoint(&PdxFoldCheckpoint::Session(
                         s.clone(),
                     ))?;
+                    if encoded.len() >= FOLD_MAX_BYTES {
+                        s.link = s.link.as_deref().and_then(compact_checkpoint_link);
+                        encoded = crate::pdx::encode_fold_checkpoint(&PdxFoldCheckpoint::Session(
+                            s.clone(),
+                        ))?;
+                    }
                     if encoded.len() >= FOLD_MAX_BYTES {
                         s.link = None;
                         encoded = crate::pdx::encode_fold_checkpoint(&PdxFoldCheckpoint::Session(
@@ -186,6 +196,100 @@ impl FoldState {
             bytes,
         )?))
     }
+}
+
+/// Bound of [`compact_checkpoint_link`], serialized.
+const COMPACT_LINK_MAX_BYTES: usize = 4 * 1024;
+const COMPACT_LINK_DESCRIPTION_CHARS: usize = 512;
+/// As the column `session_links.agent_type`. No private agent type is nearly as long.
+const COMPACT_LINK_AGENT_TYPE_BYTES: usize = 256;
+
+/// What later code reads of a session link, in at most `COMPACT_LINK_MAX_BYTES`. It is private if
+/// and only if the full link is, whatever the lengths of its values. The other values take what
+/// room there is in the order below: a name is kept whole or left out, since a cut one would name
+/// something else, and only what the UI shows is cut.
+fn compact_checkpoint_link(link_json: &str) -> Option<String> {
+    let full: Value = serde_json::from_str(link_json).ok()?;
+    let herder = full.get("herder").unwrap_or(&Value::Null);
+    let mut link = CompactLink {
+        agent_type: str_field(&full, "agentType")
+            .map(|t| cut_bytes(t, COMPACT_LINK_AGENT_TYPE_BYTES)),
+        foreman_arena: full.get("foremanArena").and_then(Value::as_bool) == Some(true),
+        ..CompactLink::default()
+    };
+    let used = synthesize_compact_link_json(&link).len() + r#","herder":{}"#.len();
+    let mut room = Room(COMPACT_LINK_MAX_BYTES - used);
+
+    let parent_id = str_field(&full, "parentSessionId");
+    link.parent_session_id = room.whole("parentSessionId", parent_id);
+    if parent_id.is_none() {
+        let file = str_field(&full, "parentSessionFile");
+        link.parent_session_file = room.whole("parentSessionFile", file);
+    }
+    link.herder_repo = room.whole("repo", str_field(herder, "repo"));
+    link.herder_run_id = room.whole("runId", str_field(herder, "runId"));
+    link.herder_step_key = room.whole("stepKey", str_field(herder, "stepKey"));
+    link.parent_tool_call_id =
+        room.whole("parentToolCallId", str_field(&full, "parentToolCallId"));
+
+    link.kind = room.cut("kind", str_field(&full, "kind"));
+    link.herder_role = room.cut("role", str_field(herder, "role"));
+    let description = str_field(&full, "description")
+        .map(|d| cut_chars(d, COMPACT_LINK_DESCRIPTION_CHARS));
+    link.description = room.cut("description", description);
+    link.herder_task = room.cut("task", str_field(herder, "task"));
+    Some(synthesize_compact_link_json(&link))
+}
+
+/// The bytes that are left for more fields of a serialized JSON object.
+struct Room(usize);
+
+impl Room {
+    /// Takes the room of the whole field, or leaves the field out.
+    fn whole<'a>(&mut self, key: &str, value: Option<&'a str>) -> Option<&'a str> {
+        let value = value?;
+        self.0 = self.0.checked_sub(Self::overhead(key) + escaped_json_len(value))?;
+        Some(value)
+    }
+
+    /// Cuts the value to the room that is left.
+    fn cut<'a>(&mut self, key: &str, value: Option<&'a str>) -> Option<&'a str> {
+        let value = value?;
+        let max = self.0.checked_sub(Self::overhead(key))?;
+        let mut len = escaped_json_len("");
+        let end = value.char_indices().find_map(|(i, c)| {
+            len += escaped_json_len(c.encode_utf8(&mut [0; 4])) - escaped_json_len("");
+            (len > max).then_some(i)
+        });
+        let value = match end {
+            None => value,
+            Some(0) => return None,
+            Some(end) => &value[..end],
+        };
+        self.whole(key, Some(value))
+    }
+
+    /// The key in its quotes, the colon, and a comma.
+    fn overhead(key: &str) -> usize {
+        escaped_json_len(key) + 2
+    }
+}
+
+/// Reads the full link of a child session from `session_links`. The checkpoint holds a compact one
+/// if the full one was too large, or none, and neither may decide about the parent, the project, or
+/// the row. Without a stored copy, the link of the checkpoint stays.
+pub(super) fn restore_session_link(
+    r: &dyn MetaRead,
+    sid: i64,
+    s: &mut SessionFoldCheckpoint,
+) -> CoreResult<()> {
+    if s.is_child_link
+        && let Some((data, herder_run_id)) = catalog::get_session_link_entry(r, sid)?
+    {
+        s.link = Some(data);
+        s.herder_run_id = s.herder_run_id.take().or(herder_run_id);
+    }
+    Ok(())
 }
 
 fn parse_meta(meta_json: Option<&str>) -> Value {
@@ -360,6 +464,7 @@ pub(super) fn recompute_herder_meta_fields(
 }
 
 /// Refreshes metadata-only changes (`kind`, `project`, `project_key`, `repository`, `repo`) when `lines.is_empty() && meta_changed`.
+/// The row of a child session also gets its stored link back.
 pub fn refresh_stream_meta(
     tx: &mut dyn MetaTx,
     stream_id: i64,
@@ -368,17 +473,9 @@ pub fn refresh_stream_meta(
 ) -> CoreResult<()> {
     match fold {
         FoldState::Session(s) => {
+            restore_session_link(tx, stream_id, s)?;
             recompute_session_meta_fields(tx, meta_json, s)?;
-            tx.execute(
-                "UPDATE sessions SET kind = ?2, project = ?3, project_key = ?4, repository = ?5 WHERE sid = ?1",
-                sql_params!(
-                    stream_id,
-                    &s.kind,
-                    s.project.as_deref(),
-                    s.project_key.as_deref(),
-                    s.repository.as_deref(),
-                ),
-            )?;
+            write_session_meta(tx, stream_id, s)?;
         }
         FoldState::Herder(h) => {
             recompute_herder_meta_fields(tx, meta_json, h)?;
@@ -388,5 +485,53 @@ pub fn refresh_stream_meta(
             )?;
         }
     }
+    Ok(())
+}
+
+fn write_session_meta(
+    tx: &mut dyn MetaTx,
+    sid: i64,
+    s: &SessionFoldCheckpoint,
+) -> CoreResult<()> {
+    tx.execute(
+        "UPDATE sessions SET kind = ?2, project = ?3, project_key = ?4, repository = ?5,
+            link = COALESCE(?6, link), herder_run_id = COALESCE(?7, herder_run_id)
+         WHERE sid = ?1",
+        sql_params!(
+            sid,
+            &s.kind,
+            s.project.as_deref(),
+            s.project_key.as_deref(),
+            s.repository.as_deref(),
+            s.link.as_deref(),
+            s.herder_run_id.as_deref(),
+        ),
+    )?;
+    Ok(())
+}
+
+/// Repairs a child session whose link an earlier build dropped: its row and its checkpoint get the
+/// link back from `session_links`, and the project that follows from it. Nothing is written when the
+/// stored copy is gone or the checkpoint cannot be read.
+pub fn restore_dropped_session_link(tx: &mut dyn MetaTx, sid: i64) -> CoreResult<()> {
+    let broken =
+        |what: &str| CoreError::StorageInconsistency(format!("link of session {sid}: {what}"));
+    let stream = catalog::get_stream_by_id(tx, sid)?.ok_or_else(|| broken("no stream"))?;
+    let bytes = stream.fold.ok_or_else(|| broken("no checkpoint"))?;
+    let mut fold = FoldState::decode(&bytes)
+        .map_err(|e| broken(&format!("the checkpoint cannot be read: {e}")))?;
+    let FoldState::Session(s) = &mut fold else {
+        return Err(broken("the checkpoint is not one of a session"));
+    };
+    restore_session_link(tx, sid, s)?;
+    if s.link.is_none() {
+        return Err(broken("no stored copy"));
+    }
+    recompute_session_meta_fields(tx, stream.meta.as_deref(), s)?;
+    let row = s.clone();
+    let bytes = fold.encode_bounded()?;
+
+    write_session_meta(tx, sid, &row)?;
+    tx.execute("UPDATE streams SET fold = ?2 WHERE id = ?1", sql_params!(sid, bytes.as_slice()))?;
     Ok(())
 }

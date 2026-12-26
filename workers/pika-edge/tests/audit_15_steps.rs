@@ -13,14 +13,16 @@ use pika_backend::jobs::{
     begin_job_attempt, run_job,
 };
 use pika_backend::maintenance::{
-    AlarmPlan, AlarmTickReport, IDLE_FLUSH_HOT_MS, SETTING_SEARCH_BUSY_FLUSH, plan_alarm_jobs,
-    record_search_hot_activity, request_search_busy_flush, run_alarm_tick,
+    AlarmPlan, AlarmTickReport, IDLE_FLUSH_HOT_MS, LINK_RESTORE_DONE, SETTING_LINK_RESTORE_CURSOR,
+    SETTING_SEARCH_BUSY_FLUSH, plan_alarm_jobs, record_search_hot_activity, request_search_busy_flush,
+    run_alarm_tick,
 };
 use pika_backend::platform::MemOpClass;
 use pika_backend::split_rpc::{JobBeginRpcResp, JobCommitRpcReq, do_job_begin, do_job_commit};
 use pika_core::catalog::{self, ObjectIntentRow, SETTING_PRICE_GEN};
 use pika_core::gc::ARCHIVED_PROJECT_ROOM_TTL_MS;
 use pika_core::redact::RULES_VERSION;
+use pika_core::seal::SealOutcome;
 use pika_core::search_index::ops::{execute_compact_splits, execute_flush_hot};
 use pika_core::search_seam::{
     DocKey, Retraction, SearchDoc, SearchKind, add_search_docs, retract_search,
@@ -34,7 +36,7 @@ use pika_core::{CoreError, CoreResult, index_triplet_keys, staging_key};
 use serde_json::json;
 
 const UID: &str = "default";
-const STEPS: [&str; 7] = ["ws", "seal", "flush", "compact", "reprice", "gc", "reconcile"];
+const STEPS: [&str; 8] = ["ws", "seal", "flush", "compact", "reprice", "links", "gc", "reconcile"];
 const SECOND_MS: i64 = 1_000;
 const MINUTE_MS: i64 = 60 * SECOND_MS;
 const HOUR_MS: i64 = 60 * MINUTE_MS;
@@ -83,6 +85,31 @@ async fn ingest(h: &mut WorkerHarness, sids: &[&str]) {
         assert_eq!(resp.status, 200);
     }
     h.queued.clear();
+}
+
+/// A child session whose row has lost its link, as an earlier build leaves it.
+async fn add_dropped_link(h: &mut WorkerHarness) {
+    let (_, token) = h.create_node("links-node", true, None).await;
+    let ts = "2026-06-01T00:00:00Z";
+    let link = json!({
+        "type": "custom", "customType": "pi-extensions.session-link", "id": "link", "timestamp": ts,
+        "data": { "kind": "subagent", "parentSessionId": "one" },
+    });
+    let lines = [session_hdr("child", ts, "/work/steps"), link.to_string(), user_msg("m1", ts, "note of child")];
+    let stream = json!({ "key": "session:child", "kind": "session", "offset": 0, "lines": lines });
+    let resp = h.ingest_batch(&format!("Bearer {token}"), json!({ "streams": [stream] })).await;
+    assert_eq!(resp.status, 200);
+    h.queued.clear();
+    // Sealed already, so that the seal step has one stream only.
+    let stream_id = h.query_i64("SELECT sid FROM sessions WHERE id = 'child'", &[]);
+    let out = h.run_job_now(&JobMessage::Seal { uid: UID.to_owned(), stream_id, req_id: None }).await;
+    assert!(matches!(out, JobRunOutcome::Seal(SealOutcome::Sealed { .. })), "{out:?}");
+    h.exec("UPDATE sessions SET link = NULL WHERE id = 'child'", &[]);
+    assert_eq!(dropped_links(h), 1);
+}
+
+fn dropped_links(h: &WorkerHarness) -> i64 {
+    h.query_i64("SELECT COUNT(*) FROM sessions WHERE is_child_link = 1 AND link IS NULL", &[])
 }
 
 /// Adds `n` documents of session `sid`, whose `seq` starts at 0, to the search backlog.
@@ -348,6 +375,7 @@ impl AllSteps {
         let mut h = WorkerHarness::adv_none();
         let splits = add_merge_group(&h).await;
         ingest(&mut h, &["one"]).await;
+        add_dropped_link(&mut h).await;
         h.clock.advance(SETTLED_MS);
         add_expired_credentials(&h);
         let stale_key = add_expired_intent(&h).await;
@@ -370,6 +398,7 @@ impl AllSteps {
             "flush" => hot_rows(h) == 0,
             "compact" => splits(h).iter().all(|id| !self.splits.contains(id)),
             "reprice" => h.query_i64("SELECT COUNT(*) FROM sessions WHERE price_gen < 1", &[]) == 0,
+            "links" => dropped_links(h) == 0,
             "gc" => !h.objs.contains(&self.stale_key),
             "reconcile" => {
                 h.query_i64("SELECT COUNT(*) FROM retired_objects WHERE key_or_prefix = ?1", &[text(&self.orphan_key)]) == 1
@@ -392,6 +421,7 @@ impl AllSteps {
             ),
             "compact" => h.objs.insert(index_triplet_keys(UID, &self.splits[0]).0, b"garbage".to_vec()),
             "reprice" => h.meta.tx(|tx| catalog::set_u64_setting(tx, SETTING_PRICE_GEN, u64::MAX)).unwrap(),
+            "links" => h.exec("INSERT INTO settings (key, value) VALUES (?1, x'00')", &[text(SETTING_LINK_RESTORE_CURSOR)]),
             "gc" => h.objs.state.lock().unwrap().fail_next_delete = true,
             "reconcile" => h
                 .meta
@@ -469,7 +499,7 @@ async fn audit_15_outage_of_the_store_stops_only_the_steps_that_need_it() {
             assert_eq!(codes, ["service_unavailable"], "{step} in tick {n}");
         }
         assert!(report.deferred.is_empty(), "{:?}", report.deferred);
-        for step in ["ws", "reprice"] {
+        for step in ["ws", "reprice", "links"] {
             assert!(all.done(step), "{step} in tick {n}");
         }
         for step in ["seal", "flush", "compact"] {
@@ -1221,10 +1251,11 @@ async fn audit_15_leftover_work_asks_for_the_next_second() {
     assert_eq!(h.query_i64("SELECT COUNT(*) FROM object_intents", &[]), 0);
 }
 
-/// Compaction, repricing, and reconciliation go on in the next second, too, until they are done.
+/// Compaction, repricing, the pass over the links, and reconciliation go on in the next second, too,
+/// until they are done.
 #[tokio::test]
 async fn audit_15_every_unfinished_step_asks_for_the_next_second() {
-    for step in ["compact", "reprice", "reconcile"] {
+    for step in ["compact", "reprice", "links", "reconcile"] {
         let mut h = WorkerHarness::adv_none();
         match step {
             "compact" => {
@@ -1239,6 +1270,12 @@ async fn audit_15_every_unfinished_step_asks_for_the_next_second() {
                 h.exec("DELETE FROM search_hot", &[]);
                 h.meta.tx(|tx| catalog::set_u64_setting(tx, SETTING_PRICE_GEN, 1)).unwrap();
             }
+            // A tick reads 500 sessions.
+            "links" => h.exec(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 600)
+                 INSERT INTO sessions (sid, id, node_id, last_at, entry_count) SELECT i, 's' || i, 'node', 0, 0 FROM n",
+                &[],
+            ),
             // A tick lists 2000 objects.
             _ => {
                 for _ in 0..2_100 {
@@ -1259,6 +1296,7 @@ async fn audit_15_every_unfinished_step_asks_for_the_next_second() {
         match step {
             "compact" => assert!(splits(&h).len() <= 2, "{:?}", splits(&h)),
             "reprice" => assert_eq!(h.query_i64("SELECT COUNT(*) FROM sessions WHERE price_gen < 1", &[]), 0),
+            "links" => assert_eq!(setting(&h, SETTING_LINK_RESTORE_CURSOR), LINK_RESTORE_DONE),
             _ => assert!(setting(&h, "worker_last_reconcile_ms") > 0),
         }
     }

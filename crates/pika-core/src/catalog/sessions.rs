@@ -24,7 +24,8 @@ use super::{assert_priced_calls_bound, chunk_params, tuple_placeholders};
 ///   one session. A set must not use them: no index serves the `OR`.
 /// - `root_ids`: the ids of all private sessions, without their descendants.
 /// - `hidden_ids`: the ids of all hidden sessions: `hidden_sessions`, the private sessions, and
-///   all descendants of both, cycles included.
+///   all descendants of both, cycles included. It has 5 terms, the most that a compound `SELECT`
+///   may have in a Durable Object.
 #[macro_export]
 macro_rules! private_session_sql {
     (dream) => {
@@ -768,6 +769,20 @@ pub fn upsert_session_link(tx: &mut dyn MetaTx, l: &SessionLinkRow) -> Result<()
         ),
     )?;
     Ok(())
+}
+
+/// The link entry of `sid` as ingest stored it, and the Herder run that it names. `None` when the
+/// session has no link entry or its row holds no data.
+pub fn get_session_link_entry(
+    r: &dyn MetaRead,
+    sid: i64,
+) -> Result<Option<(String, Option<String>)>> {
+    r.query_opt_map(
+        "SELECT data, herder_run_id FROM session_links
+         WHERE sid = ?1 AND source = 'entry' AND data IS NOT NULL",
+        sql_params!(sid),
+        |row| Ok((row.col(0)?, row.col(1)?)),
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

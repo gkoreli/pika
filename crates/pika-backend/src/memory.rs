@@ -1530,9 +1530,11 @@ const SCOPE_REPOSITORIES_SQL: &str = "WITH RECURSIVE repos(repository) AS (
  )
  SELECT repository FROM repos WHERE repository IS NOT NULL";
 
-/// The sessions of a scope with entries past their checkpoint. A dream reads them in the agent
-/// scope, so the set of sessions hidden there is left out. That set is a whole statement with as
-/// many `UNION` terms as a Durable Object accepts: it stands alone in its parentheses.
+/// The sessions of a scope with entries past their checkpoint, without the children: those whose
+/// link entry names a parent, and those whose link is missing, whatever their parent column says.
+/// A dream reads them in the agent scope, so the set of sessions hidden there is left out. That set
+/// is a whole statement with as many `UNION` terms as a Durable Object accepts: it stands alone in
+/// its parentheses.
 macro_rules! scope_sessions_sql {
     ($filter:literal, $limit:literal) => {
         concat!(
@@ -1543,7 +1545,7 @@ macro_rules! scope_sessions_sql {
             $filter,
             " AND s.entry_count > 0
                AND (s.entry_count - 1) > COALESCE(c.seq, -1)
-               AND (s.parent_session_id IS NULL OR s.link IS NULL)
+               AND (s.is_child_link = 0 OR (s.parent_session_id IS NULL AND s.link IS NOT NULL))
                AND s.id NOT IN (",
             pika_core::private_session_sql!(hidden_ids),
             ")

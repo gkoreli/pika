@@ -791,25 +791,50 @@ fn push_doc_draft_bounded(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn synthesize_compact_link_json(
-    kind: Option<&str>,
-    parent_session_id: Option<&str>,
-    parent_session_file: Option<&str>,
-    parent_tool_call_id: Option<&str>,
-    agent_id: Option<&str>,
-    parent_agent_id: Option<&str>,
-    workflow_id: Option<&str>,
-    agent_type: Option<&str>,
-    description: Option<&str>,
-    herder_run_id: Option<&str>,
-    herder_step_key: Option<&str>,
-    herder_step_id: Option<&str>,
-    herder_role: Option<&str>,
-    herder_attempt: Option<i64>,
-    herder_launch: Option<i64>,
-    foreman_arena: bool,
-) -> String {
+/// The fields of a session link that stay when there is no room for all of it.
+#[derive(Clone, Copy, Default)]
+pub(super) struct CompactLink<'a> {
+    pub kind: Option<&'a str>,
+    pub parent_session_id: Option<&'a str>,
+    pub parent_session_file: Option<&'a str>,
+    pub parent_tool_call_id: Option<&'a str>,
+    pub agent_id: Option<&'a str>,
+    pub parent_agent_id: Option<&'a str>,
+    pub workflow_id: Option<&'a str>,
+    pub agent_type: Option<&'a str>,
+    pub description: Option<&'a str>,
+    pub herder_run_id: Option<&'a str>,
+    pub herder_step_key: Option<&'a str>,
+    pub herder_step_id: Option<&'a str>,
+    pub herder_task: Option<&'a str>,
+    pub herder_role: Option<&'a str>,
+    pub herder_attempt: Option<i64>,
+    pub herder_launch: Option<i64>,
+    pub herder_repo: Option<&'a str>,
+    pub foreman_arena: bool,
+}
+
+pub(super) fn synthesize_compact_link_json(link: &CompactLink<'_>) -> String {
+    let CompactLink {
+        kind,
+        parent_session_id,
+        parent_session_file,
+        parent_tool_call_id,
+        agent_id,
+        parent_agent_id,
+        workflow_id,
+        agent_type,
+        description,
+        herder_run_id,
+        herder_step_key,
+        herder_step_id,
+        herder_task,
+        herder_role,
+        herder_attempt,
+        herder_launch,
+        herder_repo,
+        foreman_arena,
+    } = *link;
     let mut map = serde_json::Map::new();
     let mut put_str = |k: &str, v: Option<&str>| {
         if let Some(s) = v {
@@ -831,9 +856,11 @@ fn synthesize_compact_link_json(
     if herder_run_id.is_some()
         || herder_step_key.is_some()
         || herder_step_id.is_some()
+        || herder_task.is_some()
         || herder_role.is_some()
         || herder_attempt.is_some()
         || herder_launch.is_some()
+        || herder_repo.is_some()
     {
         let mut h = serde_json::Map::new();
         if let Some(s) = herder_run_id {
@@ -845,6 +872,9 @@ fn synthesize_compact_link_json(
         if let Some(s) = herder_step_id {
             h.insert("stepId".to_owned(), Value::String(s.to_owned()));
         }
+        if let Some(s) = herder_task {
+            h.insert("task".to_owned(), Value::String(s.to_owned()));
+        }
         if let Some(s) = herder_role {
             h.insert("role".to_owned(), Value::String(s.to_owned()));
         }
@@ -853,6 +883,9 @@ fn synthesize_compact_link_json(
         }
         if let Some(v) = herder_launch {
             h.insert("launch".to_owned(), Value::Number(v.into()));
+        }
+        if let Some(s) = herder_repo {
+            h.insert("repo".to_owned(), Value::String(s.to_owned()));
         }
         map.insert("herder".to_owned(), Value::Object(h));
     }
@@ -1555,6 +1588,8 @@ pub fn extract_line(
                             let mut h_role: Option<&str> = None;
                             let mut h_attempt: Option<&str> = None;
                             let mut h_launch: Option<&str> = None;
+                            let mut h_task: Option<&str> = None;
+                            let mut h_repo: Option<&str> = None;
                             if let Some(hraw) = f_herder.filter(|h| h.starts_with('{')) {
                                 let _ = for_each_obj_field(hraw, |k, v| match k {
                                     "runId" => h_run = Some(v),
@@ -1563,6 +1598,8 @@ pub fn extract_line(
                                     "role" => h_role = Some(v),
                                     "attempt" => h_attempt = Some(v),
                                     "launch" => h_launch = Some(v),
+                                    "task" => h_task = Some(v),
+                                    "repo" => h_repo = Some(v),
                                     _ => {}
                                 });
                             }
@@ -1625,24 +1662,35 @@ pub fn extract_line(
                             {
                                 data.to_string()
                             } else {
-                                synthesize_compact_link_json(
-                                    kind_val.as_deref(),
-                                    parent_id.as_deref(),
-                                    parent_file.as_deref(),
-                                    parent_tc.as_deref(),
-                                    agent_id.as_deref(),
-                                    parent_agent_id.as_deref(),
-                                    workflow_id.as_deref(),
-                                    agent_type.as_deref(),
-                                    description.as_deref(),
-                                    herder_run_id.as_deref(),
-                                    herder_step_key.as_deref(),
-                                    herder_step_id.as_deref(),
-                                    herder_role.as_deref(),
+                                let herder_task = cap_opt_bytes(
+                                    decode_opt_str(h_task, SESSION_LINK_LONG_MAX_BYTES),
+                                    SESSION_LINK_LONG_MAX_BYTES,
+                                );
+                                // Whole or not at all: a cut one would name another project.
+                                let herder_repo = h_repo
+                                    .and_then(|v| raw_str_prefix_str(v, SESSION_LINK_LONG_MAX_BYTES))
+                                    .filter(|(repo, total)| repo.len() == *total)
+                                    .map(|(repo, _)| repo);
+                                synthesize_compact_link_json(&CompactLink {
+                                    kind: kind_val.as_deref(),
+                                    parent_session_id: parent_id.as_deref(),
+                                    parent_session_file: parent_file.as_deref(),
+                                    parent_tool_call_id: parent_tc.as_deref(),
+                                    agent_id: agent_id.as_deref(),
+                                    parent_agent_id: parent_agent_id.as_deref(),
+                                    workflow_id: workflow_id.as_deref(),
+                                    agent_type: agent_type.as_deref(),
+                                    description: description.as_deref(),
+                                    herder_run_id: herder_run_id.as_deref(),
+                                    herder_step_key: herder_step_key.as_deref(),
+                                    herder_step_id: herder_step_id.as_deref(),
+                                    herder_task: herder_task.as_deref(),
+                                    herder_role: herder_role.as_deref(),
                                     herder_attempt,
                                     herder_launch,
+                                    herder_repo: herder_repo.as_deref(),
                                     foreman_arena,
-                                )
+                                })
                             };
 
                             SessionLineFact::SessionLink {
@@ -1840,6 +1888,7 @@ pub fn extract_line(
     {
         facts.rehydrate_from_raw = true;
         facts.tool_call_ids.clear();
+        let facts_len = json_serialized_len(std::slice::from_ref(&facts));
         if let LineFactPayload::Session(ref mut sf) = facts.payload {
             match sf {
                 SessionLineFact::User { user_text, .. } => cap_fact_text(user_text),
@@ -1889,24 +1938,41 @@ pub fn extract_line(
                     herder_launch,
                     foreman_arena,
                 } => {
-                    *data_json = synthesize_compact_link_json(
-                        kind.as_deref(),
-                        parent_session_id.as_deref(),
-                        parent_session_file.as_deref(),
-                        parent_tool_call_id.as_deref(),
-                        agent_id.as_deref(),
-                        parent_agent_id.as_deref(),
-                        workflow_id.as_deref(),
-                        agent_type.as_deref(),
-                        description.as_deref(),
-                        herder_run_id.as_deref(),
-                        herder_step_key.as_deref(),
-                        herder_step_id.as_deref(),
-                        herder_role.as_deref(),
-                        *herder_attempt,
-                        *herder_launch,
-                        *foreman_arena,
-                    );
+                    let room = (FACTS_MAX_LINE_BYTES + json_serialized_len(data_json.as_str()))
+                        .saturating_sub(facts_len);
+                    // The facts have no fields for the repository and the task.
+                    let full: Value = serde_json::from_str(data_json).unwrap_or_default();
+                    let herder = full.get("herder").unwrap_or(&Value::Null);
+                    let repo = str_field(herder, "repo")
+                        .filter(|repo| repo.len() <= SESSION_LINK_LONG_MAX_BYTES);
+                    let task = str_field(herder, "task")
+                        .map(|task| cut_bytes(task, SESSION_LINK_LONG_MAX_BYTES));
+                    // These two give way first: facts that stay too large lose the whole link.
+                    for (herder_repo, herder_task) in [(repo, task), (repo, None), (None, None)] {
+                        *data_json = synthesize_compact_link_json(&CompactLink {
+                            kind: kind.as_deref(),
+                            parent_session_id: parent_session_id.as_deref(),
+                            parent_session_file: parent_session_file.as_deref(),
+                            parent_tool_call_id: parent_tool_call_id.as_deref(),
+                            agent_id: agent_id.as_deref(),
+                            parent_agent_id: parent_agent_id.as_deref(),
+                            workflow_id: workflow_id.as_deref(),
+                            agent_type: agent_type.as_deref(),
+                            description: description.as_deref(),
+                            herder_run_id: herder_run_id.as_deref(),
+                            herder_step_key: herder_step_key.as_deref(),
+                            herder_step_id: herder_step_id.as_deref(),
+                            herder_task,
+                            herder_role: herder_role.as_deref(),
+                            herder_attempt: *herder_attempt,
+                            herder_launch: *herder_launch,
+                            herder_repo,
+                            foreman_arena: *foreman_arena,
+                        });
+                        if json_serialized_len(data_json.as_str()) <= room {
+                            break;
+                        }
+                    }
                 }
                 SessionLineFact::Timing {
                     target_entry_id,

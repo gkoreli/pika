@@ -7,7 +7,7 @@ use pika_core::catalog::{
 };
 use pika_core::fold::{
     FoldState, extract_line, fold_herder_lines, fold_session_lines,
-    rehydrate_line_facts_for_pdx, retract_unsearchable_subtree,
+    rehydrate_line_facts_for_pdx, restore_dropped_session_link, retract_unsearchable_subtree,
 };
 use pika_core::gc::{GcStats, sweep_gc};
 use pika_core::pdx::PdxStreamKind;
@@ -45,6 +45,9 @@ pub const SETTING_SEARCH_BUSY_FLUSH: &str = "worker_search_busy_flush";
 pub const SETTING_LAST_HOT_WRITE_MS: &str = "worker_last_hot_write_ms";
 pub const SETTING_LAST_RECONCILE_MS: &str = "worker_last_reconcile_ms";
 pub const SETTING_RECONCILE_CURSOR: &str = "worker_reconcile_cursor";
+/// The last session that [`restore_dropped_links`] has seen, or [`LINK_RESTORE_DONE`].
+pub const SETTING_LINK_RESTORE_CURSOR: &str = "worker_link_restore_cursor";
+pub const LINK_RESTORE_DONE: u64 = u64::MAX;
 
 pub const IDLE_FLUSH_HOT_MS: i64 = 60_000;
 /// How long an ingest that asked for a flush waits for its lease before one asks again: the delay of
@@ -54,6 +57,8 @@ pub const DAILY_RECONCILE_MS: i64 = 86_400_000;
 pub const MAX_SEALS_PER_TICK: usize = 8;
 pub const MAX_RECONCILE_PAGES_PER_TICK: usize = 4;
 pub const RECONCILE_PAGE_LIMIT: usize = 500;
+pub const LINK_RESTORE_PAGE_LIMIT: usize = 500;
+pub const MAX_LINK_RESTORES_PER_RUN: usize = 50;
 pub const MAX_JS_DATE_MS: i64 = 8_640_000_000_000_000;
 /// When a tick asks to run again for work that one of its steps left over.
 pub const LEFTOVER_RETRY_MS: i64 = 1_000;
@@ -71,6 +76,7 @@ pub const STEP_SEAL: &str = "seal";
 pub const STEP_FLUSH: &str = "flush";
 pub const STEP_COMPACT: &str = "compact";
 pub const STEP_REPRICE: &str = "reprice";
+pub const STEP_LINKS: &str = "links";
 pub const STEP_GC: &str = "gc";
 pub const STEP_RECONCILE: &str = "reconcile";
 /// [`StepFailure::code`] of a job that did not run because it is quarantined.
@@ -809,6 +815,64 @@ pub async fn reconcile_orphan_objects<M: Meta, O: Objects>(
     Ok(retired_count)
 }
 
+/// One run of [`restore_dropped_links`].
+#[derive(Debug, Default)]
+pub struct LinkRestoreRun {
+    pub restored: usize,
+    /// One for each session that cannot be restored. The pass does not come back to it.
+    pub failures: Vec<StepFailure>,
+    pub has_more: bool,
+}
+
+/// Gives child sessions the link back that an earlier build dropped from their row. The pass walks
+/// all sessions once, by `sid`, in runs that read at most `LINK_RESTORE_PAGE_LIMIT` of them and try
+/// at most `MAX_LINK_RESTORES_PER_RUN`; after the last one a run reads only the cursor. What an
+/// earlier build drops behind the cursor, the next batch of that session restores.
+pub fn restore_dropped_links<M: Meta>(meta: &M) -> CoreResult<LinkRestoreRun> {
+    let read_cursor = |r: &dyn MetaRead| -> anyhow::Result<Option<i64>> {
+        match catalog::get_u64_setting(r, SETTING_LINK_RESTORE_CURSOR)? {
+            Some(LINK_RESTORE_DONE) => Ok(None),
+            cursor => Ok(Some(i64::try_from(cursor.unwrap_or(0))?)),
+        }
+    };
+    if meta.read(read_cursor).map_err(downcast_core_err)?.is_none() {
+        return Ok(LinkRestoreRun::default());
+    }
+    meta.tx(|tx| {
+        let mut run = LinkRestoreRun::default();
+        let Some(mut cursor) = read_cursor(tx)? else {
+            return Ok(run);
+        };
+        let page: Vec<(i64, bool)> = tx.query_map(
+            "SELECT sid, is_child_link = 1 AND link IS NULL FROM sessions
+             WHERE sid > ?1 ORDER BY sid ASC LIMIT ?2",
+            sql_params!(cursor, i64::try_from(LINK_RESTORE_PAGE_LIMIT)?),
+            |row| Ok((row.get_i64(0)?, row.get_bool(1)?)),
+        )?;
+        run.has_more = page.len() == LINK_RESTORE_PAGE_LIMIT;
+        for (sid, dropped) in page {
+            if dropped {
+                if run.restored + run.failures.len() == MAX_LINK_RESTORES_PER_RUN {
+                    run.has_more = true;
+                    break;
+                }
+                match restore_dropped_session_link(tx, sid) {
+                    Ok(()) => run.restored += 1,
+                    Err(err) => run.failures.push(StepFailure::new(STEP_LINKS, &err)),
+                }
+            }
+            cursor = sid;
+        }
+        let next = if run.has_more { u64::try_from(cursor)? } else { LINK_RESTORE_DONE };
+        catalog::set_u64_setting(tx, SETTING_LINK_RESTORE_CURSOR, next)?;
+        if run.restored > 0 {
+            catalog::bump_catalog_rev(tx)?;
+        }
+        Ok(run)
+    })
+    .map_err(downcast_core_err)
+}
+
 /// Pure-SQLite alarm plan computed inside `PikaDO::alarm()` (`0` R2 calls, `RFC-007` §3.1.2).
 /// `PikaDO` enqueues `jobs` onto `PIKA_JOBS` so disposable `QueueWorker` isolates run all R2 I/O.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -821,6 +885,9 @@ pub struct AlarmPlan {
     pub ws_pruned: WsMaintenanceStats,
     pub alert_over_22h: bool,
     pub next_alarm_ms: Option<i64>,
+    /// What went wrong in [`restore_dropped_links`], for the log.
+    #[serde(default)]
+    pub link_failures: Vec<StepFailure>,
 }
 
 /// Computes lightweight SQLite-only maintenance work for `PikaDO::alarm()` (`0` R2 I/O).
@@ -835,6 +902,13 @@ pub fn plan_alarm_jobs<M: Meta>(
     let ws_pruned = meta
         .tx(|tx| ws_maintenance_tick(tx, now_ms).map_err(anyhow::Error::new))
         .map_err(downcast_core_err)?;
+
+    // No error of the alarm, or none would ever finish again. The next alarm tries a failed run
+    // again, whenever that is.
+    let links = restore_dropped_links(meta).unwrap_or_else(|err| LinkRestoreRun {
+        failures: vec![StepFailure::new(STEP_LINKS, &err)],
+        ..LinkRestoreRun::default()
+    });
 
     let mut jobs = Vec::new();
     let mut cloud_jobs = Vec::new();
@@ -918,9 +992,10 @@ pub fn plan_alarm_jobs<M: Meta>(
                 });
             }
 
-            let next_seals = more_seals.then(|| now_ms.saturating_add(LEFTOVER_RETRY_MS));
+            let leftover = more_seals || links.has_more;
+            let next_leftover = leftover.then(|| now_ms.saturating_add(LEFTOVER_RETRY_MS));
             let deadline = next_deadline(cfg, r, &hot, now_ms, true)?;
-            let next = [deadline, cloud_deadlines.next_future_ms, next_seals]
+            let next = [deadline, cloud_deadlines.next_future_ms, next_leftover]
                 .into_iter()
                 .flatten()
                 .filter(|&t| t > now_ms)
@@ -935,6 +1010,7 @@ pub fn plan_alarm_jobs<M: Meta>(
         ws_pruned,
         alert_over_22h,
         next_alarm_ms,
+        link_failures: links.failures,
     })
 }
 
@@ -1152,6 +1228,13 @@ impl<M: Meta, O: Objects> AlarmTick<'_, M, O> {
         Ok(())
     }
 
+    fn links(&mut self) -> CoreResult<()> {
+        let run = restore_dropped_links(self.meta)?;
+        self.report.failures.extend(run.failures);
+        self.leftover |= run.has_more;
+        Ok(())
+    }
+
     async fn gc(&mut self) -> CoreResult<()> {
         let now_ms = self.now_ms;
         if self.read(|r| is_gc_due(r, now_ms))? {
@@ -1249,6 +1332,8 @@ pub async fn run_alarm_tick<M: Meta, O: Objects>(
     tick.end(STEP_COMPACT, result);
     let result = tick.reprice();
     tick.end(STEP_REPRICE, result);
+    let result = tick.links();
+    tick.end(STEP_LINKS, result);
     let result = tick.gc().await;
     tick.end(STEP_GC, result);
     let result = tick.reconcile().await;
