@@ -281,6 +281,9 @@ mod wasm_do {
         }
 
         async fn flush_effects(&self, effects: DispatchEffects) {
+            for warning in &effects.warnings {
+                console_warn!("pika {warning}");
+            }
             if let Ok(queue) = self.env.queue("PIKA_JOBS") {
                 for (job, delay_secs) in effects.queued_jobs {
                     if delay_secs.is_none() {

@@ -26,7 +26,7 @@ use crate::jobs::{
     JobAttemptDecision, JobMessage, begin_job_attempt_tx, clear_job_quarantine,
     complete_job_attempt, complete_job_attempt_tx, decrement_job_attempt_tx,
 };
-use crate::maintenance::SETTING_SEARCH_BUSY_FLUSH;
+use crate::maintenance::{SETTING_SEARCH_BUSY_FLUSH, is_hot_flush_due};
 
 use super::common::downcast_core_err;
 use super::{DO_MAX_PLAN_RPC_BYTES, DO_MAX_SQL_LIMIT};
@@ -707,6 +707,14 @@ pub fn do_job_commit<M: Meta>(
                         Ok(())
                     })
                     .map_err(downcast_core_err)?;
+                    // `has_more` is from the time of the plan. No ingest asks for a flush beside a
+                    // running one, so the rows that arrived since are looked at here.
+                    let has_more = has_more
+                        || meta
+                            .read(|r| {
+                                is_hot_flush_due(engine_cfg, &r.tagged(QueryTag::SearchFlush), now_ms)
+                            })
+                            .map_err(downcast_core_err)?;
                     Ok(JobCommitRpcResp::with_followup(true, has_more, now_ms))
                 }
                 Err(CoreError::Conflict(_)) => {

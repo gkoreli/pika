@@ -172,6 +172,9 @@ impl JobScheduler {
 
     /// Dispatches jobs and alarm hints emitted by `pika_backend::handlers::handle_http_request`.
     pub fn enqueue_effects(&self, effects: DispatchEffects) {
+        for warning in &effects.warnings {
+            tracing::warn!("{warning}");
+        }
         for (msg, delay_secs) in effects.queued_jobs {
             if let Some(secs) = delay_secs.filter(|s| *s > 0)
                 && let Ok(handle) = tokio::runtime::Handle::try_current()

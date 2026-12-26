@@ -13,14 +13,14 @@ use pika_core::ingest::{
 use pika_core::mem_cap::MemPermit;
 use pika_core::pricing::PriceTable;
 use pika_core::traits::{
-    Clock, IdGen, IntentSink, Meta, Objects, QueryTag, SqlReadTagExt, SqlTxTagExt, ZstdCodec,
+    Clock, IdGen, IntentSink, Meta, Objects, QueryTag, SqlReadTagExt, ZstdCodec,
 };
 use pika_core::{CoreError, CoreResult, EngineConfig, MAX_INGEST_BATCH_STREAMS};
 use serde::{Deserialize, Serialize};
 
 use crate::handlers::DispatchEffects;
 use crate::jobs::JobMessage;
-use crate::maintenance::{IDLE_FLUSH_HOT_MS, record_search_hot_activity};
+use crate::maintenance::{IDLE_FLUSH_HOT_MS, request_hot_flush};
 use crate::platform::{DO_MAX_COMMIT_BATCH_BYTES, IsolateCaps};
 
 use super::common::downcast_core_err;
@@ -409,16 +409,10 @@ pub async fn do_commit_batch<M: Meta>(
         }
         Err(e) => return Err(e),
     };
-    if matches!(outcome, CommitOutcome::Committed(_)) {
-        let _ = meta.tx(|tx| {
-            let mut t = tx.tagged_tx(QueryTag::IngestCommit);
-            record_search_hot_activity(&mut t, now_ms)?;
-            Ok(())
-        });
-    }
 
     match outcome {
         CommitOutcome::Committed(response) => {
+            request_hot_flush(engine_cfg, meta, caps, &rpc.uid, now_ms, &mut effects);
             if let Ok(seal_ids) = meta.read(|r| {
                 let rt = r.tagged(QueryTag::IngestCommit);
                 let mut ids = Vec::new();
@@ -443,6 +437,7 @@ pub async fn do_commit_batch<M: Meta>(
                     ));
                 }
             }
+            // Also without a backlog: the alarm seals short tails too.
             effects.push_alarm(now_ms.saturating_add(IDLE_FLUSH_HOT_MS));
             Ok((CommitBatchRpcResp::Committed { response }, effects))
         }

@@ -147,6 +147,8 @@ impl HttpResponse {
 pub struct DispatchEffects {
     pub queued_jobs: Vec<(JobMessage, Option<u64>)>,
     pub schedule_alarm_ms: Option<i64>,
+    /// Errors after a commit, which must not fail the request. The runtime logs them.
+    pub warnings: Vec<String>,
 }
 
 impl DispatchEffects {

@@ -20,6 +20,8 @@ use pika_core::model_catalog::{
 use pika_core::traits::Clock;
 use pika_core::traits::IdGen;
 
+use crate::maintenance::HotBacklogHint;
+
 /// Maximum concurrent outbound R2 connections per Cloudflare Worker isolate (`RFC-007` / CF limit).
 pub const R2_FETCH_CONCURRENCY: usize = 6;
 
@@ -595,6 +597,7 @@ impl Drop for Acquire {
 /// - `r2_fetch`: `Semaphore(6)` preserving Cloudflare Workers' 6-concurrent-outbound-connection cap
 /// - `commit_batch`: `Semaphore(1)` preserving `PikaDO`'s `max_concurrent_commits = 1` invariant
 /// - `visitor_writes`: `Semaphore(4)` bounding anonymous page views that are recorded at a time
+/// - `hot_backlog`: what the ingests of the one database behind these caps counted of `search_hot`
 #[derive(Clone)]
 pub struct IsolateCaps {
     pub role: IsolateRole,
@@ -602,6 +605,7 @@ pub struct IsolateCaps {
     pub r2_fetch: Semaphore,
     pub commit_batch: Semaphore,
     pub visitor_writes: Semaphore,
+    pub hot_backlog: Arc<Mutex<HotBacklogHint>>,
 }
 
 impl IsolateCaps {
@@ -612,6 +616,7 @@ impl IsolateCaps {
             r2_fetch: Semaphore::new(R2_FETCH_CONCURRENCY),
             commit_batch: Semaphore::new(1),
             visitor_writes: Semaphore::new(VISITOR_WRITE_CONCURRENCY),
+            hot_backlog: Arc::default(),
         }
     }
 
@@ -622,6 +627,7 @@ impl IsolateCaps {
             r2_fetch: Semaphore::new(R2_FETCH_CONCURRENCY),
             commit_batch: Semaphore::new(1),
             visitor_writes: Semaphore::new(VISITOR_WRITE_CONCURRENCY),
+            hot_backlog: Arc::default(),
         }
     }
 

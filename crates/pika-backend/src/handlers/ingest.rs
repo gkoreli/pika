@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use crate::api_error::ApiError;
 use crate::auth::{NodePrincipal, TurnHttpClient};
 use crate::jobs::JobMessage;
-use crate::maintenance::{IDLE_FLUSH_HOT_MS, record_search_hot_activity};
+use crate::maintenance::request_hot_flush;
 use crate::platform::{
     ChunkedGzipDecoder, GZIP_COMPRESSED_OVERHEAD_BYTES, MAX_BATCH_RAW_BYTES,
     MAX_STAGE_LINE_RAW_BYTES, MemOpClass, decode_gzip_body, is_gzip_content_encoding,
@@ -610,10 +610,7 @@ fn enqueue_post_ingest_jobs<M, O, Z, T>(
     T: TurnHttpClient,
 {
     let keys: Vec<String> = stream_keys.collect();
-    let mut seal_ids = Vec::new();
-    let mut has_hot = false;
-
-    if let Ok((sids, hot)) = env.meta.read(|tx| {
+    let seal_ids = env.meta.read(|tx| {
         let mut ids = Vec::new();
         for k in &keys {
             if let Some(r) = tx.query_opt(
@@ -627,14 +624,14 @@ fn enqueue_post_ingest_jobs<M, O, Z, T>(
                 }
             }
         }
-        let hot_cnt = tx
-            .query_opt("SELECT 1 FROM search_hot LIMIT 1", &[])?
-            .is_some();
-        Ok((ids, hot_cnt))
-    }) {
-        seal_ids = sids;
-        has_hot = hot;
-    }
+        Ok(ids)
+    });
+    let seal_ids = seal_ids.unwrap_or_else(|err| {
+        // Maintenance looks for streams to seal by itself.
+        effects.warnings.push(format!("ingest({}): finding streams to seal failed: {err:#}", env.uid));
+        effects.push_alarm(now);
+        Vec::new()
+    });
 
     for sid in seal_ids {
         effects.queued_jobs.push((
@@ -647,12 +644,9 @@ fn enqueue_post_ingest_jobs<M, O, Z, T>(
         ));
     }
     // Never queue `FlushHot` here: searches scan `search_hot` directly, and a job per batch would
-    // write one split per batch. The alarm tick flushes at `flush_hot_bytes` or after
-    // `IDLE_FLUSH_HOT_MS` without writes.
-    if has_hot {
-        let _ = env.meta.tx(|tx| Ok(record_search_hot_activity(tx, now)?));
-        effects.push_alarm(now + IDLE_FLUSH_HOT_MS);
-    }
+    // write one split per batch. The alarm tick flushes at the trigger, for which it is asked here,
+    // or after `IDLE_FLUSH_HOT_MS` without writes.
+    request_hot_flush(env.engine_cfg, env.meta, env.caps, env.uid, now, effects);
 }
 
 pub(super) async fn handle_ingest_route<M, O, Z, T>(

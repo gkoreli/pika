@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::sync::PoisonError;
 
 use pika_core::catalog::{
     self, SETTING_DERIVED_GENERATION, SETTING_FLUSHED_HOT_SEQ, SETTING_PRICE_GEN,
@@ -21,8 +22,8 @@ use pika_core::search_index::ops::{
 };
 use pika_core::search_index::pipeline::MAX_SEARCH_PLAN_HOT_JSON_BYTES;
 use pika_core::traits::{
-    Clock, IdGen, Meta, MetaRead, MetaReadExt, MetaTx, Objects, SqlVal, ZstdCodec,
-    assert_bind_limit,
+    Clock, IdGen, Meta, MetaRead, MetaReadExt, MetaTx, Objects, QueryTag, SqlReadTagExt, SqlRow,
+    SqlTxTagExt, SqlVal, ZstdCodec, assert_bind_limit,
 };
 use pika_core::ws_state;
 use pika_core::{CoreError, CoreResult, EngineConfig, sql_params, validate_uid};
@@ -30,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 
 use crate::api_error::ApiError;
+use crate::handlers::DispatchEffects;
 use crate::jobs::{
     CompactOutcome, DEFAULT_GC_BATCH_LIMIT, JobMessage, JobRunOutcome,
     SETTING_COMPACT_QUARANTINED_AT, SETTING_FLUSH_HOT_QUARANTINED_AT, downcast_core_err,
@@ -44,6 +46,9 @@ pub const SETTING_LAST_RECONCILE_MS: &str = "worker_last_reconcile_ms";
 pub const SETTING_RECONCILE_CURSOR: &str = "worker_reconcile_cursor";
 
 pub const IDLE_FLUSH_HOT_MS: i64 = 60_000;
+/// How long an ingest that asked for a flush waits for its lease before one asks again: the delay of
+/// the queue lies between the two.
+pub const FLUSH_REQUEST_HOLD_MS: i64 = 10_000;
 pub const DAILY_RECONCILE_MS: i64 = 86_400_000;
 pub const MAX_SEALS_PER_TICK: usize = 8;
 pub const MAX_RECONCILE_PAGES_PER_TICK: usize = 4;
@@ -279,32 +284,68 @@ fn pending_seal_streams(r: &dyn MetaRead, limit: usize) -> anyhow::Result<Vec<i6
     )
 }
 
-struct SearchHotState {
-    busy: bool,
-    last_write: Option<i64>,
-    count: usize,
+/// Size of rows of `search_hot` in the two measures that make a flush due.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HotSize {
     /// UTF-8 text bytes plus 96 per row, compared with `flush_hot_bytes`.
     bytes: usize,
     /// Upper bound of what `begin_search` charges against `MAX_SEARCH_PLAN_HOT_JSON_BYTES`.
     search_json_bytes: usize,
+}
+
+/// The two sums of [`HotSize`] over the selected rows. `LENGTH` of TEXT counts characters, of a BLOB
+/// bytes. The JSON sum repeats the row charge of `begin_search`: `json_quote` output is as long as
+/// `escaped_json_len`, quotes included.
+macro_rules! hot_size_sql {
+    () => {
+        "COALESCE(SUM(LENGTH(CAST(text AS BLOB)) + 96), 0),
+         COALESCE(SUM(LENGTH(CAST(json_quote(text) AS BLOB))
+             + CASE WHEN entry_id IS NULL THEN 0
+                    ELSE LENGTH(CAST(json_quote(entry_id) AS BLOB)) END
+             + 128), 0)"
+    };
+}
+
+impl HotSize {
+    /// Reads the columns of `hot_size_sql!`, which start at `col`.
+    fn from_row(row: &SqlRow, col: usize) -> anyhow::Result<Self> {
+        // A sum above `usize::MAX` (wasm32) is over every limit.
+        let sum = |col| anyhow::Ok(usize::try_from(row.get_i64(col)?.max(0)).unwrap_or(usize::MAX));
+        Ok(Self {
+            bytes: sum(col)?,
+            search_json_bytes: sum(col + 1)?,
+        })
+    }
+
+    fn plus(self, other: Self) -> Self {
+        Self {
+            bytes: self.bytes.saturating_add(other.bytes),
+            search_json_bytes: self.search_json_bytes.saturating_add(other.search_json_bytes),
+        }
+    }
+
+    /// A flush starts at `flush_hot_bytes` or at half of the search's hot-text budget; the other half
+    /// keeps the backlog searchable while rows arrive before the flush has run.
+    fn reaches_flush_trigger(self, cfg: &EngineConfig) -> bool {
+        self.bytes >= cfg.flush_hot_bytes
+            || self.search_json_bytes >= MAX_SEARCH_PLAN_HOT_JSON_BYTES / 2
+    }
+}
+
+struct SearchHotState {
+    busy: bool,
+    last_write: Option<i64>,
+    count: usize,
+    size: HotSize,
     max_at: Option<i64>,
 }
 
 fn read_search_hot_state(r: &dyn MetaRead) -> anyhow::Result<SearchHotState> {
     let busy = is_setting_set(r, SETTING_SEARCH_BUSY_FLUSH)?;
     let last_write = read_u64_as_i64(r, SETTING_LAST_HOT_WRITE_MS)?;
-    // `LENGTH` of TEXT counts characters, of a BLOB bytes. The JSON sum repeats the row charge of
-    // `begin_search`: `json_quote` output is as long as `escaped_json_len`, quotes included.
     let row = r
         .query_opt(
-            "SELECT COUNT(*),
-                    COALESCE(SUM(LENGTH(CAST(text AS BLOB)) + 96), 0),
-                    COALESCE(SUM(LENGTH(CAST(json_quote(text) AS BLOB))
-                        + CASE WHEN entry_id IS NULL THEN 0
-                               ELSE LENGTH(CAST(json_quote(entry_id) AS BLOB)) END
-                        + 128), 0),
-                    MAX(at_ms)
-             FROM search_hot",
+            concat!("SELECT COUNT(*), MAX(at_ms), ", hot_size_sql!(), " FROM search_hot"),
             &[],
         )?
         .expect("aggregate query returns one row");
@@ -312,16 +353,12 @@ fn read_search_hot_state(r: &dyn MetaRead) -> anyhow::Result<SearchHotState> {
         busy,
         last_write,
         count: usize::try_from(row.get_i64(0)?.max(0)).unwrap_or(0),
-        // A sum above `usize::MAX` (wasm32) is over every limit.
-        bytes: usize::try_from(row.get_i64(1)?.max(0)).unwrap_or(usize::MAX),
-        search_json_bytes: usize::try_from(row.get_i64(2)?.max(0)).unwrap_or(usize::MAX),
-        max_at: row.get_opt_i64(3)?,
+        size: HotSize::from_row(&row, 2)?,
+        max_at: row.get_opt_i64(1)?,
     })
 }
 
-/// Decides `(flush now with force_all, next idle deadline)`. A flush starts at `flush_hot_bytes`
-/// or at half of the search's hot-text budget; the other half keeps the backlog searchable while
-/// rows arrive before the flush has run.
+/// Decides `(flush now with force_all, next idle deadline)`.
 fn decide_hot_flush(
     cfg: &EngineConfig,
     hot: &SearchHotState,
@@ -332,9 +369,7 @@ fn decide_hot_flush(
     }
     if hot.busy {
         (Some(true), None)
-    } else if hot.bytes >= cfg.flush_hot_bytes
-        || hot.search_json_bytes >= MAX_SEARCH_PLAN_HOT_JSON_BYTES / 2
-    {
+    } else if hot.size.reaches_flush_trigger(cfg) {
         (Some(false), None)
     } else if let Some(ts) = hot.last_write.or(hot.max_at) {
         if now_ms.saturating_sub(ts) >= IDLE_FLUSH_HOT_MS {
@@ -359,6 +394,118 @@ fn plan_hot_flush(
         return Ok((None, None));
     }
     Ok(decide_hot_flush(cfg, hot, now_ms))
+}
+
+/// Whether [`decide_hot_flush`] wants a flush of what is in `search_hot` now.
+pub(crate) fn is_hot_flush_due(
+    cfg: &EngineConfig,
+    r: &dyn MetaRead,
+    now_ms: i64,
+) -> anyhow::Result<bool> {
+    Ok(decide_hot_flush(cfg, &read_search_hot_state(r)?, now_ms).0.is_some())
+}
+
+/// What the ingests of one database counted of `search_hot`, so that each reads only its own rows.
+/// It is a hint: a new one starts from the table. `hot_seq` never goes back and rows are only deleted
+/// behind it, so `size` may be too high, but is never too low.
+#[derive(Debug, Default)]
+pub struct HotBacklogHint {
+    /// The last row that was counted; 0 before the first.
+    hot_seq: i64,
+    size: HotSize,
+    flush_request: Option<FlushRequest>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FlushRequest {
+    at_ms: i64,
+    /// `SETTING_FLUSHED_HOT_SEQ` at that time. A flush has answered the request once it differs.
+    flushed_hot_seq: Option<u64>,
+}
+
+/// When an ingest that committed at `now_ms` needs maintenance for `search_hot`: at once when a flush
+/// is due and none is running or requested, else when the idle rule can apply. `None` if `search_hot`
+/// is empty.
+fn hot_flush_request_ms(
+    cfg: &EngineConfig,
+    r: &dyn MetaRead,
+    hint: &mut HotBacklogHint,
+    now_ms: i64,
+) -> anyhow::Result<Option<i64>> {
+    let idle_ms = Some(now_ms.saturating_add(IDLE_FLUSH_HOT_MS));
+    let counts_all = hint.hot_seq == 0;
+    let added = r
+        .query_opt(
+            concat!("SELECT MAX(hot_seq), ", hot_size_sql!(), " FROM search_hot WHERE hot_seq > ?1"),
+            sql_params!(hint.hot_seq),
+        )?
+        .expect("aggregate query returns one row");
+    if let Some(last) = added.get_opt_i64(0)? {
+        hint.size = hint.size.plus(HotSize::from_row(&added, 1)?);
+        hint.hot_seq = last;
+    }
+
+    if hint.size == HotSize::default() {
+        return Ok(None);
+    }
+    if !hint.size.reaches_flush_trigger(cfg)
+        || quarantine_holds(r, SETTING_FLUSH_HOT_QUARANTINED_AT, now_ms)?
+        || catalog::min_live_lease_expiry_for_kind(r, "flush", now_ms)?.is_some()
+    {
+        return Ok(idle_ms);
+    }
+    let flushed_hot_seq = catalog::get_u64_setting(r, SETTING_FLUSHED_HOT_SEQ)?;
+    if let Some(request) = hint.flush_request
+        && request.flushed_hot_seq == flushed_hot_seq
+        // A clock that was set back must not hold a request for longer.
+        && (0..FLUSH_REQUEST_HOLD_MS).contains(&now_ms.saturating_sub(request.at_ms))
+    {
+        return Ok(Some(request.at_ms.saturating_add(FLUSH_REQUEST_HOLD_MS)));
+    }
+    if !counts_all {
+        // A row that another ingest commits before this statement is counted twice, never missed:
+        // `hint.hot_seq` was read first.
+        hint.size = read_search_hot_state(r)?.size;
+        if !hint.size.reaches_flush_trigger(cfg) {
+            return Ok(idle_ms);
+        }
+    }
+    hint.flush_request = Some(FlushRequest { at_ms: now_ms, flushed_hot_seq });
+    Ok(Some(now_ms))
+}
+
+/// Counts what an ingest that committed at `now_ms` added to `search_hot`, asks for the maintenance
+/// that this needs, and records the write for the idle rule. The ingest is committed: an error here
+/// only becomes a warning, and maintenance at once looks for itself.
+pub(crate) fn request_hot_flush<M: Meta>(
+    cfg: &EngineConfig,
+    meta: &M,
+    caps: &IsolateCaps,
+    uid: &str,
+    now_ms: i64,
+    effects: &mut DispatchEffects,
+) {
+    let request = {
+        // Also after a panic the hint is valid: its size is only ever too high.
+        let mut hint = caps.hot_backlog.lock().unwrap_or_else(PoisonError::into_inner);
+        meta.read(|r| {
+            hot_flush_request_ms(cfg, &r.tagged(QueryTag::IngestCommit), &mut hint, now_ms)
+        })
+    };
+    match request {
+        Ok(None) => return,
+        Ok(Some(at_ms)) => effects.push_alarm(at_ms),
+        Err(err) => {
+            effects.warnings.push(format!("ingest({uid}): measuring search_hot failed: {err:#}"));
+            effects.push_alarm(now_ms);
+        }
+    }
+    let recorded = meta.tx(|tx| {
+        Ok(record_search_hot_activity(&mut tx.tagged_tx(QueryTag::IngestCommit), now_ms)?)
+    });
+    if let Err(err) = recorded {
+        effects.warnings.push(format!("ingest({uid}): recording the hot write failed: {err:#}"));
+    }
 }
 
 pub fn ws_maintenance_tick(tx: &mut dyn MetaTx, now_ms: i64) -> CoreResult<WsMaintenanceStats> {
