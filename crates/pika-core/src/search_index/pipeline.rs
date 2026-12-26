@@ -23,9 +23,10 @@ use crate::{CoreError, CoreResult, EngineConfig, index_triplet_keys, sql_params}
 
 use super::ValidatedPdcReader;
 use super::codec::{
-    DocMeta, MAX_PHRASE_PREFIX_TERMS, MAX_PREFIX_DICT_RANGE_BYTES, MAX_PREFIX_POSTINGS_RANGE_BYTES,
-    MAX_PREFIX_TERMS, PdcDoc, PixReader, PostingBlock, SkipEntry, TermMeta, decode_all_postings,
-    decode_ppos_block, decode_posting_block, decode_skip_table, is_doc_dead,
+    DocMeta, MAX_PHRASE_PREFIX_TERMS, MAX_PPOS_DOC_BYTES, MAX_PREFIX_DICT_RANGE_BYTES,
+    MAX_PREFIX_POSTINGS_RANGE_BYTES, MAX_PREFIX_TERMS, PdcDoc, PixReader, PostingBlock,
+    PposBlockLayout, SkipEntry, TermMeta, decode_all_postings, decode_posting_block,
+    decode_skip_table, is_doc_dead,
 };
 use super::ops::IndexSegmentInfo;
 
@@ -1145,8 +1146,102 @@ async fn eval_split_query_token<O: Objects>(
     }))
 }
 
-/// Per-dictionary-term monotonic cursor caching the active `.pix` posting block and decoded
-/// 128-doc `.ppos` block so each touched block is fetched and decoded at most once per split.
+/// Most encoded position bytes that a phrase term holds. Fits every block that is written today and
+/// the positions of any one document.
+const PHRASE_PPOS_WINDOW_BYTES: u64 = 1024 * 1024;
+const _: () = assert!(PHRASE_PPOS_WINDOW_BYTES >= MAX_PPOS_DOC_BYTES);
+/// Most encoded position bytes that all phrase terms of a query hold between two documents: half
+/// of `PERMIT_EDGE_SEARCH`, however many words the query has.
+const PHRASE_PPOS_HELD_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Encoded positions of the active `.ppos` block: all of it, or of a block over `window` bytes a
+/// range that moves on with the documents asked for.
+struct CachedPposBlock {
+    skip_idx: usize,
+    /// Place of the block in the `.ppos` object.
+    block: Range<u64>,
+    layout: PposBlockLayout,
+    /// Most bytes held between two documents.
+    window: u64,
+    /// Offset of `held` in the block.
+    held_start: u64,
+    held: Vec<u8>,
+}
+
+impl CachedPposBlock {
+    async fn open<O: Objects>(
+        objs: &O,
+        ppos_key: &str,
+        skip_idx: usize,
+        block: Range<u64>,
+        tfs: &[u32],
+        window: u64,
+    ) -> CoreResult<Self> {
+        // At least the header.
+        let held = Self::fetch(objs, ppos_key, &block, 0, window.max(1)).await?;
+        let layout = PposBlockLayout::new(&held, tfs, block.end - block.start)?;
+        Ok(Self {
+            skip_idx,
+            block,
+            layout,
+            window,
+            held_start: 0,
+            held,
+        })
+    }
+
+    /// Fetches `len` bytes of `block` from offset `from`, or what is left of it.
+    async fn fetch<O: Objects>(
+        objs: &O,
+        ppos_key: &str,
+        block: &Range<u64>,
+        from: u64,
+        len: u64,
+    ) -> CoreResult<Vec<u8>> {
+        let start = block.start + from;
+        let end = block.end.min(start.saturating_add(len));
+        let bytes = objs.get_range(ppos_key, start, end).await?;
+        if bytes.len() as u64 != end - start {
+            return Err(CoreError::BadRequest(format!(
+                "short ppos read on {ppos_key} ({start}..{end}, got {} bytes)",
+                bytes.len()
+            )));
+        }
+        Ok(bytes)
+    }
+
+    async fn doc_positions<O: Objects>(
+        &mut self,
+        objs: &O,
+        ppos_key: &str,
+        doc_idx: usize,
+    ) -> CoreResult<Vec<u32>> {
+        let doc = self.layout.doc_range(doc_idx)?;
+        let held_end = self.held_start + self.held.len() as u64;
+        if doc.start < self.held_start || doc.end > held_end {
+            // Release the old window first, so that a term never holds two.
+            self.held = Vec::new();
+            let len = self.window.max(doc.end - doc.start);
+            self.held = Self::fetch(objs, ppos_key, &self.block, doc.start, len).await?;
+            self.held_start = doc.start;
+        }
+        let start = usize::try_from(doc.start - self.held_start)?;
+        let end = usize::try_from(doc.end - self.held_start)?;
+        let bytes = self
+            .held
+            .get(start..end)
+            .ok_or_else(|| CoreError::BadRequest("ppos doc outside its window".into()))?;
+        let positions = self.layout.decode_doc(doc_idx, bytes)?;
+        if self.held.len() as u64 > self.window {
+            self.held = Vec::new();
+        }
+        Ok(positions)
+    }
+}
+
+/// Per-dictionary-term monotonic cursor caching the active `.pix` posting block and the encoded
+/// `.ppos` block, of which it decodes only the document asked for. Each touched block of up to
+/// `ppos_window` bytes is fetched at most once per split.
 struct PhraseTermState {
     tm: TermMeta,
     post_bytes: Arc<Vec<u8>>,
@@ -1156,7 +1251,10 @@ struct PhraseTermState {
     blocks_base: usize,
     cur_skip_idx: usize,
     cached_posting: Option<(usize, PostingBlock)>,
-    cached_ppos: Option<(usize, Vec<Vec<u32>>)>,
+    cached_ppos: Option<CachedPposBlock>,
+    /// Most encoded position bytes held between two documents: the longest block of the term up to
+    /// [`PHRASE_PPOS_WINDOW_BYTES`], or less after [`share_phrase_ppos_bytes`].
+    ppos_window: u64,
 }
 
 impl PhraseTermState {
@@ -1167,6 +1265,15 @@ impl PhraseTermState {
             ));
         }
         let (skips, blocks_base) = decode_skip_table(&raw.post_bytes[raw.rel_start..raw.rel_end])?;
+        let ppos_len = raw.tm.ppos_range.end - raw.tm.ppos_range.start;
+        let block_ends = skips.iter().skip(1).map(|s| s.ppos_block_rel_off);
+        // Offsets that do not ascend are refused when their block is read.
+        let longest_block = skips
+            .iter()
+            .zip(block_ends.chain([ppos_len]))
+            .map(|(s, end)| end.saturating_sub(s.ppos_block_rel_off))
+            .max()
+            .unwrap_or(0);
         Ok(Self {
             tm: raw.tm,
             post_bytes: raw.post_bytes,
@@ -1177,6 +1284,7 @@ impl PhraseTermState {
             cur_skip_idx: 0,
             cached_posting: None,
             cached_ppos: None,
+            ppos_window: longest_block.min(PHRASE_PPOS_WINDOW_BYTES),
         })
     }
 
@@ -1253,11 +1361,11 @@ impl PhraseTermState {
             return Ok(());
         };
 
-        let need_decode_ppos = !self
+        let need_fetch_ppos = !self
             .cached_ppos
             .as_ref()
-            .is_some_and(|(cached_idx, _)| *cached_idx == idx);
-        if need_decode_ppos {
+            .is_some_and(|cached| cached.skip_idx == idx);
+        if need_fetch_ppos {
             let skip = &self.skips[idx];
             let ppos_start = self
                 .tm
@@ -1279,31 +1387,49 @@ impl PhraseTermState {
                     "corrupt ppos_block_rel_off in phrase state".into(),
                 ));
             }
-            let ppos_blk = objs.get_range(ppos_key, ppos_start, ppos_end).await?;
-            let decoded = decode_ppos_block(&ppos_blk, &blk.tfs)?;
-            self.cached_ppos = Some((idx, decoded));
+            self.cached_ppos = None;
+            let block = ppos_start..ppos_end;
+            self.cached_ppos = Some(
+                CachedPposBlock::open(objs, ppos_key, idx, block, &blk.tfs, self.ppos_window)
+                    .await?,
+            );
         }
 
         let doc_positions = self
             .cached_ppos
-            .as_ref()
+            .as_mut()
             .unwrap()
-            .1
-            .get(doc_idx)
-            .ok_or_else(|| CoreError::BadRequest("ppos doc_idx out of bounds".into()))?;
-        out.extend_from_slice(doc_positions);
+            .doc_positions(objs, ppos_key, doc_idx)
+            .await?;
+        out.extend_from_slice(&doc_positions);
         Ok(())
     }
 }
 
+/// Divides [`PHRASE_PPOS_HELD_BYTES`] among all phrase terms of a query. Terms with short blocks
+/// take what they need, and the others share the rest evenly.
+fn share_phrase_ppos_bytes<'s>(states: impl Iterator<Item = &'s mut PhraseTermState>) {
+    let mut states: Vec<_> = states.collect();
+    states.sort_unstable_by_key(|st| st.ppos_window);
+    let mut left = PHRASE_PPOS_HELD_BYTES;
+    let mut terms_left = states.len() as u64;
+    for st in states {
+        st.ppos_window = st.ppos_window.min(left / terms_left);
+        left -= st.ppos_window;
+        terms_left -= 1;
+    }
+}
+
+/// Counts the places of document `target_ord` where the phrase starts. Goes word by word, so that
+/// it holds the positions of one word besides the starts that are left.
 async fn phrase_clause_tf_for_ord<O: Objects>(
     objs: &O,
     ppos_key: &str,
     phrase_states: &mut [Vec<PhraseTermState>],
     target_ord: u32,
 ) -> CoreResult<u32> {
-    let mut pos_lists = Vec::with_capacity(phrase_states.len());
-    for states in phrase_states.iter_mut() {
+    let mut starts = Vec::new();
+    for (offset, states) in phrase_states.iter_mut().enumerate() {
         let mut all_positions = Vec::new();
         for st in states.iter_mut() {
             st.append_positions_for_ord(objs, ppos_key, target_ord, &mut all_positions)
@@ -1313,37 +1439,19 @@ async fn phrase_clause_tf_for_ord<O: Objects>(
             all_positions.sort_unstable();
             all_positions.dedup();
         }
-        if all_positions.is_empty() {
+        if offset == 0 {
+            starts = all_positions;
+        } else {
+            starts.retain(|&p0: &u32| {
+                let want = p0.saturating_add(offset as u32);
+                all_positions.binary_search(&want).is_ok()
+            });
+        }
+        if starts.is_empty() {
             return Ok(0);
         }
-        pos_lists.push(all_positions);
     }
-    Ok(count_contiguous_phrase_hits(&pos_lists))
-}
-
-#[inline]
-fn count_contiguous_phrase_hits(token_positions: &[Vec<u32>]) -> u32 {
-    if token_positions.is_empty() {
-        return 0;
-    }
-    if token_positions.len() == 1 {
-        return token_positions[0].len() as u32;
-    }
-    let mut hits = 0u32;
-    for &p0 in &token_positions[0] {
-        let mut ok = true;
-        for (offset, pos_list) in token_positions.iter().enumerate().skip(1) {
-            let want = p0.saturating_add(offset as u32);
-            if pos_list.binary_search(&want).is_err() {
-                ok = false;
-                break;
-            }
-        }
-        if ok {
-            hits = hits.saturating_add(1);
-        }
-    }
-    hits
+    Ok(starts.len() as u32)
 }
 
 fn intersect_sorted_ords(mut lists: Vec<Vec<u32>>) -> Vec<u32> {
@@ -1530,6 +1638,7 @@ async fn eval_split_all_clauses_newest<O: Objects>(
     if common_ords.is_empty() {
         return Ok((Vec::new(), false));
     }
+    share_phrase_ppos_bytes(phrase_clauses.iter_mut().flatten().flatten());
 
     let mut start_idx = 0usize;
     if let Some(c) = cursor_cutoff
@@ -1725,6 +1834,7 @@ async fn eval_split_all_clauses<O: Objects>(
             ClausePostings::Single(_) => None,
         })
         .collect();
+    share_phrase_ppos_bytes(phrase_clauses.iter_mut().flat_map(|(_, states)| states).flatten());
 
     let mut matches = Vec::with_capacity(common.len().min(RELEVANCE_WINDOW));
     'cands: for (ord, mut tfs) in common {

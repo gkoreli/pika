@@ -18,6 +18,9 @@ use pika_core::pdx::{PdxFile, decode_pdx};
 use pika_core::pricing::{Price, PriceTable, Rates};
 use pika_core::redact::RULES_VERSION;
 use pika_core::seal::{SealOutcome, seal_stream};
+use pika_core::search_index::codec::{
+    BuiltSplitTriplet, DocMeta, PdcWriter, SplitInputDoc, TermMeta, finalize_pix_after_postings,
+};
 use pika_core::search_index::{
     Hit, IndexSegmentInfo, SearchPage, SearchRequestParams, SearchResults, SessionMatches,
     flush_search_hot, merge_index_segments, run_search,
@@ -28,7 +31,9 @@ use pika_core::traits::{
     ObjectListPage, Objects, SqlRow, SqlVal, ZstdCodec, assert_bind_limit,
     validate_multipart_part_sizes,
 };
+use pika_core::tokenizer::tokenize_for_each;
 use pika_core::{CoreResult, EngineConfig, ObjectsError};
+use tantivy_bitpacker::{BitPacker, compute_num_bits};
 
 // ============================================================================
 // RusqliteMeta
@@ -738,4 +743,113 @@ pub fn seed_session(
             repository: None, price_gen: 0,
         },
     )
+}
+
+/// A split as releases up to 0.9.1 write it: every posting block holds 128 documents, however many
+/// positions they have.
+pub fn old_split_triplet(
+    codec: &dyn ZstdCodec,
+    mut docs: Vec<SplitInputDoc<SearchKind>>,
+) -> BuiltSplitTriplet {
+    fn pack(vals: impl Iterator<Item = u64>, bits: u8, out: &mut Vec<u8>) {
+        let mut packer = BitPacker::new();
+        for v in vals {
+            packer.write(v, bits, out).unwrap();
+        }
+        packer.close(out).unwrap();
+    }
+
+    docs.sort_by_key(|d| std::cmp::Reverse(d.key.to_be_bytes()));
+    let mut pdc = PdcWriter::new(codec);
+    let mut metas = Vec::new();
+    let mut sids = roaring::RoaringBitmap::new();
+    let mut terms: BTreeMap<Vec<u8>, Vec<(u32, Vec<u32>)>> = BTreeMap::new();
+    for (ord, d) in (0u32..).zip(&docs) {
+        let (pdc_block, pdc_slot) = pdc
+            .push_borrowed(d.key.part, d.kind, d.entry_id.as_deref(), &d.text)
+            .unwrap();
+        let mut dl = 0;
+        let mut of_doc: BTreeMap<Vec<u8>, Vec<u32>> = BTreeMap::new();
+        tokenize_for_each(&d.text, |term, pos, _| {
+            dl += 1;
+            match of_doc.get_mut(term) {
+                Some(positions) => positions.push(pos),
+                None => drop(of_doc.insert(term.to_vec(), vec![pos])),
+            }
+        });
+        for (term, positions) in of_doc {
+            terms.entry(term).or_default().push((ord, positions));
+        }
+        sids.insert(d.key.sid);
+        let DocKey { at_ms, sid, seq, part } = d.key;
+        metas.push(DocMeta { sid, at_ms, seq, part, dl, pdc_block, pdc_slot });
+    }
+
+    let (mut pix, mut ppos, mut dict) = (Vec::new(), Vec::new(), Vec::new());
+    for (term, postings) in terms {
+        let (post_start, ppos_start) = (pix.len() as u64, ppos.len() as u64);
+        let mut blocks = Vec::new();
+        pix.extend_from_slice(&(postings.len().div_ceil(128) as u32).to_le_bytes());
+        let mut min_ord = 0u32;
+        for docs in postings.chunks(128) {
+            let last_ord = docs.last().unwrap().0;
+            pix.extend_from_slice(&last_ord.to_le_bytes());
+            pix.extend_from_slice(&(blocks.len() as u32).to_le_bytes());
+            pix.extend_from_slice(&(ppos.len() as u64 - ppos_start).to_le_bytes());
+
+            let mut ords = Vec::new();
+            for (ord, _) in docs {
+                ords.push(u64::from(ord - min_ord));
+                min_ord = ord + 1;
+            }
+            let tfs = || docs.iter().map(|(_, p)| p.len() as u64 - 1);
+            let ord_bits = compute_num_bits(*ords.iter().max().unwrap());
+            let tf_bits = compute_num_bits(tfs().max().unwrap());
+            blocks.extend_from_slice(&[docs.len() as u8 - 1, ord_bits, tf_bits]);
+            pack(ords.into_iter(), ord_bits, &mut blocks);
+            pack(tfs(), tf_bits, &mut blocks);
+
+            let vals = || {
+                docs.iter().flat_map(|(_, p)| {
+                    std::iter::once(u64::from(p[0]))
+                        .chain(p.windows(2).map(|w| u64::from(w[1] - w[0] - 1)))
+                })
+            };
+            let mut pos_bits = compute_num_bits(vals().max().unwrap());
+            if pos_bits == 0 && tf_bits > 0 {
+                pos_bits = 1;
+            }
+            ppos.push(pos_bits);
+            pack(vals(), pos_bits, &mut ppos);
+        }
+        pix.extend_from_slice(&blocks);
+        dict.push((
+            term,
+            TermMeta {
+                df: postings.len() as u32,
+                total_tf: postings.iter().map(|(_, p)| p.len() as u64).sum(),
+                post_range: post_start..pix.len() as u64,
+                ppos_range: ppos_start..ppos.len() as u64,
+            },
+        ));
+    }
+
+    let (max_key, min_key) = (docs[0].key.to_be_bytes(), docs[docs.len() - 1].key.to_be_bytes());
+    let doc_count = docs.len() as u32;
+    let total_tokens = metas.iter().map(|m| u64::from(m.dl)).sum();
+    finalize_pix_after_postings(&mut pix, &metas, &dict, doc_count, total_tokens, min_key, max_key)
+        .unwrap();
+    let mut sid_bitmap_bytes = Vec::new();
+    sids.serialize_into(&mut sid_bitmap_bytes).unwrap();
+    BuiltSplitTriplet {
+        pix_bytes: pix,
+        ppos_bytes: ppos,
+        pdc_bytes: pdc.finish().unwrap(),
+        doc_count,
+        total_tokens,
+        min_key,
+        max_key,
+        sid_bitmap_bytes,
+        min_rules_ver: docs.iter().map(|d| d.rules_ver).min().unwrap(),
+    }
 }

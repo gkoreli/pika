@@ -25,9 +25,9 @@ use crate::{CoreError, CoreResult, EngineConfig, index_triplet_keys, sql_params}
 
 use super::ValidatedPdcReader;
 use super::codec::{
-    DictStreamCursor, DocMeta, META_PAGE_DOCS, PdcDoc, PixReader, SKIP_ENTRY_BYTES, SkipEntry,
-    SplitInputDoc, SplitInputDocRef, StreamedDictSource, StreamingPdcWriter,
-    StreamingTermPostingWriter, TermMeta, TermMetaSSTable, decode_ppos_block,
+    DictStreamCursor, DocMeta, META_PAGE_DOCS, PdcDoc, PixReader, PposBlockLayout,
+    SKIP_ENTRY_BYTES, SkipEntry, SplitInputDoc, SplitInputDocRef, StreamedDictSource,
+    StreamingPdcWriter, StreamingTermPostingWriter, TermMeta, TermMetaSSTable,
     decode_posting_block, decode_skip_table, finalize_pix_streaming_dict, is_doc_dead,
     stream_write_split_triplet,
 };
@@ -990,7 +990,8 @@ impl DictSpillState {
 
 /// Block-by-block streaming cursor for one input segment's postings & positions for a single term.
 /// Exploits the Phase-A invariant that surviving `new_ord` values within any single input segment
-/// are strictly monotonic, enabling `O(128)`-doc K-way streaming merge without buffering positions.
+/// are strictly monotonic, enabling `O(128)`-doc K-way streaming merge. Holds the ordinals of one
+/// block; positions are read and decoded one document at a time, when it is taken.
 struct TermSourceStream {
     input_idx: usize,
     tmeta: TermMeta,
@@ -998,8 +999,11 @@ struct TermSourceStream {
     blocks_base: u64,
     next_block_idx: usize,
     prev_last_ord: Option<u32>,
-    cur_docs: Vec<(u32, Vec<u32>)>,
+    /// Live documents of the current block: `(new_ord, index in the block)`.
+    cur_docs: Vec<(u32, usize)>,
     cur_pos: usize,
+    /// Start of the current block in the `.ppos` object, and the place of each document in it.
+    cur_ppos: Option<(u64, PposBlockLayout)>,
 }
 
 impl TermSourceStream {
@@ -1056,6 +1060,7 @@ impl TermSourceStream {
             prev_last_ord: None,
             cur_docs: Vec::new(),
             cur_pos: 0,
+            cur_ppos: None,
         };
         if stream
             .load_next_live_block(objs, pix_reader, ppos_reader, ord_map)
@@ -1072,10 +1077,22 @@ impl TermSourceStream {
         self.cur_docs.get(self.cur_pos).map(|(ord, _)| *ord)
     }
 
-    fn take_current_positions(&mut self) -> Vec<u32> {
-        let positions = std::mem::take(&mut self.cur_docs[self.cur_pos].1);
+    async fn take_current_positions(
+        &mut self,
+        objs: &impl Objects,
+        ppos_reader: &mut SequentialRangeReader,
+    ) -> CoreResult<Vec<u32>> {
+        let (_, doc_idx) = self.cur_docs[self.cur_pos];
         self.cur_pos += 1;
-        positions
+        let (block_start, layout) = self
+            .cur_ppos
+            .as_ref()
+            .expect("a block with live documents has its positions located");
+        let range = layout.doc_range(doc_idx)?;
+        let bytes = ppos_reader
+            .read_range(objs, block_start + range.start, block_start + range.end)
+            .await?;
+        Ok(layout.decode_doc(doc_idx, bytes)?)
     }
 
     async fn advance_after_take(
@@ -1107,6 +1124,7 @@ impl TermSourceStream {
     ) -> CoreResult<bool> {
         self.cur_docs.clear();
         self.cur_pos = 0;
+        self.cur_ppos = None;
         while self.next_block_idx < self.skips.len() {
             let b_idx = self.next_block_idx;
             self.next_block_idx += 1;
@@ -1146,8 +1164,7 @@ impl TermSourceStream {
             let blk = decode_posting_block(blk_bytes, expected_min)?;
             self.prev_last_ord = Some(skip.last_ord);
 
-            let mut any_live = false;
-            for &old_ord in &blk.ords {
+            for (doc_idx, &old_ord) in blk.ords.iter().enumerate() {
                 let mapped = ord_map
                     .get(old_ord as usize)
                     .copied()
@@ -1155,10 +1172,10 @@ impl TermSourceStream {
                         CoreError::BadRequest("merge posting old_ord out of bounds".into())
                     })?;
                 if mapped != u32::MAX {
-                    any_live = true;
+                    self.cur_docs.push((mapped, doc_idx));
                 }
             }
-            if !any_live {
+            if self.cur_docs.is_empty() {
                 continue;
             }
 
@@ -1182,17 +1199,11 @@ impl TermSourceStream {
                     "corrupt merge ppos_block_rel_off".into(),
                 ));
             }
-            let ppos_blk_bytes = ppos_reader.read_range(objs, ppos_start, ppos_end).await?;
-            let doc_positions = decode_ppos_block(ppos_blk_bytes, &blk.tfs)?;
-            for (old_ord, positions) in blk.ords.into_iter().zip(doc_positions) {
-                let new_ord = ord_map[old_ord as usize];
-                if new_ord != u32::MAX {
-                    self.cur_docs.push((new_ord, positions));
-                }
-            }
-            if !self.cur_docs.is_empty() {
-                return Ok(true);
-            }
+            let head_end = ppos_end.min(ppos_start.saturating_add(1));
+            let head = ppos_reader.read_range(objs, ppos_start, head_end).await?;
+            let layout = PposBlockLayout::new(head, &blk.tfs, ppos_end - ppos_start)?;
+            self.cur_ppos = Some((ppos_start, layout));
+            return Ok(true);
         }
         Ok(false)
     }
@@ -1993,7 +2004,9 @@ where
         let mut last_pushed_ord: Option<u32> = None;
         while let Some(Reverse((new_ord, slot))) = ord_heap.pop() {
             let idx = streams[slot].input_idx;
-            let positions = streams[slot].take_current_positions();
+            let positions = streams[slot]
+                .take_current_positions(objs, &mut ppos_seq_readers[idx])
+                .await?;
             if last_pushed_ord != Some(new_ord) {
                 pw.push_doc(objs, &mut ppos_writer, &upload_sink, new_ord, &positions)
                     .await?;

@@ -15,7 +15,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
-use common::{ManualClock, RealZstd, RusqliteMeta, SeqIdGen, session_batch};
+use common::{
+    ManualClock, RealZstd, RusqliteMeta, SeqIdGen, old_split_triplet, seed_session, session_batch,
+};
 
 use pika_core::catalog::{
     self, SegmentRow, SessionCatalogRow, list_index_segments, list_segments,
@@ -24,7 +26,8 @@ use pika_core::fold::extract_line;
 use pika_core::ingest::{PrepareOutcome, commit_batch_tx, prepare_batch};
 use pika_core::mem_cap::{
     CapAlloc, IsolateMemoryPool, IsolateRole, MemOpClass, PERMIT_EDGE_INGEST_PREPARE, PikaMemoryPoolExt,
-    PERMIT_EDGE_PAGED_READ, PERMIT_EDGE_PUBLIC_TWO_PASS_READ, PERMIT_QUEUE_COMPACT_SPLITS,
+    PERMIT_EDGE_PAGED_READ, PERMIT_EDGE_PUBLIC_TWO_PASS_READ, PERMIT_EDGE_SEARCH,
+    PERMIT_QUEUE_COMPACT_SPLITS,
     PERMIT_QUEUE_SEAL_SLICE, assert_mem_cap, assert_mem_cap_sync, measure_mem_cap_sync,
 };
 use pika_core::object_writer::{BufferedObjectWriter, SlabPool};
@@ -1061,6 +1064,112 @@ async fn four_split_100k_doc_merge_index_segments_under_64mib() {
     assert_eq!(page.items.len(), 1);
     assert_eq!(page.items[0].session_id, "sess-4");
     assert_eq!(page.items[0].seq, 2_777);
+}
+
+// ============================================================================
+// Test 5b: position blocks of the largest size earlier releases wrote (4,194,304 positions, 8 MiB)
+//          -> phrase search <= 16 MiB, 4-split merge <= 64 MiB
+// ============================================================================
+
+#[tokio::test]
+async fn audit_35_largest_old_position_blocks_are_searched_and_merged_within_their_permits() {
+    const DOCS: u32 = 128;
+    const TF: usize = 32_768;
+    let _guard = suite_lock().lock().await;
+
+    let meta = RusqliteMeta::in_memory_initialized().unwrap();
+    let objs = DiskObjects::new("old-ppos-blocks");
+    let codec = RealZstd;
+    let clock = ManualClock::new(1_700_000_000_000);
+    let id_gen = SeqIdGen::new();
+    let cfg = EngineConfig::default();
+    let matches_of_first_session = async || {
+        let params = SearchRequestParams {
+            q: Some("\"a a\""),
+            group: Some("session"),
+            scope: SearchReadScope::Owner,
+            ..SearchRequestParams::default()
+        };
+        SlabPool::global().clear();
+        let res = assert_mem_cap(
+            PERMIT_EDGE_SEARCH,
+            run_search(&cfg, &meta, &objs, &codec, &clock, "default", &params),
+        )
+        .await
+        .unwrap();
+        let SearchResults::Sessions(page) = res else {
+            panic!("expected Sessions search result");
+        };
+        let of_first = page.items.iter().find(|s| s.session_id == "sess-1").unwrap();
+        (page.items.len(), of_first.matches)
+    };
+
+    let mut split_ids = Vec::new();
+    for sid in 1..=4u32 {
+        meta.tx(|tx| {
+            let id = format!("sess-{sid}");
+            seed_session(tx, sid, &id, Some("proj"), Some("T"), None, 1_700_000_000_000, 1)
+        })
+        .unwrap();
+        // The documents of the four splits alternate, so that the merge reads all blocks at once.
+        // One late first position makes every position of the block take 16 bits.
+        let docs = (0..DOCS)
+            .map(|seq| SplitInputDoc {
+                key: DocKey {
+                    at_ms: 1_700_000_000_000 + i64::from(seq * 4 + sid),
+                    sid,
+                    seq,
+                    part: 0,
+                },
+                kind: SearchKind::Assistant,
+                entry_id: None,
+                rules_ver: RULES_VERSION,
+                text: "b ".repeat(if seq == 77 { 40_000 } else { 0 }) + &"a ".repeat(TF),
+            })
+            .collect();
+        let built = old_split_triplet(&codec, docs);
+        let split_id = id_gen.next_ulid(clock.now_ms());
+        let (pix_key, ppos_key, pdc_key) = index_triplet_keys("default", &split_id);
+        let [pix_bytes, ppos_bytes, pdc_bytes] =
+            [&built.pix_bytes, &built.ppos_bytes, &built.pdc_bytes].map(|b| b.len() as u64);
+        assert!(ppos_bytes > 8 * 1024 * 1024, "ppos of {ppos_bytes} B");
+        objs.put(&pix_key, built.pix_bytes).await.unwrap();
+        objs.put(&ppos_key, built.ppos_bytes).await.unwrap();
+        objs.put(&pdc_key, built.pdc_bytes).await.unwrap();
+        let seg_row = catalog::IndexSegmentRow {
+            id: split_id.clone(),
+            byte_size: pix_bytes + ppos_bytes + pdc_bytes,
+            pix_bytes,
+            ppos_bytes,
+            pdc_bytes,
+            min_key: built.min_key,
+            max_key: built.max_key,
+            docs: built.doc_count,
+            tokens: built.total_tokens,
+            sid_bitmap: built.sid_bitmap_bytes,
+            rules_ver: built.min_rules_ver,
+            built_gen: 0,
+        };
+        meta.tx(|tx| catalog::insert_index_segment(tx, &seg_row))
+            .unwrap();
+        split_ids.push(split_id);
+        if sid == 1 {
+            assert_eq!(matches_of_first_session().await, (1, i64::from(DOCS)));
+        }
+    }
+
+    SlabPool::global().clear();
+    let merged = assert_mem_cap(
+        PERMIT_QUEUE_COMPACT_SPLITS,
+        merge_index_segments(
+            &cfg, &meta, &objs, &codec, &clock, &id_gen, "default", &split_ids,
+        ),
+    )
+    .await
+    .unwrap()
+    .expect("merge must produce 1 combined split");
+    assert_eq!(merged.docs, 4 * DOCS);
+    assert_eq!(matches_of_first_session().await, (4, i64::from(DOCS)));
 }
 
 // ============================================================================

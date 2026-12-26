@@ -37,7 +37,17 @@ pub const MAX_PREFIX_DICT_RANGE_BYTES: u64 = 2 * 1024 * 1024;
 pub const MAX_PREFIX_POSTINGS_RANGE_BYTES: u64 = 2 * 1024 * 1024;
 pub const FOOTER_TAIL_READ_BYTES: usize = 64 * 1024;
 pub const SKIP_ENTRY_BYTES: usize = 16;
+/// Most positions [`decode_ppos_block`] decodes, since it decodes a block as a whole.
 pub const MAX_PPOS_BLOCK_VALS: usize = 1_048_576;
+/// Most positions of a written `.ppos` block, and so of one document's occurrences of a term.
+/// Releases up to 0.9.1 refuse blocks over [`MAX_PPOS_BLOCK_VALS`].
+pub const MAX_PPOS_WRITTEN_BLOCK_VALS: usize = 262_144;
+/// Most positions of a `.ppos` block that a reader accepts: releases up to 0.9.1 cut blocks by
+/// documents only, and 128 documents of 64 KiB hold a one-letter word 32,768 times each.
+pub const MAX_PPOS_READ_BLOCK_VALS: usize = 4_194_304;
+/// Most encoded bytes a reader fetches for the positions of one document: a written block's worth
+/// at the 32 bits that the widest position takes.
+pub const MAX_PPOS_DOC_BYTES: u64 = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -242,17 +252,16 @@ pub struct PostingBlock {
     pub tfs: Vec<u32>,
 }
 
-fn init_posting_skip_table(pix: &mut Vec<u8>, df: u32) -> StoreResult<u32> {
-    if df == 0 {
-        return Err(StoreError::InvalidInput("cannot write empty term postings".into()));
+/// Appends `[skip_count][skip_table]`, which precede the posting blocks of a term.
+fn write_skip_table(skips: &[SkipEntry], out: &mut Vec<u8>) -> StoreResult<()> {
+    out.reserve(4 + skips.len() * SKIP_ENTRY_BYTES);
+    out.extend_from_slice(&u32::try_from(skips.len())?.to_le_bytes());
+    for s in skips {
+        out.extend_from_slice(&s.last_ord.to_le_bytes());
+        out.extend_from_slice(&s.post_block_rel_off.to_le_bytes());
+        out.extend_from_slice(&s.ppos_block_rel_off.to_le_bytes());
     }
-    let skip_count = df.div_ceil(POSTINGS_BLOCK_DOCS as u32);
-    pix.extend_from_slice(&skip_count.to_le_bytes());
-    let skip_bytes = (skip_count as usize)
-        .checked_mul(SKIP_ENTRY_BYTES)
-        .ok_or_else(|| StoreError::InvalidInput("skip table size overflow".into()))?;
-    pix.resize(pix.len() + skip_bytes, 0);
-    Ok(skip_count)
+    Ok(())
 }
 
 fn validate_posting_doc(
@@ -270,7 +279,71 @@ fn validate_posting_doc(
             "non-increasing local_ord {local_ord} after {prev}"
         )));
     }
+    if positions.len() > MAX_PPOS_WRITTEN_BLOCK_VALS {
+        return Err(StoreError::InvalidInput(format!(
+            "posting doc {local_ord} has {} positions of one term, over the block limit of {MAX_PPOS_WRITTEN_BLOCK_VALS}",
+            positions.len()
+        )));
+    }
     Ok(u32::try_from(positions.len())?)
+}
+
+/// Documents of one term buffered for its next block. Both posting writers cut blocks by it, so
+/// that they cut them at the same documents. A block may hold fewer than [`POSTINGS_BLOCK_DOCS`]
+/// documents: readers go by the stored counts and never derive them from `df`.
+struct BlockBuf {
+    ords: Vec<u32>,
+    tfs: Vec<u32>,
+    /// Positions of all buffered documents, one document after the other.
+    positions: Vec<u32>,
+}
+
+impl BlockBuf {
+    fn new() -> Self {
+        Self {
+            ords: Vec::with_capacity(POSTINGS_BLOCK_DOCS),
+            tfs: Vec::with_capacity(POSTINGS_BLOCK_DOCS),
+            positions: Vec::new(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.ords.is_empty()
+    }
+
+    /// True when the buffered block has to be written before a document with `tf` positions is
+    /// pushed, which would take it over [`MAX_PPOS_WRITTEN_BLOCK_VALS`].
+    fn must_flush_before(&self, tf: u32) -> bool {
+        !self.is_empty() && self.positions.len() + tf as usize > MAX_PPOS_WRITTEN_BLOCK_VALS
+    }
+
+    fn is_full(&self) -> bool {
+        self.ords.len() == POSTINGS_BLOCK_DOCS
+    }
+
+    fn push(&mut self, local_ord: u32, tf: u32, positions: &[u32]) {
+        self.ords.push(local_ord);
+        self.tfs.push(tf);
+        self.positions.extend_from_slice(positions);
+    }
+
+    fn doc_positions(&self) -> Vec<&[u32]> {
+        let mut rest = self.positions.as_slice();
+        self.tfs
+            .iter()
+            .map(|&tf| {
+                let (doc, tail) = rest.split_at(tf as usize);
+                rest = tail;
+                doc
+            })
+            .collect()
+    }
+
+    fn clear(&mut self) {
+        self.ords.clear();
+        self.tfs.clear();
+        self.positions.clear();
+    }
 }
 
 fn bitpack_u64s(vals: impl IntoIterator<Item = u64>, bits: u8, out: &mut Vec<u8>) -> StoreResult<()> {
@@ -283,20 +356,18 @@ fn bitpack_u64s(vals: impl IntoIterator<Item = u64>, bits: u8, out: &mut Vec<u8>
     packer.close(out).map_err(|e| StoreError::Io(e.into()))
 }
 
-fn encode_posting_and_ppos_block_payload<'a>(
+fn encode_posting_and_ppos_block(
     pix_blocks_out: &mut Vec<u8>,
     ppos_out: &mut Vec<u8>,
     prev_last_ord: Option<u32>,
-    buf_ords: &[u32],
-    buf_tfs: &[u32],
-    pos_slices: impl Fn() -> Vec<&'a [u32]>,
+    buf: &BlockBuf,
 ) -> StoreResult<u32> {
-    let last_ord = *buf_ords.last().unwrap();
-    let count = buf_ords.len();
+    let last_ord = *buf.ords.last().unwrap();
+    let count = buf.ords.len();
     let mut ord_deltas = Vec::with_capacity(count);
     let mut max_ord_delta = 0u64;
     let mut prev_expected = prev_last_ord.map_or(0, |p| p + 1);
-    for &ord in buf_ords {
+    for &ord in &buf.ords {
         let delta = u64::from(ord - prev_expected);
         max_ord_delta = max_ord_delta.max(delta);
         ord_deltas.push(delta);
@@ -305,7 +376,7 @@ fn encode_posting_and_ppos_block_payload<'a>(
 
     let mut tf_deltas = Vec::with_capacity(count);
     let mut max_tf_delta = 0u64;
-    for &tf in buf_tfs {
+    for &tf in &buf.tfs {
         let d = u64::from(tf - 1);
         max_tf_delta = max_tf_delta.max(d);
         tf_deltas.push(d);
@@ -319,7 +390,7 @@ fn encode_posting_and_ppos_block_payload<'a>(
     bitpack_u64s(ord_deltas, ord_bits, pix_blocks_out)?;
     bitpack_u64s(tf_deltas, tf_bits, pix_blocks_out)?;
 
-    let slices = pos_slices();
+    let slices = buf.doc_positions();
     let mut max_pos_val = 0u64;
     for positions in &slices {
         let mut prev = None::<u32>;
@@ -339,7 +410,7 @@ fn encode_posting_and_ppos_block_payload<'a>(
             prev = Some(pos);
         }
     }
-    let max_tf_in_block = buf_tfs.iter().copied().max().unwrap_or(0);
+    let max_tf_in_block = buf.tfs.iter().copied().max().unwrap_or(0);
     let mut pos_bits = compute_num_bits(max_pos_val);
     if pos_bits == 0 && max_tf_in_block > 1 {
         pos_bits = 1;
@@ -365,123 +436,96 @@ fn encode_posting_and_ppos_block_payload<'a>(
     Ok(last_ord)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn encode_posting_and_ppos_block<'a>(
-    pix: &mut Vec<u8>,
-    ppos_out: &mut Vec<u8>,
-    slot_off: usize,
-    post_block_rel_off: u32,
-    ppos_block_rel_off: u64,
-    prev_last_ord: Option<u32>,
-    buf_ords: &[u32],
-    buf_tfs: &[u32],
-    pos_slices: impl Fn() -> Vec<&'a [u32]>,
-) -> StoreResult<u32> {
-    let last_ord = *buf_ords.last().unwrap();
-    pix[slot_off..slot_off + 4].copy_from_slice(&last_ord.to_le_bytes());
-    pix[slot_off + 4..slot_off + 8].copy_from_slice(&post_block_rel_off.to_le_bytes());
-    pix[slot_off + 8..slot_off + 16].copy_from_slice(&ppos_block_rel_off.to_le_bytes());
-    encode_posting_and_ppos_block_payload(
-        pix,
-        ppos_out,
-        prev_last_ord,
-        buf_ords,
-        buf_tfs,
-        pos_slices,
-    )
-}
-
-/// Streaming single-term posting + position writer (`O(1)` per-block RAM).
+/// Single-term posting + position writer into whole-object buffers. Positions are written block by
+/// block; skip entries and posting blocks are held until [`Self::finish`], which knows their number.
 pub struct TermPostingWriter<'a> {
     pix: &'a mut Vec<u8>,
     ppos: &'a mut Vec<u8>,
     pix_term_start: u64,
     ppos_term_start: u64,
-    skip_count: u32,
-    skips_written: u32,
-    blocks_base_off: u64,
+    pix_blocks: Vec<u8>,
+    skips: Vec<SkipEntry>,
     prev_last_ord: Option<u32>,
     df: u32,
+    docs_pushed: u32,
     total_tf: u64,
-    buf_ords: Vec<u32>,
-    buf_tfs: Vec<u32>,
-    buf_positions: Vec<Vec<u32>>,
+    buf: BlockBuf,
 }
 
 impl<'a> TermPostingWriter<'a> {
     pub fn begin(pix: &'a mut Vec<u8>, ppos: &'a mut Vec<u8>, df: u32) -> StoreResult<Self> {
+        if df == 0 {
+            return Err(StoreError::InvalidInput("cannot write empty term postings".into()));
+        }
         let pix_term_start = u64::try_from(pix.len())?;
         let ppos_term_start = u64::try_from(ppos.len())?;
-        let skip_count = init_posting_skip_table(pix, df)?;
-        let blocks_base_off = u64::try_from(pix.len())?;
         Ok(Self {
             pix,
             ppos,
             pix_term_start,
             ppos_term_start,
-            skip_count,
-            skips_written: 0,
-            blocks_base_off,
+            pix_blocks: Vec::new(),
+            skips: Vec::new(),
             prev_last_ord: None,
             df,
+            docs_pushed: 0,
             total_tf: 0,
-            buf_ords: Vec::with_capacity(POSTINGS_BLOCK_DOCS),
-            buf_tfs: Vec::with_capacity(POSTINGS_BLOCK_DOCS),
-            buf_positions: Vec::with_capacity(POSTINGS_BLOCK_DOCS),
+            buf: BlockBuf::new(),
         })
     }
 
     pub fn push_doc(&mut self, local_ord: u32, positions: &[u32]) -> StoreResult<()> {
-        let prev = self.buf_ords.last().copied().or(self.prev_last_ord);
+        let prev = self.buf.ords.last().copied().or(self.prev_last_ord);
         let tf = validate_posting_doc(prev, local_ord, positions)?;
+        if self.buf.must_flush_before(tf) {
+            self.flush_block()?;
+        }
+        self.docs_pushed = self
+            .docs_pushed
+            .checked_add(1)
+            .ok_or_else(|| StoreError::InvalidInput("term df overflows u32".into()))?;
         self.total_tf = self.total_tf.saturating_add(u64::from(tf));
-        self.buf_ords.push(local_ord);
-        self.buf_tfs.push(tf);
-        self.buf_positions.push(positions.to_vec());
-        if self.buf_ords.len() == POSTINGS_BLOCK_DOCS {
+        self.buf.push(local_ord, tf, positions);
+        if self.buf.is_full() {
             self.flush_block()?;
         }
         Ok(())
     }
 
     fn flush_block(&mut self) -> StoreResult<()> {
-        if self.buf_ords.is_empty() {
+        if self.buf.is_empty() {
             return Ok(());
         }
-        let skip_idx = self.skips_written as usize;
-        if skip_idx >= self.skip_count as usize {
-            return Err(StoreError::InvalidInput("term posting df exceeded declared skip_count".into()));
-        }
-        let post_block_rel_off = u32::try_from(self.pix.len() as u64 - self.blocks_base_off)?;
+        let post_block_rel_off = u32::try_from(self.pix_blocks.len())?;
         let ppos_block_rel_off = self.ppos.len() as u64 - self.ppos_term_start;
-        let slot_off = self.pix_term_start as usize + 4 + skip_idx * SKIP_ENTRY_BYTES;
         let last_ord = encode_posting_and_ppos_block(
-            self.pix,
+            &mut self.pix_blocks,
             self.ppos,
-            slot_off,
+            self.prev_last_ord,
+            &self.buf,
+        )?;
+        self.skips.push(SkipEntry {
+            last_ord,
             post_block_rel_off,
             ppos_block_rel_off,
-            self.prev_last_ord,
-            &self.buf_ords,
-            &self.buf_tfs,
-            || self.buf_positions.iter().map(Vec::as_slice).collect(),
-        )?;
+        });
         self.prev_last_ord = Some(last_ord);
-        self.skips_written += 1;
-        self.buf_ords.clear();
-        self.buf_tfs.clear();
-        self.buf_positions.clear();
+        self.buf.clear();
         Ok(())
     }
 
+    /// Writes `[skip_count][skip_table][posting_blocks]` and checks that as many documents were
+    /// pushed as [`Self::begin`] was told.
     pub fn finish(mut self) -> StoreResult<TermMeta> {
         self.flush_block()?;
-        if self.skips_written != self.skip_count {
+        if self.docs_pushed != self.df {
             return Err(StoreError::InvalidInput(format!(
-                "term postings wrote {} blocks != declared skip_count {}",
-                self.skips_written, self.skip_count
+                "term postings hold {} docs != declared df {}",
+                self.docs_pushed, self.df
             )));
         }
+        write_skip_table(&self.skips, self.pix)?;
+        self.pix.extend_from_slice(&self.pix_blocks);
         Ok(TermMeta {
             df: self.df,
             total_tf: self.total_tf,
@@ -494,7 +538,8 @@ impl<'a> TermPostingWriter<'a> {
 /// Streaming single-term posting + position writer targeting [`BufferedObjectWriter`] sinks
 /// (`RFC-007` §3.2.1). Supports unknown upfront `df`: accumulates 16-byte [`SkipEntry`]s and
 /// compressed `.pix` posting blocks in reused scratch buffers while flushing `.ppos` blocks
-/// immediately every 128 docs (`O(128)` position RAM regardless of term frequency).
+/// immediately, every 128 docs or before [`MAX_PPOS_WRITTEN_BLOCK_VALS`] would be exceeded
+/// (one block of position RAM regardless of term frequency).
 pub struct StreamingTermPostingWriter<'a> {
     pix_blocks_buf: &'a mut Vec<u8>,
     skips_buf: &'a mut Vec<SkipEntry>,
@@ -504,10 +549,7 @@ pub struct StreamingTermPostingWriter<'a> {
     prev_last_ord: Option<u32>,
     df: u32,
     total_tf: u64,
-    buf_ords: Vec<u32>,
-    buf_tfs: Vec<u32>,
-    buf_positions: Vec<u32>,
-    buf_pos_lens: Vec<usize>,
+    buf: BlockBuf,
 }
 
 impl<'a> StreamingTermPostingWriter<'a> {
@@ -530,10 +572,7 @@ impl<'a> StreamingTermPostingWriter<'a> {
             prev_last_ord: None,
             df: 0,
             total_tf: 0,
-            buf_ords: Vec::with_capacity(POSTINGS_BLOCK_DOCS),
-            buf_tfs: Vec::with_capacity(POSTINGS_BLOCK_DOCS),
-            buf_positions: Vec::new(),
-            buf_pos_lens: Vec::with_capacity(POSTINGS_BLOCK_DOCS),
+            buf: BlockBuf::new(),
         }
     }
 
@@ -555,18 +594,18 @@ impl<'a> StreamingTermPostingWriter<'a> {
         E: From<StoreError>,
         S: UploadIdSink<E>,
     {
-        let prev = self.buf_ords.last().copied().or(self.prev_last_ord);
+        let prev = self.buf.ords.last().copied().or(self.prev_last_ord);
         let tf = validate_posting_doc(prev, local_ord, positions)?;
+        if self.buf.must_flush_before(tf) {
+            self.flush_block(objs, ppos_writer, sink).await?;
+        }
         self.df = self
             .df
             .checked_add(1)
             .ok_or_else(|| StoreError::InvalidInput("term df overflows u32".into()))?;
         self.total_tf = self.total_tf.saturating_add(u64::from(tf));
-        self.buf_ords.push(local_ord);
-        self.buf_tfs.push(tf);
-        self.buf_positions.extend_from_slice(positions);
-        self.buf_pos_lens.push(positions.len());
-        if self.buf_ords.len() == POSTINGS_BLOCK_DOCS {
+        self.buf.push(local_ord, tf, positions);
+        if self.buf.is_full() {
             self.flush_block(objs, ppos_writer, sink).await?;
         }
         Ok(())
@@ -583,30 +622,18 @@ impl<'a> StreamingTermPostingWriter<'a> {
         E: From<StoreError>,
         S: UploadIdSink<E>,
     {
-        if self.buf_ords.is_empty() {
+        if self.buf.is_empty() {
             return Ok(());
         }
         let post_block_rel_off =
             u32::try_from(self.pix_blocks_buf.len()).map_err(StoreError::from)?;
         let ppos_block_rel_off = ppos_writer.bytes_written() - self.ppos_term_start;
         self.ppos_blk_buf.clear();
-        let last_ord = encode_posting_and_ppos_block_payload(
+        let last_ord = encode_posting_and_ppos_block(
             self.pix_blocks_buf,
             self.ppos_blk_buf,
             self.prev_last_ord,
-            &self.buf_ords,
-            &self.buf_tfs,
-            || {
-                let mut off = 0usize;
-                self.buf_pos_lens
-                    .iter()
-                    .map(|&plen| {
-                        let s = &self.buf_positions[off..off + plen];
-                        off += plen;
-                        s
-                    })
-                    .collect()
-            },
+            &self.buf,
         )?;
         ppos_writer.write(objs, self.ppos_blk_buf, sink).await?;
         self.ppos_blk_buf.clear();
@@ -617,10 +644,7 @@ impl<'a> StreamingTermPostingWriter<'a> {
             ppos_block_rel_off,
         });
         self.prev_last_ord = Some(last_ord);
-        self.buf_ords.clear();
-        self.buf_tfs.clear();
-        self.buf_positions.clear();
-        self.buf_pos_lens.clear();
+        self.buf.clear();
         Ok(())
     }
 
@@ -642,19 +666,9 @@ impl<'a> StreamingTermPostingWriter<'a> {
             return Ok(None);
         }
         self.flush_block(objs, ppos_writer, sink).await?;
-        let skip_count = u32::try_from(self.skips_buf.len()).map_err(StoreError::from)?;
         // Reuse `ppos_blk_buf` to serialize `[skip_count][skip_table]` in one contiguous write.
         self.ppos_blk_buf.clear();
-        self.ppos_blk_buf
-            .reserve(4 + self.skips_buf.len() * SKIP_ENTRY_BYTES);
-        self.ppos_blk_buf.extend_from_slice(&skip_count.to_le_bytes());
-        for s in self.skips_buf.iter() {
-            self.ppos_blk_buf.extend_from_slice(&s.last_ord.to_le_bytes());
-            self.ppos_blk_buf
-                .extend_from_slice(&s.post_block_rel_off.to_le_bytes());
-            self.ppos_blk_buf
-                .extend_from_slice(&s.ppos_block_rel_off.to_le_bytes());
-        }
+        write_skip_table(self.skips_buf, self.ppos_blk_buf)?;
         pix_writer.write(objs, self.ppos_blk_buf, sink).await?;
         self.ppos_blk_buf.clear();
         pix_writer.write(objs, self.pix_blocks_buf, sink).await?;
@@ -796,21 +810,25 @@ fn unpack_ppos_run(
     val_start: u32,
     tf: usize,
 ) -> StoreResult<Vec<u32>> {
-    let mut raw_vals = vec![0u64; tf];
-    unpacker.get_range(val_start, data, &mut raw_vals);
+    let mut raw_vals = [0u64; 128];
     let mut positions = Vec::with_capacity(tf);
     let mut prev = None::<u32>;
-    for v in raw_vals {
-        let delta = u32::try_from(v)?;
-        let pos = match prev {
-            None => delta,
-            Some(p) => p
-                .checked_add(delta)
-                .and_then(|x| x.checked_add(1))
-                .ok_or_else(|| StoreError::InvalidInput("ppos delta overflow".into()))?,
-        };
-        positions.push(pos);
-        prev = Some(pos);
+    while positions.len() < tf {
+        let n = raw_vals.len().min(tf - positions.len());
+        let idx = val_start + positions.len() as u32;
+        unpacker.get_range(idx, data, &mut raw_vals[..n]);
+        for &v in &raw_vals[..n] {
+            let delta = u32::try_from(v)?;
+            let pos = match prev {
+                None => delta,
+                Some(p) => p
+                    .checked_add(delta)
+                    .and_then(|x| x.checked_add(1))
+                    .ok_or_else(|| StoreError::InvalidInput("ppos delta overflow".into()))?,
+            };
+            positions.push(pos);
+            prev = Some(pos);
+        }
     }
     Ok(positions)
 }
@@ -840,9 +858,14 @@ pub fn decode_ppos_doc(ppos_block_bytes: &[u8], val_start: usize, tf: u32) -> St
     unpack_ppos_run(&BitUnpacker::new(pos_bits), data, val_start_u32, tf_usize)
 }
 
-/// Decodes all docs' positions in a `.ppos` block given `tfs` from the corresponding `.pix` block.
-pub fn decode_ppos_block(ppos_block_bytes: &[u8], tfs: &[u32]) -> StoreResult<Vec<Vec<u32>>> {
-    let (pos_bits, data) = parse_ppos_header(ppos_block_bytes)?;
+/// Checks the term counts of a `.ppos` block, before anything is allocated by them, against
+/// `max_vals` and against the `data_len` bytes stored behind its header.
+fn check_ppos_block_vals(
+    pos_bits: u8,
+    tfs: &[u32],
+    max_vals: usize,
+    data_len: u64,
+) -> StoreResult<()> {
     let mut total_vals = 0u64;
     for &t in tfs {
         if pos_bits == 0 && t > 1 {
@@ -852,15 +875,89 @@ pub fn decode_ppos_block(ppos_block_bytes: &[u8], tfs: &[u32]) -> StoreResult<Ve
             .checked_add(u64::from(t))
             .ok_or_else(|| StoreError::InvalidInput("ppos total tf overflow".into()))?;
     }
-    if total_vals > MAX_PPOS_BLOCK_VALS as u64 || (pos_bits == 0 && total_vals > 256) {
+    if total_vals > max_vals as u64 || (pos_bits == 0 && total_vals > 256) {
         return Err(StoreError::InvalidInput("ppos block total_vals exceeds limit".into()));
     }
     let end_bit = total_vals
         .checked_mul(u64::from(pos_bits))
         .ok_or_else(|| StoreError::InvalidInput("ppos bit length overflow".into()))?;
-    if end_bit.div_ceil(8) > data.len() as u64 {
+    if end_bit.div_ceil(8) > data_len {
         return Err(StoreError::InvalidInput("truncated ppos block data".into()));
     }
+    Ok(())
+}
+
+/// Where the positions of each document of a `.ppos` block lie, so that a reader fetches and
+/// decodes one document at a time. Accepts blocks of up to [`MAX_PPOS_READ_BLOCK_VALS`] positions.
+#[derive(Clone, Debug)]
+pub struct PposBlockLayout {
+    pos_bits: u8,
+    /// Index of each document's first position in the block; behind the last document, their sum.
+    starts: Vec<u32>,
+}
+
+impl PposBlockLayout {
+    /// `head` holds at least the first byte of a block of `block_len` bytes, and `tfs` the term
+    /// counts from the corresponding `.pix` block.
+    pub fn new(head: &[u8], tfs: &[u32], block_len: u64) -> StoreResult<Self> {
+        let (pos_bits, _) = parse_ppos_header(head)?;
+        let data_len = block_len
+            .checked_sub(1)
+            .ok_or_else(|| StoreError::InvalidInput("empty ppos block".into()))?;
+        check_ppos_block_vals(pos_bits, tfs, MAX_PPOS_READ_BLOCK_VALS, data_len)?;
+        let mut starts = Vec::with_capacity(tfs.len() + 1);
+        let mut sum = 0u32;
+        starts.push(sum);
+        for &tf in tfs {
+            sum += tf;
+            starts.push(sum);
+        }
+        Ok(Self { pos_bits, starts })
+    }
+
+    fn doc_vals(&self, doc_idx: usize) -> StoreResult<Range<u32>> {
+        match self.starts.get(doc_idx..).and_then(|s| s.first_chunk::<2>()) {
+            Some(&[start, end]) => Ok(start..end),
+            None => Err(StoreError::InvalidInput("ppos doc_idx out of bounds".into())),
+        }
+    }
+
+    /// Bytes of the block that hold the positions of document `doc_idx`. Positions are packed
+    /// without gaps, but eight of them always fill whole bytes, so the range starts at the last
+    /// multiple of eight positions. It is never longer than [`MAX_PPOS_DOC_BYTES`].
+    pub fn doc_range(&self, doc_idx: usize) -> StoreResult<Range<u64>> {
+        let vals = self.doc_vals(doc_idx)?;
+        let bits = u64::from(self.pos_bits);
+        let start = 1 + u64::from(vals.start / 8) * bits;
+        let end = 1 + (u64::from(vals.end) * bits).div_ceil(8);
+        // No writer puts more into one document, and it would be decoded as a whole.
+        if vals.len() > MAX_PPOS_WRITTEN_BLOCK_VALS || end - start > MAX_PPOS_DOC_BYTES {
+            return Err(StoreError::InvalidInput("ppos doc exceeds limit".into()));
+        }
+        Ok(start..end)
+    }
+
+    /// Decodes the positions of document `doc_idx` from the bytes of its [`Self::doc_range`].
+    pub fn decode_doc(&self, doc_idx: usize, doc_bytes: &[u8]) -> StoreResult<Vec<u32>> {
+        let range = self.doc_range(doc_idx)?;
+        if doc_bytes.len() as u64 != range.end - range.start {
+            return Err(StoreError::InvalidInput("truncated ppos doc data".into()));
+        }
+        let vals = self.doc_vals(doc_idx)?;
+        unpack_ppos_run(
+            &BitUnpacker::new(self.pos_bits),
+            doc_bytes,
+            vals.start % 8,
+            vals.len(),
+        )
+    }
+}
+
+/// Decodes all docs' positions in a `.ppos` block given `tfs` from the corresponding `.pix` block.
+/// Holds the whole block decoded: readers of stored splits use [`PposBlockLayout`].
+pub fn decode_ppos_block(ppos_block_bytes: &[u8], tfs: &[u32]) -> StoreResult<Vec<Vec<u32>>> {
+    let (pos_bits, data) = parse_ppos_header(ppos_block_bytes)?;
+    check_ppos_block_vals(pos_bits, tfs, MAX_PPOS_BLOCK_VALS, data.len() as u64)?;
     let unpacker = BitUnpacker::new(pos_bits);
     let mut out = Vec::with_capacity(tfs.len());
     let mut idx = 0usize;
