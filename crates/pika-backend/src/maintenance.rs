@@ -69,6 +69,14 @@ pub const SEAL_RETRY_MS: i64 = 60_000;
 
 // A dispatched seal that never comes back is handed out again when its lease ends.
 const _: () = assert!(SEAL_HANDOUT_MS == EDGE_QUEUE_LEASE_TTL_MS);
+// `catalog::defer_due_seal` moves on every stream that is listed, for a retry as for a hand-out.
+const _: () = assert!(SEAL_RETRY_MS <= SEAL_HANDOUT_MS);
+
+/// How long a webhook delivery is kept that no node will get any more: a filtered, answered, or expired
+/// one.
+pub(crate) const BOT_DELIVERY_RETENTION_MS: i64 = 7 * 86_400 * 1_000;
+/// A delivery that waits for its node expires this long after its `expires_at`.
+pub(crate) const BOT_DELIVERY_EXPIRY_LAG_MS: i64 = 1;
 
 /// Steps of [`run_alarm_tick`], in the order in which they run.
 pub const STEP_WS: &str = "ws";
@@ -297,6 +305,17 @@ fn next_deadline(
         catalog::next_join_response_clear_at(r)?,
         // Seals an idle stream when nothing else happens.
         catalog::next_seal_due_ms(r, now_ms)?,
+        // The two rules of `ws_maintenance_tick` for webhook deliveries.
+        after(
+            "SELECT MIN(expires_at) FROM bot_webhook_deliveries
+             WHERE status IN ('buffered', 'dispatched') AND expires_at > ?1",
+            BOT_DELIVERY_EXPIRY_LAG_MS,
+        )?,
+        after(
+            "SELECT MIN(received_at) FROM bot_webhook_deliveries
+             WHERE status IN ('acked', 'expired', 'failed', 'rejected') AND received_at > ?1",
+            BOT_DELIVERY_RETENTION_MS,
+        )?,
         plan_hot_flush(cfg, r, hot, now_ms)?.1,
     ];
     Ok(deadlines.into_iter().chain(visitors).flatten().filter(|&t| t > now_ms).min())
@@ -622,7 +641,6 @@ pub fn ws_maintenance_tick(tx: &mut dyn MetaTx, now_ms: i64) -> CoreResult<WsMai
     catalog::prune_visitor_days(tx, now_ms)?;
 
     // Retention pruning for expired auth sessions, expired/old bot webhook deliveries, and old bot runs.
-    const BOT_DELIVERY_RETENTION_MS: i64 = 7 * 86_400 * 1_000;
     const BOT_RUN_RETENTION_MS: i64 = 30 * 86_400 * 1_000;
     tx.execute(
         "DELETE FROM auth_sessions WHERE expires_at <= ?1",
@@ -1100,11 +1118,16 @@ impl<M: Meta, O: Objects> AlarmTick<'_, M, O> {
                 req_id: None,
             };
             let result = self.run(msg).await;
-            // While the store is unavailable the streams behind these would fail too.
-            progress |= !result.as_ref().is_err_and(is_transient_job_err);
+            // While the store is unavailable the streams behind this one would fail too, and a race can
+            // be lost any number of times.
+            let transient = match &result {
+                Ok(outcome) => matches!(outcome, JobRunOutcome::Seal(SealOutcome::RetryConcurrent)),
+                Err(err) => is_transient_job_err(err),
+            };
             match result {
                 Ok(JobRunOutcome::Seal(SealOutcome::Sealed { .. })) => {
                     self.report.sealed_count += 1;
+                    progress = true;
                     continue;
                 }
                 Err(err @ CoreError::MemPoolBusy(_)) => {
@@ -1119,8 +1142,11 @@ impl<M: Meta, O: Objects> AlarmTick<'_, M, O> {
                 Err(err) => self.failed(STEP_SEAL, &err),
             }
             let retry_ms = self.clock.now_ms().saturating_add(SEAL_RETRY_MS);
-            let moved = self.tx(|tx| catalog::defer_due_seal(tx, stream_id, now_ms, retry_ms));
-            self.end(STEP_SEAL, moved);
+            // One that could not be moved on is due again in the next tick, and that is no progress.
+            match self.tx(|tx| catalog::defer_due_seal(tx, stream_id, now_ms, retry_ms)) {
+                Ok(moved) => progress |= moved && !transient,
+                Err(err) => self.failed(STEP_SEAL, &err),
+            }
         }
         // Streams beyond the limit, and what a slice left of a long tail.
         let at_ms = self.clock.now_ms();

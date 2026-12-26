@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::auth::WorkerConfig;
+use crate::maintenance::{BOT_DELIVERY_EXPIRY_LAG_MS, BOT_DELIVERY_RETENTION_MS};
 use crate::vault::{self, EncryptedSecret};
 use crate::ws_hub::{WsTransport, push_bot_webhook_to_node};
 
@@ -81,6 +82,8 @@ pub struct WebhookIngestInput<'a> {
 pub struct WebhookIngestResult {
     pub status: u16,
     pub body: Value,
+    /// When maintenance has to expire or delete the stored delivery if nothing happens to it.
+    pub cleanup_at_ms: i64,
 }
 
 fn generate_webhook_secret_hex() -> Result<String, BotError> {
@@ -666,6 +669,7 @@ pub fn ingest_signed_webhook<M: Meta>(
                 "reason": "filtered",
                 "deliveryId": row_id,
             }),
+            cleanup_at_ms: now_ms.saturating_add(BOT_DELIVERY_RETENTION_MS),
         });
     }
 
@@ -720,5 +724,6 @@ pub fn ingest_signed_webhook<M: Meta>(
             "deliveryId": row_id,
             "status": final_status,
         }),
+        cleanup_at_ms: expires_at.saturating_add(BOT_DELIVERY_EXPIRY_LAG_MS),
     })
 }

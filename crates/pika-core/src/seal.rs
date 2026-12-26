@@ -39,7 +39,7 @@ pub const SEAL_TAIL_CHUNKS: i64 = 128;
 /// How long a stream gets no line before its short tail is sealed.
 pub const SEAL_IDLE_MS: i64 = 30 * 60_000;
 /// Idle streams fall due at full minutes, so that one tick seals many of them.
-const SEAL_IDLE_ROUND_MS: i64 = 60_000;
+pub(crate) const SEAL_IDLE_ROUND_MS: i64 = 60_000;
 /// How long a stream that was handed out to be sealed is not handed out again.
 pub const SEAL_HANDOUT_MS: i64 = 120_000;
 

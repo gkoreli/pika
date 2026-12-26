@@ -7,12 +7,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use pika_backend::handlers::DispatchEffects;
-use pika_backend::jobs::{JobMessage, JobRunOutcome, run_job};
+use pika_backend::jobs::{JOB_QUARANTINE_RETRY_MS, JobMessage, JobRunOutcome, run_job};
 use pika_backend::maintenance::{
-    AlarmTickReport, StepFailure, job_outcome_needs_followup_alarm, run_alarm_tick,
+    AlarmTickReport, CODE_QUARANTINED, FAILED_STEP_RETRY_MS, SEAL_RETRY_MS, StepFailure,
+    job_outcome_needs_followup_alarm, run_alarm_tick,
 };
 use pika_backend::ws_hub::on_alarm_ws_with_ttl;
-use pika_core::catalog::{self, SETTING_PRICE_GEN};
+use pika_core::catalog::{self, RETIRED_OBJECT_RETRY_BACKOFF_MS, SETTING_PRICE_GEN};
 use pika_core::seal::SealOutcome;
 use pika_core::traits::{Clock, Meta, SqlVal};
 use pika_core::EngineConfig;
@@ -27,9 +28,8 @@ use crate::users::{UserHandle, UserRegistry};
 
 const SETTING_PRICE_SIG: &str = "price_table_sig";
 /// The longest time between two maintenance ticks. Several things have no deadline that anybody
-/// computes: expired browser sessions, webhook deliveries that expire, the mailbox of sessions without
-/// a connection, the counters in `rate_limits`, and `evict_idle`. Overdue work that cannot be done yet
-/// waits for this too.
+/// computes: expired browser sessions, the mailbox of sessions without a connection, the counters in
+/// `rate_limits`, and `evict_idle`. Overdue work that cannot be done yet waits for this too.
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(30);
 /// How long a tick that is due waits, so that a burst of requests gives one tick.
 const REQUEST_BURST: Duration = Duration::from_millis(250);
@@ -37,8 +37,27 @@ const RETRY_BASE_DELAY_MS: u64 = 50;
 const RETRY_MAX_DELAY_MS: u64 = 2_000;
 /// How often the log repeats a maintenance failure that goes on.
 const FAILURE_LOG_INTERVAL: Duration = Duration::from_secs(600);
+/// How long a failure stays away before it counts as recovered: longer than a step, a stream, or a
+/// deletion that failed waits for its next try. Ticks before that try have nothing to fail at.
+const RECOVERY_DELAY: Duration =
+    longer_than(&[FAILED_STEP_RETRY_MS, SEAL_RETRY_MS, RETIRED_OBJECT_RETRY_BACKOFF_MS]);
+/// The same for a step whose job is quarantined and gets a try only now and then.
+const QUARANTINED_RECOVERY_DELAY: Duration = longer_than(&[JOB_QUARANTINE_RETRY_MS]);
 /// Stands for the step in a failure that ends a user's tick outside its steps.
 const STEP_TICK: &str = "tick";
+
+/// Longer than each of `retry_delays_ms` by the time that may pass until a tick makes that try and ends.
+const fn longer_than(retry_delays_ms: &[i64]) -> Duration {
+    let mut longest_ms = 0;
+    let mut i = 0;
+    while i < retry_delays_ms.len() {
+        if retry_delays_ms[i] > longest_ms {
+            longest_ms = retry_delays_ms[i];
+        }
+        i += 1;
+    }
+    Duration::from_millis(longest_ms.unsigned_abs()).saturating_add(MAINTENANCE_INTERVAL)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum JobKey {
@@ -477,13 +496,15 @@ impl FailureLogLine {
 }
 
 struct OngoingFailure {
+    failed_at: Instant,
     logged_at: Instant,
     /// Failures since `logged_at`.
     unlogged: usize,
 }
 
 /// Decides what the log says about maintenance ticks: a failure at once, the same one again at most
-/// every [`FAILURE_LOG_INTERVAL`], and its end once. Holds only failures that go on.
+/// every [`FAILURE_LOG_INTERVAL`], and its end once, when it stayed away for [`RECOVERY_DELAY`]. Holds
+/// only failures whose end it has not told yet.
 #[derive(Default)]
 struct FailureLog {
     /// By `(uid, step, code)`.
@@ -491,6 +512,11 @@ struct FailureLog {
 }
 
 impl FailureLog {
+    /// Forgets the users that are gone: no tick will tell the end of their failures.
+    fn keep_users(&mut self, uids: &HashSet<String>) {
+        self.ongoing.retain(|(uid, ..), _| uids.contains(uid));
+    }
+
     /// A tick that ran its steps. One that was put off neither failed nor recovered.
     fn tick_ended(&mut self, uid: &str, report: &AlarmTickReport, now: Instant) -> Vec<FailureLogLine> {
         let ran = |step: &str| !report.deferred.iter().any(|s| s == step);
@@ -530,11 +556,12 @@ impl FailureLog {
             let key = (uid.to_owned(), step.to_owned(), code.to_owned());
             let count = match self.ongoing.entry(key) {
                 Entry::Vacant(slot) => {
-                    slot.insert(OngoingFailure { logged_at: now, unlogged: 0 });
+                    slot.insert(OngoingFailure { failed_at: now, logged_at: now, unlogged: 0 });
                     failed
                 }
                 Entry::Occupied(mut slot) => {
                     let ongoing = slot.get_mut();
+                    ongoing.failed_at = now;
                     ongoing.unlogged += failed;
                     if now.duration_since(ongoing.logged_at) < FAILURE_LOG_INTERVAL {
                         continue;
@@ -550,9 +577,17 @@ impl FailureLog {
                 message: message.to_owned(),
             });
         }
-        self.ongoing.retain(|(owner, step, code), _| {
+        let quarantined: BTreeSet<String> = self
+            .ongoing
+            .keys()
+            .filter(|(owner, _, code)| owner == uid && code == CODE_QUARANTINED)
+            .map(|(_, step, _)| step.clone())
+            .collect();
+        self.ongoing.retain(|(owner, step, code), ongoing| {
+            let delay =
+                if quarantined.contains(step) { QUARANTINED_RECOVERY_DELAY } else { RECOVERY_DELAY };
             let recovered =
-                owner == uid && ran(step) && !kinds.contains_key(&(step.as_str(), code.as_str()));
+                owner == uid && ran(step) && now.duration_since(ongoing.failed_at) > delay;
             if recovered {
                 lines.push(FailureLogLine::Recovered { step: step.clone(), code: code.clone() });
             }
@@ -598,6 +633,7 @@ async fn run_maintenance_loop(inner: Arc<SchedulerInner>, mut shutdown_rx: watch
             tokio::task::spawn_blocking(move || inner_uids.users.known_uids()).await
         {
             uids.extend(disk_uids);
+            failure_log.keep_users(&uids);
         }
         for uid in uids {
             let user = match inner.users.get_or_open_async(&uid).await {
@@ -654,11 +690,20 @@ async fn run_maintenance_loop(inner: Arc<SchedulerInner>, mut shutdown_rx: watch
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    use pika_backend::maintenance::SETTING_LAST_RECONCILE_MS;
+    use pika_core::ingest::{
+        Batch, CommitOutcome, PrepareOutcome, StreamBatch, commit_batch_tx, prepare_batch,
+    };
+    use pika_core::pricing::PriceTable;
     use pika_core::traits::MetaReadExt;
 
     use super::*;
 
     const TICK: Duration = Duration::from_secs(27);
+    /// Long enough without a failure for its recovery.
+    const AWAY: Duration = RECOVERY_DELAY.saturating_add(Duration::from_millis(1));
 
     fn report(failures: &[(&str, &str)], deferred: &[&str]) -> AlarmTickReport {
         AlarmTickReport {
@@ -727,7 +772,7 @@ mod tests {
         );
         // The end of one failure ends neither the others nor those of another user.
         let left = report(&[("flush", "bad_request"), ("gc", "bad_request")], &[]);
-        assert_eq!(log.tick_ended("ann", &left, now + TICK * 2), [recovered("flush", "not_found")]);
+        assert_eq!(log.tick_ended("ann", &left, now + TICK + AWAY), [recovered("flush", "not_found")]);
         assert_eq!(log.ongoing.len(), 3);
     }
 
@@ -752,12 +797,83 @@ mod tests {
         let healthy = report(&[], &[]);
         assert_eq!(log.tick_ended("ann", &healthy, now), []);
         log.tick_ended("ann", &broken, now);
-        assert_eq!(log.tick_ended("bob", &healthy, now + TICK), []);
-        assert_eq!(log.tick_ended("ann", &healthy, now + TICK), [recovered("compact", "quarantined")]);
+        let away = now + QUARANTINED_RECOVERY_DELAY + Duration::from_millis(1);
+        assert_eq!(log.tick_ended("bob", &healthy, away), []);
+        assert_eq!(log.tick_ended("ann", &healthy, away), [recovered("compact", "quarantined")]);
         assert!(log.ongoing.is_empty());
-        assert_eq!(log.tick_ended("ann", &healthy, now + TICK * 2), []);
+        assert_eq!(log.tick_ended("ann", &healthy, away + TICK), []);
         // A new failure is news again.
-        assert_eq!(log.tick_ended("ann", &broken, now + TICK * 3), [failing("compact", "quarantined", 1)]);
+        assert_eq!(log.tick_ended("ann", &broken, away + TICK * 2), [failing("compact", "quarantined", 1)]);
+    }
+
+    /// Ticks in which the step has nothing to do yet look like healthy ones.
+    #[test]
+    fn audit_15_failure_ends_only_after_every_retry_could_have_failed() {
+        for retry_ms in [FAILED_STEP_RETRY_MS, SEAL_RETRY_MS, RETIRED_OBJECT_RETRY_BACKOFF_MS] {
+            assert!(RECOVERY_DELAY >= Duration::from_millis(retry_ms as u64) + MAINTENANCE_INTERVAL);
+        }
+        let mut log = FailureLog::default();
+        let start = Instant::now();
+        let broken = report(&[("gc", "service_unavailable")], &[]);
+        let healthy = report(&[], &[]);
+        assert_eq!(log.tick_ended("ann", &broken, start), [failing("gc", "service_unavailable", 1)]);
+        assert_eq!(log.tick_ended("ann", &healthy, start + RECOVERY_DELAY), []);
+        // It fails again, and the time starts again.
+        assert_eq!(log.tick_ended("ann", &broken, start + RECOVERY_DELAY), []);
+        let failed_at = start + RECOVERY_DELAY;
+        for at in [failed_at + TICK, failed_at + RECOVERY_DELAY] {
+            assert_eq!(log.tick_ended("ann", &healthy, at), []);
+        }
+        // A tick that puts the step off does not know.
+        assert_eq!(log.tick_ended("ann", &report(&[], &["gc"]), failed_at + AWAY), []);
+        assert_eq!(log.tick_ended("ann", &healthy, failed_at + AWAY), [recovered("gc", "service_unavailable")]);
+        assert_eq!(log.tick_ended("ann", &healthy, failed_at + AWAY * 2), []);
+    }
+
+    /// The try once an hour fails as before the quarantine, and in between the step says `quarantined`,
+    /// or nothing while the job is not due.
+    #[test]
+    fn audit_15_quarantined_job_has_not_recovered_between_two_tries() {
+        const HOUR: Duration = Duration::from_secs(3_600);
+        let mut log = FailureLog::default();
+        let start = Instant::now();
+        let broken = report(&[("flush", "bad_request")], &[]);
+        let held = report(&[("flush", CODE_QUARANTINED)], &[]);
+        let healthy = report(&[], &[]);
+        let mut recoveries = Vec::new();
+        let mut tell = |report: &AlarmTickReport, at: Duration| {
+            let lines = log.tick_ended("ann", report, start + at);
+            recoveries.extend(lines.into_iter().filter(|l| matches!(l, FailureLogLine::Recovered { .. })));
+            recoveries.len()
+        };
+        for hour in 0..4 {
+            let tried = (HOUR + MAINTENANCE_INTERVAL) * hour;
+            assert_eq!(tell(&broken, tried), 0, "hour {hour}");
+            for tick in 1..120 {
+                let report = if (40..80).contains(&tick) { &healthy } else { &held };
+                assert_eq!(tell(report, tried + MAINTENANCE_INTERVAL * tick), 0, "hour {hour}, tick {tick}");
+            }
+        }
+        for tick in 0..400 {
+            tell(&healthy, HOUR * 5 + MAINTENANCE_INTERVAL * tick);
+        }
+        assert_eq!(recoveries, [recovered("flush", "bad_request"), recovered("flush", CODE_QUARANTINED)]);
+        assert!(log.ongoing.is_empty());
+    }
+
+    #[test]
+    fn audit_15_log_forgets_users_that_are_gone() {
+        let mut log = FailureLog::default();
+        let now = Instant::now();
+        let broken = report(&[("flush", "bad_request"), ("gc", "bad_request")], &[]);
+        for uid in ["ann", "bob"] {
+            log.tick_ended(uid, &broken, now);
+        }
+        log.keep_users(&HashSet::from(["ann".to_owned(), "eve".to_owned()]));
+        assert_eq!(log.ongoing.len(), 2);
+        assert_eq!(log.tick_ended("ann", &broken, now + TICK), []);
+        log.keep_users(&HashSet::new());
+        assert!(log.ongoing.is_empty());
     }
 
     #[test]
@@ -788,10 +904,10 @@ mod tests {
         assert_eq!(stop("open", now + TICK), []);
         assert_eq!(stop("open", now + FAILURE_LOG_INTERVAL), [stopped("open", 2)]);
         // It got further this time, but says nothing about the steps.
-        let later = now + FAILURE_LOG_INTERVAL + TICK;
+        let later = now + FAILURE_LOG_INTERVAL + AWAY;
         assert_eq!(stop("panic", later), [stopped("panic", 1), recovered("tick", "open")]);
         assert_eq!(
-            log.tick_ended("ann", &report(&[], &[]), later + TICK),
+            log.tick_ended("ann", &report(&[], &[]), later + AWAY),
             [recovered("gc", "service_unavailable"), recovered("tick", "panic")]
         );
         assert!(log.ongoing.is_empty());
@@ -814,8 +930,9 @@ mod tests {
         for _ in 0..100 {
             let mut log = FailureLog::default();
             let mut now = Instant::now();
-            // `(uid, step, code)` of what goes on: when it was last logged, and failures since then.
-            let mut ongoing: BTreeMap<(&str, &str, &str), (Instant, usize)> = BTreeMap::new();
+            // `(uid, step, code)` of what goes on: when it was last logged, failures since then, and when
+            // it failed last.
+            let mut ongoing: BTreeMap<(&str, &str, &str), (Instant, usize, Instant)> = BTreeMap::new();
             for _ in 0..200 {
                 now += Duration::from_secs(random(240));
                 let uid = ["ann", "bob"][random(2) as usize];
@@ -844,15 +961,20 @@ mod tests {
                 let mut expected = Vec::new();
                 for (&(step, code), &failed) in &counts {
                     let first = !ongoing.contains_key(&(uid, step, code));
-                    let (logged_at, since) = ongoing.entry((uid, step, code)).or_insert((now, 0));
+                    let (logged_at, since, failed_at) = ongoing.entry((uid, step, code)).or_insert((now, 0, now));
                     *since += failed;
+                    *failed_at = now;
                     if first || now.duration_since(*logged_at) >= Duration::from_secs(600) {
                         expected.push(failing(step, code, *since));
                         (*logged_at, *since) = (now, 0);
                     }
                 }
-                ongoing.retain(|&(owner, step, code), _| {
-                    let ends = owner == uid && ran.contains(&step) && !counts.contains_key(&(step, code));
+                let held: Vec<&str> =
+                    ongoing.keys().filter(|k| k.0 == uid && k.2 == "quarantined").map(|k| k.1).collect();
+                ongoing.retain(|&(owner, step, code), &mut (_, _, failed_at)| {
+                    // An hour, or the five minutes of a deletion, and half a minute more.
+                    let away = Duration::from_secs(if held.contains(&step) { 3_630 } else { 330 });
+                    let ends = owner == uid && ran.contains(&step) && now.duration_since(failed_at) > away;
                     if ends {
                         expected.push(recovered(step, code));
                     }
@@ -868,6 +990,124 @@ mod tests {
             }
         }
         assert!(warnings > 1_000 && recoveries > 1_000, "{warnings} warnings, {recoveries} recoveries");
+    }
+
+    struct TestClock(AtomicI64);
+
+    impl Clock for TestClock {
+        fn now_ms(&self) -> i64 {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    /// The maintenance of one user at simulated times: each tick runs when the loop would run it, and
+    /// all of them go through the log.
+    struct Simulation {
+        dir: tempfile::TempDir,
+        user: Arc<UserHandle>,
+        objects: LocalObjects,
+        clock: TestClock,
+        log: FailureLog,
+        start: Instant,
+    }
+
+    impl Simulation {
+        /// A user with `streams` tails that are due, and no other work.
+        async fn new(streams: usize) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let user = UserRegistry::new(dir.path()).get_or_open("ann").unwrap();
+            let objects = LocalObjects::new(dir.path().join("objects")).unwrap();
+            let clock = TestClock(AtomicI64::new(NOW));
+            let cfg = EngineConfig::default();
+            let header = |n| serde_json::json!({ "type": "session", "id": format!("s{n}"), "cwd": "/w" }).to_string();
+            let batch = Batch {
+                client: None,
+                streams: (0..streams)
+                    .map(|n| StreamBatch {
+                        key: format!("session:s{n}"),
+                        kind: "session".to_owned(),
+                        lines: vec![header(n)],
+                        ..Default::default()
+                    })
+                    .collect(),
+            };
+            let meta = user.meta.as_ref();
+            let prepared = prepare_batch(&cfg, "ann", meta, &objects, &RealZstd, &clock, &UlidIdGen, batch).await.unwrap();
+            let PrepareOutcome::Prepared(prepared) = prepared else { panic!("{prepared:?}") };
+            let done = commit_batch_tx(meta, &cfg, "ann", "node", NOW, &PriceTable::default(), &RealZstd, &prepared);
+            assert!(matches!(done.unwrap(), CommitOutcome::Committed(_)));
+            meta.tx(|tx| tx.execute("UPDATE streams SET seal_due_ms = ?1", &[SqlVal::Int(NOW)])).unwrap();
+            Self { dir, user, objects, clock, log: FailureLog::default(), start: Instant::now() }
+        }
+
+        /// While the store is down no object of the user can be written, read, or listed.
+        fn set_store_down(&self, down: bool) {
+            let user_dir = self.dir.path().join("objects").join("u").join("ann");
+            if down {
+                std::fs::create_dir_all(user_dir.parent().unwrap()).unwrap();
+                std::fs::write(user_dir, b"not a directory").unwrap();
+            } else {
+                std::fs::remove_file(user_dir).unwrap();
+            }
+        }
+
+        fn unsealed(&self) -> i64 {
+            self.user.meta.read(|r| r.query_count("SELECT COUNT(*) FROM streams WHERE length > sealed_len", &[])).unwrap()
+        }
+
+        fn now(&self) -> Instant {
+            self.start + Duration::from_millis(u64::try_from(self.clock.now_ms() - NOW).unwrap())
+        }
+
+        /// Runs the loop for `time` and returns what it logs.
+        async fn run_for(&mut self, time: Duration) -> Vec<FailureLogLine> {
+            let end = self.now() + time;
+            let mut lines = Vec::new();
+            while self.now() < end {
+                let report = run_alarm_tick(
+                    &EngineConfig::default(), self.user.meta.as_ref(), &self.objects, &RealZstd, &self.clock, &UlidIdGen,
+                    &self.user.job_caps, &PriceTable::default(), "ann",
+                )
+                .await
+                .unwrap();
+                lines.extend(self.log.tick_ended("ann", &report, self.now()));
+                let wait = until_next_tick(self.clock.now_ms(), Duration::ZERO, None, report.next_alarm_ms) + REQUEST_BURST;
+                self.clock.0.fetch_add(i64::try_from(wait.as_millis()).unwrap(), Ordering::SeqCst);
+            }
+            lines
+        }
+    }
+
+    /// How many failures each warning counts; the lines may only be about seals during the outage.
+    fn warned(lines: &[FailureLogLine]) -> Vec<usize> {
+        let count = |line: &FailureLogLine| match line {
+            FailureLogLine::Failing { step, code, count, .. } if step == "seal" && code == "service_unavailable" => *count,
+            other => panic!("{other:?}"),
+        };
+        lines.iter().map(count).collect()
+    }
+
+    /// Between two tries of the streams a tick has nothing to seal, which is no recovery.
+    #[tokio::test]
+    async fn audit_15_outage_of_the_store_is_one_failure_until_it_ends() {
+        let mut sim = Simulation::new(2).await;
+        // Reconciliation is not due, so that only the seals need the store.
+        let reconciled = u64::try_from(NOW).unwrap();
+        sim.user.meta.tx(|tx| catalog::set_u64_setting(tx, SETTING_LAST_RECONCILE_MS, reconciled)).unwrap();
+        sim.set_store_down(true);
+        let warnings = warned(&sim.run_for(Duration::from_secs(25 * 60)).await);
+        assert!((2..=3).contains(&warnings.len()), "{warnings:?}");
+        // Both streams are tried about once a minute, and each failure is in one of the counts.
+        assert_eq!(warnings[0], 2);
+        assert!((16..=22).contains(&warnings[1]), "{warnings:?}");
+        assert_eq!(sim.unsealed(), 2);
+
+        // Nothing is left to seal after the first try, and only later ticks tell that it is over.
+        sim.set_store_down(false);
+        let lines = sim.run_for(Duration::from_secs(3 * 3_600)).await;
+        assert_eq!(lines, [recovered("seal", "service_unavailable")]);
+        assert_eq!(sim.unsealed(), 0);
+        assert!(sim.log.ongoing.is_empty());
     }
 
     const NOW: i64 = 1_700_000_000_000;
@@ -1063,11 +1303,11 @@ mod tests {
         for _ in 0..3 {
             run_loop_once(&runtime, &ticking).await;
         }
-        for (uid, recoveries) in [("step", 1), ("stuck", 1), ("unreadable", 0), ("healthy", 0)] {
-            let lines = log.lines("INFO", uid);
-            assert_eq!(lines.len(), recoveries, "{uid}: {lines:?}");
+        // A few seconds are too short for a recovery, and nobody is named again.
+        for (uid, warnings) in [("step", 1), ("stuck", 1), ("unreadable", 1), ("healthy", 0)] {
+            assert_eq!(log.lines("INFO", uid), [""; 0], "{uid}");
+            assert_eq!(log.lines("WARN", uid).len(), warnings, "{uid}");
         }
-        assert_eq!(log.lines("WARN", "unreadable").len(), 1);
         runtime.jobs.shutdown().await;
     }
 }

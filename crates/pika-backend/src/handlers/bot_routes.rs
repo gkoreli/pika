@@ -25,7 +25,7 @@ use crate::ui::user_mount_base;
 
 use super::DispatchEnv;
 use super::http::{
-    HttpRequest, HttpResponse, is_https, is_single_segment, or_ret, or_ret_some,
+    DispatchEffects, HttpRequest, HttpResponse, is_https, is_single_segment, or_ret, or_ret_some,
     parse_json_body_no_store, parse_json_or_default, pct_decode, strip_api_prefix,
 };
 
@@ -85,10 +85,12 @@ where
 }
 
 /// Public signed webhook ingest (`POST /api/public/webhooks/:hookId`, constant-time HMAC-SHA256).
+/// Asks for maintenance when the stored delivery has to go.
 pub(super) fn handle_webhook_ingest_route<M, O, Z, T>(
     env: &DispatchEnv<'_, '_, M, O, Z, T>,
     req: &HttpRequest,
     path: &str,
+    effects: &mut DispatchEffects,
 ) -> HttpResponse
 where
     M: Meta,
@@ -118,7 +120,10 @@ where
             raw_body: &req.body,
         },
     ) {
-        Ok(res) => HttpResponse::json(res.status, &res.body).with_no_store(),
+        Ok(res) => {
+            effects.push_alarm(res.cleanup_at_ms);
+            HttpResponse::json(res.status, &res.body).with_no_store()
+        }
         Err(e) => map_bot_err(e),
     }
 }

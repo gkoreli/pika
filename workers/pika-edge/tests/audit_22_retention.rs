@@ -5,6 +5,7 @@ mod common;
 use std::sync::Mutex;
 
 use common::{SqliteTestMeta, WorkerHarness, body_str, json_body};
+use pika_backend::handlers::{HandlerContext, HttpRequest, handle_http_request_with_ctx};
 use pika_backend::maintenance::plan_alarm_jobs;
 use pika_backend::ws_hub::{on_alarm_ws, on_ws_message};
 use pika_core::traits::{Clock, IdGen, Meta, MetaRead, MetaReadExt, MetaTx, SqlRow, SqlVal};
@@ -489,20 +490,60 @@ async fn audit_22_an_insert_that_fails_removes_nothing() {
 // Webhook deliveries
 // =========================================================================
 
+/// Creates a bot on a new node with a webhook that takes only `deploy` events; returns the webhook and
+/// the token of the node.
+async fn create_webhook(h: &mut WorkerHarness) -> (Value, String) {
+    let (node_id, token) = h.create_node("hook-host", false, None).await;
+    let bot = json!({ "name": "Reviewer", "hostNodeId": node_id });
+    let bot = json_body(&h.post_json("/api/v1/bots", vec![], bot).await);
+    let hook = h
+        .post_json(
+            &format!("/api/v1/bots/{}/webhooks", bot["bot"]["id"].as_str().unwrap()),
+            vec![],
+            json!({
+                "name": "Deploys",
+                "provider": "generic",
+                "eventFilter": { "events": ["deploy"] },
+            }),
+        )
+        .await;
+    assert_eq!(hook.status, 201, "{}", body_str(&hook));
+    (json_body(&hook), token)
+}
+
 /// Posts a signed webhook with event `event` and returns the answer.
-async fn post_webhook(h: &mut WorkerHarness, hook: &Value, event: &str) -> Value {
+async fn post_webhook(h: &WorkerHarness, hook: &Value, event: &str) -> Value {
+    post_webhook_effects(h, hook, event).await.0
+}
+
+/// The same, with the alarm that the request asks for.
+async fn post_webhook_effects(h: &WorkerHarness, hook: &Value, event: &str) -> (Value, Option<i64>) {
     let body = json!({ "note": event }).to_string().into_bytes();
     let key = hook["secret"].as_str().unwrap();
     let signature = format!("sha256={}", hex::encode(hmac_sha256(key.as_bytes(), &body)));
-    let headers = vec![
+    let headers = [
         ("content-type", "application/json"),
         ("x-pika-signature-256", signature.as_str()),
         ("x-pika-event", event),
     ];
-    let path = format!("/api/public/webhooks/{}", hook["webhook"]["id"].as_str().unwrap());
-    let resp = h.call(&path, "POST", headers, body).await;
+    let req = HttpRequest {
+        method: "POST".to_owned(),
+        rel_path: format!("/api/public/webhooks/{}", hook["webhook"]["id"].as_str().unwrap()),
+        query: String::new(),
+        headers: headers.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect(),
+        body,
+        url_scheme: "https".to_owned(),
+        explicit_user_mount: false,
+        peer_ip: None,
+    };
+    let (resp, effects) = handle_http_request_with_ctx(
+        &h.worker_cfg, &h.engine_cfg, &h.meta, &h.objs, &h.codec, &h.clock, &h.id_gen, &h.sems,
+        &h.prices, &h.ws, None, &HandlerContext::default(), "default", &req,
+    )
+    .await;
     assert_eq!(resp.status, 202, "{}", body_str(&resp));
-    json_body(&resp)
+    assert!(effects.queued_jobs.is_empty() && effects.warnings.is_empty(), "{:?}", effects.warnings);
+    (json_body(&resp), effects.schedule_alarm_ms)
 }
 
 async fn maintain(h: &mut WorkerHarness, edge: bool) {
@@ -517,30 +558,15 @@ async fn maintain(h: &mut WorkerHarness, edge: bool) {
 async fn audit_22_a_filtered_webhook_delivery_is_kept_for_7_days() {
     for edge in [false, true] {
         let mut h = WorkerHarness::rfc008();
-        let (node_id, token) = h.create_node("hook-host", false, None).await;
-        let bot = json!({ "name": "Reviewer", "hostNodeId": node_id });
-        let bot = json_body(&h.post_json("/api/v1/bots", vec![], bot).await);
-        let hook = h
-            .post_json(
-                &format!("/api/v1/bots/{}/webhooks", bot["bot"]["id"].as_str().unwrap()),
-                vec![],
-                json!({
-                    "name": "Deploys",
-                    "provider": "generic",
-                    "eventFilter": { "events": ["deploy"] },
-                }),
-            )
-            .await;
-        assert_eq!(hook.status, 201, "{}", body_str(&hook));
-        let hook = json_body(&hook);
+        let (hook, token) = create_webhook(&mut h).await;
 
         let received_at = h.clock.now_ms();
-        let filtered = post_webhook(&mut h, &hook, "comment").await;
+        let filtered = post_webhook(&h, &hook, "comment").await;
         assert_eq!((&filtered["accepted"], &filtered["reason"]), (&json!(false), &json!("filtered")));
-        let buffered = post_webhook(&mut h, &hook, "deploy").await;
+        let buffered = post_webhook(&h, &hook, "deploy").await;
         assert_eq!(buffered["status"], "buffered");
         let _ = h.connect_relay_v2(&token).await;
-        let dispatched = post_webhook(&mut h, &hook, "deploy").await;
+        let dispatched = post_webhook(&h, &hook, "deploy").await;
         assert_eq!(dispatched["status"], "dispatched");
 
         let statuses = |h: &WorkerHarness| {
@@ -567,5 +593,56 @@ async fn audit_22_a_filtered_webhook_delivery_is_kept_for_7_days() {
         h.clock.advance(1);
         maintain(&mut h, edge).await;
         assert_eq!(statuses(&h), [None, None, None], "edge: {edge}");
+    }
+}
+
+/// Nothing but the alarm that the request and the plans ask for starts maintenance here.
+#[tokio::test]
+async fn audit_22_a_stored_webhook_delivery_gets_its_own_cleanup() {
+    // An accepted delivery expires once its 7 days are over, a filtered one goes when they are.
+    for (event, kept_ms) in [("comment", 7 * DAY_MS), ("deploy", 7 * DAY_MS + 1)] {
+        let mut h = WorkerHarness::rfc008();
+        let (hook, _) = create_webhook(&mut h).await;
+        let plan = |h: &WorkerHarness| {
+            let plan = plan_alarm_jobs(&h.engine_cfg, &h.meta, h.clock.now_ms(), "default").unwrap();
+            assert!(plan.jobs.is_empty(), "{:?}", plan.jobs);
+            plan.next_alarm_ms
+        };
+        let stored = |h: &WorkerHarness| h.query_i64("SELECT COUNT(*) FROM bot_webhook_deliveries", &[]);
+        assert_eq!(plan(&h), None, "an idle database");
+
+        let first = h.clock.now_ms() + kept_ms;
+        let (_, asked) = post_webhook_effects(&h, &hook, event).await;
+        assert_eq!((asked, plan(&h)), (Some(first), Some(first)), "{event}");
+        h.clock.advance(HOUR_MS);
+        let second = h.clock.now_ms() + kept_ms;
+        let (_, asked) = post_webhook_effects(&h, &hook, event).await;
+        assert_eq!((asked, plan(&h)), (Some(second), Some(first)), "{event}: the oldest one counts");
+
+        h.clock.set(first - 1);
+        assert_eq!((plan(&h), stored(&h)), (Some(first), 2), "{event}");
+        h.clock.set(first);
+        assert_eq!((plan(&h), stored(&h)), (Some(second), 1), "{event}");
+        h.clock.set(second);
+        assert_eq!((plan(&h), stored(&h)), (None, 0), "{event}");
+    }
+}
+
+/// A delivery that the node has answered is kept as long as a filtered one.
+#[tokio::test]
+async fn audit_22_an_answered_webhook_delivery_has_a_deadline_too() {
+    for status in ["acked", "failed", "expired", "rejected"] {
+        let mut h = WorkerHarness::rfc008();
+        let (hook, _) = create_webhook(&mut h).await;
+        let received_at = h.clock.now_ms();
+        post_webhook(&h, &hook, "deploy").await;
+        h.exec("UPDATE bot_webhook_deliveries SET status = ?1", &[text(status)]);
+        let plan = |h: &WorkerHarness| {
+            plan_alarm_jobs(&h.engine_cfg, &h.meta, h.clock.now_ms(), "default").unwrap().next_alarm_ms
+        };
+        assert_eq!(plan(&h), Some(received_at + 7 * DAY_MS), "{status}");
+        h.clock.set(received_at + 7 * DAY_MS);
+        assert_eq!(plan(&h), None, "{status}");
+        assert_eq!(h.query_i64("SELECT COUNT(*) FROM bot_webhook_deliveries", &[]), 0, "{status}");
     }
 }

@@ -45,6 +45,7 @@ const SECOND_MS: i64 = 1_000;
 const MINUTE_MS: i64 = 60 * SECOND_MS;
 const IDLE_MS: i64 = 30 * MINUTE_MS;
 const HANDOUT_MS: i64 = 120 * SECOND_MS;
+const DAY_MS: i64 = 24 * 60 * MINUTE_MS;
 const MAX_CHUNKS: usize = 128;
 const COLUMN_KEY: &str = "migration:streams_seal_due_ms";
 
@@ -902,6 +903,181 @@ async fn audit_16_streams_without_a_tail_to_seal_do_not_hold_up_the_others() {
         let run = rig.run().await;
         assert_eq!((run.seals, rig.sealed("s")), (1, true), "{}", rig.name);
         assert!(run.next_ms.is_some_and(|t| t > soon + 30 * SECOND_MS), "{}: {:?}", rig.name, run.next_ms);
+    }
+}
+
+/// A database that can be read and takes no write, as with a full disk.
+struct FullDisk<'a>(&'a SqliteTestMeta);
+
+impl Meta for FullDisk<'_> {
+    fn read<F, R>(&self, f: F) -> Result<R>
+    where
+        F: FnOnce(&dyn MetaRead) -> Result<R>,
+    {
+        self.0.read(f)
+    }
+
+    fn tx<F, R>(&self, _: F) -> Result<R>
+    where
+        F: FnOnce(&mut dyn MetaTx) -> Result<R>,
+    {
+        bail!("database or disk is full")
+    }
+}
+
+/// Neither the attempt nor the time of the next try can be stored, so every tick finds the same.
+#[tokio::test]
+async fn audit_16_database_that_takes_no_write_is_not_tried_again_at_once() {
+    for streams in [1, 20] {
+        let mut rig = Rig::new(Platform::Native, false).await;
+        rig.sessions(streams).await;
+        rig.h.clock.advance(IDLE_MS + MINUTE_MS);
+        let h = &rig.h;
+        for _ in 0..3 {
+            let report = run_alarm_tick(
+                &h.engine_cfg, &FullDisk(&h.meta), &h.objs, &h.codec, &h.clock, &h.id_gen, &h.sems, &h.prices, UID,
+            )
+            .await
+            .unwrap();
+            assert_eq!((report.seals_attempted, report.sealed_count), (streams.min(MAX_SEALS_PER_TICK), 0));
+            assert!(report.failures.iter().any(|f| f.step == "seal"), "{:?}", report.failures);
+            assert_eq!(report.next_alarm_ms, Some(rig.now() + 30 * SECOND_MS), "{streams} streams");
+            h.clock.advance(30 * SECOND_MS);
+        }
+        // Once there is room again the next tick seals.
+        assert_eq!(rig.run().await.seals, streams.min(MAX_SEALS_PER_TICK));
+        assert!(rig.sealed("s0"));
+    }
+}
+
+/// 20 streams are due and the first 8 fail for good. The others get their turn at once if the failed
+/// ones were moved on, and not if that failed too.
+#[tokio::test]
+async fn audit_16_failed_streams_count_as_progress_only_when_they_were_moved_on() {
+    for (refused, next) in [("attempt_count", SECOND_MS), ("seal_due_ms", 30 * SECOND_MS)] {
+        let mut rig = Rig::new(Platform::Native, false).await;
+        rig.sessions(20).await;
+        rig.h.exec("UPDATE tail_chunks SET inline_bytes = zeroblob(length(inline_bytes))", &[]);
+        let refuse = format!(
+            "CREATE TRIGGER refuse BEFORE UPDATE OF {refused} ON streams BEGIN SELECT RAISE(ABORT, 'injected'); END;"
+        );
+        rig.h.meta.tx(|tx| tx.execute_batch(&refuse)).unwrap();
+        rig.h.clock.advance(IDLE_MS + MINUTE_MS);
+        let due = due_now(&rig).len();
+        let run = rig.run().await;
+        assert_eq!((due, run.seals), (20, 8), "{refused}");
+        assert_eq!(due_now(&rig).len(), if refused == "attempt_count" { 12 } else { 20 }, "{refused}");
+        assert_eq!(run.next_ms, Some(rig.now() + next), "{refused}");
+    }
+}
+
+/// Another run has taken the objects of the tails away. That is no failure of the streams and can go on
+/// for ever, so those behind them wait for the interval of the loop.
+#[tokio::test]
+async fn audit_16_lost_races_are_no_progress() {
+    let mut rig = Rig::new(Platform::Native, false).await;
+    rig.h.engine_cfg.max_stream_inline_bytes = 32;
+    rig.sessions(20).await;
+    rig.h.objs.state.lock().unwrap().objects.clear();
+    rig.h.clock.advance(IDLE_MS + MINUTE_MS);
+    let run = rig.run().await;
+    assert_eq!((run.seals, due_now(&rig).len()), (8, 12));
+    assert!(run.next_ms.is_none_or(|t| t >= rig.now() + 30 * SECOND_MS), "{:?}", run.next_ms);
+}
+
+// =========================================================================
+// A clock that was ahead
+// =========================================================================
+
+#[tokio::test]
+async fn audit_16_due_time_of_a_clock_that_was_ahead_counts_as_due() {
+    for ahead_ms in [DAY_MS, 40 * MINUTE_MS] {
+        for mut rig in Rig::all().await {
+            let case = format!("{}: {ahead_ms} ms ahead", rig.name);
+            let now = rig.now();
+            rig.h.clock.set(now + ahead_ms);
+            rig.append("ahead", vec![header("ahead"), note(40)]).await;
+            rig.h.clock.set(now);
+            rig.append("recent", vec![header("recent"), note(40)]).await;
+
+            let run = rig.run().await;
+            assert_eq!((run.seals, rig.sealed("ahead"), rig.sealed("recent")), (1, true, false), "{case}");
+            // The other one keeps its own time.
+            let (next, seals) = rig.run_when_asked(run.next_ms, now + IDLE_MS - 1).await;
+            assert_eq!((seals, rig.sealed("recent")), (0, false), "{case}");
+            rig.run_when_asked(next, now + IDLE_MS + MINUTE_MS).await;
+            assert!(rig.sealed("recent"), "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn audit_16_failed_seal_of_a_clock_that_was_ahead_waits_for_its_next_try() {
+    for for_good in [false, true] {
+        for mut rig in Rig::all().await {
+            let case = format!("{}: for good: {for_good}", rig.name);
+            let now = rig.now();
+            rig.h.clock.set(now + DAY_MS);
+            rig.append("s", vec![header("s"), note(40)]).await;
+            rig.h.clock.set(now);
+            {
+                let mut store = rig.h.objs.state.lock().unwrap();
+                (store.fail_next_put, store.fail_put_for_good) = (true, for_good);
+            }
+            assert_eq!((rig.run().await.seals, rig.sealed("s")), (1, false), "{case}");
+            assert!(!rig.h.objs.state.lock().unwrap().fail_next_put, "{case}: nothing failed");
+
+            let retry = if rig.platform == Platform::Native { MINUTE_MS } else { HANDOUT_MS };
+            for after in [0, SECOND_MS, 30 * SECOND_MS, retry - 1] {
+                rig.h.clock.set(now + after);
+                assert_eq!(rig.run().await.seals, 0, "{case}: {after} ms later");
+            }
+            rig.h.clock.set(now + retry);
+            assert_eq!((rig.run().await.seals, rig.sealed("s")), (1, true), "{case}");
+        }
+    }
+}
+
+/// Whatever the second of the minute, also when the value of the append before it has to change by
+/// 1 ms, and also for a run that began up to two minutes before the append.
+#[tokio::test]
+async fn audit_16_no_due_time_of_an_append_looks_like_that_of_a_wrong_clock() {
+    let mut rig = Rig::new(Platform::Native, false).await;
+    let minute = (rig.now() / MINUTE_MS + 1) * MINUTE_MS;
+    rig.append("s", vec![header("s")]).await;
+    let mut longest = 0;
+    for past_minute in [0, 1, 2, 2, 3, 3, 1, 1, 30_000, 59_999, 59_999] {
+        rig.h.clock.set(minute + past_minute);
+        rig.append("s", vec![note(40)]).await;
+        longest = longest.max(rig.stream("s").seal_due_ms.unwrap() - rig.now());
+        for began in [rig.now(), rig.now() - 1, rig.now() - HANDOUT_MS] {
+            let due = rig.h.meta.read(|r| catalog::list_seal_due_streams(r, began, 8)).unwrap();
+            assert!(due.is_empty(), "{past_minute} ms after a full minute, seen from {began}");
+        }
+    }
+    assert_eq!(longest, IDLE_MS + MINUTE_MS, "the longest that an append can set");
+}
+
+/// The seal takes ten minutes and fails, and a line arrived shortly before: seen from the start of the
+/// tick its due time is far away, but it is right.
+#[tokio::test]
+async fn audit_16_line_that_arrives_late_in_a_slow_failing_seal_keeps_its_due_time() {
+    for edge_config in [false, true] {
+        let mut rig = Rig::new(Platform::Native, edge_config).await;
+        rig.append("s", vec![header("s"), note(40)]).await;
+        rig.h.clock.advance(IDLE_MS + MINUTE_MS);
+        let late = rig.prepare("s", vec![note(40)]).await;
+        rig.h.objs.state.lock().unwrap().fail_next_put = true;
+        let on_put: Hook = Box::new(|| {
+            rig.h.clock.advance(10 * MINUTE_MS);
+            rig.commit(&rig.h.meta, &late);
+        });
+        let objs = HookedObjects { inner: &rig.h.objs, on_put: Mutex::new(Some(on_put)) };
+        let run = rig.run_with(&objs).await;
+        assert!(objs.on_put.lock().unwrap().is_none(), "{}: nothing was written", rig.name);
+        drop(objs);
+        assert_eq!((run.seals, rig.sealed("s")), (1, false), "{}", rig.name);
+        assert!(rig.stream("s").seal_due_ms.unwrap() >= rig.now() + IDLE_MS, "{}", rig.name);
     }
 }
 

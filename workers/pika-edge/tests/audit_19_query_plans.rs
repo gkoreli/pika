@@ -116,10 +116,12 @@ fn plan_of(meta: &SqliteTestMeta, query: &Recorded) -> Vec<String> {
 }
 
 /// Whether a step may read or sort more rows than the query asks for. An automatic index is built
-/// from the whole table, although its step begins with `SEARCH`.
+/// from the whole table, although its step begins with `SEARCH`. A `SEARCH` without a range, as `MIN`
+/// gives it, walks the index too, unless the order of the index lets it stop at the first row.
 fn is_costly(step: &str) -> bool {
     let is_scan = step.starts_with("SCAN ") || step.contains(": SCAN ");
-    is_scan || step.contains("TEMP B-TREE") || step.contains("AUTOMATIC")
+    let is_search = step.starts_with("SEARCH ") || step.contains(": SEARCH ");
+    is_scan || (is_search && !step.contains('(')) || step.contains("TEMP B-TREE") || step.contains("AUTOMATIC")
 }
 
 impl Case {
@@ -784,6 +786,18 @@ fn audit_19_repricing() {
     assert!(vm_steps < 1_000, "{vm_steps} steps to choose 50 sessions");
 }
 
+/// A Durable Object reads every row that a statement returns.
+#[test]
+fn audit_19_repricing_asks_with_one_row_whether_more_sessions_wait() {
+    let h = limited_harness();
+    let asked = only(reprice_case(&h).queries, DUE);
+    assert_eq!(asked.len(), 1);
+    let steps = |n| run_steps(&connection_with_sessions(n), &asked[0].sql, &asked[0].params).unwrap();
+    let (few, many) = (steps(100), steps(10_000));
+    assert_eq!(many.0, 1, "rows for 1,000 waiting sessions");
+    assert_eq!(few, many, "rows, scan steps, and VM steps");
+}
+
 #[test]
 fn audit_19_repricing_in_chunks_handles_every_session_once() {
     const WAITING: i64 = 120;
@@ -864,6 +878,7 @@ async fn seal_cases(f: &mut Fixture) -> Vec<Case> {
         &[
             ("seal_due_ms IS NULL", "SEARCH streams USING INDEX streams_seal_due (seal_due_ms=?)"),
             ("seal_due_ms <= ?1", "SEARCH streams USING INDEX streams_seal_due (seal_due_ms<?)"),
+            ("seal_due_ms > ?1 ORDER BY", "SEARCH streams USING INDEX streams_seal_due (seal_due_ms>?)"),
             ("MIN(seal_due_ms)", "SEARCH streams USING INDEX streams_seal_due (seal_due_ms>?)"),
         ],
         &[],
@@ -991,7 +1006,29 @@ const MAINTENANCE: &[Allowed] = &[
     allow("FROM flush_leases ORDER BY lease_gen", "SCAN flush_leases", "one row for each running job"),
     allow("FROM flush_leases ORDER BY lease_gen", "USE TEMP B-TREE FOR ORDER BY", "sorts the few running jobs"),
     allow("SELECT 1 FROM object_intents", "SCAN object_intents", "one row for each upload that is not committed"),
+    allow("SELECT MIN(expires_at) FROM object_intents", "SEARCH object_intents USING PRIMARY KEY", "one row for each upload that is not committed"),
+    allow(
+        "SELECT MIN(received_at) FROM bot_webhook_deliveries",
+        "SEARCH bot_webhook_deliveries USING COVERING INDEX idx_bot_webhook_deliveries_node",
+        "grows with the deliveries of the last week, as the DELETE before it; the index holds no payload",
+    ),
+    allow("SELECT MIN(claimed_at) FROM join_tickets", "SEARCH join_tickets USING PRIMARY KEY", "one row for each open invitation of a node"),
+    allow("SELECT MIN(expires_at) FROM flush_leases WHERE expires_at", "SEARCH flush_leases USING PRIMARY KEY", "one row for each running job"),
+    allow("SELECT MIN(at) FROM index_dead_upto", "SEARCH index_dead_upto USING PRIMARY KEY", "grows with the tombstones, which compaction purges"),
+    allow("SELECT MIN(at) FROM index_dead_doc", "SEARCH index_dead_doc USING PRIMARY KEY", "grows with the tombstones, which compaction purges"),
+    allow("SELECT MIN(day) FROM visitor_views", "SEARCH visitor_views USING PRIMARY KEY", "stops at the first row, because the key begins with the day"),
 ];
+
+/// The purge of tombstones, which an idle tick leaves out.
+const OLDEST_LEASE: Allowed =
+    allow("SELECT MIN(lease_gen) FROM flush_leases", "SEARCH flush_leases USING PRIMARY KEY", "one row for each running job");
+
+/// What only the tick asks: whether another run merges.
+const MERGE_LEASE: Allowed = allow(
+    "SELECT MIN(expires_at) FROM flush_leases WHERE kind = ?1",
+    "SEARCH flush_leases USING PRIMARY KEY",
+    "one row for each running job",
+);
 
 fn plan_case(f: &Fixture, what: &str) -> Case {
     let rec = RecordingMeta::new(f.meta());
@@ -1005,7 +1042,7 @@ fn plan_case(f: &Fixture, what: &str) -> Case {
     );
     let uses = [(DUE, BY_PRICE_GEN), rooms];
     let uses = if what == "idle" { &uses[..] } else { &uses[..1] };
-    case(format!("plan of a {what} alarm"), rec.take(), uses, &[MAINTENANCE, SPLITS])
+    case(format!("plan of a {what} alarm"), rec.take(), uses, &[MAINTENANCE, SPLITS, &[OLDEST_LEASE]])
 }
 
 async fn tick_case(f: &Fixture, what: &str, allowed: &[Allowed]) -> Case {
@@ -1022,7 +1059,7 @@ async fn tick_case(f: &Fixture, what: &str, allowed: &[Allowed]) -> Case {
         && report.reconciled_orphans > 0;
     assert_eq!(busy, what == "busy", "{report:?}");
     let uses = [(DUE, BY_PRICE_GEN)];
-    case(format!("{what} tick"), rec.take(), &uses, &[MAINTENANCE, SPLITS, allowed])
+    case(format!("{what} tick"), rec.take(), &uses, &[MAINTENANCE, SPLITS, &[MERGE_LEASE], allowed])
 }
 
 #[tokio::test]
@@ -1046,6 +1083,7 @@ async fn audit_19_alarm_tick() {
 }
 
 const BUSY_TICK: &[Allowed] = &[
+    OLDEST_LEASE,
     allow("INSERT OR REPLACE INTO object_intents", "SCAN 2-ROW VALUES CLAUSE", "the rows of the statement, no table"),
     allow("INSERT OR REPLACE INTO object_intents", "SCAN 3-ROW VALUES CLAUSE", "the rows of the statement, no table"),
     allow("DELETE FROM flush_leases WHERE expires_at", "SCAN flush_leases", "one row for each running job"),
@@ -1187,6 +1225,9 @@ fn audit_19_allowlist_cannot_become_empty_or_stale() {
     // An entry counts for its own query only.
     let other = case("other", query("SELECT meta FROM (streams)"), &[], &[SCAN]).problems(&meta);
     assert!(other.len() == 2 && other.iter().all(|p| p.contains("SCAN streams")), "{other:?}");
+    // The first shortest stream: a `SEARCH` that looks at every one.
+    let least = "SELECT MIN(length) FROM streams WHERE kind = 'session'";
+    assert!(problem(case("least", query(least), &[], &[])).contains("\"SEARCH streams\" is not allowed"));
     let sort = "SELECT id FROM streams WHERE id < 9 ORDER BY meta";
     assert!(problem(case("sort", query(sort), &[], &[])).contains("USE TEMP B-TREE FOR ORDER BY"));
     let uses = [("FROM streams", "SEARCH streams USING INTEGER PRIMARY KEY (rowid=?)")];

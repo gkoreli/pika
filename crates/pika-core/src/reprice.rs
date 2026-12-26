@@ -243,7 +243,7 @@ pub fn reprice_chunk(
     }
 
     let has_more = tx.exists(
-        "SELECT 1 FROM sessions WHERE price_gen < ?1",
+        "SELECT 1 FROM sessions WHERE price_gen < ?1 LIMIT 1",
         sql_params![target_i64],
     )?;
 

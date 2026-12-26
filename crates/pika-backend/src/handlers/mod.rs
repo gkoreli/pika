@@ -866,7 +866,9 @@ where
                 .await;
             (resp.with_no_store(), effects)
         }
-        RouteId::PublicWebhook => (bot_routes::handle_webhook_ingest_route(env, req, path), effects),
+        RouteId::PublicWebhook => {
+            (bot_routes::handle_webhook_ingest_route(env, req, path, &mut effects), effects)
+        }
         RouteId::PublicStatistics
         | RouteId::PublicUsage
         | RouteId::PublicVisitorView

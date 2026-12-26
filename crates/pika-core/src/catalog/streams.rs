@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::seal::{SEAL_HANDOUT_MS, SEAL_IDLE_MS, SEAL_IDLE_ROUND_MS};
 use crate::sql_params;
 use crate::traits::{MetaRead, MetaReadExt, MetaTx, SqlVal, assert_bind_limit};
 use crate::util::serde_b64;
@@ -22,6 +23,17 @@ pub const DEFAULT_EXPIRE_INTENTS_LIMIT: usize = 256;
 
 /// Fixed retry backoff (`5 min`) for failed `retired_objects` deletions (`RFC-010` §4.1.3).
 pub const RETIRED_OBJECT_RETRY_BACKOFF_MS: i64 = 300_000;
+
+/// The furthest due time that this build gives a tail, counted from when it does so: an append waits for
+/// the idle time, rounded up to a full minute, and 1 ms more where [`update_stream_ingest`] needs
+/// another value. A hand-out and the next try of a failed seal are sooner.
+const MAX_SEAL_DELAY_MS: i64 = SEAL_IDLE_MS + SEAL_IDLE_ROUND_MS;
+const _: () = assert!(SEAL_HANDOUT_MS <= MAX_SEAL_DELAY_MS);
+
+/// A due time that is further away than this comes from a clock that was ahead. The time of a hand-out
+/// on top is for a caller whose `now_ms` is a little old, because an append may have come since. It also
+/// makes sure that [`defer_due_seal`], which counts from the next try, moves on whatever is listed.
+const SEAL_DUE_HORIZON_MS: i64 = MAX_SEAL_DELAY_MS + SEAL_HANDOUT_MS;
 
 pub fn estimated_tail_chunk_bytes(
     inline_bytes: Option<&[u8]>,
@@ -715,8 +727,9 @@ pub fn update_stream_seal(
 }
 
 /// Up to `limit` streams whose tail is due to be sealed at `now_ms`, the longest-waiting first: those
-/// without a due time, by id, then the others by theirs. Two queries, each with its own range of
-/// `streams_seal_due`: one with `OR` would walk the whole index.
+/// without a due time, by id, then the others by theirs, and last those whose due time only a clock that
+/// was ahead can have set. Three queries, each with its own range of `streams_seal_due`: one with `OR`
+/// would walk the whole index.
 pub fn list_seal_due_streams(r: &dyn MetaRead, now_ms: i64, limit: usize) -> Result<Vec<i64>> {
     let limit = i64::try_from(limit)?;
     let mut ids: Vec<i64> = r.query_col(
@@ -725,13 +738,21 @@ pub fn list_seal_due_streams(r: &dyn MetaRead, now_ms: i64, limit: usize) -> Res
          ORDER BY id ASC LIMIT ?1",
         sql_params!(limit),
     )?;
-    let left = limit - i64::try_from(ids.len())?;
-    if left > 0 {
+    for (range, bound_ms) in [
+        ("seal_due_ms <= ?1", now_ms),
+        ("seal_due_ms > ?1", now_ms.saturating_add(SEAL_DUE_HORIZON_MS)),
+    ] {
+        let left = limit - i64::try_from(ids.len())?;
+        if left <= 0 {
+            break;
+        }
         ids.extend(r.query_col::<i64>(
-            "SELECT id FROM streams
-             WHERE length > sealed_len AND quarantined_at IS NULL AND seal_due_ms <= ?1
-             ORDER BY seal_due_ms ASC, id ASC LIMIT ?2",
-            sql_params!(now_ms, left),
+            &format!(
+                "SELECT id FROM streams
+                 WHERE length > sealed_len AND quarantined_at IS NULL AND {range}
+                 ORDER BY seal_due_ms ASC, id ASC LIMIT ?2"
+            ),
+            sql_params!(bound_ms, left),
         )?);
     }
     Ok(ids)
@@ -747,15 +768,17 @@ pub fn next_seal_due_ms(r: &dyn MetaRead, now_ms: i64) -> Result<Option<i64>> {
     .flatten())
 }
 
-/// Moves the due time of a tail on to `next_ms` unless it is after `upto_ms`: then an append has set
-/// it since the stream was chosen, and it holds.
-pub fn defer_due_seal(tx: &mut dyn MetaTx, id: i64, upto_ms: i64, next_ms: i64) -> Result<()> {
-    tx.execute(
+/// Moves the due time of a tail on to `next_ms`, which is not in the past, and returns whether it did.
+/// A time after `upto_ms` holds, because an append has set it since the stream was chosen, unless it is
+/// further away than any append up to `next_ms` could have set it.
+pub fn defer_due_seal(tx: &mut dyn MetaTx, id: i64, upto_ms: i64, next_ms: i64) -> Result<bool> {
+    let moved = tx.execute(
         "UPDATE streams SET seal_due_ms = ?3
-         WHERE id = ?1 AND length > sealed_len AND (seal_due_ms IS NULL OR seal_due_ms <= ?2)",
-        sql_params!(id, upto_ms, next_ms),
+         WHERE id = ?1 AND length > sealed_len
+           AND (seal_due_ms IS NULL OR seal_due_ms <= ?2 OR seal_due_ms > ?4)",
+        sql_params!(id, upto_ms, next_ms, next_ms.saturating_add(MAX_SEAL_DELAY_MS)),
     )?;
-    Ok(())
+    Ok(moved > 0)
 }
 
 /// The last segment that starts before `sealed_len`, which is where the next one has to start.
