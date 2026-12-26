@@ -113,7 +113,11 @@ summarized from a borrowed parse that decodes only the strings a summary uses, a
 only up to 4 MiB; with these, the 5,000-entry trace takes the same time as before (p50 32 ms against 33 ms through
 HTTP with gzip, on a 0.04-scale dataset whose large sessions are full size).
 
-`src/read/plans.rs` pins the query plans of the hot queries, so a regression fails `cargo test`.
+The tests `audit_19_*` in `workers/pika-edge/tests/audit_19_query_plans.rs` pin the query plans of the hot queries:
+session lists, the hidden set, trees, updates, repricing, seals, hot search, maintenance, and ingest. They explain what the
+handlers send, and fail when a query scans a table, or sorts in a temporary B-tree, that its allowlist in the test does not
+name with a reason. Run them with
+`cargo test --locked --manifest-path workers/pika-edge/Cargo.toml --test audit_19_query_plans`.
 
 ## Latest results
 

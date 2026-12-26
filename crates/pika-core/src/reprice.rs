@@ -219,8 +219,10 @@ pub fn reprice_chunk(
     let limit_i64 = i64::try_from(limit.max(1))
         .map_err(|_| CoreError::BadRequest("reprice limit exceeds i64".to_owned()))?;
 
+    // In the order of `sessions_price_gen`: by `sid` alone, SQLite would walk all sessions. Which ones
+    // come first does not matter, because `has_more` asks for the others.
     let sids = tx.query_col::<u32>(
-        "SELECT sid FROM sessions WHERE price_gen < ?1 ORDER BY sid ASC LIMIT ?2",
+        "SELECT sid FROM sessions WHERE price_gen < ?1 ORDER BY price_gen ASC, sid ASC LIMIT ?2",
         sql_params![target_i64, limit_i64],
     )?;
 

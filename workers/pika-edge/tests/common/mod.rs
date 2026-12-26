@@ -20,7 +20,7 @@ use pika_core::catalog;
 use pika_core::mem_cap::IsolateRole;
 use pika_core::pricing::PriceTable;
 use pika_core::traits::{
-    Clock, IdGen, MAX_DELETE_BATCH_KEYS, Meta, MetaRead, MetaTx, MultipartUploadedPart,
+    Clock, IdGen, MAX_DELETE_BATCH_KEYS, Meta, MetaRead, MetaReadExt, MetaTx, MultipartUploadedPart,
     ObjectListPage, Objects, QueryTag, QueryTagCounters, SqlRow, SqlRowCounts, SqlVal, ZstdCodec,
     assert_bind_limit, validate_multipart_part_sizes,
 };
@@ -34,7 +34,7 @@ use pika_edge::ui::{MapUiAssets, UiAssetStore};
 use pika_edge::ws_hub::{WsAttachment, WsTransport, on_alarm_ws, on_ws_message};
 use pika_edge::{RouteError, resolve_worker_request};
 use rusqlite::types::{Value as SqliteValue, ValueRef};
-use rusqlite::{Connection, Transaction};
+use rusqlite::{Connection, StatementStatus, Transaction, ffi};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -59,6 +59,11 @@ impl SqliteTestMeta {
 
     pub fn open_file(path: &Path) -> Result<Self> {
         Self::from_conn(Connection::open(path)?)
+    }
+
+    /// Holds every later statement to the limits of a Durable Object.
+    pub fn set_durable_object_limits(&self) {
+        set_durable_object_limits(&self.conn.lock().expect("SqliteTestMeta mutex poisoned"));
     }
 
     fn ensure_schema(&self, conn: &mut Connection) -> Result<()> {
@@ -165,6 +170,171 @@ impl Meta for SqliteTestMeta {
         let out = f(&mut tx)?;
         tx.0.commit()?;
         Ok(out)
+    }
+}
+
+// =========================================================================
+// Recording Meta Adapter
+// =========================================================================
+
+/// A `Meta` that also records every statement, reads and writes, in the order in which they ran.
+pub struct RecordingMeta<'a> {
+    inner: &'a SqliteTestMeta,
+    log: Mutex<Vec<Recorded>>,
+}
+
+#[derive(Clone)]
+pub struct Recorded {
+    pub sql: String,
+    pub params: Vec<SqlVal>,
+    /// What a read returned; empty for a write.
+    pub rows: Vec<SqlRow>,
+}
+
+struct RecordingRead<'a> {
+    inner: &'a dyn MetaRead,
+    log: &'a Mutex<Vec<Recorded>>,
+}
+
+struct RecordingTx<'a> {
+    inner: &'a mut dyn MetaTx,
+    log: &'a Mutex<Vec<Recorded>>,
+}
+
+fn record(log: &Mutex<Vec<Recorded>>, sql: &str, params: &[SqlVal], rows: &[SqlRow]) {
+    log.lock().unwrap().push(Recorded {
+        sql: sql.to_owned(),
+        params: params.to_vec(),
+        rows: rows.to_vec(),
+    });
+}
+
+impl MetaRead for RecordingRead<'_> {
+    fn query(&self, sql: &str, params: &[SqlVal]) -> Result<Vec<SqlRow>> {
+        let rows = self.inner.query(sql, params)?;
+        record(self.log, sql, params, &rows);
+        Ok(rows)
+    }
+
+    fn query_opt(&self, sql: &str, params: &[SqlVal]) -> Result<Option<SqlRow>> {
+        let row = self.inner.query_opt(sql, params)?;
+        record(self.log, sql, params, row.as_slice());
+        Ok(row)
+    }
+}
+
+impl MetaRead for RecordingTx<'_> {
+    fn query(&self, sql: &str, params: &[SqlVal]) -> Result<Vec<SqlRow>> {
+        let rows = self.inner.query(sql, params)?;
+        record(self.log, sql, params, &rows);
+        Ok(rows)
+    }
+
+    fn query_opt(&self, sql: &str, params: &[SqlVal]) -> Result<Option<SqlRow>> {
+        let row = self.inner.query_opt(sql, params)?;
+        record(self.log, sql, params, row.as_slice());
+        Ok(row)
+    }
+}
+
+impl MetaTx for RecordingTx<'_> {
+    fn execute(&mut self, sql: &str, params: &[SqlVal]) -> Result<usize> {
+        let changed = self.inner.execute(sql, params)?;
+        record(self.log, sql, params, &[]);
+        Ok(changed)
+    }
+
+    fn execute_batch(&mut self, sql: &str) -> Result<()> {
+        self.inner.execute_batch(sql)?;
+        record(self.log, sql, &[], &[]);
+        Ok(())
+    }
+}
+
+impl<'a> RecordingMeta<'a> {
+    pub fn new(inner: &'a SqliteTestMeta) -> Self {
+        Self { inner, log: Mutex::new(Vec::new()) }
+    }
+
+    pub fn take(&self) -> Vec<Recorded> {
+        std::mem::take(&mut *self.log.lock().unwrap())
+    }
+
+    /// The recorded statements that contain the hidden set.
+    pub fn take_hidden_set_queries(&self) -> Vec<Recorded> {
+        self.take().into_iter().filter(|q| q.sql.contains("_hs(id)")).collect()
+    }
+}
+
+impl Meta for RecordingMeta<'_> {
+    fn read<F, R>(&self, f: F) -> Result<R>
+    where
+        F: FnOnce(&dyn MetaRead) -> Result<R>,
+    {
+        self.inner.read(|r| f(&RecordingRead { inner: r, log: &self.log }))
+    }
+
+    fn tx<F, R>(&self, f: F) -> Result<R>
+    where
+        F: FnOnce(&mut dyn MetaTx) -> Result<R>,
+    {
+        self.inner.tx(|tx| f(&mut RecordingTx { inner: tx, log: &self.log }))
+    }
+}
+
+// =========================================================================
+// Plain Connections & the Limits of Durable Objects
+// =========================================================================
+
+/// A connection with the schema, for what `Meta` does not offer: limits and step counters.
+pub fn raw_connection(prepare: impl FnOnce(&Connection)) -> Connection {
+    let schema: Vec<String> = SqliteTestMeta::in_memory()
+        .unwrap()
+        .read(|r| {
+            r.query_col(
+                "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'
+                 ORDER BY rowid",
+                &[],
+            )
+        })
+        .unwrap();
+    let conn = Connection::open_in_memory().unwrap();
+    prepare(&conn);
+    for sql in schema {
+        conn.execute_batch(&sql).unwrap_or_else(|e| panic!("{e}: {sql}"));
+    }
+    conn
+}
+
+/// Runs a statement to its end; returns its number of rows, full-scan steps, and VM steps.
+pub fn run_steps(conn: &Connection, sql: &str, params: &[SqlVal]) -> rusqlite::Result<(usize, i32, i32)> {
+    let mut stmt = conn.prepare(sql)?;
+    let bound = params.iter().map(to_sqlite_val);
+    let mut rows = stmt.query(rusqlite::params_from_iter(bound))?;
+    let mut count = 0;
+    while rows.next()?.is_some() {
+        count += 1;
+    }
+    drop(rows);
+    let (scan, vm) = (StatementStatus::FullscanStep, StatementStatus::VmStep);
+    Ok((count, stmt.get_status(scan), stmt.get_status(vm)))
+}
+
+/// The limits that workerd sets on the SQLite of a Durable Object (`SQLITE_POLICY_LIMITS`). The
+/// hidden set has as many `UNION` terms as `SQLITE_LIMIT_COMPOUND_SELECT` allows.
+pub fn set_durable_object_limits(conn: &Connection) {
+    for (id, limit) in [
+        (ffi::SQLITE_LIMIT_SQL_LENGTH, 100_000),
+        (ffi::SQLITE_LIMIT_COLUMN, 100),
+        (ffi::SQLITE_LIMIT_EXPR_DEPTH, 100),
+        (ffi::SQLITE_LIMIT_COMPOUND_SELECT, 5),
+        (ffi::SQLITE_LIMIT_VDBE_OP, 250_000),
+        (ffi::SQLITE_LIMIT_FUNCTION_ARG, 127),
+        (ffi::SQLITE_LIMIT_LIKE_PATTERN_LENGTH, 50),
+        (ffi::SQLITE_LIMIT_VARIABLE_NUMBER, 100),
+    ] {
+        // SAFETY: the handle belongs to the open connection `conn`.
+        unsafe { ffi::sqlite3_limit(conn.handle(), id, limit) };
     }
 }
 

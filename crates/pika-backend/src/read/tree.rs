@@ -339,8 +339,10 @@ pub fn handle_tree<M: Meta>(
             return Ok(Some(Ok(out)));
         }
 
+        // The `+` keeps SQLite from using `sessions_parent`, with which it would sort all roots. Without
+        // that index it walks `sessions_last`, in the order of the session list, and stops at the limit.
         let rows = tx.query(
-            "SELECT id, project, project_key, title, started_at FROM sessions WHERE parent_session_id IS NULL ORDER BY last_at DESC LIMIT 200",
+            "SELECT id, project, project_key, title, started_at FROM sessions WHERE +parent_session_id IS NULL ORDER BY last_at DESC, id DESC LIMIT 200",
             &[],
         )?;
         let mut visible_roots = Vec::with_capacity(rows.len());

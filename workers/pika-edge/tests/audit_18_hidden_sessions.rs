@@ -5,10 +5,12 @@
 mod common;
 
 use std::collections::BTreeSet;
-use std::sync::Mutex;
 
 use anyhow::Result;
-use common::{ManualClock, SeqIdGen, SqliteTestMeta, WorkerHarness, body_str, json_body};
+use common::{
+    ManualClock, Recorded, RecordingMeta, SeqIdGen, SqliteTestMeta, WorkerHarness, body_str, json_body,
+    raw_connection, run_steps, set_durable_object_limits,
+};
 use pika_backend::maintenance::reindex_user;
 use pika_backend::memory::handle_acquire_dream_lease;
 use pika_backend::read::{
@@ -26,8 +28,7 @@ use pika_core::search_index::{
 use pika_core::tokenizer::parse_search_query;
 use pika_core::traits::{Meta, MetaRead, MetaReadExt, MetaTx, SqlRow, SqlVal};
 use pika_core::util::local_project_key;
-use rusqlite::types::Value as SqliteValue;
-use rusqlite::{Connection, StatementStatus, ffi};
+use rusqlite::Connection;
 use serde_json::{Value, json};
 
 // =========================================================================
@@ -164,106 +165,6 @@ const AGENT_TYPES: &[Option<&str>] =
 // =========================================================================
 // Helpers
 // =========================================================================
-
-/// A `Meta` that also records every query with its parameters and rows.
-struct RecordingMeta<'a> {
-    inner: &'a SqliteTestMeta,
-    log: Mutex<Vec<Recorded>>,
-}
-
-#[derive(Clone)]
-struct Recorded {
-    sql: String,
-    params: Vec<SqlVal>,
-    rows: Vec<SqlRow>,
-}
-
-struct RecordingRead<'a> {
-    inner: &'a dyn MetaRead,
-    log: &'a Mutex<Vec<Recorded>>,
-}
-
-struct RecordingTx<'a> {
-    inner: &'a mut dyn MetaTx,
-    log: &'a Mutex<Vec<Recorded>>,
-}
-
-fn record(log: &Mutex<Vec<Recorded>>, sql: &str, params: &[SqlVal], rows: &[SqlRow]) {
-    log.lock().unwrap().push(Recorded {
-        sql: sql.to_owned(),
-        params: params.to_vec(),
-        rows: rows.to_vec(),
-    });
-}
-
-impl MetaRead for RecordingRead<'_> {
-    fn query(&self, sql: &str, params: &[SqlVal]) -> Result<Vec<SqlRow>> {
-        let rows = self.inner.query(sql, params)?;
-        record(self.log, sql, params, &rows);
-        Ok(rows)
-    }
-
-    fn query_opt(&self, sql: &str, params: &[SqlVal]) -> Result<Option<SqlRow>> {
-        let row = self.inner.query_opt(sql, params)?;
-        record(self.log, sql, params, row.as_slice());
-        Ok(row)
-    }
-}
-
-impl MetaRead for RecordingTx<'_> {
-    fn query(&self, sql: &str, params: &[SqlVal]) -> Result<Vec<SqlRow>> {
-        let rows = self.inner.query(sql, params)?;
-        record(self.log, sql, params, &rows);
-        Ok(rows)
-    }
-
-    fn query_opt(&self, sql: &str, params: &[SqlVal]) -> Result<Option<SqlRow>> {
-        let row = self.inner.query_opt(sql, params)?;
-        record(self.log, sql, params, row.as_slice());
-        Ok(row)
-    }
-}
-
-impl MetaTx for RecordingTx<'_> {
-    fn execute(&mut self, sql: &str, params: &[SqlVal]) -> Result<usize> {
-        self.inner.execute(sql, params)
-    }
-
-    fn execute_batch(&mut self, sql: &str) -> Result<()> {
-        self.inner.execute_batch(sql)
-    }
-}
-
-impl<'a> RecordingMeta<'a> {
-    fn new(inner: &'a SqliteTestMeta) -> Self {
-        Self { inner, log: Mutex::new(Vec::new()) }
-    }
-
-    fn take(&self) -> Vec<Recorded> {
-        std::mem::take(&mut *self.log.lock().unwrap())
-    }
-
-    /// The recorded statements that contain the hidden set.
-    fn take_hidden_set_queries(&self) -> Vec<Recorded> {
-        self.take().into_iter().filter(|q| q.sql.contains("_hs(id)")).collect()
-    }
-}
-
-impl Meta for RecordingMeta<'_> {
-    fn read<F, R>(&self, f: F) -> Result<R>
-    where
-        F: FnOnce(&dyn MetaRead) -> Result<R>,
-    {
-        self.inner.read(|r| f(&RecordingRead { inner: r, log: &self.log }))
-    }
-
-    fn tx<F, R>(&self, f: F) -> Result<R>
-    where
-        F: FnOnce(&mut dyn MetaTx) -> Result<R>,
-    {
-        self.inner.tx(|tx| f(&mut RecordingTx { inner: tx, log: &self.log }))
-    }
-}
 
 /// splitmix64, so that every run builds the same databases.
 struct Rng(u64);
@@ -984,68 +885,6 @@ async fn audit_18_plan_of_the_hidden_set_in_every_read() {
             assert_hidden_set_uses_the_indexes(&h.meta, query);
         }
     });
-}
-
-/// A connection with the schema, for what `Meta` does not offer: limits and step counters.
-fn raw_connection(prepare: impl FnOnce(&Connection)) -> Connection {
-    let schema: Vec<String> = SqliteTestMeta::in_memory()
-        .unwrap()
-        .read(|r| {
-            r.query_col(
-                "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'
-                 ORDER BY rowid",
-                &[],
-            )
-        })
-        .unwrap();
-    let conn = Connection::open_in_memory().unwrap();
-    prepare(&conn);
-    for sql in schema {
-        conn.execute_batch(&sql).unwrap_or_else(|e| panic!("{e}: {sql}"));
-    }
-    conn
-}
-
-fn bound(params: &[SqlVal]) -> Vec<SqliteValue> {
-    let value = |p: &SqlVal| match p {
-        SqlVal::Null => SqliteValue::Null,
-        SqlVal::Int(i) => SqliteValue::Integer(*i),
-        SqlVal::Real(f) => SqliteValue::Real(*f),
-        SqlVal::Text(s) => SqliteValue::Text(s.clone()),
-        SqlVal::Blob(b) => SqliteValue::Blob(b.clone()),
-    };
-    params.iter().map(value).collect()
-}
-
-/// Runs a statement to its end; returns its number of rows, full-scan steps, and VM steps.
-fn run_steps(conn: &Connection, sql: &str, params: &[SqlVal]) -> rusqlite::Result<(usize, i32, i32)> {
-    let mut stmt = conn.prepare(sql)?;
-    let mut rows = stmt.query(rusqlite::params_from_iter(bound(params)))?;
-    let mut count = 0;
-    while rows.next()?.is_some() {
-        count += 1;
-    }
-    drop(rows);
-    let (scan, vm) = (StatementStatus::FullscanStep, StatementStatus::VmStep);
-    Ok((count, stmt.get_status(scan), stmt.get_status(vm)))
-}
-
-/// The limits that workerd sets on the SQLite of a Durable Object (`SQLITE_POLICY_LIMITS`). The
-/// hidden set has as many `UNION` terms as `SQLITE_LIMIT_COMPOUND_SELECT` allows.
-fn set_durable_object_limits(conn: &Connection) {
-    for (id, limit) in [
-        (ffi::SQLITE_LIMIT_SQL_LENGTH, 100_000),
-        (ffi::SQLITE_LIMIT_COLUMN, 100),
-        (ffi::SQLITE_LIMIT_EXPR_DEPTH, 100),
-        (ffi::SQLITE_LIMIT_COMPOUND_SELECT, 5),
-        (ffi::SQLITE_LIMIT_VDBE_OP, 250_000),
-        (ffi::SQLITE_LIMIT_FUNCTION_ARG, 127),
-        (ffi::SQLITE_LIMIT_LIKE_PATTERN_LENGTH, 50),
-        (ffi::SQLITE_LIMIT_VARIABLE_NUMBER, 100),
-    ] {
-        // SAFETY: the handle belongs to the open connection `conn`.
-        unsafe { ffi::sqlite3_limit(conn.handle(), id, limit) };
-    }
 }
 
 #[tokio::test]
