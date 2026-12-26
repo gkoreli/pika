@@ -3455,6 +3455,49 @@ mod tests {
         }
     }
 
+    /// The stages are asked only where [`RuleSet::first_open`] finds something, so it may miss none of their matches.
+    #[test]
+    fn audit_42_one_search_covers_every_stage() {
+        let stages = STD_RULES.open_stages();
+        let covers = |text: &str| {
+            let first = STD_RULES.first_open(text);
+            let mut found = 0;
+            for m in stages.iter().filter_map(|(_, stage)| stage.text.find(text)) {
+                assert!(first.is_some_and(|first| first <= m.start()), "{first:?} is after {} in {text:?}", m.start());
+                found += 1;
+            }
+            found
+        };
+        // on both sides of the bounds that a stage counts to
+        for (_, stage) in stages {
+            for more in ["", "a", "e", "ey", "eyJ", "\"", "\\"] {
+                for len in (0..=9).chain(62..=66) {
+                    covers(&["see ", &stage.like, more, &"a".repeat(len)].concat());
+                }
+            }
+            assert!(covers(&["see ", &stage.like].concat()) > 0, "{} is not like itself", stage.like);
+        }
+        let parts = [
+            "eyJ", "eyJabcdefgh", ".", "a", "abcdefg", "\u{17f}", "\u{212a}", " ", "\t", "\n", ":", "=", "\"", "\\\"", "://",
+            "@", "token", "to\u{212a}en", "pa\u{17f}\u{17f}word", "key", "api key", "pin code", "Authorization", "Bearer ",
+            "ba\u{17f}ic ", "密码", "PIN 码", "API 키", "为", "是", "：", "は", "“", "/",
+        ];
+        // xorshift: the same mixes on every run
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let mut open = 0;
+        for _ in 0..4_000 {
+            let text: String = (0..1 + next(8)).map(|_| parts[next(parts.len())]).collect();
+            open += usize::from(covers(&text) > 0);
+        }
+        assert!(open > 1_000, "only {open} of the mixes leave a match open");
+    }
+
     #[test]
     fn audit_03_long_runs_after_a_name_with_no_value_pass_unchanged() {
         let none = Known::new(&STD_RULES);

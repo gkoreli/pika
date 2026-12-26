@@ -76,16 +76,17 @@ pub(super) struct Rule {
     /// Checks the value at `s[a..b]` by what is around it.
     at: Option<fn(&str, usize, usize) -> bool>,
     /// Where a match can go on past any window; none for a pattern without a group, whose value is all of the match.
-    open: fn() -> Vec<Stage>,
+    open: fn() -> Vec<Stage<String>>,
 }
 
 /// A part of a rule's match that repeats without a limit: the rest of a name, the blanks around a separator, a URL's
-/// user, the value. A text cut there holds the start of a match that no pattern takes yet.
-pub(super) struct Stage {
+/// user, the value. A text cut there holds the start of a match that no pattern takes yet. A rule has the pattern of
+/// `text` as it is written, and [`Stage::compiled`] makes it one that can be asked.
+pub(super) struct Stage<T = Regex> {
     /// The match so far, to the end of the text. Group 1 is the value so far in a stage that is the `value`; in
     /// another, what is after the repeated part: a quote, or a word too short to matter by itself. A value that has
     /// such a part has it in group 2.
-    pub(super) text: Regex,
+    pub(super) text: T,
     /// A short text that leaves the match where `text` does, and so goes on as any text in this stage does.
     pub(super) like: String,
     /// The bytes that repeat: any number of them leaves the match in this stage.
@@ -93,13 +94,18 @@ pub(super) struct Stage {
     pub(super) value: bool,
 }
 
-impl Stage {
+impl Stage<String> {
     fn new(text: &str, like: &str, run: fn(u8) -> bool) -> Self {
-        Self { text: Regex::new(&format!("(?i){text}$")).unwrap(), like: like.to_owned(), run, value: false }
+        Self { text: format!("(?i){text}$"), like: like.to_owned(), run, value: false }
     }
 
     fn value(text: &str, like: &str, run: fn(u8) -> bool) -> Self {
         Self { value: true, ..Self::new(text, like, run) }
+    }
+
+    fn compiled(self) -> Stage {
+        let Self { text, like, run, value } = self;
+        Stage { text: Regex::new(&text).unwrap(), like, run, value }
     }
 }
 
@@ -134,7 +140,7 @@ pub(super) fn token_byte(c: u8) -> bool {
 
 /// The stages of a JSON Web Token, which is all value: its first part, the dot and the start of the second, the second,
 /// and the start of the third, as long as it is too short for the rule.
-fn token_stages() -> Vec<Stage> {
+fn token_stages() -> Vec<Stage<String>> {
     let (start, more) = ("(?-i:eyJ)", "[A-Za-z0-9_-]");
     let part = format!("{start}{more}{{8,}}");
     let second = format!("(?-i:e(?:y(?:J{more}{{0,7}})?)?)?");
@@ -146,7 +152,7 @@ fn token_stages() -> Vec<Stage> {
     ]
 }
 
-fn url_stages() -> Vec<Stage> {
+fn url_stages() -> Vec<Stage<String>> {
     let user = r#"[A-Z][A-Z0-9+.-]*://[^\t\n\x0C\r :@/?#"'<>]*"#;
     vec![
         // one letter is scheme enough, so only the last counts
@@ -158,7 +164,7 @@ fn url_stages() -> Vec<Stage> {
     ]
 }
 
-fn authorization_stages(scheme: &str) -> Vec<Stage> {
+fn authorization_stages(scheme: &str) -> Vec<Stage<String>> {
     let name = format!("authori[sz]ation{QUOTE}[ \\t]*");
     let sent = format!("{name}[:=][ \\t]*{QUOTE}{scheme}[ \\t]+");
     vec![
@@ -172,7 +178,7 @@ fn authorization_stages(scheme: &str) -> Vec<Stage> {
 }
 
 /// The stages after a field's `name`, one text of which is `like`, up to a value of `least` characters.
-fn field_stages(name: &str, like: &str, least: usize) -> Vec<Stage> {
+fn field_stages(name: &str, like: &str, least: usize) -> Vec<Stage<String>> {
     let set = format!("{name}{QUOTE}[ \\t]*[:=][ \\t]*");
     vec![
         Stage::new(&format!(r#"{name}(?:\\?["']|[ \t])[ \t]*()"#), &format!("{like} "), blank),
@@ -181,19 +187,19 @@ fn field_stages(name: &str, like: &str, least: usize) -> Vec<Stage> {
     ]
 }
 
-fn secret_field_stages() -> Vec<Stage> {
+fn secret_field_stages() -> Vec<Stage<String>> {
     let name = format!("[A-Z0-9_.-]*(?:{})[A-Z0-9_.-]*", names_pattern());
     let mut stages = field_stages(&name, "token", 8);
     stages.push(Stage::new(&format!(r"{name}(\\?)"), "token", name_byte));
     stages
 }
 
-fn key_field_stages() -> Vec<Stage> {
+fn key_field_stages() -> Vec<Stage<String>> {
     field_stages(&format!("(?:^|[^A-Z0-9_.-]){QUOTE}key"), "key", 16)
 }
 
 /// The stages of [`cjk_named`]. Its value has an end, so it is no stage of its own.
-fn cjk_stages(names: &[&str]) -> Vec<Stage> {
+fn cjk_stages(names: &[&str]) -> Vec<Stage<String>> {
     let name = format!(r"(?:{})[ \t]*", names.join("|"));
     let value = format!(r#"((?:\\?["'“「]?)?{SECRET_CH}{{0,64}})"#);
     vec![
@@ -208,7 +214,7 @@ fn copula_name() -> String {
     format!(r"(?:{}|pwd|api[ ]key|access[ ]key|secret[ ]key|key|(?-u:\b)pin(?:[ ]?code)?)", names_pattern())
 }
 
-fn copula_stages() -> Vec<Stage> {
+fn copula_stages() -> Vec<Stage<String>> {
     let name = copula_name();
     let is = format!(r"{name}{QUOTE}[ \t]*(?:[为為是][ \t]*[:：]?|：)[ \t]*");
     vec![
@@ -453,8 +459,22 @@ pub struct RuleSet {
 struct OpenStages {
     /// Each rule's [`Stage`]s, after its index in [`RuleSet::rules`].
     stages: Vec<(usize, Stage)>,
-    /// Any of the stages: one search instead of one for each.
+    /// Any of the stages, and more: one search that tells when none of them has to be asked.
     any: Regex,
+}
+
+/// What `pattern` matches and more: with no bounds to its counted repetitions, each of which is compiled as that many
+/// copies of what it repeats.
+fn without_counts(pattern: &str) -> String {
+    let mut parts = pattern.split('{');
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let (count, rest) = part.split_once('}').expect("a stage has no brace but a count's");
+        assert!(count.bytes().all(|c| c.is_ascii_digit() || c == b','), "a stage has no brace but a count's");
+        out.push('*');
+        out.push_str(rest);
+    }
+    out
 }
 
 impl RuleSet {
@@ -592,14 +612,14 @@ impl RuleSet {
 
     fn open(&self) -> &OpenStages {
         self.open.get_or_init(|| {
-            let stages: Vec<(usize, Stage)> = self
-                .rules
-                .iter()
-                .enumerate()
-                .flat_map(|(i, rule)| (rule.open)().into_iter().map(move |stage| (i, stage)))
-                .collect();
-            let any: Vec<String> = stages.iter().map(|(_, stage)| format!("(?:{})", stage.text)).collect();
-            OpenStages { any: Regex::new(&any.join("|")).unwrap(), stages }
+            let rules = self.rules.iter().enumerate();
+            let stages: Vec<(usize, Stage<String>)> =
+                rules.flat_map(|(i, rule)| (rule.open)().into_iter().map(move |stage| (i, stage))).collect();
+            let any: Vec<String> =
+                stages.iter().map(|(_, stage)| format!("(?:{})", without_counts(&stage.text))).collect();
+            // It takes the most memory to compile, so that comes before there is anything of the stages to keep.
+            let any = Regex::new(&any.join("|")).unwrap();
+            OpenStages { any, stages: stages.into_iter().map(|(i, stage)| (i, stage.compiled())).collect() }
         })
     }
 
@@ -608,7 +628,8 @@ impl RuleSet {
         &self.open().stages
     }
 
-    /// Where the first match starts that `s`'s end leaves at any of the stages.
+    /// Where the first match starts that `s`'s end leaves at any of the stages, or a place before it. When there is none,
+    /// no stage has one.
     pub(super) fn first_open(&self, s: &str) -> Option<usize> {
         self.open().any.find(s).map(|m| m.start())
     }
