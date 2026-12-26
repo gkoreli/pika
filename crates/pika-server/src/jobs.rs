@@ -1,13 +1,16 @@
 //! Thin background job scheduler delegating directly to `pika_backend::{jobs, maintenance, ws_hub}`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use pika_backend::handlers::DispatchEffects;
 use pika_backend::jobs::{JobMessage, JobRunOutcome, run_job};
-use pika_backend::maintenance::{job_outcome_needs_followup_alarm, run_alarm_tick};
+use pika_backend::maintenance::{
+    AlarmTickReport, StepFailure, job_outcome_needs_followup_alarm, run_alarm_tick,
+};
 use pika_backend::ws_hub::on_alarm_ws_with_ttl;
 use pika_core::catalog::{self, SETTING_PRICE_GEN};
 use pika_core::seal::SealOutcome;
@@ -26,6 +29,10 @@ const SETTING_PRICE_SIG: &str = "price_table_sig";
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(30);
 const RETRY_BASE_DELAY_MS: u64 = 50;
 const RETRY_MAX_DELAY_MS: u64 = 2_000;
+/// How often the log repeats a maintenance failure that goes on.
+const FAILURE_LOG_INTERVAL: Duration = Duration::from_secs(600);
+/// Stands for the step in a failure that ends a user's tick outside its steps.
+const STEP_TICK: &str = "tick";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum JobKey {
@@ -346,8 +353,125 @@ async fn run_ws_tick_loop(inner: Arc<SchedulerInner>, mut shutdown_rx: watch::Re
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum FailureLogLine {
+    /// `count` failures since the previous warning, or in this tick when it is the first one.
+    Failing {
+        step: String,
+        code: String,
+        count: usize,
+        message: String,
+    },
+    Recovered { step: String, code: String },
+}
+
+impl FailureLogLine {
+    fn write(&self, uid: &str) {
+        match self {
+            Self::Failing {
+                step,
+                code,
+                count,
+                message,
+            } => tracing::warn!(
+                "maintenance({uid}): step {step} failed {count} time(s) with {code}: {message}"
+            ),
+            Self::Recovered { step, code } => {
+                tracing::info!("maintenance({uid}): step {step} no longer fails with {code}");
+            }
+        }
+    }
+}
+
+struct OngoingFailure {
+    logged_at: Instant,
+    /// Failures since `logged_at`.
+    unlogged: usize,
+}
+
+/// Decides what the log says about maintenance ticks: a failure at once, the same one again at most
+/// every [`FAILURE_LOG_INTERVAL`], and its end once. Holds only failures that go on.
+#[derive(Default)]
+struct FailureLog {
+    /// By `(uid, step, code)`.
+    ongoing: BTreeMap<(String, String, String), OngoingFailure>,
+}
+
+impl FailureLog {
+    /// A tick that ran its steps. One that was put off neither failed nor recovered.
+    fn tick_ended(&mut self, uid: &str, report: &AlarmTickReport, now: Instant) -> Vec<FailureLogLine> {
+        let ran = |step: &str| !report.deferred.iter().any(|s| s == step);
+        self.observe(uid, &report.failures, ran, now)
+    }
+
+    /// A tick that ended outside its steps, about which it therefore says nothing.
+    fn tick_stopped(
+        &mut self,
+        uid: &str,
+        code: &str,
+        message: String,
+        now: Instant,
+    ) -> Vec<FailureLogLine> {
+        let failure = StepFailure {
+            step: STEP_TICK.to_owned(),
+            code: code.to_owned(),
+            message,
+        };
+        self.observe(uid, &[failure], |step| step == STEP_TICK, now)
+    }
+
+    fn observe(
+        &mut self,
+        uid: &str,
+        failures: &[StepFailure],
+        ran: impl Fn(&str) -> bool,
+        now: Instant,
+    ) -> Vec<FailureLogLine> {
+        let mut kinds: BTreeMap<(&str, &str), (usize, &str)> = BTreeMap::new();
+        for f in failures {
+            kinds.entry((&f.step, &f.code)).or_insert((0, &f.message)).0 += 1;
+        }
+
+        let mut lines = Vec::new();
+        for (&(step, code), &(failed, message)) in &kinds {
+            let key = (uid.to_owned(), step.to_owned(), code.to_owned());
+            let count = match self.ongoing.entry(key) {
+                Entry::Vacant(slot) => {
+                    slot.insert(OngoingFailure { logged_at: now, unlogged: 0 });
+                    failed
+                }
+                Entry::Occupied(mut slot) => {
+                    let ongoing = slot.get_mut();
+                    ongoing.unlogged += failed;
+                    if now.duration_since(ongoing.logged_at) < FAILURE_LOG_INTERVAL {
+                        continue;
+                    }
+                    ongoing.logged_at = now;
+                    std::mem::take(&mut ongoing.unlogged)
+                }
+            };
+            lines.push(FailureLogLine::Failing {
+                step: step.to_owned(),
+                code: code.to_owned(),
+                count,
+                message: message.to_owned(),
+            });
+        }
+        self.ongoing.retain(|(owner, step, code), _| {
+            let recovered =
+                owner == uid && ran(step) && !kinds.contains_key(&(step.as_str(), code.as_str()));
+            if recovered {
+                lines.push(FailureLogLine::Recovered { step: step.clone(), code: code.clone() });
+            }
+            !recovered
+        });
+        lines
+    }
+}
+
 async fn run_maintenance_loop(inner: Arc<SchedulerInner>, mut shutdown_rx: watch::Receiver<bool>) {
     let rt_handle = tokio::runtime::Handle::current();
+    let mut failure_log = FailureLog::default();
     loop {
         tokio::select! {
             _ = shutdown_rx.changed() => break,
@@ -373,8 +497,14 @@ async fn run_maintenance_loop(inner: Arc<SchedulerInner>, mut shutdown_rx: watch
             uids.extend(disk_uids);
         }
         for uid in uids {
-            let Ok(user) = inner.users.get_or_open_async(&uid).await else {
-                continue;
+            let user = match inner.users.get_or_open_async(&uid).await {
+                Ok(user) => user,
+                Err(e) => {
+                    for line in failure_log.tick_stopped(&uid, "open", format!("{e:#}"), Instant::now()) {
+                        line.write(&uid);
+                    }
+                    continue;
+                }
             };
             let prices = inner.model_catalog.price_snapshot().table;
             let inner_c = Arc::clone(&inner);
@@ -394,13 +524,347 @@ async fn run_maintenance_loop(inner: Arc<SchedulerInner>, mut shutdown_rx: watch
                 ))
             })
             .await;
-            match res {
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => tracing::debug!("maintenance tick({uid}) failed: {e}"),
-                Err(e) => tracing::warn!("maintenance tick({uid}) panicked: {e}"),
+            let now = Instant::now();
+            let lines = match res {
+                Ok(Ok(report)) => failure_log.tick_ended(&uid, &report, now),
+                Ok(Err(e)) => {
+                    let StepFailure { code, message, .. } = StepFailure::new(STEP_TICK, &e);
+                    failure_log.tick_stopped(&uid, &code, message, now)
+                }
+                Err(e) => failure_log.tick_stopped(&uid, "panic", e.to_string(), now),
+            };
+            for line in lines {
+                line.write(&uid);
             }
         }
         let inner_evict = Arc::clone(&inner);
         let _ = tokio::task::spawn_blocking(move || inner_evict.users.evict_idle()).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pika_core::traits::MetaReadExt;
+
+    use super::*;
+
+    const TICK: Duration = Duration::from_secs(27);
+
+    fn report(failures: &[(&str, &str)], deferred: &[&str]) -> AlarmTickReport {
+        AlarmTickReport {
+            failures: failures
+                .iter()
+                .map(|(step, code)| StepFailure {
+                    step: (*step).to_owned(),
+                    code: (*code).to_owned(),
+                    message: format!("{step} broke"),
+                })
+                .collect(),
+            deferred: deferred.iter().map(|&s| s.to_owned()).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn failing(step: &str, code: &str, count: usize) -> FailureLogLine {
+        FailureLogLine::Failing {
+            step: step.to_owned(),
+            code: code.to_owned(),
+            count,
+            message: format!("{step} broke"),
+        }
+    }
+
+    fn recovered(step: &str, code: &str) -> FailureLogLine {
+        FailureLogLine::Recovered { step: step.to_owned(), code: code.to_owned() }
+    }
+
+    #[test]
+    fn audit_15_repeated_failure_is_logged_every_ten_minutes_with_its_count() {
+        let mut log = FailureLog::default();
+        let start = Instant::now();
+        let broken = report(&[("flush", "bad_request")], &[]);
+        let mut lines = Vec::new();
+        for tick in 0..20 {
+            lines.extend(log.tick_ended("ann", &broken, start + TICK * tick));
+        }
+        assert!(TICK * 19 < Duration::from_secs(9 * 60));
+        assert_eq!(lines, [failing("flush", "bad_request", 1)]);
+
+        let almost = start + FAILURE_LOG_INTERVAL - Duration::from_millis(1);
+        assert_eq!(log.tick_ended("ann", &report(&[], &["flush"]), almost), []);
+        let second = start + FAILURE_LOG_INTERVAL;
+        assert_eq!(log.tick_ended("ann", &broken, second), [failing("flush", "bad_request", 20)]);
+        // The interval and the count start again with each warning.
+        assert_eq!(log.tick_ended("ann", &broken, second + TICK), []);
+        let third = second + FAILURE_LOG_INTERVAL;
+        assert_eq!(log.tick_ended("ann", &broken, third), [failing("flush", "bad_request", 2)]);
+    }
+
+    #[test]
+    fn audit_15_each_user_step_and_code_has_its_own_warning() {
+        let mut log = FailureLog::default();
+        let now = Instant::now();
+        let flush = report(&[("flush", "bad_request")], &[]);
+        assert_eq!(log.tick_ended("ann", &flush, now), [failing("flush", "bad_request", 1)]);
+        assert_eq!(log.tick_ended("bob", &flush, now), [failing("flush", "bad_request", 1)]);
+        let more = report(
+            &[("flush", "bad_request"), ("flush", "not_found"), ("gc", "bad_request")],
+            &[],
+        );
+        assert_eq!(
+            log.tick_ended("ann", &more, now + TICK),
+            [failing("flush", "not_found", 1), failing("gc", "bad_request", 1)]
+        );
+        // The end of one failure ends neither the others nor those of another user.
+        let left = report(&[("flush", "bad_request"), ("gc", "bad_request")], &[]);
+        assert_eq!(log.tick_ended("ann", &left, now + TICK * 2), [recovered("flush", "not_found")]);
+        assert_eq!(log.ongoing.len(), 3);
+    }
+
+    #[test]
+    fn audit_15_failures_of_one_kind_in_a_tick_are_one_warning() {
+        let mut log = FailureLog::default();
+        let now = Instant::now();
+        let seals = report(&[("seal", "service_unavailable"); 8], &[]);
+        assert_eq!(log.tick_ended("ann", &seals, now), [failing("seal", "service_unavailable", 8)]);
+        assert_eq!(log.tick_ended("ann", &seals, now + TICK), []);
+        assert_eq!(
+            log.tick_ended("ann", &seals, now + FAILURE_LOG_INTERVAL),
+            [failing("seal", "service_unavailable", 16)]
+        );
+    }
+
+    #[test]
+    fn audit_15_recovery_is_logged_once_and_forgotten() {
+        let mut log = FailureLog::default();
+        let now = Instant::now();
+        let broken = report(&[("compact", "quarantined")], &[]);
+        let healthy = report(&[], &[]);
+        assert_eq!(log.tick_ended("ann", &healthy, now), []);
+        log.tick_ended("ann", &broken, now);
+        assert_eq!(log.tick_ended("bob", &healthy, now + TICK), []);
+        assert_eq!(log.tick_ended("ann", &healthy, now + TICK), [recovered("compact", "quarantined")]);
+        assert!(log.ongoing.is_empty());
+        assert_eq!(log.tick_ended("ann", &healthy, now + TICK * 2), []);
+        // A new failure is news again.
+        assert_eq!(log.tick_ended("ann", &broken, now + TICK * 3), [failing("compact", "quarantined", 1)]);
+    }
+
+    #[test]
+    fn audit_15_step_that_was_put_off_is_not_logged() {
+        let mut log = FailureLog::default();
+        let now = Instant::now();
+        let put_off = report(&[], &["seal", "flush", "compact"]);
+        assert_eq!(log.tick_ended("ann", &put_off, now), []);
+        assert!(log.ongoing.is_empty());
+        log.tick_ended("ann", &report(&[("flush", "bad_request")], &[]), now);
+        assert_eq!(log.tick_ended("ann", &put_off, now + TICK), []);
+        assert_eq!(log.ongoing.len(), 1);
+    }
+
+    #[test]
+    fn audit_15_tick_that_never_ran_is_logged_the_same_way() {
+        let mut log = FailureLog::default();
+        let now = Instant::now();
+        log.tick_ended("ann", &report(&[("gc", "service_unavailable")], &[]), now);
+        let stopped = |code: &str, count| FailureLogLine::Failing {
+            step: "tick".to_owned(),
+            code: code.to_owned(),
+            count,
+            message: "no tick".to_owned(),
+        };
+        let mut stop = |code: &str, at: Instant| log.tick_stopped("ann", code, "no tick".to_owned(), at);
+        assert_eq!(stop("open", now), [stopped("open", 1)]);
+        assert_eq!(stop("open", now + TICK), []);
+        assert_eq!(stop("open", now + FAILURE_LOG_INTERVAL), [stopped("open", 2)]);
+        // It got further this time, but says nothing about the steps.
+        let later = now + FAILURE_LOG_INTERVAL + TICK;
+        assert_eq!(stop("panic", later), [stopped("panic", 1), recovered("tick", "open")]);
+        assert_eq!(
+            log.tick_ended("ann", &report(&[], &[]), later + TICK),
+            [recovered("gc", "service_unavailable"), recovered("tick", "panic")]
+        );
+        assert!(log.ongoing.is_empty());
+    }
+
+    /// Any sequence of ticks against a model of what the log has to say.
+    #[test]
+    fn audit_15_any_sequence_of_ticks_is_logged_as_specified() {
+        const STEPS: [&str; 3] = ["seal", "flush", "gc"];
+        const CODES: [&str; 2] = ["bad_request", "quarantined"];
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = |below: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % below
+        };
+        let mut warnings = 0;
+        let mut recoveries = 0;
+        for _ in 0..100 {
+            let mut log = FailureLog::default();
+            let mut now = Instant::now();
+            // `(uid, step, code)` of what goes on: when it was last logged, and failures since then.
+            let mut ongoing: BTreeMap<(&str, &str, &str), (Instant, usize)> = BTreeMap::new();
+            for _ in 0..200 {
+                now += Duration::from_secs(random(240));
+                let uid = ["ann", "bob"][random(2) as usize];
+                let mut counts: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+                let (ran, mut lines): (Vec<&str>, _) = if random(8) == 0 {
+                    let code = ["open", "panic"][random(2) as usize];
+                    counts.insert((STEP_TICK, code), 1);
+                    (vec![STEP_TICK], log.tick_stopped(uid, code, format!("{STEP_TICK} broke"), now))
+                } else {
+                    let mut failures = Vec::new();
+                    for step in STEPS {
+                        for code in CODES {
+                            let failed = random(6).saturating_sub(3) as usize;
+                            if failed > 0 {
+                                counts.insert((step, code), failed);
+                                failures.extend(vec![(step, code); failed]);
+                            }
+                        }
+                    }
+                    let put_off: Vec<&str> = STEPS.into_iter().filter(|_| random(4) == 0).collect();
+                    let mut ran: Vec<&str> = STEPS.into_iter().filter(|s| !put_off.contains(s)).collect();
+                    ran.push(STEP_TICK);
+                    (ran, log.tick_ended(uid, &report(&failures, &put_off), now))
+                };
+
+                let mut expected = Vec::new();
+                for (&(step, code), &failed) in &counts {
+                    let first = !ongoing.contains_key(&(uid, step, code));
+                    let (logged_at, since) = ongoing.entry((uid, step, code)).or_insert((now, 0));
+                    *since += failed;
+                    if first || now.duration_since(*logged_at) >= Duration::from_secs(600) {
+                        expected.push(failing(step, code, *since));
+                        (*logged_at, *since) = (now, 0);
+                    }
+                }
+                ongoing.retain(|&(owner, step, code), _| {
+                    let ends = owner == uid && ran.contains(&step) && !counts.contains_key(&(step, code));
+                    if ends {
+                        expected.push(recovered(step, code));
+                    }
+                    !ends
+                });
+                warnings += expected.iter().filter(|l| matches!(l, FailureLogLine::Failing { .. })).count();
+                recoveries += expected.iter().filter(|l| matches!(l, FailureLogLine::Recovered { .. })).count();
+
+                lines.sort_by_key(|line| format!("{line:?}"));
+                expected.sort_by_key(|line| format!("{line:?}"));
+                assert_eq!(lines, expected);
+                assert_eq!(log.ongoing.len(), ongoing.len());
+            }
+        }
+        assert!(warnings > 1_000 && recoveries > 1_000, "{warnings} warnings, {recoveries} recoveries");
+    }
+
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl LogBuffer {
+        /// Lines of `level` about `uid`.
+        fn lines(&self, level: &str, uid: &str) -> Vec<String> {
+            let text = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
+            text.lines()
+                .filter(|l| l.trim_start().starts_with(level) && l.contains(&format!("({uid})")))
+                .map(str::to_owned)
+                .collect()
+        }
+    }
+
+    /// Wakes the maintenance loop and waits until it has deleted an expired session of every user.
+    async fn run_loop_once(runtime: &crate::ServerRuntime, uids: &[&str]) {
+        let open = |uid: &str| runtime.users.get_or_open(uid).unwrap();
+        for uid in uids {
+            open(uid)
+                .meta
+                .tx(|tx| {
+                    tx.execute(
+                        "INSERT INTO auth_sessions (id_hash, created_at, last_seen_at, expires_at) VALUES ('expired', 0, 0, 1)",
+                        &[],
+                    )
+                })
+                .unwrap();
+        }
+        runtime.jobs.enqueue_effects(DispatchEffects { schedule_alarm_ms: Some(0), ..Default::default() });
+        let deadline = Instant::now() + Duration::from_secs(20);
+        for uid in uids {
+            while open(uid).meta.read(|r| r.exists("SELECT 1 FROM auth_sessions", &[])).unwrap() {
+                assert!(Instant::now() < deadline, "no maintenance of {uid}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+
+    /// The loop itself, at the default log level: every user whose maintenance fails is named once
+    /// over several ticks, whether a step failed, the tick, or the opening of the database.
+    #[tokio::test]
+    async fn audit_15_loop_warns_once_about_every_failing_user() {
+        let log = LogBuffer::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .without_time()
+            .with_writer(move || writer.clone())
+            .finish();
+        // The loop runs on the thread of this test.
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = ServerConfig::new(dir.path()).unwrap();
+        config.auth = crate::config::AuthMode::None;
+        config.prices = None;
+        let runtime = crate::ServerRuntime::open(config).unwrap();
+        let ticking = ["step", "stuck", "healthy"];
+        let tx = |uid: &str, sql: &str| {
+            runtime.users.get_or_open(uid).unwrap().meta.tx(|tx| tx.execute_batch(sql)).unwrap();
+        };
+        // Repricing fails, and nothing else.
+        runtime
+            .users
+            .get_or_open("step")
+            .unwrap()
+            .meta
+            .tx(|tx| catalog::set_u64_setting(tx, SETTING_PRICE_GEN, u64::MAX))
+            .unwrap();
+        // The next deadline cannot be read, so the tick has no report.
+        tx("stuck", "INSERT INTO settings (key, value) VALUES ('worker_last_hot_write_ms', x'00');");
+        std::fs::write(runtime.users.db_path("unreadable"), b"no database ".repeat(400)).unwrap();
+
+        for _ in 0..3 {
+            run_loop_once(&runtime, &ticking).await;
+        }
+        for uid in ["step", "stuck", "unreadable"] {
+            let warnings = log.lines("WARN", uid);
+            assert_eq!(warnings.len(), 1, "{uid}: {warnings:?}");
+        }
+        assert!(log.lines("WARN", "step")[0].contains("reprice"), "{:?}", log.lines("WARN", "step"));
+        assert!(log.lines("WARN", "healthy").is_empty());
+
+        tx("step", "DELETE FROM settings WHERE key = 'price_gen';");
+        tx("stuck", "DELETE FROM settings WHERE key = 'worker_last_hot_write_ms';");
+        for _ in 0..3 {
+            run_loop_once(&runtime, &ticking).await;
+        }
+        for (uid, recoveries) in [("step", 1), ("stuck", 1), ("unreadable", 0), ("healthy", 0)] {
+            let lines = log.lines("INFO", uid);
+            assert_eq!(lines.len(), recoveries, "{uid}: {lines:?}");
+        }
+        assert_eq!(log.lines("WARN", "unreadable").len(), 1);
+        runtime.jobs.shutdown().await;
     }
 }

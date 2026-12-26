@@ -928,8 +928,10 @@ async fn decode_gzip_usize_max_route_blocking_and_do_hardening() {
         assert_eq!(job_outcome_needs_followup_alarm(outcome), *expected);
     }
 
-    // 5. Explicit error when price_gen exceeds i64::MAX
+    // 5. Explicit failure of the reprice step when price_gen exceeds i64::MAX
     let env = AdapterEnv::new(1_700_000_000_000);
     env.meta.tx(|tx| catalog::set_u64_setting(tx, SETTING_PRICE_GEN, u64::MAX)).unwrap();
-    assert!(matches!(env.alarm_tick().await.unwrap_err(), CoreError::BadRequest(_)));
+    let failures = env.alarm_tick().await.unwrap().failures;
+    let steps: Vec<_> = failures.iter().map(|f| (f.step.as_str(), f.code.as_str())).collect();
+    assert_eq!(steps, [("reprice", "bad_request")]);
 }

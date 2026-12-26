@@ -29,12 +29,13 @@ use pika_core::{CoreError, CoreResult, EngineConfig, sql_params, validate_uid};
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 
+use crate::api_error::ApiError;
 use crate::jobs::{
     CompactOutcome, DEFAULT_GC_BATCH_LIMIT, JobMessage, JobRunOutcome,
     SETTING_COMPACT_QUARANTINED_AT, SETTING_FLUSH_HOT_QUARANTINED_AT, downcast_core_err,
-    run_compact_step, run_job,
+    job_was_put_off, quarantine_holds, run_job,
 };
-use crate::platform::{IsolateCaps, MemOpClass};
+use crate::platform::IsolateCaps;
 
 pub const SETTING_WORKER_UID: &str = "worker_uid";
 pub const SETTING_SEARCH_BUSY_FLUSH: &str = "worker_search_busy_flush";
@@ -48,6 +49,21 @@ pub const MAX_SEALS_PER_TICK: usize = 8;
 pub const MAX_RECONCILE_PAGES_PER_TICK: usize = 4;
 pub const RECONCILE_PAGE_LIMIT: usize = 500;
 pub const MAX_JS_DATE_MS: i64 = 8_640_000_000_000_000;
+/// When a tick asks to run again for work that one of its steps left over.
+pub const LEFTOVER_RETRY_MS: i64 = 1_000;
+/// When a tick asks to run again after a failed step.
+pub const FAILED_STEP_RETRY_MS: i64 = 30_000;
+
+/// Steps of [`run_alarm_tick`], in the order in which they run.
+pub const STEP_WS: &str = "ws";
+pub const STEP_SEAL: &str = "seal";
+pub const STEP_FLUSH: &str = "flush";
+pub const STEP_COMPACT: &str = "compact";
+pub const STEP_REPRICE: &str = "reprice";
+pub const STEP_GC: &str = "gc";
+pub const STEP_RECONCILE: &str = "reconcile";
+/// [`StepFailure::code`] of a job that did not run because it is quarantined.
+pub const CODE_QUARANTINED: &str = "quarantined";
 
 pub fn validate_js_date_ms(ts_ms: i64) -> CoreResult<i64> {
     if !(-MAX_JS_DATE_MS..=MAX_JS_DATE_MS).contains(&ts_ms) {
@@ -74,6 +90,27 @@ pub struct WsMaintenanceStats {
     pub active_ws_count: usize,
 }
 
+/// One failure of one step of [`run_alarm_tick`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepFailure {
+    /// One of the `STEP_*` names.
+    pub step: String,
+    /// Stable name of the kind of error: an [`ApiError`] code or [`CODE_QUARANTINED`].
+    pub code: String,
+    /// For the log only: it can hold object keys, and nothing may compare it.
+    pub message: String,
+}
+
+impl StepFailure {
+    pub fn new(step: &str, err: &CoreError) -> Self {
+        Self {
+            step: step.to_owned(),
+            code: ApiError::from_core_for_do_rpc(err).code,
+            message: err.to_string(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AlarmTickReport {
     pub seals_attempted: usize,
@@ -86,6 +123,12 @@ pub struct AlarmTickReport {
     pub ws_pruned: WsMaintenanceStats,
     pub alert_over_22h: bool,
     pub next_alarm_ms: Option<i64>,
+    #[serde(default)]
+    pub failures: Vec<StepFailure>,
+    /// Steps that were only put off, each named once: the memory pool was busy, or another run holds
+    /// the stream or the lease. That is no failure and counts no attempt.
+    #[serde(default)]
+    pub deferred: Vec<String>,
 }
 
 pub fn record_search_hot_activity(tx: &mut dyn MetaTx, now_ms: i64) -> CoreResult<()> {
@@ -169,11 +212,59 @@ fn is_setting_set(r: &dyn MetaRead, key: &str) -> anyhow::Result<bool> {
     Ok(catalog::get_u64_setting(r, key)?.is_some_and(|v| v > 0))
 }
 
-fn min_opt_i64(r: &dyn MetaRead, sql: &str) -> anyhow::Result<Option<i64>> {
-    r.query_opt(sql, &[])?
-        .map(|row| row.get_opt_i64(0))
-        .transpose()
-        .map(Option::flatten)
+fn is_reconcile_cursor_open(r: &dyn MetaRead) -> anyhow::Result<bool> {
+    Ok(catalog::get_blob_setting(r, SETTING_RECONCILE_CURSOR)?.is_some_and(|b| !b.is_empty()))
+}
+
+/// Whether [`sweep_gc`] has work: an expired intent, a retired object past its grace, a project room
+/// archived for `ARCHIVED_PROJECT_ROOM_TTL_MS`, or an expired idempotency key.
+fn is_gc_due(r: &dyn MetaRead, now_ms: i64) -> anyhow::Result<bool> {
+    let archived_cutoff = now_ms.saturating_sub(pika_core::gc::ARCHIVED_PROJECT_ROOM_TTL_MS);
+    Ok(r.exists(
+        "SELECT 1 FROM object_intents WHERE expires_at <= ?1 LIMIT 1",
+        sql_params!(now_ms),
+    )? || r.exists(
+        "SELECT 1 FROM retired_objects WHERE delete_after <= ?1 LIMIT 1",
+        sql_params!(now_ms),
+    )? || r.exists(
+        "SELECT 1 FROM relay_rooms WHERE kind = 'project' AND archived_at IS NOT NULL AND archived_at <= ?1 LIMIT 1",
+        sql_params!(archived_cutoff),
+    )? || catalog::inspect_cloud_idempotency_deadlines(r, now_ms)?.has_due)
+}
+
+/// The earliest time after `now_ms` at which something in this database becomes due. What is due
+/// already is no deadline: whoever could not finish it says so itself, or it would ask for a run
+/// every second while a lease or a quarantine holds it back. For the same reason the end of a
+/// quarantine is none.
+fn next_deadline(
+    cfg: &EngineConfig,
+    r: &dyn MetaRead,
+    hot: &SearchHotState,
+    now_ms: i64,
+) -> anyhow::Result<Option<i64>> {
+    // `sql` selects the smallest time above `?1`; that row is due `delay_ms` later.
+    let after = |sql: &str, delay_ms: i64| -> anyhow::Result<Option<i64>> {
+        let ts = r
+            .query_opt(sql, sql_params!(now_ms.saturating_sub(delay_ms)))?
+            .map(|row| row.get_opt_i64(0))
+            .transpose()?
+            .flatten();
+        Ok(ts.map(|ts| ts.saturating_add(delay_ms)))
+    };
+    let room_ttl_ms = pika_core::gc::ARCHIVED_PROJECT_ROOM_TTL_MS;
+    let rewrite_age_ms = cfg.tombstone_rewrite_age_ms;
+    let deadlines = [
+        after("SELECT MIN(expires_at) FROM object_intents WHERE expires_at > ?1", 0)?,
+        after("SELECT MIN(delete_after) FROM retired_objects WHERE delete_after > ?1", 0)?,
+        after("SELECT MIN(archived_at) FROM relay_rooms WHERE kind = 'project' AND archived_at > ?1", room_ttl_ms)?,
+        after("SELECT MIN(expires_at) FROM flush_leases WHERE expires_at > ?1", 0)?,
+        after("SELECT MIN(at) FROM index_dead_upto WHERE at > ?1", rewrite_age_ms)?,
+        after("SELECT MIN(at) FROM index_dead_doc WHERE at > ?1", rewrite_age_ms)?,
+        catalog::inspect_cloud_idempotency_deadlines(r, now_ms)?.next_future_ms,
+        catalog::next_join_response_clear_at(r)?,
+        plan_hot_flush(cfg, r, hot, now_ms)?.1,
+    ];
+    Ok(deadlines.into_iter().flatten().filter(|&t| t > now_ms).min())
 }
 
 fn pending_seal_streams(r: &dyn MetaRead, limit: usize) -> anyhow::Result<Vec<i64>> {
@@ -254,6 +345,20 @@ fn decide_hot_flush(
     } else {
         (None, None)
     }
+}
+
+/// [`decide_hot_flush`] for a database whose flush may be quarantined: then there is neither a flush
+/// nor a deadline.
+fn plan_hot_flush(
+    cfg: &EngineConfig,
+    r: &dyn MetaRead,
+    hot: &SearchHotState,
+    now_ms: i64,
+) -> anyhow::Result<(Option<bool>, Option<i64>)> {
+    if quarantine_holds(r, SETTING_FLUSH_HOT_QUARANTINED_AT, now_ms)? {
+        return Ok((None, None));
+    }
+    Ok(decide_hot_flush(cfg, hot, now_ms))
 }
 
 pub fn ws_maintenance_tick(tx: &mut dyn MetaTx, now_ms: i64) -> CoreResult<WsMaintenanceStats> {
@@ -513,24 +618,19 @@ pub fn plan_alarm_jobs<M: Meta>(
                 });
             }
 
-            // 2. SearchHot flush (unless quarantined)
-            let mut next_hot_flush: Option<i64> = None;
-            if !is_setting_set(r, SETTING_FLUSH_HOT_QUARANTINED_AT)? {
-                let hot = read_search_hot_state(r)?;
-                let (force_mode, next_ts) = decide_hot_flush(cfg, &hot, now_ms);
-                if let Some(force_all) = force_mode {
-                    jobs.push(JobMessage::FlushHot {
-                        uid: uid.to_owned(),
-                        force_all,
-                        req_id: None,
-                    });
-                }
-                next_hot_flush = next_ts;
+            // 2. SearchHot flush (unless quarantined; an hour later it gets one try)
+            let hot = read_search_hot_state(r)?;
+            if let (Some(force_all), _) = plan_hot_flush(cfg, r, &hot, now_ms)? {
+                jobs.push(JobMessage::FlushHot {
+                    uid: uid.to_owned(),
+                    force_all,
+                    req_id: None,
+                });
             }
 
-            // 3. Compaction / tombstone GC (unless quarantined)
+            // 3. Compaction / tombstone GC (unless quarantined; an hour later it gets one try)
             let status = tombstone_gc_status(cfg, r, now_ms).map_err(anyhow::Error::new)?;
-            if !is_setting_set(r, SETTING_COMPACT_QUARANTINED_AT)? {
+            if !quarantine_holds(r, SETTING_COMPACT_QUARANTINED_AT, now_ms)? {
                 let tiers = plan_size_tiered_merges(cfg, r, now_ms).map_err(anyhow::Error::new)?;
                 let can_purge_any_tombstone =
                     if status.dead_upto_count + status.dead_doc_count > 0 {
@@ -563,22 +663,8 @@ pub fn plan_alarm_jobs<M: Meta>(
                 });
             }
 
-            // 5. Sweep GC (split due/future queries, `RFC-010` §4.1.3 item 2: never clamps due
-            // items to `+1 s`; includes `cloud_idempotency_keys.expires_at` alongside intents,
-            // retired objects, and 30-day archived empty `#proj-*` rooms).
-            let archived_cutoff = now_ms.saturating_sub(pika_core::gc::ARCHIVED_PROJECT_ROOM_TTL_MS);
-            let idemp_deadlines = catalog::inspect_cloud_idempotency_deadlines(r, now_ms)?;
-            let has_due_gc = r.exists(
-                "SELECT 1 FROM object_intents WHERE expires_at <= ?1 LIMIT 1",
-                sql_params!(now_ms),
-            )? || r.exists(
-                "SELECT 1 FROM retired_objects WHERE delete_after <= ?1 LIMIT 1",
-                sql_params!(now_ms),
-            )? || r.exists(
-                "SELECT 1 FROM relay_rooms WHERE kind = 'project' AND archived_at IS NOT NULL AND archived_at <= ?1 LIMIT 1",
-                sql_params!(archived_cutoff),
-            )? || idemp_deadlines.has_due;
-            if has_due_gc {
+            // 5. Sweep GC
+            if is_gc_due(r, now_ms)? {
                 jobs.push(JobMessage::SweepGc {
                     uid: uid.to_owned(),
                     req_id: None,
@@ -594,58 +680,11 @@ pub fn plan_alarm_jobs<M: Meta>(
                 });
             }
 
-            let min_future_after = |sql: &str, bound: i64| -> anyhow::Result<Option<i64>> {
-                r.query_opt(sql, sql_params!(bound))?
-                    .map(|row| row.get_opt_i64(0))
-                    .transpose()
-                    .map(Option::flatten)
-            };
-            let future_intent = min_future_after(
-                "SELECT MIN(expires_at) FROM object_intents WHERE expires_at > ?1",
-                now_ms,
-            )?;
-            let future_retired = min_future_after(
-                "SELECT MIN(delete_after) FROM retired_objects WHERE delete_after > ?1",
-                now_ms,
-            )?;
-            let future_archived_room = min_future_after(
-                "SELECT MIN(archived_at) FROM relay_rooms WHERE kind = 'project' AND archived_at IS NOT NULL AND archived_at > ?1",
-                archived_cutoff,
-            )?
-            .map(|ts| ts.saturating_add(pika_core::gc::ARCHIVED_PROJECT_ROOM_TTL_MS));
-            let future_lease = min_future_after(
-                "SELECT MIN(expires_at) FROM flush_leases WHERE expires_at > ?1",
-                now_ms,
-            )?;
-            let tombstone_cutoff = now_ms.saturating_sub(cfg.tombstone_rewrite_age_ms);
-            let future_dead_upto = min_future_after(
-                "SELECT MIN(at) FROM index_dead_upto WHERE at > ?1",
-                tombstone_cutoff,
-            )?
-            .map(|ts| ts.saturating_add(cfg.tombstone_rewrite_age_ms));
-            let future_dead_doc = min_future_after(
-                "SELECT MIN(at) FROM index_dead_doc WHERE at > ?1",
-                tombstone_cutoff,
-            )?
-            .map(|ts| ts.saturating_add(cfg.tombstone_rewrite_age_ms));
-            let next_join_clear = catalog::next_join_response_clear_at(r)?;
-
-            let next = [
-                future_intent,
-                future_retired,
-                future_archived_room,
-                idemp_deadlines.next_future_ms,
-                cloud_deadlines.next_future_ms,
-                future_lease,
-                future_dead_upto,
-                future_dead_doc,
-                next_join_clear,
-            ]
-            .into_iter()
-            .flatten()
-            .filter(|&t| t > now_ms)
-            .chain(next_hot_flush.filter(|&t| t > now_ms))
-            .min();
+            let next = [next_deadline(cfg, r, &hot, now_ms)?, cloud_deadlines.next_future_ms]
+                .into_iter()
+                .flatten()
+                .filter(|&t| t > now_ms)
+                .min();
             Ok((status.alert_over_22h, next))
         })
         .map_err(downcast_core_err)?;
@@ -659,6 +698,255 @@ pub fn plan_alarm_jobs<M: Meta>(
     })
 }
 
+/// One run of [`run_alarm_tick`]: what its steps work with and what they did so far.
+struct AlarmTick<'a, M, O> {
+    cfg: &'a EngineConfig,
+    meta: &'a M,
+    objs: &'a O,
+    codec: &'a dyn ZstdCodec,
+    clock: &'a dyn Clock,
+    id_gen: &'a dyn IdGen,
+    caps: &'a IsolateCaps,
+    prices: &'a PriceTable,
+    uid: &'a str,
+    now_ms: i64,
+    report: AlarmTickReport,
+    /// A step did something and has more to do.
+    leftover: bool,
+}
+
+impl<M: Meta, O: Objects> AlarmTick<'_, M, O> {
+    fn read<R>(&self, f: impl FnOnce(&dyn MetaRead) -> anyhow::Result<R>) -> CoreResult<R> {
+        self.meta.read(f).map_err(downcast_core_err)
+    }
+
+    fn tx<R>(&self, f: impl FnOnce(&mut dyn MetaTx) -> anyhow::Result<R>) -> CoreResult<R> {
+        self.meta.tx(f).map_err(downcast_core_err)
+    }
+
+    /// Runs `msg` with its memory permit and its durable attempt.
+    async fn run(&self, msg: JobMessage) -> CoreResult<JobRunOutcome> {
+        run_job(
+            self.cfg, self.meta, self.objs, self.codec, self.clock, self.id_gen, self.caps,
+            self.prices, &msg,
+        )
+        .await
+    }
+
+    fn defer(&mut self, step: &str) {
+        if !self.report.deferred.iter().any(|s| s == step) {
+            self.report.deferred.push(step.to_owned());
+        }
+    }
+
+    /// Records why `step` did not finish. A busy pool, or a flush or merge that lost its fence, only
+    /// puts it off.
+    fn failed(&mut self, step: &str, err: &CoreError) {
+        match err {
+            CoreError::MemPoolBusy(_) => self.defer(step),
+            CoreError::Conflict(_) if matches!(step, STEP_FLUSH | STEP_COMPACT) => self.defer(step),
+            _ => self.report.failures.push(StepFailure::new(step, err)),
+        }
+    }
+
+    fn quarantined(&mut self, step: &str, target: &str, attempts: i64) {
+        self.report.failures.push(StepFailure {
+            step: step.to_owned(),
+            code: CODE_QUARANTINED.to_owned(),
+            message: format!("{target} is quarantined after {attempts} attempts"),
+        });
+    }
+
+    fn end(&mut self, step: &str, result: CoreResult<()>) {
+        if let Err(err) = result {
+            self.failed(step, &err);
+        }
+    }
+
+    fn ws(&mut self) -> CoreResult<()> {
+        let now_ms = self.now_ms;
+        self.report.ws_pruned = self.tx(|tx| Ok(ws_maintenance_tick(tx, now_ms)?))?;
+        Ok(())
+    }
+
+    /// Seals up to `MAX_SEALS_PER_TICK` streams that are not quarantined, each on its own.
+    async fn seal(&mut self) -> CoreResult<()> {
+        let pending = self.read(|r| pending_seal_streams(r, MAX_SEALS_PER_TICK + 1))?;
+        for &stream_id in pending.iter().take(MAX_SEALS_PER_TICK) {
+            self.report.seals_attempted += 1;
+            let msg = JobMessage::Seal {
+                uid: self.uid.to_owned(),
+                stream_id,
+                req_id: None,
+            };
+            match self.run(msg).await {
+                Ok(JobRunOutcome::Seal(SealOutcome::Sealed { .. })) => self.report.sealed_count += 1,
+                Ok(JobRunOutcome::Seal(SealOutcome::RetryConcurrent)) => self.defer(STEP_SEAL),
+                Ok(JobRunOutcome::Quarantined {
+                    target, attempts, ..
+                }) => self.quarantined(STEP_SEAL, &target, attempts),
+                Ok(_) => {}
+                Err(err) => self.failed(STEP_SEAL, &err),
+            }
+        }
+        self.leftover |= self.report.sealed_count > 0 && pending.len() > MAX_SEALS_PER_TICK;
+        Ok(())
+    }
+
+    /// Flushes `search_hot` when it is due. The request of a busy search stays until a flush wrote a
+    /// split or nothing is left to flush.
+    async fn flush(&mut self) -> CoreResult<()> {
+        let hot = self.read(read_search_hot_state)?;
+        let mut empty = hot.count == 0;
+        if let (Some(force_all), _) = decide_hot_flush(self.cfg, &hot, self.now_ms) {
+            let msg = JobMessage::FlushHot {
+                uid: self.uid.to_owned(),
+                force_all,
+                req_id: None,
+            };
+            let outcome = self.run(msg).await?;
+            match &outcome {
+                JobRunOutcome::Quarantined {
+                    target, attempts, ..
+                } => self.quarantined(STEP_FLUSH, target, *attempts),
+                JobRunOutcome::FlushHot { flushed: true, .. } => self.report.flushed_hot = true,
+                _ if self.was_put_off(&outcome)? => self.defer(STEP_FLUSH),
+                _ => empty = true,
+            }
+        }
+        if hot.busy && (empty || self.report.flushed_hot) {
+            self.tx(|tx| catalog::set_u64_setting(tx, SETTING_SEARCH_BUSY_FLUSH, 0))?;
+        }
+        Ok(())
+    }
+
+    /// Merges or rewrites at most one group of splits and purges tombstones. The permit is most of
+    /// the pool, so it is only taken when there is a group or any tombstone: whether a split is dead
+    /// enough for a rewrite shows only when it is read.
+    async fn compact(&mut self) -> CoreResult<()> {
+        let (cfg, now_ms) = (self.cfg, self.now_ms);
+        let (status, has_group, merge_leased) = self.read(|r| {
+            Ok((
+                tombstone_gc_status(cfg, r, now_ms)?,
+                !plan_size_tiered_merges(cfg, r, now_ms)?.is_empty(),
+                catalog::min_live_lease_expiry_for_kind(r, "merge", now_ms)?.is_some(),
+            ))
+        })?;
+        self.report.alert_over_22h = status.alert_over_22h;
+        if !has_group && status.dead_upto_count + status.dead_doc_count == 0 {
+            // The plan leaves out the splits of a merge that another run has leased.
+            if merge_leased {
+                self.defer(STEP_COMPACT);
+            }
+            return Ok(());
+        }
+        let msg = JobMessage::CompactSplits {
+            uid: self.uid.to_owned(),
+            req_id: None,
+        };
+        let outcome = self.run(msg).await?;
+        let put_off = self.was_put_off(&outcome)?;
+        match outcome {
+            JobRunOutcome::Quarantined {
+                target, attempts, ..
+            } => self.quarantined(STEP_COMPACT, &target, attempts),
+            JobRunOutcome::CompactSplits(done) => {
+                if put_off {
+                    self.defer(STEP_COMPACT);
+                } else {
+                    self.leftover |= done.has_more;
+                }
+                self.report.compact = Some(done);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn was_put_off(&self, outcome: &JobRunOutcome) -> CoreResult<bool> {
+        self.read(|r| job_was_put_off(r, outcome, self.clock.now_ms()))
+    }
+
+    fn reprice(&mut self) -> CoreResult<()> {
+        let (target_price_gen, has_unpriced) = self.read(|r| {
+            let target = catalog::get_u64_setting(r, SETTING_PRICE_GEN)?.unwrap_or(0);
+            let target_i64 = i64::try_from(target).map_err(|_| {
+                CoreError::BadRequest(format!("price_gen {target} exceeds i64::MAX"))
+            })?;
+            let exists = r.exists(
+                "SELECT 1 FROM sessions WHERE price_gen < ?1 LIMIT 1",
+                sql_params!(target_i64),
+            )?;
+            Ok((target, exists))
+        })?;
+        if has_unpriced {
+            let limit = self.cfg.reprice_batch_limit;
+            let done = self.tx(|tx| {
+                Ok(reprice_chunk(tx, self.codec, self.prices, target_price_gen, limit)?)
+            })?;
+            self.leftover |= done.has_more;
+            self.report.repriced = Some(done);
+        }
+        Ok(())
+    }
+
+    async fn gc(&mut self) -> CoreResult<()> {
+        let now_ms = self.now_ms;
+        if self.read(|r| is_gc_due(r, now_ms))? {
+            let stats =
+                sweep_gc(self.cfg, self.meta, self.objs, self.clock, DEFAULT_GC_BATCH_LIMIT).await?;
+            self.report.gc = Some(stats);
+            // `has_more` does not cover the rows beyond a batch limit.
+            self.leftover |= stats.has_more || self.read(|r| is_gc_due(r, now_ms))?;
+        }
+        Ok(())
+    }
+
+    /// Reconciles the object store with the database once a day, a few pages per tick.
+    async fn reconcile(&mut self) -> CoreResult<()> {
+        let now_ms = self.now_ms;
+        let due = self.read(|r| {
+            Ok(is_reconcile_cursor_open(r)?
+                || read_u64_as_i64(r, SETTING_LAST_RECONCILE_MS)?
+                    .is_none_or(|ts| now_ms.saturating_sub(ts) >= DAILY_RECONCILE_MS))
+        })?;
+        if due {
+            self.report.reconciled_orphans =
+                reconcile_orphan_objects(self.cfg, self.meta, self.objs, self.uid, now_ms).await?;
+            self.leftover |= self.read(is_reconcile_cursor_open)?;
+        }
+        Ok(())
+    }
+
+    /// The next deadline of the database, or earlier when a step left work over or failed. A step
+    /// that was put off asks for nothing.
+    fn next_alarm(&self) -> CoreResult<Option<i64>> {
+        let now_ms = self.now_ms;
+        let (deadline, last_reconcile) = self.read(|r| {
+            let hot = read_search_hot_state(r)?;
+            Ok((
+                next_deadline(self.cfg, r, &hot, now_ms)?,
+                read_u64_as_i64(r, SETTING_LAST_RECONCILE_MS)?,
+            ))
+        })?;
+        let in_ms = |wanted: bool, delay_ms: i64| wanted.then(|| now_ms.saturating_add(delay_ms));
+        Ok([
+            deadline,
+            last_reconcile.map(|ts| ts.saturating_add(DAILY_RECONCILE_MS)),
+            in_ms(self.report.ws_pruned.active_ws_count > 0, ws_state::HEARTBEAT_MS),
+            in_ms(self.leftover, LEFTOVER_RETRY_MS),
+            in_ms(!self.report.failures.is_empty(), FAILED_STEP_RETRY_MS),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|&t| t > now_ms)
+        .min())
+    }
+}
+
+/// One maintenance tick of a native database. Every step runs whatever happened to the ones before
+/// it, and what went wrong is in the report. `Err` means that `uid` is invalid, so that nothing ran,
+/// or that the next deadline cannot be read.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_alarm_tick<M: Meta, O: Objects>(
     cfg: &EngineConfig,
@@ -672,205 +960,49 @@ pub async fn run_alarm_tick<M: Meta, O: Objects>(
     uid: &str,
 ) -> CoreResult<AlarmTickReport> {
     validate_uid(uid).map_err(|e| CoreError::BadRequest(e.to_string()))?;
-    let now_ms = clock.now_ms();
+    let mut tick = AlarmTick {
+        cfg,
+        meta,
+        objs,
+        codec,
+        clock,
+        id_gen,
+        caps,
+        prices,
+        uid,
+        now_ms: clock.now_ms(),
+        report: AlarmTickReport::default(),
+        leftover: false,
+    };
 
-    // 1. Pending seals (skip quarantined streams; use durable attempt_count via run_job)
-    let pending_streams = meta
-        .read(|r| pending_seal_streams(r, MAX_SEALS_PER_TICK + 1))
-        .map_err(downcast_core_err)?;
-    let mut more_seals = pending_streams.len() > MAX_SEALS_PER_TICK;
-    let mut seals_attempted = 0usize;
-    let mut sealed_count = 0usize;
-    for &stream_id in pending_streams.iter().take(MAX_SEALS_PER_TICK) {
-        seals_attempted += 1;
-        let msg = JobMessage::Seal {
-            uid: uid.to_owned(),
-            stream_id,
-            req_id: None,
-        };
-        match run_job(cfg, meta, objs, codec, clock, id_gen, caps, prices, &msg).await? {
-            JobRunOutcome::Seal(SealOutcome::Sealed { .. }) => sealed_count += 1,
-            JobRunOutcome::Seal(SealOutcome::RetryConcurrent) => more_seals = true,
-            _ => {}
+    // First, as in `plan_alarm_jobs`: it deletes expired credentials.
+    let result = tick.ws();
+    tick.end(STEP_WS, result);
+    let result = tick.seal().await;
+    tick.end(STEP_SEAL, result);
+    let result = tick.flush().await;
+    tick.end(STEP_FLUSH, result);
+    let result = tick.compact().await;
+    tick.end(STEP_COMPACT, result);
+    let result = tick.reprice();
+    tick.end(STEP_REPRICE, result);
+    let result = tick.gc().await;
+    tick.end(STEP_GC, result);
+    let result = tick.reconcile().await;
+    tick.end(STEP_RECONCILE, result);
+
+    match tick.next_alarm() {
+        Ok(next_alarm_ms) => {
+            tick.report.next_alarm_ms = next_alarm_ms;
+            Ok(tick.report)
         }
+        Err(err) if tick.report.failures.is_empty() => Err(err),
+        // The report is lost, but not what it had to say.
+        Err(err) => Err(CoreError::Internal(anyhow::anyhow!(
+            "next deadline: {err}; failed steps: {:?}",
+            tick.report.failures
+        ))),
     }
-
-    // 2. Pending SearchBusy / flush_hot
-    let hot = meta.read(read_search_hot_state).map_err(downcast_core_err)?;
-
-    let mut flushed_hot = false;
-    if let (Some(force_all), _) = decide_hot_flush(cfg, &hot, now_ms) {
-        let _permit = caps.try_acquire(MemOpClass::QueueFlushHot)?;
-        let seg =
-            flush_search_hot(cfg, meta, objs, codec, clock, id_gen, uid, force_all).await?;
-        flushed_hot = seg.is_some();
-        if hot.busy {
-            meta.tx(|tx| catalog::set_u64_setting(tx, SETTING_SEARCH_BUSY_FLUSH, 0))
-                .map_err(downcast_core_err)?;
-        }
-    } else if hot.count == 0 && hot.busy {
-        meta.tx(|tx| catalog::set_u64_setting(tx, SETTING_SEARCH_BUSY_FLUSH, 0))
-            .map_err(downcast_core_err)?;
-    }
-
-    // 3. Pending compact_splits (max 1 merge) & tombstone purge
-    let compact_outcome = {
-        let _permit = caps.try_acquire(MemOpClass::QueueCompactSplits)?;
-        run_compact_step(cfg, meta, objs, codec, clock, id_gen, uid).await?
-    };
-    let alert_over_22h = compact_outcome.status.alert_over_22h;
-
-    // 4. Pending reprice_chunk
-    let (target_price_gen, has_unpriced) = meta
-        .read(|r| {
-            let target = catalog::get_u64_setting(r, SETTING_PRICE_GEN)?.unwrap_or(0);
-            let target_i64 = i64::try_from(target).map_err(|_| {
-                anyhow::Error::new(CoreError::BadRequest(format!(
-                    "price_gen {target} exceeds i64::MAX"
-                )))
-            })?;
-            let exists = r.exists(
-                "SELECT 1 FROM sessions WHERE price_gen < ?1 LIMIT 1",
-                sql_params!(target_i64),
-            )?;
-            Ok((target, exists))
-        })
-        .map_err(downcast_core_err)?;
-
-    let repriced = if has_unpriced {
-        Some(
-            meta.tx(|tx| {
-                reprice_chunk(tx, codec, prices, target_price_gen, cfg.reprice_batch_limit)
-                    .map_err(anyhow::Error::new)
-            })
-            .map_err(downcast_core_err)?,
-        )
-    } else {
-        None
-    };
-
-    // 5. Pending sweep_gc (including 30-day expired archived empty `#proj-*` rooms)
-    let archived_cutoff = now_ms.saturating_sub(pika_core::gc::ARCHIVED_PROJECT_ROOM_TTL_MS);
-    let has_due_gc = meta
-        .read(|r| {
-            Ok(r.exists(
-                "SELECT 1 FROM object_intents WHERE expires_at <= ?1 LIMIT 1",
-                sql_params!(now_ms),
-            )? || r.exists(
-                "SELECT 1 FROM retired_objects WHERE delete_after <= ?1 LIMIT 1",
-                sql_params!(now_ms),
-            )? || r.exists(
-                "SELECT 1 FROM relay_rooms WHERE kind = 'project' AND archived_at IS NOT NULL AND archived_at <= ?1 LIMIT 1",
-                sql_params!(archived_cutoff),
-            )?)
-        })
-        .map_err(downcast_core_err)?;
-
-    let gc = if has_due_gc {
-        Some(sweep_gc(cfg, meta, objs, clock, DEFAULT_GC_BATCH_LIMIT).await?)
-    } else {
-        None
-    };
-
-    // 6. Daily R2 list_page reconciliation
-    let should_reconcile = meta
-        .read(|r| {
-            let cursor_active = catalog::get_blob_setting(r, SETTING_RECONCILE_CURSOR)?
-                .is_some_and(|b| !b.is_empty());
-            if cursor_active {
-                return Ok(true);
-            }
-            Ok(read_u64_as_i64(r, SETTING_LAST_RECONCILE_MS)?
-                .is_none_or(|ts| now_ms.saturating_sub(ts) >= DAILY_RECONCILE_MS))
-        })
-        .map_err(downcast_core_err)?;
-
-    let reconciled_orphans = if should_reconcile {
-        reconcile_orphan_objects(cfg, meta, objs, uid, now_ms).await?
-    } else {
-        0
-    };
-
-    // 7. WS maintenance
-    let ws_pruned = meta
-        .tx(|tx| ws_maintenance_tick(tx, now_ms).map_err(anyhow::Error::new))
-        .map_err(downcast_core_err)?;
-
-    // 8. Compute next_alarm_ms
-    let compact_has_more = compact_outcome.has_more;
-    let repriced_has_more = repriced.as_ref().is_some_and(|r| r.has_more);
-    let next_alarm_ms = meta
-        .read(|r| {
-            let cursor_active = catalog::get_blob_setting(r, SETTING_RECONCILE_CURSOR)?
-                .is_some_and(|b| !b.is_empty());
-            let due_now = more_seals
-                || compact_has_more
-                || repriced_has_more
-                || cursor_active
-                || r.exists(
-                    "SELECT 1 FROM retired_objects WHERE delete_after <= ?1 LIMIT 1",
-                    sql_params!(now_ms),
-                )?
-                || r.exists(
-                    "SELECT 1 FROM object_intents WHERE expires_at <= ?1 LIMIT 1",
-                    sql_params!(now_ms),
-                )?;
-            if due_now {
-                return Ok(Some(now_ms.saturating_add(1_000)));
-            }
-
-            let mut earliest: Option<i64> = None;
-            let mut consider = |ts: i64| {
-                let clamped = ts.max(now_ms.saturating_add(1_000));
-                earliest = Some(earliest.map_or(clamped, |cur| cur.min(clamped)));
-            };
-
-            for (sql, offset) in [
-                ("SELECT MIN(delete_after) FROM retired_objects", 0),
-                ("SELECT MIN(expires_at) FROM object_intents", 0),
-                (
-                    "SELECT MIN(archived_at) FROM relay_rooms WHERE kind = 'project' AND archived_at IS NOT NULL",
-                    pika_core::gc::ARCHIVED_PROJECT_ROOM_TTL_MS,
-                ),
-                ("SELECT MIN(at) FROM index_dead_upto", cfg.tombstone_rewrite_age_ms),
-                ("SELECT MIN(at) FROM index_dead_doc", cfg.tombstone_rewrite_age_ms),
-            ] {
-                if let Some(ts) = min_opt_i64(r, sql)? {
-                    consider(ts.saturating_add(offset));
-                }
-            }
-            if let Some(ts) = catalog::next_join_response_clear_at(r)? {
-                consider(ts);
-            }
-            if ws_pruned.active_ws_count > 0 {
-                consider(now_ms.saturating_add(ws_state::HEARTBEAT_MS));
-            }
-            if let Some(row) = r.query_opt("SELECT COUNT(*), MAX(at_ms) FROM search_hot", &[])?
-                && row.get_i64(0)? > 0
-                && let Some(ts) = read_u64_as_i64(r, SETTING_LAST_HOT_WRITE_MS)?.or(row.get_opt_i64(1)?)
-            {
-                consider(ts.saturating_add(IDLE_FLUSH_HOT_MS));
-            }
-            if let Some(last_rec) = read_u64_as_i64(r, SETTING_LAST_RECONCILE_MS)? {
-                consider(last_rec.saturating_add(DAILY_RECONCILE_MS));
-            }
-
-            Ok(earliest)
-        })
-        .map_err(downcast_core_err)?;
-
-    Ok(AlarmTickReport {
-        seals_attempted,
-        sealed_count,
-        flushed_hot,
-        compact: Some(compact_outcome),
-        repriced,
-        gc,
-        reconciled_orphans,
-        ws_pruned,
-        alert_over_22h,
-        next_alarm_ms,
-    })
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

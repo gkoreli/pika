@@ -10,7 +10,9 @@ use pika_core::search_index::ops::{
     plan_tombstone_rewrites, purge_eligible_tombstones, tombstone_gc_status,
 };
 use pika_core::telemetry::{AnomalyDetail, AnomalyKind, insert_telemetry_anomaly};
-use pika_core::traits::{Clock, IdGen, Meta, MetaTx, Objects, QueryTag, SqlTxTagExt, ZstdCodec};
+use pika_core::traits::{
+    Clock, IdGen, Meta, MetaRead, MetaReadExt, MetaTx, Objects, QueryTag, SqlTxTagExt, ZstdCodec,
+};
 use pika_core::{CoreError, CoreResult, EngineConfig, validate_uid};
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +24,10 @@ pub const SETTING_FLUSH_HOT_ATTEMPTS: &str = "job_attempts:flush_hot";
 pub const SETTING_FLUSH_HOT_QUARANTINED_AT: &str = "job_quarantined:flush_hot";
 pub const SETTING_COMPACT_ATTEMPTS: &str = "job_attempts:compact_splits";
 pub const SETTING_COMPACT_QUARANTINED_AT: &str = "job_quarantined:compact_splits";
+/// How long a quarantine of `flush_hot` or `compact_splits` lasts before the job gets one try.
+pub const JOB_QUARANTINE_RETRY_MS: i64 = 3_600_000;
+/// Quarantine time of a job whose try is still open: old enough for the next begin to run.
+const QUARANTINE_TRY_OPEN: u64 = 1;
 
 pub(crate) fn downcast_core_err(err: anyhow::Error) -> CoreError {
     err.downcast::<CoreError>().unwrap_or_else(CoreError::Internal)
@@ -142,7 +148,8 @@ pub enum JobRunOutcome {
 /// Durable attempt decision (`RFC-007` §3.1.3):
 /// - attempt `1`: normal budget
 /// - attempt `2`: halved slice/flush/merge fan-in
-/// - attempt `>= 3`: quarantined + `telemetry_anomalies(job_quarantined)`
+/// - attempt `>= 3`: quarantined + `telemetry_anomalies(job_quarantined)`; `flush_hot` and
+///   `compact_splits` then get one halved try per [`JOB_QUARANTINE_RETRY_MS`]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum JobAttemptDecision {
     Run { attempt: i64, halved: bool },
@@ -226,7 +233,7 @@ pub(crate) fn begin_job_attempt_tx(
 
 /// Atomically increments durable `attempt_count` in SQLite BEFORE starting bulk work in `QueueWorker`
 /// (`RFC-007` §3.1.3). On attempt `>= 3`, quarantines the target and records a `job_quarantined`
-/// anomaly so retries halt permanently.
+/// anomaly: a stream stays quarantined, the other jobs get one try per [`JOB_QUARANTINE_RETRY_MS`].
 pub fn begin_job_attempt<M: Meta>(
     meta: &M,
     now_ms: i64,
@@ -247,6 +254,27 @@ pub fn begin_job_attempt<M: Meta>(
         .map_err(downcast_core_err)
 }
 
+/// When the job behind `quarantine_key` was quarantined or last tried since; `None` if it is not
+/// quarantined.
+fn quarantined_at(r: &dyn MetaRead, quarantine_key: &str) -> anyhow::Result<Option<i64>> {
+    Ok(catalog::get_u64_setting(r, quarantine_key)?
+        .filter(|&v| v > 0)
+        .map(|v| i64::try_from(v).unwrap_or(i64::MAX)))
+}
+
+/// Whether the job behind `quarantine_key` is quarantined and may not even be tried at `now_ms`.
+pub(crate) fn quarantine_holds(
+    r: &dyn MetaRead,
+    quarantine_key: &str,
+    now_ms: i64,
+) -> anyhow::Result<bool> {
+    Ok(quarantined_at(r, quarantine_key)?
+        .is_some_and(|at| now_ms.saturating_sub(at) < JOB_QUARANTINE_RETRY_MS))
+}
+
+/// The attempt that `begin_setting_job_attempt_tx` counts, or the one try of a quarantined job. The
+/// try stores the present time before any work, so that a failure, or a crash, ends it for another
+/// [`JOB_QUARANTINE_RETRY_MS`]; the attempt count stays, and so does the one anomaly.
 fn begin_setting_job_attempt_tx(
     tx: &mut dyn MetaTx,
     now_ms: i64,
@@ -257,11 +285,18 @@ fn begin_setting_job_attempt_tx(
     req_id: Option<&str>,
 ) -> anyhow::Result<JobAttemptDecision> {
     let mut t = tx.tagged_tx(QueryTag::SearchFlush);
-    if catalog::get_u64_setting(&t, quarantine_key)?.is_some_and(|v| v > 0) {
+    if quarantined_at(&t, quarantine_key)?.is_some() {
         let cur = catalog::get_u64_setting(&t, attempts_key)?.unwrap_or(MAX_JOB_ATTEMPTS as u64);
-        return Ok(JobAttemptDecision::Quarantined {
-            target: target_name.to_owned(),
-            attempts: cur as i64,
+        if quarantine_holds(&t, quarantine_key, now_ms)? {
+            return Ok(JobAttemptDecision::Quarantined {
+                target: target_name.to_owned(),
+                attempts: cur as i64,
+            });
+        }
+        catalog::set_u64_setting(&mut t, quarantine_key, now_ms.max(1) as u64)?;
+        return Ok(JobAttemptDecision::Run {
+            attempt: cur as i64,
+            halved: true,
         });
     }
     let next = catalog::get_u64_setting(&t, attempts_key)?
@@ -313,9 +348,10 @@ pub(crate) fn complete_job_attempt_tx(tx: &mut dyn MetaTx, msg: &JobMessage) -> 
     }
 }
 
-/// Decrements durable `attempt_count = MAX(attempt_count - 1, 0)` (and clears `quarantined_at` if
-/// set) strictly AFTER verifying a live lease was deleted via `catalog::delete_live_flush_lease`
-/// (`RFC-009` §6.1 `4A.2`).
+/// Takes back what [`begin_job_attempt_tx`] recorded: decrements durable
+/// `attempt_count = MAX(attempt_count - 1, 0)` (and clears a stream's `quarantined_at`), or gives a
+/// quarantined `flush_hot` / `compact_splits` its try back. The Edge calls it strictly AFTER
+/// verifying a live lease was deleted via `catalog::delete_live_flush_lease` (`RFC-009` §6.1 `4A.2`).
 pub(crate) fn decrement_job_attempt_tx(
     tx: &mut dyn MetaTx,
     msg: &JobMessage,
@@ -331,28 +367,34 @@ pub(crate) fn decrement_job_attempt_tx(
             )?;
             Ok(())
         }
-        JobMessage::FlushHot { .. } => {
-            let cur = catalog::get_u64_setting(tx, SETTING_FLUSH_HOT_ATTEMPTS)?.unwrap_or(0);
-            let next = cur.saturating_sub(1);
-            catalog::set_u64_setting(tx, SETTING_FLUSH_HOT_ATTEMPTS, next)?;
-            if (next as i64) < MAX_JOB_ATTEMPTS {
-                catalog::set_u64_setting(tx, SETTING_FLUSH_HOT_QUARANTINED_AT, 0)?;
-            }
-            Ok(())
-        }
-        JobMessage::CompactSplits { .. } => {
-            let cur = catalog::get_u64_setting(tx, SETTING_COMPACT_ATTEMPTS)?.unwrap_or(0);
-            let next = cur.saturating_sub(1);
-            catalog::set_u64_setting(tx, SETTING_COMPACT_ATTEMPTS, next)?;
-            if (next as i64) < MAX_JOB_ATTEMPTS {
-                catalog::set_u64_setting(tx, SETTING_COMPACT_QUARANTINED_AT, 0)?;
-            }
-            Ok(())
-        }
+        JobMessage::FlushHot { .. } => decrement_setting_job_attempt_tx(
+            tx,
+            SETTING_FLUSH_HOT_ATTEMPTS,
+            SETTING_FLUSH_HOT_QUARANTINED_AT,
+        ),
+        JobMessage::CompactSplits { .. } => decrement_setting_job_attempt_tx(
+            tx,
+            SETTING_COMPACT_ATTEMPTS,
+            SETTING_COMPACT_QUARANTINED_AT,
+        ),
         JobMessage::RepriceChunk { .. }
         | JobMessage::SweepGc { .. }
         | JobMessage::CloudMaintenance { .. } => Ok(()),
     }
+}
+
+/// A job only runs while it is not quarantined or during its one try, so a set marker means the try:
+/// the job stays quarantined, but the next begin may run.
+fn decrement_setting_job_attempt_tx(
+    tx: &mut dyn MetaTx,
+    attempts_key: &str,
+    quarantine_key: &str,
+) -> anyhow::Result<()> {
+    if quarantined_at(tx, quarantine_key)?.is_some() {
+        return catalog::set_u64_setting(tx, quarantine_key, QUARANTINE_TRY_OPEN);
+    }
+    let cur = catalog::get_u64_setting(tx, attempts_key)?.unwrap_or(0);
+    catalog::set_u64_setting(tx, attempts_key, cur.saturating_sub(1))
 }
 
 /// Resets durable `attempt_count` (and quarantine markers) to `0` strictly AFTER a job commits cleanly.
@@ -405,7 +447,7 @@ pub fn clear_job_quarantine<M: Meta>(meta: &M, msg: &JobMessage) -> CoreResult<(
 /// `plan_size_tiered_merges`) plus zero-R2-read tombstone purge (`purge_eligible_tombstones`).
 /// Never calls `ops::sweep_search_tombstones`, so isolate memory stays bounded.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_compact_step<M: Meta, O: Objects>(
+async fn run_compact_step<M: Meta, O: Objects>(
     cfg: &EngineConfig,
     meta: &M,
     objs: &O,
@@ -502,11 +544,37 @@ fn job_mem_class(msg: &JobMessage) -> Option<MemOpClass> {
     }
 }
 
+/// [`begin_job_attempt`] for a job that runs here. A flush or merge whose lease another run holds is
+/// a [`CoreError::Conflict`] strictly BEFORE the attempt is counted, as in `do_job_begin`: counted
+/// first, it would be the third strike of a job that failed twice before.
+fn begin_local_job<M: Meta>(
+    meta: &M,
+    now_ms: i64,
+    msg: &JobMessage,
+) -> CoreResult<JobAttemptDecision> {
+    let lease_kind = match msg {
+        JobMessage::FlushHot { .. } => "flush",
+        JobMessage::CompactSplits { .. } => "merge",
+        _ => return begin_job_attempt(meta, now_ms, msg),
+    };
+    meta.tx(|tx| {
+        if catalog::min_live_lease_expiry_for_kind(tx, lease_kind, now_ms)?.is_some() {
+            let held = CoreError::Conflict(format!("another run holds the {lease_kind} lease"));
+            return Err(held.into());
+        }
+        begin_job_attempt_tx(tx, now_ms, msg)
+    })
+    .map_err(downcast_core_err)
+}
+
 /// Runs a single background job with unified [`IsolateCaps`] admission and durable `attempt_count`
 /// half-split / 3-strike quarantine (`RFC-007` §3.1.3 & §3.3).
 ///
-/// The memory permit is acquired BEFORE [`begin_job_attempt`], so [`CoreError::MemPoolBusy`] never
-/// burns an attempt; every failure after admission still counts as a strike.
+/// The memory permit is acquired and the lease of another run is looked for BEFORE the attempt is
+/// counted, so [`CoreError::MemPoolBusy`] and a held lease (`begin_local_job`) never burn one.
+/// After admission the attempt is taken back when the job was only put off
+/// (`job_was_put_off`) or failed for a reason outside its data (`is_transient_job_err`); every other
+/// failure counts as a strike.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_job<M: Meta, O: Objects>(
     cfg: &EngineConfig,
@@ -525,7 +593,7 @@ pub async fn run_job<M: Meta, O: Objects>(
         .transpose()?;
     let now_ms = clock.now_ms();
 
-    let halved = match begin_job_attempt(meta, now_ms, msg)? {
+    let halved = match begin_local_job(meta, now_ms, msg)? {
         JobAttemptDecision::Quarantined { target, attempts } => {
             return Ok(JobRunOutcome::Quarantined {
                 job: msg.entry_tag().to_owned(),
@@ -536,7 +604,70 @@ pub async fn run_job<M: Meta, O: Objects>(
         JobAttemptDecision::Run { halved, .. } => halved,
     };
 
-    let outcome = match msg {
+    let result = execute_job(cfg, meta, objs, codec, clock, id_gen, prices, msg, halved).await;
+    let take_back = match &result {
+        Ok(outcome) => meta
+            .read(|r| job_was_put_off(r, outcome, clock.now_ms()))
+            .map_err(downcast_core_err)?,
+        Err(err) => is_transient_job_err(err),
+    };
+    if !take_back {
+        if result.is_ok() {
+            complete_job_attempt(meta, msg)?;
+        }
+        return result;
+    }
+    match (meta.tx(|tx| decrement_job_attempt_tx(tx, msg)), result) {
+        (Ok(()), result) => result,
+        (Err(undo), Ok(_)) => Err(downcast_core_err(undo)),
+        (Err(undo), Err(err)) => Err(CoreError::Internal(anyhow::anyhow!(
+            "{err}; taking back the attempt failed too: {undo:#}"
+        ))),
+    }
+}
+
+/// Failures that say nothing about the job's own data, as `is_transient_stage2_err` and the
+/// `Conflict` arms of `do_job_commit` decide on the Edge.
+fn is_transient_job_err(err: &CoreError) -> bool {
+    matches!(
+        err,
+        CoreError::ServiceUnavailable(_) | CoreError::Conflict(_) | CoreError::MemPoolBusy(_)
+    )
+}
+
+/// Whether a job that did not fail left its work to another run: a seal lost its race, or a flush or
+/// merge found the lease taken after it had begun.
+pub(crate) fn job_was_put_off(
+    r: &dyn MetaRead,
+    outcome: &JobRunOutcome,
+    now_ms: i64,
+) -> anyhow::Result<bool> {
+    match outcome {
+        JobRunOutcome::Seal(SealOutcome::RetryConcurrent) => Ok(true),
+        JobRunOutcome::FlushHot { flushed: false, .. } => {
+            r.exists("SELECT 1 FROM search_hot LIMIT 1", &[])
+        }
+        JobRunOutcome::CompactSplits(c) if c.merges_run == 0 && c.purged_tombstones == 0 => {
+            Ok(catalog::min_live_lease_expiry_for_kind(r, "merge", now_ms)?.is_some())
+        }
+        _ => Ok(false),
+    }
+}
+
+/// The work of `msg`, with half of the budget when `halved`.
+#[allow(clippy::too_many_arguments)]
+async fn execute_job<M: Meta, O: Objects>(
+    cfg: &EngineConfig,
+    meta: &M,
+    objs: &O,
+    codec: &dyn ZstdCodec,
+    clock: &dyn Clock,
+    id_gen: &dyn IdGen,
+    prices: &PriceTable,
+    msg: &JobMessage,
+    halved: bool,
+) -> CoreResult<JobRunOutcome> {
+    Ok(match msg {
         JobMessage::Seal { uid, stream_id, .. } => {
             let slice_bytes = if halved {
                 (MAX_SEAL_SLICE_BYTES / 2).max(1)
@@ -617,8 +748,5 @@ pub async fn run_job<M: Meta, O: Objects>(
             JobRunOutcome::SweepGc(stats)
         }
         JobMessage::CloudMaintenance { .. } => JobRunOutcome::CloudMaintenance,
-    };
-
-    complete_job_attempt(meta, msg)?;
-    Ok(outcome)
+    })
 }

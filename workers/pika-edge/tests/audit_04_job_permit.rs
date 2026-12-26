@@ -79,9 +79,13 @@ async fn assert_busy(h: &WorkerHarness, job: &JobMessage) {
     }
 }
 
-/// Runs `job` against an object store whose next `put` fails, after the permit was granted.
+/// Runs `job` against an object store whose next `put` fails for good, after the permit was granted.
 async fn assert_put_failure(h: &WorkerHarness, job: &JobMessage) {
-    h.objs.state.lock().unwrap().fail_next_put = true;
+    {
+        let mut objs = h.objs.state.lock().unwrap();
+        objs.fail_next_put = true;
+        objs.fail_put_for_good = true;
+    }
     let err = try_run(h, job).await.expect_err("injected put failure must fail the job");
     assert!(!matches!(err, CoreError::MemPoolBusy(_)), "unexpected busy error: {err}");
     assert!(!h.objs.state.lock().unwrap().fail_next_put, "job failed before reaching the object store: {err}");

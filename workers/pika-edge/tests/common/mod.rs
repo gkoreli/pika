@@ -190,6 +190,8 @@ pub struct MemoryObjectsState {
     pub multipart_calls: Vec<(String, Vec<usize>)>,
     pub fail_next_delete: bool,
     pub fail_next_put: bool,
+    /// Makes `fail_next_put` inject an error that no retry can mend instead of a transient one.
+    pub fail_put_for_good: bool,
 }
 
 #[derive(Default)]
@@ -239,6 +241,9 @@ impl Objects for MemoryTestObjects {
     async fn put(&self, key: &str, data: Vec<u8>) -> ObjResult<()> {
         let mut st = self.lock();
         if std::mem::take(&mut st.fail_next_put) {
+            if st.fail_put_for_good {
+                return Err(ObjectsError::InvalidInput("injected permanent put failure".to_owned()));
+            }
             return Err(ObjectsError::Transient(anyhow!("injected put failure")));
         }
         st.objects.insert(key.to_owned(), data);
@@ -906,9 +911,10 @@ impl WorkerHarness {
 
     pub async fn run_alarm(&mut self, uid: &str) {
         on_alarm_ws(&self.meta, &self.ws, self.clock.now_ms()).expect("ws alarm");
-        let _ = run_alarm_tick(&self.engine_cfg, &self.meta, &self.objs, &self.codec, &self.clock, &self.id_gen, &self.sems, &self.prices, uid)
+        let report = run_alarm_tick(&self.engine_cfg, &self.meta, &self.objs, &self.codec, &self.clock, &self.id_gen, &self.sems, &self.prices, uid)
             .await
             .expect("alarm tick");
+        assert!(report.failures.is_empty(), "alarm tick failed: {:?}", report.failures);
     }
 
     pub fn query_i64(&self, sql: &str, params: &[SqlVal]) -> i64 {
