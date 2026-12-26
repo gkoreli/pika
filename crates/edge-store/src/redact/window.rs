@@ -6,20 +6,20 @@
 use std::cell::Cell;
 use std::io::Write;
 
-use super::embedded::{Ahead, Embedded, OpenKey, OpenText, Reading};
+use super::embedded::{Ahead, Embedded, OpenText, Reading};
 use super::json::{decode_json_string_chunk, write_bytes};
+use super::keys::{KeyWindow, Keys, Long, Rest};
 use super::rules::{
-    KEEP_SPAN, KEY_END_ANCHORED, Known, RuleSet, Span, Stage, append_known_echoes, apply, blanks_end, find,
-    first_and_longest, is_pgp_crc, is_protected, key_base64_tail, line_break, open_key_clamp_start,
+    KEEP_SPAN, Known, RuleSet, Span, Stage, append_known_echoes, apply, cut_header, find, first_and_longest,
+    is_protected,
 };
+use super::tokens::{LongToken, long_token};
 use super::{REDACTED, STREAM_SMALL_STRING_BYTES, STREAM_STRING_WINDOW_BYTES};
 use crate::{StoreError, StoreResult};
 
 const WINDOW_BYTES: usize = STREAM_STRING_WINDOW_BYTES; // 64 KiB
-const MIN_OVERLAP_BYTES: usize = 4 * 1024; // 4 KiB (covers 2048/4096-bit RSA PEM)
+const MIN_OVERLAP_BYTES: usize = 4 * 1024; // 4 KiB
 const MAX_DYNAMIC_OVERLAP_BYTES: usize = 32 * 1024; // 32 KiB == WINDOW_BYTES / 2 (>= 32 KiB forward progress)
-const OPEN_KEY_LOOKAHEAD: usize = 128; // minimum retained tail inside open_key_skip for split -----END
-const OPEN_KEY_REFILL_FLOOR: usize = 4 * 1024; // refill floor inside open_key_skip (>> OPEN_KEY_LOOKAHEAD)
 const VERIFY_CHUNK_BYTES: usize = 4 * 1024; // 4 KiB look-ahead chunks for >32 KiB learned-secret verification
 const OPEN_MATCH_CHUNK_BYTES: usize = 4 * 1024; // 4 KiB look-ahead chunks for a match longer than a window
 const WHOLE_JSON_BYTES: usize = WINDOW_BYTES / 2; // embedded JSON up to this long is in one window from start to end
@@ -208,158 +208,6 @@ fn emit_marker(kind: &str, sink: Sink, out: &mut impl Write) -> StoreResult<()> 
     }
 }
 
-/// Consumes the remainder of a `> 64 KiB` PEM/PGP private key after its first window was emitted/skipped, in the text
-/// or in the string inside it that has the `key`. `refill` reads on until `buf` is a window long.
-/// Keeps at least `OPEN_KEY_LOOKAHEAD` (128 B) of look-ahead before EOF so a split `-----END ...-----`
-/// line is never leaked across chunk boundaries.
-///
-/// Says whether the key ended as one does, with its END line or with the text it is in.
-fn open_key_skip(
-    mut refill: impl FnMut(&mut String) -> StoreResult<bool>,
-    buf: &mut String,
-    eof: &mut bool,
-    key: OpenKey,
-    last_committed_byte: &mut Option<u8>,
-    json: &mut Embedded,
-) -> StoreResult<bool> {
-    let mut commit = |buf: &mut String, json: &mut Embedded, end: usize| {
-        if end > 0 {
-            *last_committed_byte = Some(buf.as_bytes()[end - 1]);
-            json.feed(&buf[..end])?;
-            buf.drain(..end);
-        }
-        StoreResult::Ok(())
-    };
-    if !*eof && buf.len() < WINDOW_BYTES && !refill(buf)? {
-        *eof = true;
-    }
-
-    // `pos` and the lines are in the text that the key is in
-    let mut inside = json.inside(buf, key.depth);
-    let mut pos = 0usize;
-
-    // If Window 1 drained right at buf.len() in the middle of a base64 line, consume the remainder
-    // of that split line before switching to line-by-line scanning.
-    if key.mid_line {
-        let b = inside.text().as_bytes();
-        let mut j = 0usize;
-        while j < b.len() && j < 256 && (b[j].is_ascii_alphanumeric() || b"+/=".contains(&b[j])) {
-            j += 1;
-        }
-        if j > 0 {
-            let k = blanks_end(b, j);
-            let valid_end =
-                k == b.len() || line_break(b, k).is_some() || b"\"'`".contains(&b[k]);
-            if valid_end {
-                pos = j;
-            }
-        }
-    }
-
-    let mut full = 0usize;
-    let mut saw_short_tail = false;
-    let mut expect_only_end = false;
-
-    let ended = loop {
-        // escapes can make a window's part of a string much shorter than the window
-        let floor = OPEN_KEY_REFILL_FLOOR.min(inside.text().len() / 2).max(OPEN_KEY_LOOKAHEAD);
-        if !*eof && !inside.ended && inside.text().len() - pos < floor {
-            commit(buf, json, inside.outer(pos))?;
-            pos = 0;
-            if !refill(buf)? {
-                *eof = true;
-            }
-            inside = json.inside(buf, key.depth);
-        }
-
-        let b = inside.text().as_bytes();
-        let after_blanks = blanks_end(b, pos);
-        let Some(after_brk) = line_break(b, after_blanks) else {
-            break after_blanks == b.len() && (*eof || inside.ended);
-        };
-        let line_start = blanks_end(b, after_brk);
-        if line_start >= b.len() {
-            break *eof || inside.ended;
-        }
-
-        if b[line_start..].starts_with(b"-----END ") {
-            if let Some(m) = KEY_END_ANCHORED.find(&inside.text()[line_start..]) {
-                pos = line_start + m.end();
-                break true;
-            }
-            break false;
-        }
-
-        if expect_only_end {
-            break false;
-        }
-
-        let mut j = line_start;
-        while j < b.len() && (b[j].is_ascii_alphanumeric() || b"+/=".contains(&b[j])) {
-            j += 1;
-        }
-        let line = &b[line_start..j];
-        let k = blanks_end(b, j);
-        let valid_end = k == b.len() || line_break(b, k).is_some() || b"\"'`".contains(&b[k]);
-        if line.is_empty() || !valid_end {
-            break false;
-        }
-
-        if is_pgp_crc(line) {
-            pos = j;
-            expect_only_end = true;
-            continue;
-        }
-
-        if saw_short_tail {
-            break false;
-        }
-
-        if full == 0 {
-            if line.len() >= 16 {
-                full = line.len();
-                pos = j;
-            } else if key_base64_tail(line) {
-                pos = j;
-                saw_short_tail = true;
-            } else {
-                break false;
-            }
-        } else if line.len() > full {
-            break false;
-        } else if line.len() < full {
-            if !key_base64_tail(line) {
-                break false;
-            }
-            pos = j;
-            saw_short_tail = true;
-        } else {
-            pos = j;
-        }
-    };
-
-    commit(buf, json, inside.outer(pos))?;
-    Ok(ended)
-}
-
-/// [`open_key_skip`] for the scrubbers, which write what comes after the key. In a string inside the text a key that
-/// breaks off before its END line is refused, since what comes then may be more of it.
-fn skip_open_key(
-    refill: impl FnMut(&mut String) -> StoreResult<bool>,
-    buf: &mut String,
-    eof: &mut bool,
-    key: OpenKey,
-    last_committed_byte: &mut Option<u8>,
-    json: &mut Embedded,
-) -> StoreResult<()> {
-    if !open_key_skip(refill, buf, eof, key, last_committed_byte, json)? && key.depth > 0 {
-        return Err(StoreError::ScopeLimitExceeded(
-            "streaming redaction: a private key longer than the window breaks off in a string".into(),
-        ));
-    }
-    Ok(())
-}
-
 /// Passes through the remainder of a `> 64 KiB` `data:image/...` `KEEP_SPAN` URL until the first
 /// `image_url_end` delimiter (`c.is_whitespace() || "\"'<>`\\".contains(c)`), then resumes normal
 /// window redaction starting at that delimiter.
@@ -464,6 +312,13 @@ struct Tail<'t> {
     read: usize,
 }
 
+/// Where the last plain text of `text` starts, which has none of its images from `from` on: the rules read the text
+/// after an image by itself.
+pub(super) fn after_images(text: &str, from: usize, spans: &[Span]) -> usize {
+    let mut images = spans.iter().rev().filter(|f| f.kind == KEEP_SPAN && text[f.start..].starts_with("data:image/"));
+    images.next().map_or(from, |f| f.end.max(from))
+}
+
 impl Cuts {
     /// Moves the end of what the window `w` is to commit to where the next window can start: before the context of
     /// every credential whose value goes on after it, in the text and in the strings inside it, outside all that has to
@@ -520,6 +375,54 @@ impl Cuts {
         }
     }
 
+    /// For a window in which [`Cuts::settle`] finds no place because of a token or a key in it: where to cut it after that
+    /// and all that goes with it, when the window has them to their end, or else what to redact as one with the token. `0`
+    /// and nothing when there is none, or something else goes on after the window. `prev` is the byte before the window.
+    fn settle_token<A: DecodedSource>(
+        &mut self,
+        w: Window<'_>,
+        known: &Known,
+        prev: Option<u8>,
+        ahead: impl Fn() -> A,
+    ) -> StoreResult<(usize, Option<LongToken>)> {
+        let Window { buf, json, reading, spans, finds, rules, read, .. } = w;
+        let split = |cut: usize| {
+            let values = spans.iter().map(|f| (f.context, f.end)).chain(finds.iter().copied());
+            let mut ends = values.chain(reading.whole_at(cut)).filter(|&(context, end)| context < cut && cut < end);
+            ends.next().map(|(_, end)| end)
+        };
+        let mut cut = w.planned;
+        while let Some(end) = split(cut) {
+            cut = end;
+        }
+        // less than the overlap is left, so a known value may go on after the window
+        let echoes = [known.open_echo(buf, prev, |_| Ok(()))?, reading.open_echo(known, |_| Ok(()))?];
+        if cut < buf.len()
+            && spans.iter().any(|f| matches!(f.kind, "TOKEN" | "PRIVATE_KEY") && f.start < cut)
+            && echoes.into_iter().flatten().all(|at| at >= cut)
+            && self.settle_from(cut, Window { planned: cut, long: None, ..w }, true, &ahead)? == cut
+        {
+            return Ok((cut, None));
+        }
+        let fill = &mut |src: &mut A, out: &mut String, max: usize| src.fill(out, max);
+        let mut token = long_token(KeyWindow { buf, json, rules, read }, known, reading, &ahead(), fill)?;
+        if let Some(LongToken { long, .. }) = &mut token {
+            // it may be in something longer, which goes with it; a header that its last letters start is read by itself
+            let (from, header) = (read - buf.len(), long.through < long.sure);
+            while let Some(f) = spans.iter().find(|f| {
+                (from + f.start..from + f.end).contains(&long.through)
+                    && from + f.start < long.through
+                    && !(header && f.kind == "TOKEN")
+            }) {
+                if f.is_open(buf.len()) {
+                    return Ok((0, None));
+                }
+                long.through = from + f.end;
+            }
+        }
+        Ok((0, token))
+    }
+
     /// [`Cuts::settle_tail`] for the last of `way`, the strings on the way into one that goes on after the window.
     fn settle_open<A: DecodedSource>(
         &mut self,
@@ -567,18 +470,19 @@ impl Cuts {
     ) -> StoreResult<usize> {
         let Tail { depth, text: buf, from, spans, read } = tail;
         let mut cut = planned;
-        // the rules read the text after an image by itself
-        let from = spans
-            .iter()
-            .rev()
-            .find(|f| f.kind == KEEP_SPAN && buf[f.start..].starts_with("data:image/"))
-            .map_or(from, |f| f.end.max(from));
+        let from = after_images(buf, from, spans);
         let text = &buf[from..];
+        // What ends in the first letters of a header may be no value, and then that is where a key starts.
+        if let Some(start) = cut_header(text).map(|at| from + at).filter(|&at| at < cut && long.is_none()) {
+            cut = start;
+        }
         let any = rules.first_open(text).is_some_and(|context| from + context <= cut);
         for (id, (rule, stage)) in rules.open_stages().iter().enumerate().filter(|_| any) {
             let Some(found) = stage.text.find(text) else { continue };
             let context = from + found.start();
-            if context > cut {
+            // with one of these bytes before it the rule turns the match away
+            let bound = rules.rules[*rule].bound;
+            if context > cut || context > 0 && bound.contains(&buf.as_bytes()[context - 1]) {
                 continue;
             }
             // a guard reads the character before a name (a path's / turns it away), so that stays too
@@ -643,9 +547,9 @@ struct OpenMatch<'t> {
 impl<'t> OpenMatch<'t> {
     /// The match that `text`, which starts at `from`, leaves at `stage`.
     fn new(rule: usize, stage: &'t Stage, text: &'t str, from: usize, skip: usize) -> Self {
-        let last = stage.text.captures(text).and_then(|caps| caps.get(1)).expect("a stage's text matches, with its group");
-        let (value, rest) = if stage.value { (Some(from + last.start()), "") } else { (None, last.as_str()) };
-        Self { rule, stage, end: from + text.len(), value, rest, skip }
+        let caps = stage.text.captures(text).expect("a stage's text matches");
+        let (value, rest) = stage.open(&caps);
+        Self { rule, stage, end: from + text.len(), value: value.map(|at| from + at), rest, skip }
     }
 
     /// Reads on until the match ends. `None` when its value goes on after `cut` and would be lost with its context
@@ -702,7 +606,8 @@ impl<'t> OpenMatch<'t> {
                         .captures_iter(&probe[like..])
                         .any(|c| c.get(1).is_some_and(|w| w.start() + like == v.start() && w.end() + like == v.end()))
                 };
-                if place(v.end().max(like)) > end.max(cut) && !covered && !named_again() {
+                // also one that ends with the window, when only what comes next makes it a value
+                if place(v.end().max(like)) > cut && !covered && !named_again() {
                     return Ok(None);
                 }
             }
@@ -712,17 +617,13 @@ impl<'t> OpenMatch<'t> {
 
             let next = rules.open_stages().iter().filter(|(r, _)| *r == rule).find_map(|(_, s)| {
                 let caps = s.text.captures(&probe)?;
-                (caps.get(0).unwrap().start() < like).then(|| (s, caps.get(1).unwrap().range()))
+                (caps.get(0).unwrap().start() < like).then(|| (s, s.open(&caps)))
             });
-            let Some((next, last)) = next else { return Ok(Some(idle)) };
-            let rest = if next.value {
-                if last.start >= like {
-                    value = Some(place(last.start));
-                }
-                String::new()
-            } else {
-                probe[last].to_owned()
-            };
+            let Some((next, (starts, rest))) = next else { return Ok(Some(idle)) };
+            if let Some(at) = starts.filter(|&at| at >= like) {
+                value = Some(place(at));
+            }
+            let rest = rest.to_owned();
             at = place(probe.len()) - rest.len();
             in_run = rest.is_empty();
             stage = next;
@@ -754,23 +655,34 @@ fn oversized_secret(reading: &Reading, planned: usize, committed: usize) -> Opti
     reading.secret.filter(|&(quote, _)| quote == 0 || planned > 0 && committed == 0)
 }
 
-/// Where the first private key starts whose lines may go on after the window, in the text or in a string inside it.
-fn open_key_start(buf: &str, reading: &Reading) -> Option<usize> {
-    let strings = reading.open.iter().filter_map(|open| {
-        open_key_clamp_start(open.text(), open.range().0, &open.spans).map(|at| open.outer(at))
-    });
-    open_key_clamp_start(buf, 0, &reading.spans).into_iter().chain(strings).min()
+/// Feeds `json` the start of `buf` that a stream skips to have `through` of its source behind it, `read` being how much it
+/// has read through the end of `buf`. Returns how long that is.
+fn skip_through(buf: &str, read: usize, through: usize, json: &mut Embedded) -> StoreResult<usize> {
+    let used = buf.len().min(through - (read - buf.len()));
+    json.feed(&buf[..used])?;
+    Ok(used)
+}
+
+/// Whether the window starts with something to redact.
+fn starts_redacted(reading: &Reading, long: Option<Long>) -> bool {
+    long.is_some_and(|long| long.start == 0) || reading.spans.first().is_some_and(|f| f.start == 0)
 }
 
 /// Pass 1: discover over the whole source in 64 KiB windows, 4 KiB overlap, learning only spans
-/// that end at/before the committed point (deferred learning, PEM clamp, `open_key_skip`, `keep_data_url_skip`).
+/// that end at/before the committed point (deferred learning, [`Keys`], `keep_data_url_skip`).
 pub(super) fn discover_stream<S: DecodedSource>(src: S, known: &mut Known) -> StoreResult<()> {
     let mut src = Counted::new(src);
     let mut cuts = Cuts::default();
+    let mut keys = Keys::new();
     let mut json = Embedded::new();
     let mut buf = String::with_capacity(WINDOW_BYTES + 64);
     let mut eof = false;
     let mut dummy_last: Option<u8> = None;
+    // how much of the source is behind a key that goes on after its window
+    let mut through = 0;
+    // How much of it the scrubbers drop for a key that may be none; `json` knows it of the rest of a string. The buffered
+    // path may learn something there, so it is read as any other text, but it is no reason to refuse the text.
+    let mut gone = 0;
 
     loop {
         if !eof && buf.len() < WINDOW_BYTES && !fill_to(&mut src, &mut buf, WINDOW_BYTES)? {
@@ -779,7 +691,42 @@ pub(super) fn discover_stream<S: DecodedSource>(src: S, known: &mut Known) -> St
         if buf.is_empty() {
             break;
         }
-        let reading = json.read(&buf, known.rules, !eof)?;
+        if json.skipping() {
+            let used = json.skip(&buf, eof, known, MIN_OVERLAP_BYTES)?;
+            buf.drain(..used);
+            continue;
+        }
+        let from = src.read - buf.len();
+        if through > from {
+            let used = skip_through(&buf, src.read, through, &mut json)?;
+            buf.drain(..used);
+            continue;
+        }
+        let dropped = json.dropped();
+        let reading = match json.read(&buf, known.rules, !eof) {
+            Err(StoreError::ScopeLimitExceeded(_)) if dropped.is_some() || from < gone => {
+                json.skip_dropped();
+                through = gone;
+                continue;
+            }
+            reading => reading?,
+        };
+        let key_window = KeyWindow { buf: &buf, json: &json, rules: known.rules, read: src.read };
+        let (mut reading, mut long) =
+            keys.find(key_window, reading, &src.src, &mut |src, out, max| src.fill(out, max))?;
+        // A value that goes on into the header hides the key from the rules, and they find what is in it.
+        if let Some(long) = &mut long
+            && reading.spans.iter().any(|f| f.start < long.start && long.start < f.end)
+        {
+            long.sure = 0;
+        }
+        if long.is_some_and(|long| {
+            let rest = |depth| dropped.is_some_and(|outer| outer <= depth);
+            long.sure == 0 && long.through <= gone && !matches!(long.rest, Rest::Of(depth) if !rest(depth))
+        }) {
+            long = None;
+            reading.forget_open_keys();
+        }
         let spans = &reading.spans;
         if eof {
             reading.finds.iter().for_each(|f| f.learn(known));
@@ -791,36 +738,21 @@ pub(super) fn discover_stream<S: DecodedSource>(src: S, known: &mut Known) -> St
         if let Some(first) = spans.first()
             && first.start == 0
             && (first.end == buf.len() || first.reached_eof)
+            && first.kind == KEEP_SPAN
         {
-            if first.kind == "PRIVATE_KEY"
-                && let Some(key) = reading.open_key
-            {
-                json.feed(&buf[..first.end])?;
-                buf.drain(..first.end);
-                let refill = |buf: &mut String| fill_to(&mut src, buf, WINDOW_BYTES);
-                open_key_skip(refill, &mut buf, &mut eof, key, &mut dummy_last, &mut json)?;
-                continue;
-            }
-            if first.kind == KEEP_SPAN {
-                json.feed(&buf)?;
-                buf.clear();
-                keep_data_url_skip::<_, Vec<u8>>(&mut src, &mut buf, &mut eof, None, &mut dummy_last, &mut json)?;
-                continue;
-            }
-            return Err(StoreError::ScopeLimitExceeded(
-                "streaming discovery span filled entire 64 KiB window".into(),
-            ));
+            json.feed(&buf)?;
+            buf.clear();
+            keep_data_url_skip::<_, Vec<u8>>(&mut src, &mut buf, &mut eof, None, &mut dummy_last, &mut json)?;
+            continue;
         }
 
-        let mut commit_end = target_commit(&buf, &reading, MIN_OVERLAP_BYTES);
-        if let Some(hdr_start) = open_key_start(&buf, &reading) {
-            commit_end = commit_end.min(hdr_start);
-        }
+        let long_start = long.map_or(buf.len(), |long| long.start);
+        let mut commit_end = target_commit(&buf, &reading, MIN_OVERLAP_BYTES).min(long_start);
         for f in spans {
             if f.start >= commit_end {
                 break;
             }
-            if f.end == buf.len() || f.reached_eof {
+            if f.is_open(buf.len()) {
                 commit_end = commit_end.min(f.start);
                 break;
             }
@@ -828,7 +760,7 @@ pub(super) fn discover_stream<S: DecodedSource>(src: S, known: &mut Known) -> St
                 commit_end = f.end;
             }
         }
-        let planned = reading.whole_at(commit_end).map_or(commit_end, |(_, end)| end);
+        let planned = reading.whole_at(commit_end).map_or(commit_end, |(_, end)| end).min(long_start);
         let mut finds: Vec<(usize, usize)> = reading.finds.iter().map(|f| (f.context, f.end)).collect();
         finds.sort_unstable_by_key(|&(_, end)| end);
         let window = Window {
@@ -844,6 +776,27 @@ pub(super) fn discover_stream<S: DecodedSource>(src: S, known: &mut Known) -> St
         };
         commit_end = cuts.settle(window, || src.src.clone())?;
 
+        // A window that starts later would have no more of it. The key itself is not learned, and nothing that is in it,
+        // unless it may be none.
+        if let Some(long) = long.filter(|_| commit_end == 0) {
+            gone = gone.max(long.through);
+            if long.sure == 0 && !matches!(long.rest, Rest::Of(_)) {
+                continue;
+            }
+            // what is between two keys that may be none is read here for the last time
+            let behind = if long.sure > 0 { 0 } else { long.head };
+            reading.finds.iter().filter(|f| f.context < long.start || f.end <= behind).for_each(|f| f.learn(known));
+            known.check_limit()?;
+            if let Rest::Of(depth) = long.rest {
+                json.feed(&buf[..long.head])?;
+                json.drop_rest(depth);
+                buf.drain(..long.head);
+            } else {
+                through = long.sure;
+            }
+            continue;
+        }
+
         // A secret field's value longer than the window is redacted and not learned, as `json.rs` has it for one over
         // `STREAM_SMALL_STRING_BYTES`: only the credentials that are found in it as text are.
         if let Some((quote, content)) = oversized_secret(&reading, planned, commit_end) {
@@ -856,14 +809,48 @@ pub(super) fn discover_stream<S: DecodedSource>(src: S, known: &mut Known) -> St
             continue;
         }
 
+        if commit_end == 0 {
+            // nothing is replaced here, so no known value is in the way
+            let settled = cuts.settle_token(window, &known.scratch(), None, || src.src.clone());
+            let stuck = matches!(settled, Ok((0, None)) | Err(StoreError::ScopeLimitExceeded(_)));
+            if stuck && (dropped.is_some() || from < gone) {
+                // What does not fit into the window here is not learned, but what comes after it is.
+                let used = json.whole_escapes(&buf[..floor_char_boundary(&buf, buf.len() - MIN_OVERLAP_BYTES)]);
+                if used > 0 && (from + used <= gone || json.drops(&buf[..used])) {
+                    reading.finds.iter().filter(|f| f.end <= used).for_each(|f| f.learn(known));
+                    known.check_limit()?;
+                    json.feed(&buf[..used])?;
+                    buf.drain(..used);
+                } else {
+                    json.skip_dropped();
+                    through = gone;
+                }
+                continue;
+            }
+            let (cut, token) = settled?;
+            if let Some(LongToken { long, named }) = token {
+                // As with a secret field: without what is before it the window may have all of the token. It has when what
+                // goes on after the window is something that the token hides.
+                let behind = if long.start > 0 { long.start } else { long.sure - from };
+                reading.finds.iter().filter(|f| f.end <= behind).for_each(|f| f.learn(known));
+                named.iter().for_each(|(value, kind)| known.learn(value, kind));
+                known.check_limit()?;
+                if long.start == 0 {
+                    through = long.sure.min(long.through);
+                }
+                json.feed(&buf[..long.start])?;
+                buf.drain(..long.start);
+                continue;
+            }
+            if cut == 0 {
+                return Err(StoreError::ScopeLimitExceeded(
+                    "streaming discovery made zero forward progress".into(),
+                ));
+            }
+            commit_end = cut;
+        }
         reading.finds.iter().filter(|f| f.end <= commit_end).for_each(|f| f.learn(known));
         known.check_limit()?;
-
-        if commit_end == 0 {
-            return Err(StoreError::ScopeLimitExceeded(
-                "streaming discovery made zero forward progress".into(),
-            ));
-        }
         json.feed(&buf[..commit_end])?;
         buf.drain(..commit_end);
     }
@@ -1169,10 +1156,15 @@ pub(super) fn scrub_stream<S: DecodedSource>(
     let has_long_entries = known.max_entry_len() > MAX_DYNAMIC_OVERLAP_BYTES;
     let mut src = Counted::new(src);
     let mut cuts = Cuts::default();
+    let mut keys = Keys::new();
     let mut json = Embedded::new();
     let mut buf = String::with_capacity(WINDOW_BYTES + 64);
     let mut eof = false;
     let mut last_committed_byte: Option<u8> = None;
+    // how much of the source is behind a key that goes on after its window
+    let mut through = 0;
+    // the same for a token, which the last letters of go with it even when they start no key
+    let mut token_end = 0;
 
     loop {
         if !eof && buf.len() < WINDOW_BYTES && !fill_to(&mut src, &mut buf, WINDOW_BYTES)? {
@@ -1183,12 +1175,30 @@ pub(super) fn scrub_stream<S: DecodedSource>(
         }
 
         if json.skipping() {
+            let key_window = KeyWindow { buf: &buf, json: &json, rules: known.rules, read: src.read };
+            let passed = keys.passed(key_window, !eof, &src.src, &mut |src, out, max| src.fill(out, max))?;
+            through = through.max(passed);
             let used = json.skip(&buf, eof, known, overlap)?;
             last_committed_byte = buf.as_bytes()[..used].last().copied().or(last_committed_byte);
             buf.drain(..used);
             continue;
         }
+        if through > src.read - buf.len() {
+            let used = skip_through(&buf, src.read, through, &mut json)?;
+            last_committed_byte = buf.as_bytes()[..used].last().copied();
+            buf.drain(..used);
+            if through == src.read - buf.len() {
+                json.skip_open_secret();
+            }
+            continue;
+        }
         let reading = json.read(&buf, known.rules, !eof)?;
+        let key_window = KeyWindow { buf: &buf, json: &json, rules: known.rules, read: src.read };
+        let (reading, long) = keys.find(key_window, reading, &src.src, &mut |src, out, max| src.fill(out, max))?;
+        if token_end > src.read - buf.len() && !starts_redacted(&reading, long) {
+            through = token_end;
+            continue;
+        }
         let rule_spans = &reading.spans;
 
         if eof {
@@ -1241,43 +1251,24 @@ pub(super) fn scrub_stream<S: DecodedSource>(
 
         let merged = merge_window_spans(all_spans);
 
-        // Full-window unverified span starting at byte 0: PRIVATE_KEY -> open_key_skip,
-        // KEEP_SPAN -> keep_data_url_skip, anything else -> fail closed with ScopeLimitExceeded.
+        // Full-window KEEP_SPAN starting at byte 0 -> keep_data_url_skip. Any other such span leaves nothing to commit.
         if let Some(first) = merged.first()
             && first.verified_long.is_none()
             && first.span.start == 0
             && (first.span.end == buf.len() || first.span.reached_eof)
+            && first.span.kind == KEEP_SPAN
         {
-            let f = first.span;
-            if f.kind == "PRIVATE_KEY"
-                && let Some(key) = reading.open_key
-            {
-                sink.write("[REDACTED:PRIVATE_KEY]", out)?;
-                last_committed_byte = buf.as_bytes()[..f.end].last().copied();
-                json.feed(&buf[..f.end])?;
-                buf.drain(..f.end);
-                let refill = |buf: &mut String| fill_to(&mut src, buf, WINDOW_BYTES);
-                skip_open_key(refill, &mut buf, &mut eof, key, &mut last_committed_byte, &mut json)?;
-                continue;
-            }
-            if f.kind == KEEP_SPAN {
-                sink.write(&buf, out)?;
-                last_committed_byte = buf.as_bytes().last().copied();
-                json.feed(&buf)?;
-                buf.clear();
-                let emit = Some((sink, &mut *out));
-                keep_data_url_skip(&mut src, &mut buf, &mut eof, emit, &mut last_committed_byte, &mut json)?;
-                continue;
-            }
-            return Err(StoreError::ScopeLimitExceeded(
-                "streaming redaction span filled entire 64 KiB window".into(),
-            ));
+            sink.write(&buf, out)?;
+            last_committed_byte = buf.as_bytes().last().copied();
+            json.feed(&buf)?;
+            buf.clear();
+            let emit = Some((sink, &mut *out));
+            keep_data_url_skip(&mut src, &mut buf, &mut eof, emit, &mut last_committed_byte, &mut json)?;
+            continue;
         }
 
-        let mut commit_end = target_commit;
-        if let Some(hdr_start) = open_key_start(&buf, &reading) {
-            commit_end = commit_end.min(hdr_start);
-        }
+        let long_start = long.map_or(buf.len(), |long| long.start);
+        let mut commit_end = target_commit.min(long_start);
         if let Some(start) = open_echo_start(&reading, known, &merged, budget)? {
             commit_end = commit_end.min(start);
         }
@@ -1293,7 +1284,7 @@ pub(super) fn scrub_stream<S: DecodedSource>(
                 commit_end = f.start;
                 break;
             }
-            if f.end == buf.len() || f.reached_eof {
+            if f.is_open(buf.len()) {
                 commit_end = commit_end.min(f.start);
                 break;
             }
@@ -1302,10 +1293,9 @@ pub(super) fn scrub_stream<S: DecodedSource>(
             }
         }
 
-        commit_end = reading.whole_at(commit_end).map_or(commit_end, |(_, end)| end);
+        commit_end = reading.whole_at(commit_end).map_or(commit_end, |(_, end)| end).min(long_start);
         let found: Vec<Span> = merged.iter().map(|w| w.span).collect();
         let planned = winning_long.map_or(commit_end, |(_, end, ..)| end);
-        let long = winning_long.map(|(.., value)| value);
         let window = Window {
             buf: &buf,
             json: &json,
@@ -1314,10 +1304,29 @@ pub(super) fn scrub_stream<S: DecodedSource>(
             finds: &[],
             rules: known.rules,
             planned,
-            long,
+            long: winning_long.map(|(.., value)| value),
             read: src.read,
         };
         commit_end = cuts.settle(window, || src.src.clone())?;
+
+        // A window that starts later would have no more of a long key. When nothing else explains it, a token that fills
+        // the window, alone or with what goes with it, is why nothing can be committed.
+        let mut long = long.filter(|_| commit_end == 0);
+        if commit_end == 0 && long.is_none() && winning_long.is_none() && oversized_secret(&reading, planned, 0).is_none() {
+            let (cut, token) = cuts.settle_token(window, known, last_committed_byte, || src.src.clone())?;
+            (commit_end, long) = (cut, token.map(|token| token.long));
+        }
+        if let Some(long) = long {
+            let (start, kind) = long.marker(found.iter().copied());
+            emit_redacted_window_spans(&buf, start, &merged, sink, out)?;
+            emit_marker(kind, sink, out)?;
+            last_committed_byte = buf.as_bytes()[..long.head].last().copied();
+            json.feed(&buf[..long.head])?;
+            long.rest.skip(&mut json);
+            buf.drain(..long.head);
+            (through, token_end) = (long.through, long.sure);
+            continue;
+        }
 
         if let Some((start, end, kind, value)) = winning_long
             && commit_end == end
@@ -1842,7 +1851,7 @@ impl MarkerEmitState {
 enum AfterWindowEmit {
     Continue,
     Finish,
-    EnterOpenKeySkip { key: OpenKey },
+    EnterLongSkip { long: Long },
     EnterSecretSkip,
     EnterKeepDataUrlSkip,
     StayInKeepDataUrlSkip,
@@ -2026,11 +2035,16 @@ enum WindowMode {
 }
 
 /// Non-self-referential pull state machine mirroring [`scrub_stream`] window-for-window
-/// (dynamic `4..=32 KiB` overlap, `open_keys` `reached_eof` / `open_key_skip`, `KEEP_SPAN`
-/// `keep_data_url_skip`, `last_committed_byte`, and byte-sliced `> 32 KiB` secret verification).
+/// (dynamic `4..=32 KiB` overlap, [`Keys`], `KEEP_SPAN` `keep_data_url_skip`, `last_committed_byte`,
+/// and byte-sliced `> 32 KiB` secret verification).
 pub(super) struct WindowScrubState<S> {
     src: Counted<S>,
     cuts: Cuts,
+    keys: Keys<S>,
+    /// How much of the source is behind a key that goes on after its window.
+    through: usize,
+    /// The same for a token, which the last letters of go with it even when they start no key.
+    token_end: usize,
     json: Embedded,
     buf: String,
     eof: bool,
@@ -2044,6 +2058,9 @@ impl<S: PullSource> WindowScrubState<S> {
         Self {
             src: Counted::new(src),
             cuts: Cuts::default(),
+            keys: Keys::new(),
+            through: 0,
+            token_end: 0,
             json: Embedded::new(),
             buf: String::with_capacity(WINDOW_BYTES + 64),
             eof: false,
@@ -2082,17 +2099,9 @@ impl<S: PullSource> WindowScrubState<S> {
                 self.buf.clear();
                 self.mode = WindowMode::Done;
             }
-            AfterWindowEmit::EnterOpenKeySkip { key } => {
-                let src = &mut self.src;
-                let refill = |buf: &mut String| fill_to_pull(src, input, budget, buf, WINDOW_BYTES);
-                skip_open_key(
-                    refill,
-                    &mut self.buf,
-                    &mut self.eof,
-                    key,
-                    &mut self.last_committed_byte,
-                    &mut self.json,
-                )?;
+            AfterWindowEmit::EnterLongSkip { long } => {
+                long.rest.skip(&mut self.json);
+                (self.through, self.token_end) = (long.through, long.sure);
                 self.mode = WindowMode::Normal;
             }
             AfterWindowEmit::EnterSecretSkip => {
@@ -2192,13 +2201,37 @@ impl<S: PullSource> WindowScrubState<S> {
                     }
 
                     if self.json.skipping() {
+                        let key_window =
+                            KeyWindow { buf: &self.buf, json: &self.json, rules: known.rules, read: self.src.read };
+                        let passed = self.keys.passed(key_window, !self.eof, &self.src.src, &mut |src, out, max| {
+                            src.fill(input, budget, out, max)
+                        })?;
+                        self.through = self.through.max(passed);
                         let used = self.json.skip(&self.buf, self.eof, known, overlap(known))?;
                         self.last_committed_byte =
                             self.buf.as_bytes()[..used].last().copied().or(self.last_committed_byte);
                         self.buf.drain(..used);
                         continue;
                     }
+                    if self.through > self.src.read - self.buf.len() {
+                        let used = skip_through(&self.buf, self.src.read, self.through, &mut self.json)?;
+                        self.last_committed_byte = self.buf.as_bytes()[..used].last().copied();
+                        self.buf.drain(..used);
+                        if self.through == self.src.read - self.buf.len() {
+                            self.json.skip_open_secret();
+                        }
+                        continue;
+                    }
                     let reading = self.json.read(&self.buf, known.rules, !self.eof)?;
+                    let key_window =
+                        KeyWindow { buf: &self.buf, json: &self.json, rules: known.rules, read: self.src.read };
+                    let (reading, long) = self.keys.find(key_window, reading, &self.src.src, &mut |src, out, max| {
+                        src.fill(input, budget, out, max)
+                    })?;
+                    if self.token_end > self.src.read - self.buf.len() && !starts_redacted(&reading, long) {
+                        self.through = self.token_end;
+                        continue;
+                    }
                     let rule_spans = &reading.spans;
 
                     if self.eof {
@@ -2272,45 +2305,23 @@ impl<S: PullSource> WindowScrubState<S> {
                         && first.verified_long.is_none()
                         && first.span.start == 0
                         && (first.span.end == self.buf.len() || first.span.reached_eof)
+                        && first.span.kind == KEEP_SPAN
                     {
-                        let f = first.span;
-                        if f.kind == "PRIVATE_KEY"
-                            && let Some(key) = reading.open_key
-                        {
-                            let last_b = self.buf.as_bytes()[..f.end].last().copied();
-                            self.pending = Some(PendingWindowEmit::new(
-                                0,
-                                f.end,
-                                Vec::new(),
-                                Some("PRIVATE_KEY"),
-                                last_b,
-                                AfterWindowEmit::EnterOpenKeySkip { key },
-                            ));
-                            return Ok(true);
-                        }
-                        if f.kind == KEEP_SPAN {
-                            let len = self.buf.len();
-                            let last_b = self.buf.as_bytes().last().copied();
-                            self.pending = Some(PendingWindowEmit::new(
-                                len,
-                                len,
-                                Vec::new(),
-                                None,
-                                last_b,
-                                AfterWindowEmit::EnterKeepDataUrlSkip,
-                            ));
-                            return Ok(true);
-                        }
-                        self.mode = WindowMode::Done;
-                        return Err(StoreError::ScopeLimitExceeded(
-                            "streaming redaction span filled entire 64 KiB window".into(),
+                        let len = self.buf.len();
+                        let last_b = self.buf.as_bytes().last().copied();
+                        self.pending = Some(PendingWindowEmit::new(
+                            len,
+                            len,
+                            Vec::new(),
+                            None,
+                            last_b,
+                            AfterWindowEmit::EnterKeepDataUrlSkip,
                         ));
+                        return Ok(true);
                     }
 
-                    let mut commit_end = target_commit;
-                    if let Some(hdr_start) = open_key_start(&self.buf, &reading) {
-                        commit_end = commit_end.min(hdr_start);
-                    }
+                    let long_start = long.map_or(self.buf.len(), |long| long.start);
+                    let mut commit_end = target_commit.min(long_start);
                     if let Some(start) = open_echo_start(&reading, known, &merged, budget)? {
                         commit_end = commit_end.min(start);
                     }
@@ -2326,7 +2337,7 @@ impl<S: PullSource> WindowScrubState<S> {
                             commit_end = f.start;
                             break;
                         }
-                        if f.end == self.buf.len() || f.reached_eof {
+                        if f.is_open(self.buf.len()) {
                             commit_end = commit_end.min(f.start);
                             break;
                         }
@@ -2335,10 +2346,10 @@ impl<S: PullSource> WindowScrubState<S> {
                         }
                     }
 
-                    commit_end = reading.whole_at(commit_end).map_or(commit_end, |(_, end)| end);
+                    commit_end =
+                        reading.whole_at(commit_end).map_or(commit_end, |(_, end)| end).min(long_start);
                     let found: Vec<Span> = merged.iter().map(|w| w.span).collect();
                     let planned = winning_long.map_or(commit_end, |(_, end, ..)| end);
-                    let long = winning_long.map(|(.., value)| value);
                     let window = Window {
                         buf: &self.buf,
                         json: &self.json,
@@ -2347,11 +2358,35 @@ impl<S: PullSource> WindowScrubState<S> {
                         finds: &[],
                         rules: known.rules,
                         planned,
-                        long,
+                        long: winning_long.map(|(.., value)| value),
                         read: self.src.read,
                     };
                     commit_end =
                         self.cuts.settle(window, || PullAhead { src: self.src.src.clone(), input, budget })?;
+
+                    let mut long = long.filter(|_| commit_end == 0);
+                    if commit_end == 0
+                        && long.is_none()
+                        && winning_long.is_none()
+                        && oversized_secret(&reading, planned, 0).is_none()
+                    {
+                        let ahead = || PullAhead { src: self.src.src.clone(), input, budget };
+                        let (cut, token) =
+                            self.cuts.settle_token(window, known, self.last_committed_byte, ahead)?;
+                        (commit_end, long) = (cut, token.map(|token| token.long));
+                    }
+                    if let Some(long) = long {
+                        let (start, kind) = long.marker(found.iter().copied());
+                        self.pending = Some(PendingWindowEmit::new(
+                            start,
+                            long.head,
+                            found.into_iter().take_while(|f| f.start < start).collect(),
+                            Some(kind),
+                            self.buf.as_bytes()[..long.head].last().copied(),
+                            AfterWindowEmit::EnterLongSkip { long },
+                        ));
+                        return Ok(true);
+                    }
 
                     if let Some((start, end, kind, value)) = winning_long
                         && commit_end == end
@@ -2772,7 +2807,7 @@ mod tests {
         // (d) 100 KiB PGP key with blank line + Version header + =XXXX CRC + END split across second 64 KiB boundary!
         let pgp_hdr = "-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG v2\n\n";
         let pgp_end = "-----END PGP PRIVATE KEY BLOCK-----";
-        // Put -----END PGP PRIVATE KEY BLOCK----- straddling 131_072 (inside open_key_skip!).
+        // Put -----END PGP PRIVATE KEY BLOCK----- straddling 131_072 (in what is read ahead!).
         let pgp_body = make_b64_lines(2014, 64, 5);
         let pgp_key = format!("{pgp_hdr}{pgp_body}shortTail1234==\n=xYz9\n{pgp_end}");
         assert!(pgp_key.len() > 130_000);
@@ -2983,6 +3018,7 @@ mod tests {
         let samples = vec![
             named("postgres://svc:", &long, "@db.internal/app\n"),
             named("https://svc:", &short, "@db.internal/app\n"),
+            named("", &token([20, 24, 22]), "\n"),
             named("Authorization: Bearer ", &long, "\n"),
             named("Authorization: Basic ", &Base64::encode_string(format!("svc:{long}").as_bytes()), "\n"),
             named("MY_CLIENT_SECRET=", &long, "\n"),
@@ -4125,13 +4161,12 @@ mod tests {
             }
         }
 
-        // without its END line the lines after the key could be any part of it
+        // without its END line the lines after the key could be any part of it, up to the end of the string
         let open = format!("-----BEGIN {kind}-----\n{lines}{}\n{lines}", "!".repeat(64));
         let text = ["see ", &inside_strings(&open, 2), "\n", &plain_lines(9_000)].concat();
-        let ((pushed, push_out), (pulled, pull_out)) = (push_scrub(&text, &none), pull_scrub(&text, &none));
-        assert!(matches!(pushed, Err(StoreError::ScopeLimitExceeded(_))), "{pushed:?}");
-        assert!(matches!(pulled, Err(StoreError::ScopeLimitExceeded(_))), "{pulled:?}");
-        assert!(!push_out.contains(&lines[..64]) && !pull_out.contains(&lines[..64]));
+        let (out, _) = windowed(&text, &none, "a key that breaks off").unwrap();
+        let expected = ["see ", &inside_strings("[REDACTED:PRIVATE_KEY]", 2), "\n", &plain_lines(9_000)].concat();
+        assert!(out == expected);
     }
 
     #[test]
@@ -4418,6 +4453,1287 @@ mod tests {
             let text = [&plain_lines(start), &documents, "\n", &plain_lines(9_000)].concat();
             let known = if writer.next(2) == 0 { &none } else { &known };
             assert_reads_as_buffered(&text, known, &format!("round {round}"));
+        }
+    }
+
+    fn armor(edge: &str) -> String {
+        ["-----", edge, " PRIVATE ", "KEY-----"].concat()
+    }
+
+    /// Fails with the place where the two part: the texts are too long to print.
+    fn assert_same(out: &str, expected: &str, at: &str) {
+        if out != expected {
+            let same = out.bytes().zip(expected.bytes()).take_while(|(a, b)| a == b).count();
+            let near = |s: &str| {
+                let from = floor_char_boundary(s, same.saturating_sub(60));
+                s[from..floor_char_boundary(s, same + 100)].to_owned()
+            };
+            panic!("{at}: from byte {same} on\n     {:?}\nnot  {:?}", near(out), near(expected));
+        }
+    }
+
+    /// A private key with `body` between its first and its last line.
+    fn key(body: &str) -> String {
+        [&armor("BEGIN"), "\n", body, &armor("END")].concat()
+    }
+
+    /// Keys with an END line: of about 100 KB and in every shape that the lines can have, and short ones.
+    fn ended_keys() -> Vec<(&'static str, String)> {
+        let lines = |n: usize, seed: usize| make_b64_lines(n, 64, seed);
+        let other = format!("{}\n", "!".repeat(64));
+        let escaped = |breaks: &str| key(&lines(1_550, 5)).replace('\n', breaks);
+        vec![
+            ("one line", key(&make_b64_lines(1, 100_000, 3))),
+            ("a longer line among others", key(&[lines(700, 1), make_b64_lines(1, 76, 9), lines(850, 2)].concat())),
+            ("a line of other characters", key(&[lines(700, 1), other.clone(), lines(850, 2)].concat())),
+            ("line breaks escaped once", escaped("\\n")),
+            ("line breaks escaped twice", escaped("\\\\n")),
+            ("line breaks escaped three times", escaped("\\\\\\\\n")),
+            ("an armor header and a checksum", key(&["Version: 1\nComment: none\n\n", &lines(1_550, 4), "Ab1=\n=xYz9\n"].concat())),
+            ("3 KiB with an uneven line", key(&[lines(20, 1), make_b64_lines(1, 76, 9), lines(25, 2)].concat())),
+            ("3 KiB with a line of other characters", key(&[lines(20, 1), other, lines(25, 2)].concat())),
+        ]
+    }
+
+    /// Where a text can start so that the part of a window that is committed, or the window itself, ends `at` bytes into
+    /// it: at the first boundary, and at a later one. Which of the two it is alternates with `i`, to save time.
+    fn some_starts(at: usize, i: usize) -> [usize; 2] {
+        let step = WINDOW_BYTES - MIN_OVERLAP_BYTES;
+        let (first, later) = if i.is_multiple_of(2) { (step, step + WINDOW_BYTES) } else { (WINDOW_BYTES, 2 * step) };
+        [first.saturating_sub(at).max(1), later - at.min(later - 1)]
+    }
+
+    /// The places in `key` that a boundary is put at: in and after its header, in its lines and in its END line.
+    fn key_cuts(key: &str) -> Vec<usize> {
+        let header = armor("BEGIN").len();
+        let after = [0, 1, 64, 4_095, 4_097, 30_000].map(|n| header + n);
+        let mut cuts = vec![header / 2];
+        cuts.extend(after.into_iter().filter(|&at| at < key.len()));
+        cuts.push(key.len() - header / 2);
+        cuts
+    }
+
+    /// Discovery, push and pull redact what the buffered path does. A value that is longer than a window is not learned,
+    /// and nothing that is inside one is.
+    fn assert_long_as_buffered(text: &str, known: &Known, at: &str) {
+        let (expected, learned) = buffered(text, known);
+        let (out, found) = windowed(text, known, at).unwrap_or_else(|e| panic!("{at}: {e}"));
+        assert_same(&out, &expected, at);
+        let short = |v: &&str| v.len() < WINDOW_BYTES / 2;
+        assert!(values(&learned).into_iter().filter(short).all(|v| values(&found).contains(v)), "a value is missed: {at}");
+        // in strings the text around them is read too, where the same value has its escapes
+        let inside = |v: &&str| !learned.entries().iter().any(|(w, _)| w == v || w.len() < WINDOW_BYTES / 2 && v.contains("\\"));
+        let more: Vec<_> = values(&found).into_iter().filter(inside).map(|v| v.len()).collect();
+        assert!(more.is_empty(), "values of {more:?} bytes are learned: {at}");
+    }
+
+    #[test]
+    fn audit_42_a_key_with_an_end_line_is_one_marker_wherever_a_window_ends() {
+        let none = Known::new(&STD_RULES);
+        for (case, key) in ended_keys() {
+            for (i, cut) in key_cuts(&key).into_iter().enumerate() {
+                for start in some_starts(cut, i) {
+                    let text = [&plain_lines(start), &key, "\nclient_secret=", &mixed(), "\n", &plain_lines(9_000)].concat();
+                    assert_long_as_buffered(&text, &none, &format!("{case}, cut {cut} bytes in, at {start}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn audit_42_a_key_with_an_end_line_in_strings_is_one_marker_wherever_a_window_ends() {
+        let none = Known::new(&STD_RULES);
+        for (n, (case, key)) in ended_keys().into_iter().enumerate() {
+            for levels in 1..=3 {
+                // every cut is made at one of the depths, and in one of the fields
+                for (i, cut) in key_cuts(&key).into_iter().enumerate().filter(|(i, _)| (i + n + levels) % 3 == 0) {
+                    let name = ["note", "private_key"][(i / 3 + levels) % 2];
+                    let object = serde_json::json!({ name: format!("{key}\nthen"), "next": format!("client_secret={}", mixed()) });
+                    let text = inside_strings(&object.to_string(), levels - 1);
+                    let header = text.find(&armor("BEGIN")).unwrap();
+                    let start = some_starts(header + cut, i)[(n + i) % 2];
+                    let text = [&plain_lines(start), &text, "\n", &plain_lines(9_000)].concat();
+                    let at = format!("{case} in {name:?}, {levels} strings deep, cut {cut} bytes in, at {start}");
+                    assert_long_as_buffered(&text, &none, &at);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn audit_42_an_end_line_is_found_wherever_a_chunk_ends() {
+        let none = Known::new(&STD_RULES);
+        // what is read ahead comes in chunks, and each of these ends in another place of the END line
+        for more in 0..armor("END").len() + 4 {
+            let body = format!("{}{}\n", make_b64_lines(1_100, 64, 5), "Ab1+".repeat(20).split_at(more).0);
+            let text = [&plain_lines(20_000), &key(&body), " tail\n", &plain_lines(9_000)].concat();
+            assert_long_as_buffered(&text, &none, &format!("{more} bytes more"));
+            let note = inside_strings(&key(&body), 2);
+            let text = [&plain_lines(20_000), &note, "\n", &plain_lines(9_000)].concat();
+            assert_long_as_buffered(&text, &none, &format!("{more} bytes more in strings"));
+        }
+    }
+
+    #[test]
+    fn audit_42_an_end_line_counts_up_to_256_kib_after_the_header() {
+        const FAR: usize = super::super::STREAM_SMALL_STRING_BYTES;
+        let none = Known::new(&STD_RULES);
+        let text = |len: usize| {
+            let body = format!("\n{}\n", "MIIE some words, ".repeat(len / 17 + 1));
+            let body = format!("{}\n", &body[..len - 1]);
+            [&armor("BEGIN"), &body, &armor("END"), "\nclient_secret=", &mixed(), "\n"].concat()
+        };
+        for before in [1, 40_000, WINDOW_BYTES - 10] {
+            for len in [FAR - 1, FAR] {
+                let whole = [plain_lines(before), text(len), plain_lines(9_000)].concat();
+                assert_long_as_buffered(&whole, &none, &format!("{len} bytes, {before} before"));
+                let object = serde_json::json!({ "note": text(len), "ok": 1 }).to_string();
+                let whole = [&plain_lines(before), &object, "\n", &plain_lines(9_000)].concat();
+                assert_long_as_buffered(&whole, &none, &format!("{len} bytes in a string, {before} before"));
+            }
+            // Further away it is no key's end: the header has no key lines after it, and in a string its rest goes.
+            let far = text(FAR + 1);
+            let whole = [plain_lines(before), far.clone(), plain_lines(9_000)].concat();
+            let (out, _) = windowed(&whole, &none, "an END line too far away").unwrap();
+            assert!(out == whole.replace(&mixed(), "[REDACTED:SECRET]"), "{before} before");
+            let object = |note: &str| serde_json::json!({ "note": note, "ok": 1 }).to_string();
+            let whole = [&plain_lines(before), &object(&far), "\n", &plain_lines(9_000)].concat();
+            let (out, _) = windowed(&whole, &none, "an END line too far away in a string").unwrap();
+            let expected = [&plain_lines(before), &object("[REDACTED:PRIVATE_KEY]"), "\n", &plain_lines(9_000)].concat();
+            assert!(out == expected, "in a string, {before} before");
+        }
+    }
+
+    #[test]
+    fn audit_42_an_end_line_belongs_to_the_first_header_before_it() {
+        let none = Known::new(&STD_RULES);
+        let (short, long) = (make_b64_lines(30, 64, 1), make_b64_lines(1_550, 64, 2));
+        let begin = armor("BEGIN");
+        for (case, text) in [
+            ("a second header before the END line", key(&[&short, "\n", &begin, "\n", &long].concat())),
+            ("a second header far from the first", key(&[&long, "\n", &begin, "\n", &short].concat())),
+            ("two long keys", [&key(&long), "\n", &key(&long)].concat()),
+            ("two long keys with nothing between", [key(&long), key(&long)].concat()),
+            ("a long key and two short ones", [&key(&long), " and ", &key(&short), "\n", &key(&short)].concat()),
+            ("an END line and a key", [&armor("END"), "\n", &key(&long)].concat()),
+            ("a header with the END line right after it", [&begin, &armor("END"), "\n", &long, &armor("END")].concat()),
+        ] {
+            for start in [1, 61_430, WINDOW_BYTES - 20] {
+                for levels in 0..3 {
+                    let text = inside_strings(&format!("{text}\nclient_secret={}\n", mixed()), levels);
+                    let text = [&plain_lines(start), &text, "\n", &plain_lines(9_000)].concat();
+                    assert_long_as_buffered(&text, &none, &format!("{case}, {levels} strings deep, at {start}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn audit_42_an_end_line_of_another_string_ends_no_key_that_is_read_by_itself() {
+        let none = Known::new(&STD_RULES);
+        let open = [&armor("BEGIN"), "\n", &make_b64_lines(1_550, 64, 2)].concat();
+        let end = format!("it says {} there", armor("END"));
+        for start in [1, 40_000, WINDOW_BYTES - 30] {
+            // the object with the header ends before the END line, so its string is one
+            for levels in 0..2 {
+                let object = |note: &str| inside_strings(&serde_json::json!({ "note": note, "n": 1 }).to_string(), levels);
+                let text = |note: &str| [&plain_lines(start), &object(note), "\n", &object(&end), "\n", &plain_lines(9_000)].concat();
+                let (out, _) = windowed(&text(&open), &none, "another document").unwrap();
+                assert_same(&out, &text("[REDACTED:PRIVATE_KEY]"), &format!("{levels} strings deep, at {start}"));
+            }
+            // a string that is read by itself between the two
+            let text = [&plain_lines(start), &open, "{\"note\":\"x\"}\n", &end, "\n", &plain_lines(9_000)].concat();
+            assert_long_as_buffered(&text, &none, &format!("a document in between, at {start}"));
+        }
+    }
+
+    /// Whether an object is one is known at its end. Where the END line comes first, its string may turn out to be plain
+    /// text, and a key that goes on through it: all of that is redacted, though the buffered path keeps some of it.
+    #[test]
+    fn audit_42_what_a_window_cannot_know_about_a_key_is_redacted() {
+        let none = Known::new(&STD_RULES);
+        let open = [&armor("BEGIN"), "\n", &make_b64_lines(1_550, 64, 2)].concat();
+        let end = format!("it says {} there", armor("END"));
+        let words = plain_lines(80_000).replace('\n', " ");
+        for start in [1, 40_000, WINDOW_BYTES - 30] {
+            for (case, text, kept) in [
+                ("an END line in another field", serde_json::json!({ "note": open, "next": end, "n": 1 }).to_string(), "it says"),
+                ("a header that is only named", serde_json::json!({ "note": format!("{} is how one starts. {words}", armor("BEGIN")) }).to_string(), "is how one"),
+                ("text after a key without an end", serde_json::json!({ "note": format!("{open}\n!!\n{words}") }).to_string(), "plain words"),
+            ] {
+                let text = [&plain_lines(start), &text, " end\n", &plain_lines(20).replace("plain", "other")].concat();
+                let expected = buffered(&text, &none).0;
+                assert!(expected[start..].contains(kept), "the buffered path keeps {case}");
+                let (out, _) = windowed(&text, &none, case).unwrap();
+                assert!(redacts_at_least(&out, &expected), "{case} leaves more, at {start}");
+                assert!(!out[start..].contains(kept), "{case} is kept, at {start}");
+                assert_eq!(out.matches("[REDACTED").count(), 1, "{case}, at {start}");
+            }
+            // the object is none, and what the buffered path reads as one key has no string in it
+            let text = format!("{{\"note\":{},\"next\":\"{end}\",}}", serde_json::to_string(&open).unwrap());
+            let text = [&plain_lines(start), &text, "\n", &plain_lines(9_000)].concat();
+            let (out, _) = windowed(&text, &none, "no object").unwrap();
+            assert!(out == buffered(&text, &none).0, "at {start}");
+        }
+    }
+
+    #[test]
+    fn audit_42_a_key_without_an_end_line_ends_with_its_lines() {
+        let none = Known::new(&STD_RULES);
+        let begin = armor("BEGIN");
+        let (lines, line) = (make_b64_lines(1_550, 64, 2), |n: usize| make_b64_lines(1, n, 3));
+        for (case, text) in [
+            ("lines", format!("{begin}\n{lines}and then words\n")),
+            ("lines and a short one", format!("{begin}\n{lines}Ab1=\nand then words\n")),
+            ("lines and a word", format!("{begin}\n{lines}Done\nand then words\n")),
+            ("lines and a longer one", format!("{begin}\n{lines}{}{lines}", line(76))),
+            ("lines and other characters", format!("{begin}\n{lines}{}\n{lines}", "!".repeat(64))),
+            ("lines and a checksum", format!("{begin}\nVersion: 1\n\n{lines}Ab1=\n=xYz9\nand then words\n")),
+            ("escaped line breaks", format!("{begin}\\n{} and then words\n", lines.replace('\n', "\\n"))),
+            ("one line", format!("{begin}\n{}and then words\n", line(100_000))),
+            ("one line that a quote ends", format!("{begin}\n{}' and then words\n", line(100_000).trim_end())),
+            ("one line that is none", format!("{begin}\n{}! and then words\n", line(100_000).trim_end())),
+            ("long lines", format!("{begin}\n{}{}{}and then words\n", line(100_000), line(100_000), line(70_000))),
+            ("a long line and a longer one", format!("{begin}\n{}{}and then words\n", line(100_000), line(100_001))),
+            ("a long line and an image", format!("{begin}\n{} data:image/png;base64,QUJD and words\n", line(100_000).trim_end())),
+            ("many blanks before the lines", format!("{begin}{}\n{}\n{lines}words\n", " ".repeat(70_000), " ".repeat(70_000))),
+            ("many blanks after a line", format!("{begin}\n{}{}\n{}words\n", line(64).trim_end(), "\t".repeat(70_000), line(64))),
+            ("words", format!("{begin} is how one starts, and this is how it goes on\n")),
+        ] {
+            for (i, more) in [0, 1, 64, 4_097, 30_000].into_iter().enumerate() {
+                let start = some_starts(begin.len() + more, i)[i / 2 % 2];
+                let text = [&plain_lines(start), &text, "client_secret=", &mixed(), "\n", &plain_lines(9_000)].concat();
+                assert_long_as_buffered(&text, &none, &format!("{case}, cut {more} bytes after the header, at {start}"));
+            }
+        }
+        // through the end of the text
+        for end in ["", "\n", "Ab", "\\", "-----EN"] {
+            let text = [&plain_lines(40_000), &begin, "\n", &lines, end].concat();
+            assert_long_as_buffered(&text, &none, &format!("{end:?} at the end"));
+        }
+    }
+
+    #[test]
+    fn audit_42_a_key_without_an_end_line_takes_the_rest_of_its_string() {
+        let none = Known::new(&STD_RULES);
+        let (begin, lines) = (armor("BEGIN"), make_b64_lines(1_550, 64, 2));
+        for (case, key) in [
+            ("lines", format!("{begin}\n{lines}")),
+            ("one line", format!("{begin}\n{}", make_b64_lines(1, 100_000, 2))),
+            ("lines that break off", format!("{begin}\n{lines}!!\n{lines}")),
+            ("line breaks escaped twice", format!("{begin}\n{lines}").replace('\n', "\\\\n")),
+            ("lines for longer than 256 KiB", format!("{begin}\n{}", make_b64_lines(4_200, 64, 2))),
+        ] {
+            for levels in 1..=3 {
+                let object = |note: &str, secret: &str| {
+                    let object = serde_json::json!({ "note": note, "next": format!("client_secret={secret}"), "password": secret });
+                    inside_strings(&object.to_string(), levels - 1)
+                };
+                for start in [1, 40_000, WINDOW_BYTES - 60, 2 * WINDOW_BYTES] {
+                    let text = |object: String| [&plain_lines(start), &object, "\n", &plain_lines(9_000)].concat();
+                    let at = format!("{case}, {levels} strings deep, at {start}");
+                    let (out, learned) = windowed(&text(object(&format!("see {key}"), &mixed())), &none, &at)
+                        .unwrap_or_else(|e| panic!("{at}: {e}"));
+                    let expected = text(object("see [REDACTED:PRIVATE_KEY]", &mixed()))
+                        .replace(&format!("client_secret={}", mixed()), "client_secret=[REDACTED:SECRET]")
+                        .replace(&mixed(), REDACTED);
+                    assert_same(&out, &expected, &at);
+                    assert_eq!(values(&learned).into_iter().collect::<Vec<_>>(), [mixed()], "{at}");
+                }
+            }
+        }
+    }
+
+    /// A JSON Web Token whose parts have this many characters, put together from ones that make no secret's name.
+    fn token(parts: [usize; 3]) -> String {
+        let chars = |n: usize| ["q7Rt", "Zk29", "_Lm4", "x-Vb"].concat().chars().cycle().take(n).collect::<String>();
+        let start = ["ey", "J"].concat();
+        [&start, &chars(parts[0] - 3), ".", &start, &chars(parts[1] - 3), ".", &chars(parts[2])].concat()
+    }
+
+    #[test]
+    fn audit_42_a_token_longer_than_the_overlap_is_redacted_wherever_a_window_ends() {
+        let none = Known::new(&STD_RULES);
+        for parts in [[6_144, 40, 43], [40, 6_144, 43]] {
+            let token = token(parts);
+            assert_eq!(buffered(&token, &none).0, "[REDACTED:TOKEN]");
+            for boundary in [WINDOW_BYTES - MIN_OVERLAP_BYTES, WINDOW_BYTES] {
+                sweep_text(&format!("see {token}, and"), boundary, 64, &none);
+            }
+            // each stage of a token has places of its own, at the dots
+            let dots: Vec<usize> = token.match_indices('.').map(|(at, _)| at).collect();
+            for cut in dots.iter().flat_map(|dot| dot - 1..dot + 13) {
+                let text = [&plain_lines(WINDOW_BYTES - cut), &token, " end\n", &plain_lines(9_000)].concat();
+                assert_long_as_buffered(&text, &none, &format!("{parts:?}, {cut} bytes in the window"));
+            }
+        }
+        let token = token([6_144, 6_144, 342]);
+        for levels in 1..=3 {
+            let text = inside_strings(&format!("Authorization: Bearer {token}\nthen"), levels);
+            sweep_text(&text, WINDOW_BYTES - MIN_OVERLAP_BYTES, 977, &none);
+        }
+    }
+
+    #[test]
+    fn audit_42_a_token_longer_than_a_window_is_one_marker() {
+        let none = Known::new(&STD_RULES);
+        let sizes = [[70_000, 40, 43], [40, 70_000, 43], [40, 300, 70_000], [70_000, 70_000, 342], [65_500, 40, 43]];
+        let starts = [1, 40_000, 61_400, WINDOW_BYTES - 40, WINDOW_BYTES - 3];
+        for (i, (before, after)) in [
+            ("see ", " there"),
+            ("", ""),
+            ("Authorization: Bearer ", ""),
+            ("Authorization: Bearer ", ", then"),
+            ("client_secret=", ""),
+            ("client_secret = '", "', then"),
+            ("https://svc:", "@db.internal/app"),
+            ("https://svc:", "/app and"),
+            ("see ", ".word there"),
+            ("client_secret=", "/more there"),
+            ("密钥为 ", " there"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // not all together, which takes minutes: each with some sizes, depths and places
+            for j in 0..3 {
+                let (parts, start, levels) = (sizes[(i + 2 * j) % 5], starts[(i + j) % 5], (i + j) % 4);
+                let text = inside_strings(&format!("{before}{}{after}\nclient_secret={}\n", token(parts), mixed()), levels);
+                let text = [&plain_lines(start), &text, "\n", &plain_lines(9_000)].concat();
+                let at = format!("{parts:?} after {before:?} and before {after:?}, {levels} strings deep, at {start}");
+                assert_eq!(buffered(&text, &none).0.matches("[REDACTED").count(), 2, "{at}");
+                assert_long_as_buffered(&text, &none, &at);
+            }
+        }
+        for (i, parts) in sizes.into_iter().enumerate() {
+            let token = token(parts);
+            let object = serde_json::json!({ "access_token": token, "note": token, "n": format!("client_secret={}", mixed()) });
+            let text = [&plain_lines(40_000), &inside_strings(&object.to_string(), i % 3), "\n", &plain_lines(9_000)].concat();
+            assert_long_as_buffered(&text, &none, &format!("{parts:?} in fields, {} strings deep", i % 3));
+        }
+    }
+
+    #[test]
+    fn audit_42_what_only_starts_like_a_token_passes_unchanged() {
+        let none = Known::new(&STD_RULES);
+        let start = ["ey", "J"].concat();
+        let long = &token([70_000, 40, 43])[..70_000];
+        for (case, text) in [
+            ("one part", format!("{long} end")),
+            ("one part and a dot", format!("{long}. end")),
+            ("a second part that is none", format!("{long}.{}. end", &long[3..])),
+            ("a second part of a few letters", format!("{long}.{start}abc.{} end", &long[3..200])),
+            ("no third part", format!("{long}.{long} end")),
+            ("a short third part", format!("{long}.{long}.abc12 end")),
+            ("a token inside a word", format!("x{}", token([70_000, 70_000, 43]))),
+            ("another case", token([70_000, 70_000, 43]).replacen(&start, &start.to_uppercase(), 1).replace(&format!(".{start}"), ".")),
+        ] {
+            for start in [1, 40_000, WINDOW_BYTES - 10] {
+                for levels in 0..3 {
+                    let text = [&plain_lines(start), &inside_strings(&format!(" {text}\n"), levels), "\n", &plain_lines(9_000)].concat();
+                    assert!(buffered(&text, &none).0 == text, "{case}");
+                    assert_long_as_buffered(&text, &none, &format!("{case}, {levels} strings deep, at {start}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn audit_42_what_a_long_token_names_is_redacted_too() {
+        let none = Known::new(&STD_RULES);
+        let secret = ["a7", "b2c"].concat();
+        let named = token([70_000, 70_000, 43]);
+        // a secret's name in the last part, or in one that no window has together with the token's end
+        let far = [&named[..66_000], "Token", &named[66_000..]].concat();
+        let near = [&named, "Token"].concat();
+        for (case, text) in [
+            ("a URL's user", format!("https://{named}:{secret}@db.internal/app there")),
+            ("a field", format!("{near}: {} there", mixed())),
+            ("a field with a long name", format!("{far} = {} there", mixed())),
+            ("a scheme", format!("{named}://svc:{secret}@db.internal/app there")),
+        ] {
+            for start in [1, 40_000] {
+                let text = [&plain_lines(start), &text, "\n", &plain_lines(9_000)].concat();
+                let expected = buffered(&text, &none).0;
+                assert!(!expected.contains(&secret) && !expected.contains(&mixed()), "{case}");
+                let (out, _) = windowed(&text, &none, case).unwrap();
+                assert!(redacts_at_least(&out, &expected), "{case} leaves more, at {start}");
+                assert!(out.contains(" there\n"), "{case}, at {start}");
+            }
+        }
+        // the name and the value too far from each other to see both
+        let text = [&near, &" ".repeat(9_000), "= ", &mixed(), "\n", &plain_lines(80_000)].concat();
+        let (pushed, out) = push_scrub(&text, &none);
+        assert!(matches!(pushed, Err(StoreError::ScopeLimitExceeded(_))) && !out.contains(&mixed()));
+    }
+
+    /// A source for each of the passes that counts the bytes it gives, those of its clones too.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[derive(Clone)]
+    struct Metered<S> {
+        inner: S,
+        read: std::rc::Rc<Cell<usize>>,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl<S: DecodedSource> DecodedSource for Metered<S> {
+        fn fill(&mut self, out: &mut String, max: usize) -> StoreResult<bool> {
+            let before = out.len();
+            let more = self.inner.fill(out, max)?;
+            self.read.set(self.read.get() + out.len() - before);
+            Ok(more)
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl<S: PullSource> PullSource for Metered<S> {
+        fn fill(&mut self, input: &str, budget: &VerifyBudget, out: &mut String, max: usize) -> StoreResult<bool> {
+            let before = out.len();
+            let more = self.inner.fill(input, budget, out, max)?;
+            self.read.set(self.read.get() + out.len() - before);
+            Ok(more)
+        }
+    }
+
+    /// How many bytes discovery, push and pull read of `text`, for each byte that it has.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn work(text: &str) -> [f64; 3] {
+        let none = Known::new(&STD_RULES);
+        let budget = VerifyBudget::new(text.len() * 4 + 65_536);
+        let read = std::rc::Rc::new(Cell::new(0));
+        let share = || read.replace(0) as f64 / text.len() as f64;
+        let source = || Metered { inner: PlainSource::new(text), read: read.clone() };
+        discover_stream(source(), &mut Known::new(&STD_RULES)).unwrap();
+        let discovered = share();
+        scrub_stream(source(), &none, Sink::Raw, &budget, &mut std::io::sink()).unwrap();
+        let pushed = share();
+        let mut state = WindowScrubState::new(Metered { inner: PlainPullSource::new(0, text.len()), read: read.clone() });
+        assert!(state.pull_json_escaped(text, &none, &budget, &mut Vec::new(), usize::MAX).unwrap());
+        [discovered, pushed, share()]
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn audit_42_reading_ahead_is_linear_in_the_text_and_only_for_what_needs_it() {
+        const LEN: usize = 1024 * 1024;
+        let fill = |unit: &str| unit.repeat(LEN / unit.len() + 1);
+        // nothing here starts a key or a token
+        for (case, text) in [
+            ("words", plain_lines(LEN)),
+            ("base64", format!("{}\n", fill("q7RtZk29Lm4xVb8n"))),
+            ("the words of a header", fill("a PRIVATE KEY and an END, ")),
+            ("END lines", fill(&format!("{}\n", armor("END")))),
+        ] {
+            assert_eq!(work(&text), [1.0; 3], "{case}");
+        }
+        let begin = armor("BEGIN");
+        let words = "some words on a line that is no key\n";
+        let header = format!("{begin}\n{words}{words}");
+        assert_eq!(header.len(), 100);
+        let start = ["ey", "J"].concat();
+        for (case, text, most) in [
+            ("headers", fill(&header).repeat(4), 2.2),
+            ("headers alone", fill(&format!("{begin}\n")), 2.2),
+            ("headers with key lines", fill(&format!("{begin}\n{}", make_b64_lines(2, 64, 1))), 2.2),
+            ("headers before a longer line each", fill(&format!("{begin}\n{}!\n", make_b64_lines(1, 200_000, 1).trim_end())), 5.0),
+            // these are read ahead for in the text and in the string around them
+            ("strings with headers", format!("[{}1]", fill(&format!("\"{begin} is one\", "))), 2.2),
+            ("a string of headers", inside_strings(&fill(&header), 1), 3.3),
+            ("a string of headers in a string", inside_strings(&fill(&header), 2), 4.4),
+            ("objects with headers in a string", inside_strings(&fill(&format!("{{\"note\":\"{begin} is one\"}}\n")), 1), 3.3),
+            ("keys", fill(&format!("{}\n", key(&make_b64_lines(1_550, 64, 1)))), 4.0),
+            ("an END line far away", [&fill(&header), &armor("END"), "\n"].concat(), 2.4),
+            ("a text that starts like a token", format!("{} end", token([LEN, 40, 43]).rsplit_once('.').unwrap().0), 4.0),
+            ("many of them", fill(&format!("{start}{} ", "q7RtZk29".repeat(9_000))), 4.0),
+            ("tokens", fill(&format!("{} ", token([70_000, 70_000, 43]))), 5.0),
+        ] {
+            let work = work(&text);
+            assert!(work.iter().all(|&n| n < most), "{case}: {work:?} bytes read for each, not {most}");
+        }
+    }
+
+    /// Where a key's end is not certain, the readings of a text overlap: what any of them redacts has to go.
+    #[test]
+    fn audit_42_readings_that_overlap_are_all_redacted() {
+        let none = Known::new(&STD_RULES);
+        let (begin, end) = (armor("BEGIN"), armor("END"));
+        let words = |n: usize| plain_lines(n).replace('\n', " ");
+        let long = words(WINDOW_BYTES + 5_000);
+        for (case, text) in [
+            // the END line is in a secret's value, which starts after the header
+            ("a secret with the END line in it", format!("{begin} {{\"password\":\"{long}{end} {}\"}}", phrase())),
+            // the header is in a secret's value, which turns out to be no JSON string, or not in time
+            ("a secret with the header in it", format!("{{\"password\":\"{long}{begin} {long}\\!\" {} {end}", phrase())),
+            ("a secret in a string that never ends", format!("\"{{\\\"password\\\":\\\"{long}{begin} {long}\\\" {} {end}\n", phrase())),
+            // a string that is read by itself has a header of its own, with the END line after the next
+            ("a header right before the END line", format!("{begin}\"{{{long}{begin}{end} {} {end}\"", phrase())),
+            ("the same with shared dashes", format!("{begin}\"{{{long}{begin}{} {} {end}\"", &end[5..], phrase())),
+            // what looks like a header before the END line is none, and a string comes after it
+            ("a word before the END line", format!("{begin} {long} KEY{end} {{\"a\":\"b\"}}")),
+            ("a word and a string before it", format!("{begin} \"{}\" {long} KEY{end} {{\"a\":\"b\"}}", word())),
+        ] {
+            for start in [1, 40_000, WINDOW_BYTES - 30] {
+                let text = [&plain_lines(start), &text, "\n", &plain_lines(9_000)].concat();
+                let expected = buffered(&text, &none).0;
+                let (out, _) = windowed(&text, &none, case).unwrap_or_else(|e| panic!("{case}, at {start}: {e}"));
+                assert!(redacts_at_least(&out, &expected), "{case} leaves more, at {start}");
+                assert!(!out.contains(&phrase()) && !out.contains(&begin), "{case} is kept, at {start}");
+            }
+        }
+    }
+
+    #[test]
+    fn audit_42_a_header_at_the_end_of_the_window_counts_with_one_before_it() {
+        let none = Known::new(&STD_RULES);
+        let (begin, end) = (armor("BEGIN"), armor("END"));
+        // The string with an opening bracket is read by itself, so the first header has no END line and the second has
+        // the last. In the text around it all the first one has is the line right after the second.
+        for len in (0..80).step_by(7).map(|n| WINDOW_BYTES - 120 + n) {
+            let filler = plain_lines(len).replace('\n', " ");
+            let note = format!("{begin}\"{{\"{filler}{begin}{end} {} {end}, then", phrase());
+            let text = [&serde_json::to_string(&note).unwrap(), "\n", &plain_lines(9_000)].concat();
+            let expected = buffered(&text, &none).0;
+            let (out, _) = windowed(&text, &none, "two headers").unwrap();
+            assert!(!expected.contains(&phrase()) && !out.contains(&phrase()), "{len} bytes between");
+            assert!(redacts_at_least(&out, &expected), "{len} bytes between");
+        }
+    }
+
+    /// Writes texts that mix headers, END lines, key lines, tokens and credentials, in JSON, in JSON inside its strings,
+    /// and in what is no JSON.
+    struct Mixer(u64);
+
+    impl Mixer {
+        /// xorshift: the same texts on every run
+        fn next(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            ((self.0 >> 11) % n as u64) as usize
+        }
+
+        fn piece(&mut self) -> String {
+            let long = [700, 5_000, 30_000, 70_000][self.next(4)] + self.next(200);
+            let part = [20, 40, 6_144, long][self.next(4)];
+            match self.next(20) {
+                0..=3 => armor("BEGIN"),
+                4..=6 => armor("END"),
+                7 | 8 => format!("\n{}", make_b64_lines(1 + long / 65, 64, long)),
+                9 => format!("\n{}", make_b64_lines(1, long, long)),
+                10 => format!("\n{}", make_b64_lines(1 + self.next(4), 16 + self.next(60), long)),
+                11 => token([part, 24, 30]),
+                12 => token([24, part, 30]),
+                13 => token([24, 30, part])[..60 + self.next(16)].to_owned(),
+                14 => format!("client_secret={}", mixed()),
+                15 => "Authorization: Bearer ".to_owned(),
+                16 => ["\"", "\\", "{", "}", "[", "]", ":", ",", "\\n", "\\\"", "\\u002d", "!"][self.next(12)].to_owned(),
+                17 => "Version: 1\n\n".to_owned(),
+                18 => plain_lines(long),
+                _ => ["\n", " ", ".", "-", "=", "\r\n"][self.next(6)].to_owned(),
+            }
+        }
+
+        fn text(&mut self, depth: usize) -> String {
+            (0..1 + self.next(5))
+                .map(|_| match self.next(if depth == 0 { 2 } else { 4 }) {
+                    0 => self.piece() + "\n",
+                    1 => self.piece(),
+                    _ => self.document(depth - 1),
+                })
+                .collect()
+        }
+
+        fn document(&mut self, depth: usize) -> String {
+            let text = serde_json::Value::from(self.text(depth));
+            let value = match self.next(4) {
+                0 => text,
+                1 => serde_json::json!([text, self.text(depth), 1]),
+                _ => {
+                    let name = ["note", "text", "password", "key", "data"][self.next(5)];
+                    serde_json::json!({ name: text, "next": self.text(depth), "n": { "about": self.piece() } })
+                }
+            };
+            let mut json = value.to_string();
+            if self.next(4) == 0 {
+                // the same characters in another spelling
+                json = json.replacen(["-", "e", "P"][self.next(3)], ["\\u002d", "\\u0065", "\\u0050"][self.next(3)], 3);
+            }
+            if self.next(4) == 0 {
+                let at = floor_char_boundary(&json, self.next(json.len()));
+                match self.next(3) {
+                    0 => drop(json.remove(at)),
+                    1 => json.insert(at, ['"', '\\', '{', ']', '\n'][self.next(5)]),
+                    _ => json.truncate(at),
+                }
+            }
+            json
+        }
+    }
+
+    #[test]
+    fn audit_42_windows_keep_nothing_that_the_buffered_path_redacts() {
+        let none = Known::new(&STD_RULES);
+        let (mut refused, mut wrong) = (Vec::new(), Vec::new());
+        for round in 1..=60u64 {
+            let mut mixer = Mixer(round.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let mut text = plain_lines(WINDOW_BYTES - mixer.next(9_000));
+            while text.len() < WINDOW_BYTES + 60_000 {
+                // with more than this an END line may be too far from its header to count
+                let more = mixer.text(3);
+                if more.len() < 180_000 {
+                    text += &more;
+                    text += ["\n", " ", ""][mixer.next(3)];
+                }
+            }
+            text += &plain_lines(9_000);
+            let at = format!("round {round}, {} bytes", text.len());
+            let (expected, learned) = buffered(&text, &none);
+            let (out, found) = match windowed(&text, &none, &at) {
+                Ok(done) => done,
+                Err(StoreError::ScopeLimitExceeded(e)) => {
+                    refused.push(format!("{at}: {e}"));
+                    continue;
+                }
+                Err(e) => panic!("{at}: {e}"),
+            };
+            if !redacts_at_least(&out, &expected) {
+                wrong.push(format!("{at}: windows keep more"));
+            }
+            // What is learned makes the scrubbers redact it everywhere: alone, or in a longer
+            // value. A key is found wherever its header is.
+            let short = learned.entries().iter().filter(|(v, kind)| v.len() < WINDOW_BYTES / 2 && *kind != "PRIVATE_KEY");
+            for (value, kind) in short {
+                if !found.entries().iter().any(|(v, _)| v.contains(value.as_str())) {
+                    wrong.push(format!("{at}: a {kind} of {} bytes is not learned", value.len()));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} are wrong:\n{}", wrong.len(), wrong.join("\n"));
+        assert!(refused.is_empty(), "{} are refused:\n{}", refused.len(), refused.join("\n"));
+    }
+
+    /// What is wrong in `text` when all passes have to take it, and leave nothing that the buffered path redacts.
+    fn refused_or_kept(text: &str, known: &Known, exact: bool) -> Option<String> {
+        let expected = buffered(text, known).0;
+        match windowed(text, known, "a text that no pass may refuse") {
+            Err(e) => Some(format!("refused: {e}")),
+            Ok((out, _)) if !redacts_at_least(&out, &expected) => Some("keeps what the buffered path redacts".into()),
+            Ok((out, _)) => (exact && out != expected).then(|| "redacts more than the buffered path".into()),
+        }
+    }
+
+    /// Lengths of a token with which it almost fills a window: together with `before`, all but a few bytes, and less.
+    fn lengths_of_almost_a_window(before: &str, levels: usize) -> Vec<usize> {
+        let whole = WINDOW_BYTES - before.len();
+        // the same in a string, with fewer of them
+        let near = (0..=12).step_by(1 + 6 * levels).map(|less| whole - less);
+        [61_800, 63_600].into_iter().chain(near).collect()
+    }
+
+    fn token_of(len: usize) -> String {
+        let token = token([len - 72, 40, 30]);
+        assert_eq!(token.len(), len);
+        token
+    }
+
+    #[test]
+    fn audit_42_a_named_token_that_almost_fills_a_window_is_redacted_with_what_follows_it() {
+        let none = Known::new(&STD_RULES);
+        let mut wrong = Vec::new();
+        for (before, after) in [
+            ("Authorization: Bearer ", ".word there"),
+            ("Authorization: Bearer ", " there"),
+            ("client_secret=", ".word there"),
+            ("client_secret=", "/more==/words there"),
+            ("https://svc:", "@db.internal/app there"),
+        ] {
+            for levels in 0..2 {
+                for len in lengths_of_almost_a_window(before, levels) {
+                    let text = inside_strings(&format!("{before}{}{after}", token_of(len)), levels);
+                    let text = [&plain_lines(3_000), &text, "\n", &plain_lines(9_000)].concat();
+                    if let Some(e) = refused_or_kept(&text, &none, true) {
+                        wrong.push(format!("{len} bytes between {before:?} and {after:?}, {levels} strings deep: {e}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn audit_42_the_password_after_a_token_that_almost_fills_a_window_is_redacted() {
+        let none = Known::new(&STD_RULES);
+        let secret = ["a7", "b2c"].concat();
+        let mut wrong = Vec::new();
+        for levels in 0..2 {
+            for len in lengths_of_almost_a_window("https://", levels) {
+                let url = format!("https://{}:{secret}@db.internal/app there", token_of(len));
+                let text = [&plain_lines(3_000), &inside_strings(&url, levels), "\n", &plain_lines(9_000)].concat();
+                assert!(!buffered(&text, &none).0.contains(&secret));
+                let at = format!("a URL's user of {len} bytes, {levels} strings deep");
+                if push_scrub(&text, &none).1.contains(&secret) {
+                    wrong.push(format!("{at}: the password is written"));
+                } else if let Some(e) = refused_or_kept(&text, &none, false) {
+                    wrong.push(format!("{at}: {e}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// What comes after the header in the string is gone, so it is no reason to refuse the text, in any of the passes.
+    #[test]
+    fn audit_42_a_key_without_an_end_line_is_not_refused_for_what_comes_after_it() {
+        let none = Known::new(&STD_RULES);
+        let long = ["q7Rt", "Zk29"].concat().repeat(9_000);
+        let short = ["b8Tn", "c3d1", "Kp5y"].concat();
+        let mut wrong = Vec::new();
+        for (case, after) in [
+            ("a field with a long value", format!("client_secret={long}")),
+            ("a long value in a header", format!("Authorization: Bearer {long}")),
+            ("a long API key", format!("sk-{long}")),
+            ("a long password in a URL", format!("https://svc:{long}@db.internal/app")),
+            ("a name far from its value", format!("client_secret{}= {short}", " ".repeat(70_000))),
+        ] {
+            let key = [&armor("BEGIN"), "\n", &make_b64_lines(5, 64, 1), &after, "\n"].concat();
+            for levels in 1..=2 {
+                for start in [1, 40_000, WINDOW_BYTES - 500] {
+                    let text = |note: &str, next: &str| {
+                        let object = serde_json::json!({ "note": note, "next": format!("client_secret={next}") }).to_string();
+                        [&plain_lines(start), &inside_strings(&object, levels - 1), "\n", &plain_lines(9_000)].concat()
+                    };
+                    let (plain, at) = (text(&key, &mixed()), format!("{case}, {levels} strings deep, at {start}"));
+                    let (out, learned) = match windowed(&plain, &none, &at) {
+                        Ok(done) => done,
+                        Err(e) => {
+                            wrong.push(format!("{at}: {e}"));
+                            continue;
+                        }
+                    };
+                    assert_same(&out, &text("[REDACTED:PRIVATE_KEY]", "[REDACTED:SECRET]"), &at);
+                    assert_eq!(values(&learned).into_iter().collect::<Vec<_>>(), [mixed()], "{at}");
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The rules read the text after an image by itself, so a header before the image has no part in the key after it.
+    #[test]
+    fn audit_42_a_key_after_an_image_is_redacted_whatever_header_is_before_the_image() {
+        let none = Known::new(&STD_RULES);
+        let (begin, end) = (armor("BEGIN"), armor("END"));
+        let image = "data:image/png;base64,iVBORw0KGgo=";
+        let lines = make_b64_lines(20, 64, 1);
+        let line = lines.lines().next().unwrap();
+        let mut wrong = Vec::new();
+        for (case, after) in [
+            ("a key", key(&lines)),
+            // something has to be between the two, so the key goes on to the second END line
+            ("a key with an END line right after its header", format!("{begin}{end}\n{lines}{end}")),
+        ] {
+            for gap in [3_000, 70_000] {
+                for start in [1, 30_000, 61_000, WINDOW_BYTES - 20] {
+                    let text = format!("{begin} {} {image} {after} there\n", plain_lines(gap));
+                    let text = [plain_lines(start), text, plain_lines(9_000)].concat();
+                    assert!(!buffered(&text, &none).0.contains(line));
+                    let at = format!("{case}, {gap} bytes after a header, at {start}");
+                    if push_scrub(&text, &none).1.contains(line) {
+                        wrong.push(format!("{at}: lines of the key are written"));
+                    } else if let Some(e) = refused_or_kept(&text, &none, false) {
+                        wrong.push(format!("{at}: {e}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// In a string that never ends the escape before a token is text, and its last letter makes the token none. What
+    /// looks like the token's last part has the start of the header in it.
+    #[test]
+    fn audit_42_a_key_right_after_a_long_token_is_redacted_when_the_string_never_ends() {
+        let none = Known::new(&STD_RULES);
+        let lines = make_b64_lines(1_100, 64, 1);
+        let line = lines.lines().next().unwrap();
+        let mut wrong = Vec::new();
+        for len in [6_144, 30_000, 70_000] {
+            for start in [1, 30_000, 61_000, WINDOW_BYTES - 20] {
+                let body = format!("\n{}{}\n", token([40, len, 30]), key(&lines));
+                let quoted = serde_json::to_string(&body).unwrap();
+                let text = [&plain_lines(start), "{\"note\":", &quoted[..quoted.len() - 1], "\n", &plain_lines(9_000)].concat();
+                assert!(!buffered(&text, &none).0.contains(line));
+                let at = format!("a token of {len} characters, at {start}");
+                if push_scrub(&text, &none).1.contains(line) {
+                    wrong.push(format!("{at}: lines of the key are written"));
+                } else if let Some(e) = refused_or_kept(&text, &none, false) {
+                    wrong.push(format!("{at}: {e}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// An END line ends a key wherever the window does, so there is no more to wait for.
+    #[test]
+    fn audit_42_a_key_may_end_with_the_window() {
+        let none = Known::new(&STD_RULES);
+        for levels in 0..=2 {
+            let text = |more: usize| {
+                let body = format!("{}{}\n", make_b64_lines(900, 64, 1), make_b64_lines(1, more, 2).trim_end());
+                inside_strings(&format!("{}\nthen client_secret={}\n", key(&body), mixed()), levels)
+            };
+            let len = |text: &str| text.find(&armor("END")).unwrap() + armor("END").len() - text.find(&armor("BEGIN")).unwrap();
+            let less = WINDOW_BYTES - len(&text(1));
+            for more in less - 1..=less + 3 {
+                for start in [1, 40_000, 61_000] {
+                    let text = [&plain_lines(start), &text(more), "\n", &plain_lines(9_000)].concat();
+                    let at = format!("{} bytes, {levels} strings deep, at {start}", len(&text));
+                    assert_long_as_buffered(&text, &none, &at);
+                }
+            }
+        }
+    }
+
+    /// A key's END line may run into the name of a value, with a token inside the key.
+    #[test]
+    fn audit_42_a_key_that_runs_into_a_name_is_redacted_to_its_end() {
+        let none = Known::new(&STD_RULES);
+        let lines = make_b64_lines(200, 64, 1);
+        let line = lines.lines().next().unwrap();
+        for len in [45_000, 61_600, 62_500, 64_000, 65_300, 70_000] {
+            let body = format!("{}\n{lines}", token([len - 13_000, 40, 43]));
+            for (case, after) in [
+                ("a value", format!("client_secret={} there", mixed())),
+                ("a long value", format!("client_secret={} there", token_of(30_000))),
+                ("a URL", format!("https://svc:{}@db.internal/app there", mixed())),
+            ] {
+                for levels in 0..=2 {
+                    for start in [1, 40_000] {
+                        let text = inside_strings(&format!("{}{after}\nthen", key(&body)), levels);
+                        let text = [&plain_lines(start), &text, "\n", &plain_lines(9_000)].concat();
+                        let at = format!("{case} after {len} bytes, {levels} strings deep, at {start}");
+                        assert!(!push_scrub(&text, &none).1.contains(line), "{at}: lines of the key are written");
+                        assert_eq!(refused_or_kept(&text, &none, true), None, "{at}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// While an object is open its strings are a part of the text around it, and a key may go on into one of them.
+    #[test]
+    fn audit_42_a_token_after_a_header_is_redacted_when_an_object_comes_next() {
+        let none = Known::new(&STD_RULES);
+        let (begin, end) = (armor("BEGIN"), armor("END"));
+        let (first, second) = (token_of(6_144), token([24, 32, 20]));
+        let quoted = format!("\"\\n{first}{begin}\"");
+        for start in [1, 30_000, 40_000, 55_000] {
+            for long in [100, 60_000, 100_000] {
+                let object = format!("{{\"a\":\"{end}\",\"password\":\"{}\"}}", plain_lines(long).trim_end().replace('\n', " "));
+                let text = [&plain_lines(start), &quoted, &second, "\n", &object, "\n", &plain_lines(9_000)].concat();
+                let at = format!("a password of {long} bytes, at {start}");
+                assert!(!buffered(&text, &none).0.contains(&second), "{at}");
+                assert!(!push_scrub(&text, &none).1.contains(&second), "{at}: the token is written");
+                assert_eq!(refused_or_kept(&text, &none, false), None, "{at}");
+            }
+        }
+    }
+
+    /// The buffered path finds no key where a token goes on into the header, and learns what is after it.
+    #[test]
+    fn audit_42_what_is_in_a_key_that_a_token_hides_is_learned() {
+        let none = Known::new(&STD_RULES);
+        let lines = make_b64_lines(1_100, 64, 1);
+        for start in [1, 40_000, 61_400] {
+            let body = format!("{lines}client_secret={}\n{lines}", mixed());
+            let text = [&plain_lines(start), &token([24, 32, 20]), &key(&body), "\n", &mixed(), "\n", &plain_lines(9_000)].concat();
+            assert!(!buffered(&text, &buffered(&text, &none).1).0.contains(&mixed()), "at {start}");
+            let (_, learned) = windowed(&text, &none, "a hidden key").unwrap();
+            assert!(!push_scrub(&text, &learned).1.contains(&mixed()), "at {start}: it is written after the key");
+        }
+    }
+
+    /// A header right before an END line has the next one, whatever is between the two, also when a value that is skipped
+    /// ends in a header that has the first of them.
+    #[test]
+    fn audit_42_a_header_right_before_an_end_line_has_the_next_after_a_skipped_value() {
+        let none = Known::new(&STD_RULES);
+        let (begin, end) = (armor("BEGIN"), armor("END"));
+        let lines = make_b64_lines(5, 64, 1);
+        for start in [1, 40_000] {
+            for long in [60_000, 100_000] {
+                let secret = format!("{} {begin}", plain_lines(long).trim_end());
+                let next = format!("{begin}{end}\n{lines}{begin}{end} there");
+                let object = serde_json::json!({ "a": { "password": secret, "next": next }, "n": 1 }).to_string();
+                let text = [&plain_lines(start), &object, "\n", &plain_lines(9_000)].concat();
+                let at = format!("a password of {long} bytes, at {start}");
+                let line = lines.lines().next().unwrap();
+                assert!(!buffered(&text, &none).0.contains(line), "{at}");
+                assert!(!push_scrub(&text, &none).1.contains(line), "{at}: lines of the key are written");
+                assert_eq!(refused_or_kept(&text, &none, false), None, "{at}");
+            }
+        }
+    }
+
+    /// A window that starts with a name does not have what was before it, which may turn the match away. A key that starts
+    /// in the value is redacted then, and so is the value.
+    #[test]
+    fn audit_42_a_key_in_a_value_is_redacted_when_the_window_starts_with_its_name() {
+        let none = Known::new(&STD_RULES);
+        let lines = make_b64_lines(1_100, 64, 1);
+        let line = lines.lines().next().unwrap();
+        let named = format!("client_secret={}{}", mixed(), key(&lines));
+        for before in ["", "x", "\\n", "\n", "/", "./"] {
+            for levels in 0..=2 {
+                for start in [1, 40_000, 61_430, WINDOW_BYTES - 30] {
+                    let whole = inside_strings(&format!("{before}{named}\nthen"), levels);
+                    for text in [whole.as_str(), &whole[..whole.len() - 3 * levels]] {
+                        let text = [&plain_lines(start), text, "\n", &plain_lines(9_000)].concat();
+                        let at = format!("after {before:?}, {levels} strings deep, at {start}");
+                        assert_eq!(refused_or_kept(&text, &none, false), None, "{at}");
+                        let kept = buffered(&text, &none).0.contains(line);
+                        assert!(kept || !push_scrub(&text, &none).1.contains(line), "{at}: lines of the key are written");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A token that is a part of a name starts with it, and both may start with a window after a letter that counts.
+    #[test]
+    fn audit_42_a_token_and_the_value_it_names_are_both_redacted_at_the_start_of_a_window() {
+        let none = Known::new(&STD_RULES);
+        for len in [200, 6_144, 30_000, 61_000] {
+            let named = format!("{}Token: {} there", token_of(len), mixed());
+            for before in ["\n", "\\n", "x"] {
+                for levels in 0..=2 {
+                    let whole = inside_strings(&format!("{before}{named}\nthen"), levels);
+                    let at = whole.find(&["ey", "J"].concat()).unwrap();
+                    for text in [whole.as_str(), &whole[..whole.len() - 3 * levels]] {
+                        for start in some_starts(at, levels) {
+                            let text = [&plain_lines(start), text, "\n", &plain_lines(9_000)].concat();
+                            let at = format!("{len} bytes after {before:?}, {levels} strings deep, at {start}");
+                            assert_eq!(refused_or_kept(&text, &none, false), None, "{at}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// What names a value, or is a part of one, is still there when a token leaves no place to cut the window.
+    #[test]
+    fn audit_42_a_value_that_a_token_is_a_part_of_goes_with_it() {
+        let none = Known::new(&STD_RULES);
+        let start = ["ab7", "c9."].concat();
+        for (before, after) in [("https://svc:", ".x@db.internal/app"), ("client_secret=", "/more there"), ("Authorization: Bearer ", " there")] {
+            for len in [30_000, 61_800, 65_500, 70_000] {
+                for levels in 0..=2 {
+                    let text = inside_strings(&format!("{before}{start}{}{after}\nthen", token_of(len)), levels);
+                    let text = [&plain_lines(3_000), &text, "\n", &plain_lines(9_000)].concat();
+                    let at = format!("{len} bytes after {before:?}, {levels} strings deep");
+                    let (out, _) = windowed(&text, &none, &at).unwrap_or_else(|e| panic!("{at}: {e}"));
+                    assert!(!out.contains(&start), "{at}: the start of the value is written");
+                    assert_same(&out, &buffered(&text, &none).0, &at);
+                }
+            }
+        }
+    }
+
+    /// The first letters of a header right after a token are the token's last, so that the buffered path keeps the lines of
+    /// the key. It redacts them in a string that never ends, where the token is none. A window that cannot know which it is
+    /// redacts both.
+    #[test]
+    fn audit_42_a_header_right_after_a_token_is_seen_wherever_a_window_ends() {
+        let none = Known::new(&STD_RULES);
+        let lines = make_b64_lines(300, 64, 1);
+        for (len, levels) in [(6_144, 1), (30_000, 2), (65_400, 1), (70_000, 2)] {
+            let token = token_of(len);
+            for (case, after) in [("a key", key(&lines)), ("a header that is only named", format!("{} is one ", armor("BEGIN")))] {
+                let whole = inside_strings(&format!("\n{token}{after}"), levels);
+                let header = whole.find(&armor("BEGIN")).unwrap();
+                for (i, more) in [0, 1, 10, 11, 20, 27, 28].into_iter().enumerate() {
+                    // as a whole string, and as one that never ends, where the letter before the token makes it none
+                    for text in [whole.as_str(), &whole[..whole.len() - 3 * levels]] {
+                        let start = some_starts(header + more, i)[i % 2];
+                        let text = [&plain_lines(start), text, "\n", &plain_lines(9_000)].concat();
+                        let at = format!("{case} after {len} bytes, {levels} strings deep, {more} bytes of it in the window");
+                        let expected = buffered(&text, &none).0;
+                        let (out, _) = windowed(&text, &none, &at).unwrap_or_else(|e| panic!("{at}: {e}"));
+                        assert!(redacts_at_least(&out, &expected), "{at}: windows keep more");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The scrubbers drop the rest of a string for a key that may be none in the buffered path, which learns what is
+    /// there. It may come again after the string.
+    #[test]
+    fn audit_42_what_is_dropped_after_a_key_is_still_learned() {
+        let none = Known::new(&STD_RULES);
+        let begin = armor("BEGIN");
+        let long = ["q7Rt", "Zk29"].concat().repeat(9_000);
+        for (case, between) in [
+            ("nothing", String::new()),
+            ("another header", format!("{begin} is one, {} ", plain_lines(30_000))),
+            ("a long value", format!("client_secret={long} ")),
+            ("a long token", format!("see {} ", token_of(70_000))),
+            ("JSON with a key too long to judge", format!("{{\"{}\":1}} ", "a".repeat(70_000))),
+        ] {
+            for levels in 1..=2 {
+                for start in [1, 40_000, WINDOW_BYTES - 500] {
+                    let after = if between.contains('{') { String::new() } else { format!("{between}client_secret={} there", mixed()) };
+                    let note = format!("{begin}\n!! client_secret={} {between}{after}{}", mixed(), " and words".repeat(7_000));
+                    let text = [&plain_lines(start), &inside_strings(&note, levels), "\n", &mixed(), "\n", &plain_lines(9_000)].concat();
+                    let at = format!("{case}, {levels} strings deep, at {start}");
+                    let (out, learned) = windowed(&text, &none, &at).unwrap_or_else(|e| panic!("{at}: {e}"));
+                    assert!(values(&learned).contains(mixed().as_str()), "{at}: not learned");
+                    assert!(out.contains("[REDACTED:PRIVATE_KEY]") && !out.contains("!!"), "{at}");
+                    let (_, out) = push_scrub(&text, &learned);
+                    assert!(!out.contains(&mixed()), "{at}: it is written after the string");
+                }
+            }
+        }
+    }
+
+    /// An image ends the text that a header is in, so the header has no part in what comes after it. Where another letter
+    /// than an ASCII one leaves open whether this is an image, all through the next END line is redacted.
+    #[test]
+    fn audit_42_an_image_ends_the_text_of_a_header() {
+        let none = Known::new(&STD_RULES);
+        let begin = armor("BEGIN");
+        for (case, image) in [
+            ("an image", "data:image/png;base64,iVBORw0KGgo=".to_owned()),
+            ("a long image", format!("data:image/png;base64,{}", "QUJD".repeat(30_000))),
+            ("an END line in an image", format!("data:image/png;base64,QUJD{}", armor("END"))),
+            ("what is no image", "data:image/png and more".to_owned()),
+            ("an image with other letters", "data:image/é,QUJD".to_owned()),
+            ("what is no image for a blank of another kind", "data:image/\u{3000},QUJD".to_owned()),
+            ("an image after a word", "xdata:image/data:image/png;base64,QUJD".to_owned()),
+        ] {
+            for gap in [100, 70_000] {
+                for start in [1, 30_000, WINDOW_BYTES - 20] {
+                    let text = format!("{begin} {} {image} {} there\n", plain_lines(gap), key(&make_b64_lines(20, 64, 1)));
+                    let text = [&plain_lines(start), &text, "client_secret=", &mixed(), "\n", &plain_lines(9_000)].concat();
+                    let at = format!("{case}, {gap} bytes after a header, at {start}");
+                    if !image.is_ascii() {
+                        assert_eq!(refused_or_kept(&text, &none, false), None, "{at}");
+                    } else {
+                        assert_long_as_buffered(&text, &none, &at);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn audit_42_keys_of_every_label_and_line_end_are_one_marker() {
+        let none = Known::new(&STD_RULES);
+        let edge = |edge: &str, label: &str, rest: &str| ["-----", edge, " ", label, "PRIVATE ", "KEY", rest, "-----"].concat();
+        for (i, (label, end, rest)) in [
+            ("RSA ", "RSA ", ""),
+            ("OPENSSH ", "OPENSSH ", ""),
+            ("ENCRYPTED ", "ENCRYPTED ", ""),
+            ("PGP ", "PGP ", " BLOCK"),
+            ("EC ", "", ""),
+            ("A1 B2 C3 ", "D4 E5 ", ""),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (begin, end) = (edge("BEGIN", label, rest), edge("END", end, rest));
+            for (j, brk) in ["\r\n", "\\r\\n", "\\\\r\\\\n", "\r"].into_iter().enumerate() {
+                let lines = make_b64_lines(1_500, 64, 7).replace('\n', brk);
+                for ended in [true, false] {
+                    // without an END line the rest of a string goes, which has a test of its own
+                    let levels = if ended { (i + j) % 3 } else { 0 };
+                    let key = [begin.as_str(), brk, &lines, if ended { &end } else { "" }].concat();
+                    let text = inside_strings(&format!("{key}{brk}then client_secret={}\n", mixed()), levels);
+                    let more = [0, 1, 2, 64, 65, 4_096][(i + 2 * j) % 6];
+                    let start = WINDOW_BYTES - begin.len() - more - 10 * levels;
+                    let text = [&plain_lines(start), &text, "\n", &plain_lines(9_000)].concat();
+                    let at = format!("{label:?} with {brk:?}, ended: {ended}, {levels} strings deep, {more} bytes in the window");
+                    assert_long_as_buffered(&text, &none, &at);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn audit_42_keys_behind_a_name_are_one_marker_with_it() {
+        let none = Known::new(&STD_RULES);
+        for (i, (before, after)) in
+            [("PRIVATE_KEY=\"", "\""), ("PRIVATE_KEY='", "'"), ("private_key: ", ""), ("key = ", ""), ("https://svc:", "@db.internal/app")]
+                .into_iter()
+                .enumerate()
+        {
+            for brk in ["\n", "\\n"] {
+                let key = key(&make_b64_lines(1_500, 64, 7)).replace('\n', brk);
+                for levels in 0..=2 {
+                    let text = inside_strings(&format!("{before}{key}{after}\nthen client_secret={}\n", mixed()), levels);
+                    let start = [1, 61_440, WINDOW_BYTES - 15, WINDOW_BYTES - 40, WINDOW_BYTES - 60][(i + levels) % 5];
+                    let text = [&plain_lines(start), &text, "\n", &plain_lines(9_000)].concat();
+                    assert_long_as_buffered(&text, &none, &format!("{before:?} with {brk:?}, {levels} strings deep, at {start}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn audit_42_keys_and_tokens_are_one_marker_at_any_depth() {
+        let none = Known::new(&STD_RULES);
+        for levels in 4..=8 {
+            for (case, long) in [("a key", key(&make_b64_lines(1_000, 64, 1))), ("a token", token([70_000, 40, 43]))] {
+                let start = [1, 40_000, WINDOW_BYTES - 40, WINDOW_BYTES - 200][levels % 4];
+                let text = inside_strings(&format!("see {long}\nthen client_secret={}\n", mixed()), levels);
+                let text = [&plain_lines(start), &text, "\n", &plain_lines(9_000)].concat();
+                assert_long_as_buffered(&text, &none, &format!("{case}, {levels} strings deep, at {start}"));
+            }
+        }
+    }
+
+    /// The distance to the END line counts in the string that has the key, not in the text, where the escapes are longer.
+    #[test]
+    fn audit_42_escapes_do_not_make_an_end_line_too_far_away() {
+        const FAR: usize = super::super::STREAM_SMALL_STRING_BYTES;
+        let none = Known::new(&STD_RULES);
+        let key = key(&make_b64_lines(4_030, 64, 1));
+        assert!(key.len() < FAR);
+        for levels in 1..=3 {
+            let text = inside_strings(&format!("{key}\nthen client_secret={}\n", mixed()), levels);
+            assert!(text.len() > FAR);
+            let text = [&plain_lines(40_000), &text, "\n", &plain_lines(9_000)].concat();
+            assert_long_as_buffered(&text, &none, &format!("{levels} strings deep"));
+        }
+    }
+
+    #[test]
+    fn audit_42_edges_spelled_with_escapes_are_found_wherever_a_window_ends() {
+        let none = Known::new(&STD_RULES);
+        let key: String = key(&make_b64_lines(1_100, 64, 1))
+            .chars()
+            .map(|c| if c == '\n' || c == '-' || c == 'E' { format!("\\u{:04x}", u32::from(c)) } else { c.to_string() })
+            .collect();
+        let object = format!("{{\"note\":\"{key} then client_secret={}\",\"n\":1}}", mixed());
+        for levels in 0..=2 {
+            let text = inside_strings(&object, levels);
+            for more in [3, 30, 100, 150, 200, 300, 1_000, 5_000] {
+                let text = [&plain_lines(WINDOW_BYTES - more), &text, "\n", &plain_lines(9_000)].concat();
+                assert_long_as_buffered(&text, &none, &format!("{} strings deep, {more} bytes in the window", levels + 1));
+            }
+        }
+    }
+
+    #[test]
+    fn audit_42_nothing_inside_a_key_is_learned() {
+        let none = Known::new(&STD_RULES);
+        let long = ["q7Rt", "Zk29"].concat().repeat(9_000);
+        for (case, inside) in [
+            ("a field", format!("client_secret={}", mixed())),
+            ("a URL", format!("https://svc:{}@db.internal/app", mixed())),
+            ("a token", token([6_144, 40, 43])),
+            ("a field with a value over a window long", format!("client_secret={long}")),
+            ("an API key over a window long", format!("sk-{long}")),
+        ] {
+            for (i, (before, after)) in [(5, 1_100), (600, 600), (1_100, 5)].into_iter().enumerate() {
+                let key = key(&[&make_b64_lines(before, 64, 1), inside.as_str(), "\n", &make_b64_lines(after, 64, 1)].concat());
+                for levels in 0..=2 {
+                    let start = [1, 30_000, WINDOW_BYTES - 100][(i + levels) % 3];
+                    let text = |key: &str| {
+                        [&plain_lines(start), &inside_strings(&format!("{key}\nthen"), levels), "\n", &plain_lines(9_000)].concat()
+                    };
+                    let at = format!("{case} after {before} lines, {levels} strings deep, at {start}");
+                    let (out, learned) = windowed(&text(&key), &none, &at).unwrap_or_else(|e| panic!("{at}: {e}"));
+                    assert_same(&out, &text("[REDACTED:PRIVATE_KEY]"), &at);
+                    let learned: Vec<_> = learned.entries().iter().map(|(v, kind)| (v.len(), *kind)).collect();
+                    assert!(learned.is_empty(), "{at}: {learned:?}");
+                }
+            }
+        }
+    }
+
+    /// Long known values make the overlap wider, and one over 32 KiB is found by reading ahead as well.
+    #[test]
+    fn audit_42_keys_and_tokens_next_to_long_known_values_are_redacted() {
+        let value = |len: usize| ["w5Xy", "9-Zq"].concat().repeat(len / 8);
+        let (key, token) = (key(&make_b64_lines(1_100, 64, 2)), token([70_000, 40, 43]));
+        for (n, len) in [10_000, 20_000, 40_000].into_iter().enumerate() {
+            let mut known = Known::new(&STD_RULES);
+            known.learn(&value(len), "SECRET");
+            let value = value(len);
+            for (i, (case, text)) in [
+                ("a key before one", format!("{key} {value}\n")),
+                ("a key after one", format!("{value} {key}\n")),
+                ("a token before one", format!("see {token} {value} there\n")),
+                ("a token after one", format!("see {value} Authorization: Bearer {token} there\n")),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                for levels in 0..=2 {
+                    let start = [1, 20_000, 33_000, 45_000, 61_000, 65_500][(n + i + 2 * levels) % 6];
+                    let text = inside_strings(&format!("{text}client_secret={}\n", mixed()), levels);
+                    let text = [&plain_lines(start), &text, "\n", &plain_lines(70_000)].concat();
+                    assert_long_as_buffered(&text, &known, &format!("{case} of {len} bytes, {levels} strings deep, at {start}"));
+                }
+            }
+        }
+    }
+
+    /// The value of a JSON line comes from another source, which decodes it, and is pulled in parts of any size.
+    #[test]
+    fn audit_42_json_lines_and_small_pulls_redact_what_the_text_does() {
+        let none = Known::new(&STD_RULES);
+        let (key, token) = (key(&make_b64_lines(1_100, 64, 1)), token([70_000, 40, 43]));
+        for (i, start) in [1, 40_000, WINDOW_BYTES - 40, WINDOW_BYTES - 15].into_iter().enumerate() {
+            let object = serde_json::json!({ "note": format!("{key}\nthen {token} there"), "n": 1 });
+            let text = format!("{}é {key}\n{object}\nsee {token} 🦀\n{}", plain_lines(start), plain_lines(9_000));
+            let expected = buffered(&text, &none).0;
+            let line = serde_json::to_string(&text).unwrap();
+            let raw = &line.as_bytes()[1..line.len() - 1];
+            let budget = VerifyBudget::new(raw.len() * 4 + 65_536);
+            let mut learned = Known::new(&STD_RULES);
+            discover_stream(JsonInnerSource::new(raw), &mut learned).unwrap();
+            assert!(learned.entries().is_empty(), "at {start}");
+            let mut out = Vec::new();
+            scrub_stream(JsonInnerSource::new(raw), &none, Sink::Raw, &budget, &mut out).unwrap();
+            assert_same(&String::from_utf8(out).unwrap(), &expected, &format!("push at {start}"));
+
+            let step = [1, 13, 997, 65_536][i];
+            let mut state = WindowScrubState::new(JsonInnerPullSource::new(1, line.len() - 1));
+            let (mut pulled, mut done) = (vec![b'"'], false);
+            while !done {
+                let mut chunk = Vec::new();
+                done = state.pull_json_escaped(&line, &none, &budget, &mut chunk, step).unwrap();
+                pulled.extend_from_slice(&chunk);
+            }
+            pulled.push(b'"');
+            let pulled: String = serde_json::from_slice(&pulled).unwrap();
+            assert_same(&pulled, &expected, &format!("pulls of {step} bytes at {start}"));
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn audit_42_reading_ahead_for_tokens_in_strings_is_linear_in_the_text() {
+        let start = ["ey", "J"].concat();
+        for (case, unit) in [
+            ("starts of tokens", start.clone()),
+            ("long starts of tokens", format!("{start}{} ", "q7RtZk29".repeat(9_000))),
+            ("tokens without a last part", format!("{} ", token([70_000, 70_000, 43]).rsplit_once('.').unwrap().0)),
+            ("starts of tokens after headers", format!("{}\n{start}aaaa ", armor("BEGIN"))),
+        ] {
+            for levels in 1..=3 {
+                let work = |len: usize| work(&inside_strings(&unit.repeat(len / unit.len() + 1), levels));
+                let (short, long) = (work(300_000), work(1_200_000));
+                // the text and each string in it is read ahead by itself
+                let most = 2.5 + levels as f64;
+                assert!(long.iter().all(|&n| n < most), "{case}, {levels} strings deep: {long:?} bytes read for each, not {most}");
+                let grows = short.iter().zip(&long).any(|(short, long)| *long > 1.4 * short);
+                assert!(!grows, "{case}, {levels} strings deep: {short:?}, then {long:?} bytes read for each");
+            }
         }
     }
 

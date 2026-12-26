@@ -19,7 +19,9 @@ pub mod cursor;
 mod embedded;
 pub mod guards;
 pub mod json;
+mod keys;
 pub mod rules;
+mod tokens;
 mod window;
 
 use std::borrow::Cow;
@@ -343,7 +345,9 @@ impl<'a> Scope<'a> {
     /// upfront and strips `strip_marker` once at byte 0 if present. What is left is read whole up to
     /// `256 KiB`, exactly as [`Scope::apply_text`] reads it, and above that by the `64 KiB`
     /// overlapping-window redactor (dynamic `4..=32 KiB` overlap, embedded JSON carried from window to
-    /// window, `open_key_skip`, `keep_data_url_skip`, `> 32 KiB` byte-sliced verification). Either way
+    /// window, private keys read ahead for their `END` line up to `256 KiB` after the header, JSON Web
+    /// Tokens of any length, `keep_data_url_skip`, `> 32 KiB` byte-sliced verification). A key without
+    /// an `END` line ends with its base64 lines, or inside a JSON string with that string. Either way
     /// `one_line` drops blanks at both ends and turns control chars into spaces, and the result ends
     /// after `max_chars` redacted UTF-8 scalar values, where the windows stop reading too.
     pub fn scrub_text_windowed_prefix(
@@ -582,6 +586,136 @@ mod tests {
                 assert!(whole || got == text.replacen(&phrase, REDACTED, 1), "{len} bytes, {strip:?}");
             }
         }
+    }
+
+    /// A private key of `lines` lines and a JSON Web Token with a first part of `len` characters, put together at run time.
+    fn key_and_token(lines: usize, len: usize) -> (String, String) {
+        let edge = |edge: &str| ["-----", edge, " PRIVATE ", "KEY-----"].concat();
+        let line = format!("{}\n", ["q7Rt", "Zk29", "/Lm4", "x+Vb"].concat().repeat(4));
+        let start = ["ey", "J"].concat();
+        let part = |len: usize| ["q7Rt", "Zk29"].concat().repeat(len / 8);
+        let key = [&edge("BEGIN"), "\n", &line.repeat(lines), &edge("END")].concat();
+        (key, [&start, &part(len), ".", &start, &part(40), ".", &part(40)].concat())
+    }
+
+    #[test]
+    fn audit_42_every_scope_entry_point_redacts_long_keys_and_tokens() {
+        const KEY: &str = "[REDACTED:PRIVATE_KEY]";
+        const TOKEN: &str = "[REDACTED:TOKEN]";
+        let marker = "<!-- rewritten -->\n";
+        let (key, token) = key_and_token(1_600, 70_000);
+        let lines = "some plain words\n".repeat(3_000);
+        let text = |key: &str, token: &str| {
+            let object = serde_json::json!({ "note": format!("{key}\nthen {token} there"), "n": 1 });
+            format!("{lines}{key}\nthen {token} there\n{object}\n{lines}")
+        };
+        let (plain, scrubbed) = (text(&key, &token), text(KEY, TOKEN));
+        assert!(plain.len() > STREAM_SMALL_STRING_BYTES);
+        assert!(scrub_text_with(&STD_RULES, &plain) == scrubbed);
+
+        let scope = Scope::with_rules(&STD_RULES);
+        let mut learning = Scope::with_rules(&STD_RULES);
+        learning.discover_text(&plain).unwrap();
+        assert!(learning.known.entries().is_empty(), "nothing of a key or a token over a window long is learned");
+        assert!(scope.apply_text(&plain).unwrap() == scrubbed, "apply_text");
+        let mut cursor = scope.new_plain_text_escape_cursor(true).unwrap();
+        let mut pulled = Vec::new();
+        while let Some(chunk) = cursor.next_chunk(&plain, &scope, 10_007).unwrap() {
+            pulled.extend_from_slice(&chunk);
+        }
+        assert!(pulled == serde_json::to_vec(&scrubbed).unwrap(), "PlainTextJsonEscapeCursor");
+
+        let line = |text: &str| serde_json::json!({ "content": [{ "text": text }] }).to_string();
+        let (line, expected) = (line(&plain), line(&scrubbed));
+        learning.discover(&line).unwrap();
+        assert!(learning.known.entries().is_empty());
+        assert!(scope.scrub_line_with_hook(&line, &NoopHook).unwrap() == expected, "scrub_line_with_hook");
+        let mut cursor = scope.new_json_scrub_cursor(&line, &NoopHook, true).unwrap();
+        let mut pulled = Vec::new();
+        while let Some(chunk) = cursor.next_chunk(&line, &scope, &NoopHook, 10_007).unwrap() {
+            pulled.extend_from_slice(&chunk);
+        }
+        assert!(pulled == expected.as_bytes(), "JsonScrubCursor");
+
+        // a prefix that ends before, in, right after and past each kind of marker
+        for place in [scrubbed.find(KEY).unwrap(), scrubbed.find(TOKEN).unwrap(), scrubbed.rfind(KEY).unwrap()] {
+            let len = scrubbed[place..].find(']').unwrap() + 1;
+            for max_chars in [place - 1, place, place + 1, place + len - 1, place + len, place + len + 1, place + 200] {
+                for (strip, full) in [(None, plain.clone()), (Some(marker), format!("{marker}{plain}"))] {
+                    let got = scope.scrub_text_windowed_prefix(&full, max_chars, strip, false).unwrap();
+                    assert!(got == scrubbed[..max_chars], "{max_chars} chars, {strip:?}");
+                }
+            }
+        }
+        let whole = scope.scrub_text_windowed_prefix(&plain, usize::MAX, None, true).unwrap();
+        assert!(whole == scrubbed.replace('\n', " ").trim());
+    }
+
+    /// `text` through each entry point: what it learns, if it is taken, and what the others write.
+    fn through_every_entry_point(text: &str) -> Vec<(&'static str, StoreResult<String>)> {
+        let scope = Scope::with_rules(&STD_RULES);
+        let mut learning = Scope::with_rules(&STD_RULES);
+        let discovered = learning.discover_text(text).map(|_| String::new());
+        let mut cursor = scope.new_plain_text_escape_cursor(true).unwrap();
+        let mut pulled = Vec::new();
+        let pulled = loop {
+            match cursor.next_chunk(text, &scope, 10_007) {
+                Ok(Some(chunk)) => pulled.extend_from_slice(&chunk),
+                Ok(None) => break Ok(serde_json::from_slice(&pulled).unwrap()),
+                Err(e) => break Err(e),
+            }
+        };
+        vec![
+            ("discover_text", discovered),
+            ("apply_text", scope.apply_text(text).map(Cow::into_owned)),
+            ("PlainTextJsonEscapeCursor", pulled),
+            ("scrub_text_windowed_prefix", scope.scrub_text_windowed_prefix(text, usize::MAX, None, false)),
+        ]
+    }
+
+    #[test]
+    fn audit_42_every_scope_entry_point_hides_the_password_after_a_long_token() {
+        let secret = ["a7", "b2c"].concat();
+        let lines = "some plain words\n".repeat(12_000);
+        let mut wrong = Vec::new();
+        // the token fits into a window of 64 KiB, but not with all that is around it
+        for len in [63_000, 65_521] {
+            let (_, token) = key_and_token(1, len / 8 * 8 - 120);
+            let token = [&token, "a".repeat(len - token.len()).as_str()].concat();
+            assert_eq!(token.len(), len);
+            let text = format!("{lines}https://{token}:{secret}@db.internal/app there\n{lines}");
+            assert!(text.len() > STREAM_SMALL_STRING_BYTES && !scrub_text_with(&STD_RULES, &text).contains(&secret));
+            for (name, result) in through_every_entry_point(&text) {
+                match result {
+                    Ok(out) if out.contains(&secret) => wrong.push(format!("{name} writes the password after {len} bytes")),
+                    Ok(_) => {}
+                    Err(e) => wrong.push(format!("{name} refuses a token of {len} bytes: {e}")),
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn audit_42_every_scope_entry_point_takes_a_key_without_an_end_line_in_a_string() {
+        const KEY: &str = "[REDACTED:PRIVATE_KEY]";
+        // longer than a window, so that the string's end is in another
+        let (key, _) = key_and_token(1_600, 40);
+        let open = &key[..key.rfind("-----END").unwrap()];
+        let lines = "some plain words\n".repeat(12_000);
+        let mut wrong = Vec::new();
+        for (case, more) in [("nothing", String::new()), ("a long value", format!("client_secret={}", "q7RtZk29".repeat(9_000)))] {
+            let text = |note: &str| format!("{lines}{}\n{lines}", serde_json::json!({ "note": note, "n": 1 }));
+            let (plain, expected) = (text(&format!("{open}{more}")), text(KEY));
+            assert!(plain.len() > STREAM_SMALL_STRING_BYTES);
+            for (name, result) in through_every_entry_point(&plain) {
+                match result {
+                    Ok(out) => assert!(name == "discover_text" || out == expected, "{name}, {case} after the key"),
+                    Err(e) => wrong.push(format!("{name} refuses a key with {case} after it: {e}")),
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     #[test]

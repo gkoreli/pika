@@ -43,6 +43,12 @@ impl Span {
         Self { context, ..self }
     }
 
+    /// Whether what comes after its text, which is `len` bytes long, may still be a part of it. A private key's END line
+    /// ends it, and the other finds of one tell by themselves.
+    pub(super) fn is_open(&self, len: usize) -> bool {
+        self.reached_eof || self.end == len && self.kind != "PRIVATE_KEY"
+    }
+
     /// The span in the text that the one it was found in starts at `by` of.
     pub(super) const fn offset(self, by: usize) -> Self {
         Self { context: self.context + by, start: self.start + by, end: self.end + by, ..self }
@@ -51,14 +57,14 @@ impl Span {
 
 /// One kind of credential. The match is group 1 when the pattern has one, else all of it.
 pub(super) struct Rule {
-    kind: &'static str,
+    pub(super) kind: &'static str,
     pub(super) re: Regex,
     /// One of these is in any text the pattern can match, as written.
     pub(super) markers: Vec<String>,
     /// Markers too, looked for in the text in lower case, for a pattern that takes its words in any case.
     pub(super) fold: Vec<String>,
     /// Bytes that may not touch the value on either side: a key inside a longer word is no key.
-    bound: &'static [u8],
+    pub(super) bound: &'static [u8],
     ok: Option<fn(&str) -> bool>,
     /// Checks the value at `s[a..b]` by what is around it.
     at: Option<fn(&str, usize, usize) -> bool>,
@@ -70,7 +76,8 @@ pub(super) struct Rule {
 /// user, the value. A text cut there holds the start of a match that no pattern takes yet.
 pub(super) struct Stage {
     /// The match so far, to the end of the text. Group 1 is the value so far in a stage that is the `value`; in
-    /// another, what is after the repeated part: a quote, or a word too short to matter by itself.
+    /// another, what is after the repeated part: a quote, or a word too short to matter by itself. A value that has
+    /// such a part has it in group 2.
     pub(super) text: Regex,
     /// A short text that leaves the match where `text` does, and so goes on as any text in this stage does.
     pub(super) like: String,
@@ -89,17 +96,47 @@ impl Stage {
     }
 }
 
+impl Stage {
+    /// Where the value so far starts in `text`, in a stage that has it, and what is after the repeated part.
+    pub(super) fn open<'t>(&self, caps: &regex::Captures<'t>) -> (Option<usize>, &'t str) {
+        let last = caps.get(1).expect("a stage has a group");
+        match self.value {
+            true => (Some(last.start()), caps.get(2).map_or("", |rest| rest.as_str())),
+            false => (None, last.as_str()),
+        }
+    }
+}
+
 fn blank(c: u8) -> bool {
     b" \t".contains(&c)
 }
 
-fn name_byte(c: u8) -> bool {
+pub(super) fn name_byte(c: u8) -> bool {
     c.is_ascii_alphanumeric() || b"_.-".contains(&c)
 }
 
 /// The bytes of [`SECRET_CH`].
 pub(super) fn secret_byte(c: u8) -> bool {
     c.is_ascii_alphanumeric() || b"_-./+=~!@#%^&*".contains(&c)
+}
+
+/// The bytes of [`TOKEN_CH`].
+pub(super) fn token_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || b"_-".contains(&c)
+}
+
+/// The stages of a JSON Web Token, which is all value: its first part, the dot and the start of the second, the second,
+/// and the start of the third, as long as it is too short for the rule.
+fn token_stages() -> Vec<Stage> {
+    let (start, more) = ("(?-i:eyJ)", "[A-Za-z0-9_-]");
+    let part = format!("{start}{more}{{8,}}");
+    let second = format!("(?-i:e(?:y(?:J{more}{{0,7}})?)?)?");
+    vec![
+        Stage::value(&format!("({start}{more}*)"), "eyJaaaaaaaa", token_byte),
+        Stage::value(&format!(r"({part}\.({second}))"), "eyJaaaaaaaa.", |_| false),
+        Stage::value(&format!(r"({part}\.{part})"), "eyJaaaaaaaa.eyJaaaaaaaa", token_byte),
+        Stage::value(&format!(r"({part}\.{part}\.({more}{{0,7}}))"), "eyJaaaaaaaa.eyJaaaaaaaa.", |_| false),
+    ]
 }
 
 fn url_stages() -> Vec<Stage> {
@@ -266,7 +303,8 @@ fn build_rules(extra: Vec<Rule>) -> Vec<Rule> {
         Rule {
             markers: strings(&["eyJ"]),
             bound: TOKEN_CH,
-            ..rule("TOKEN", re(r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"))
+            open: token_stages,
+            ..rule("TOKEN", re(r"(eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})"))
         },
         // the password of user:password@host, or of :password@host as a Redis URL has it with no user
         Rule {
@@ -688,7 +726,7 @@ pub(super) fn discover_plain(s: &str, start: usize, end: usize, known: &mut Know
 
 fn discover_rules(s: &str, start: usize, end: usize, known: &mut Known, out: &mut Discovery, cut: bool) {
     let text = &s[start..end];
-    let spans = find_rules(text, known.rules);
+    let spans = find_rules(text, known.rules, &[], None);
     // A match ending at a stored cut is not evidence of the credential's complete value.
     for f in &spans {
         if !cut || f.end != text.len() { known.learn(&text[f.start..f.end], f.kind); }
@@ -704,11 +742,25 @@ fn discover_rules(s: &str, start: usize, end: usize, known: &mut Known, out: &mu
 /// Finds all plain-text rule spans, image `KEEP_SPAN`s, and redaction-marker `KEEP_SPAN`s
 /// in `s` without mutating any [`Known`] table, sorted and resolved via [`first_and_longest`].
 pub(super) fn find_plain_spans(s: &str, set: &RuleSet) -> Vec<Span> {
+    find_plain_spans_with(s, set, &[], None)
+}
+
+/// [`find_plain_spans`] in a text that goes on, `decided` being what the rest of it says about [`open_keys`]. After
+/// a byte `prev` a match may start earlier or be none, so one that starts with the text is left out.
+pub(super) fn find_plain_spans_with(
+    s: &str,
+    set: &RuleSet,
+    decided: &[(usize, Option<usize>)],
+    prev: Option<u8>,
+) -> Vec<Span> {
     let mut spans = Vec::new();
     let mut last = 0usize;
     let push_segment = |seg_start: usize, seg_end: usize, spans: &mut Vec<Span>| {
         let text = &s[seg_start..seg_end];
-        spans.extend(find_rules(text, set).into_iter().map(|f| f.offset(seg_start)));
+        let inside = decided.iter().filter(|(at, _)| (seg_start..seg_end).contains(at));
+        let decided: Vec<_> = inside.map(|&(at, end)| (at - seg_start, end.map(|end| end - seg_start))).collect();
+        let prev = prev.filter(|_| seg_start == 0);
+        spans.extend(find_rules(text, set, &decided, prev).into_iter().map(|f| f.offset(seg_start)));
         for (i, _) in text.match_indices("[REDACTED") {
             if let Some(marker) = REDACTION_MARKERS.iter().find(|m| text[i..].starts_with(**m)) {
                 spans.push(Span::new(seg_start + i, seg_start + i + marker.len(), KEEP_SPAN));
@@ -731,7 +783,7 @@ pub(super) fn find_plain_spans(s: &str, set: &RuleSet) -> Vec<Span> {
 
 
 /// What the rules find in plain text, where they overlap the first to start and of those the longest.
-fn find_rules(s: &str, set: &RuleSet) -> Vec<Span> {
+fn find_rules(s: &str, set: &RuleSet, decided: &[(usize, Option<usize>)], prev: Option<u8>) -> Vec<Span> {
     let mut found = Vec::new();
     if s.len() < 3 {
         return found;
@@ -766,11 +818,11 @@ fn find_rules(s: &str, set: &RuleSet) -> Vec<Span> {
             for caps in rule.re.captures_iter(s) {
                 let all = caps.get(0).unwrap();
                 let m = caps.get(1).unwrap_or(all);
-                rule.take(s, all.start(), m.start(), m.end(), found);
+                rule.take(s, prev, all.start(), m.start(), m.end(), found);
             }
         } else {
             for m in rule.re.find_iter(s) {
-                rule.take(s, m.start(), m.start(), m.end(), found);
+                rule.take(s, prev, m.start(), m.start(), m.end(), found);
             }
         }
     };
@@ -793,13 +845,27 @@ fn find_rules(s: &str, set: &RuleSet) -> Vec<Span> {
         run_rule(rule, &mut found);
     }
     if has_private_key {
-        open_keys(s, &mut found);
+        open_keys(s, decided, &mut found);
     }
     if found.is_empty() {
         return found;
     }
     no_ids(s, &mut found);
+    if has_private_key {
+        names_after_keys(s, &mut found);
+    }
     first_and_longest(found)
+}
+
+/// A name right after a private key has the END line's last letters in its match, but names the value without them too.
+fn names_after_keys(s: &str, found: &mut [Span]) {
+    let ends = |f: &&Span| f.kind == "PRIVATE_KEY" && s.as_bytes().get(f.end).is_some_and(u8::is_ascii_alphanumeric);
+    let keys: Vec<(usize, usize)> = found.iter().filter(ends).map(|f| (f.start, f.end)).collect();
+    for f in found {
+        if let Some(&(_, end)) = keys.iter().find(|&&(start, end)| start <= f.context && f.context < end && end < f.start) {
+            f.context = end;
+        }
+    }
 }
 
 pub(super) const REDACTION_MARKERS: &[&str] = &[
@@ -812,11 +878,13 @@ pub(super) fn is_marker(s: &str) -> bool {
 }
 
 impl Rule {
-    /// Adds the value at `s[a..b]`, of a match that starts at `context`, unless a guard turns it away.
-    fn take(&self, s: &str, context: usize, a: usize, b: usize, found: &mut Vec<Span>) {
+    /// Adds the value at `s[a..b]`, of a match that starts at `context`, unless a guard turns it away. `prev` is a byte
+    /// before `s` that leaves a match at its start out, but for a private key, whose header starts anywhere.
+    fn take(&self, s: &str, prev: Option<u8>, context: usize, a: usize, b: usize, found: &mut Vec<Span>) {
         let bytes = s.as_bytes();
         if b <= a
             || a > 0 && self.bound.contains(&bytes[a - 1])
+            || context == 0 && prev.is_some() && self.kind != "PRIVATE_KEY"
             || b < bytes.len() && self.bound.contains(&bytes[b])
             || self.ok.is_some_and(|ok| !ok(&s[a..b]))
             || self.at.is_some_and(|at| !at(s, a, b))
@@ -828,54 +896,33 @@ impl Rule {
 }
 
 /// The header of a PEM private key, as the PRIVATE_KEY rule has it.
-static KEY_HEADER: LazyLock<Regex> =
+pub(super) static KEY_HEADER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----").unwrap());
 
-/// Anchored END line of a PEM/PGP private key, used by streaming `open_key_skip`.
-pub(super) static KEY_END_ANCHORED: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----").unwrap());
+/// Where a header starts that `text` ends in, after its first word.
+pub(super) fn cut_header(text: &str) -> Option<usize> {
+    static CUT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"-----BEGIN(?: [A-Z0-9 ]{0,128}-{0,4})?$").unwrap());
+    CUT.find(text).map(|m| m.start())
+}
 
-const MAX_ARMOR_HEADER_LINES: usize = 16;
-const MAX_ARMOR_HEADER_BYTES: usize = 2048;
+pub(super) const MAX_ARMOR_HEADER_LINES: usize = 16;
+pub(super) const MAX_ARMOR_HEADER_BYTES: usize = 2048;
 
 /// Finds the private keys whose END line is missing, cut off or never pasted: the header and the base64 lines after
 /// it, through the last of them, so what follows the key is kept. A header with no key lines after it only names
 /// one. A key with its END line is the PRIVATE_KEY rule's, whose longer find wins.
-fn open_keys(s: &str, found: &mut Vec<Span>) {
+///
+/// Where the lines go on after `s`, `decided` has the header's start and where they end in `s` after all, if they do.
+fn open_keys(s: &str, decided: &[(usize, Option<usize>)], found: &mut Vec<Span>) {
     for header in KEY_HEADER.find_iter(s) {
-        let (end, reached_eof) = key_lines_end(s.as_bytes(), header.end());
+        let (end, reached_eof) = match decided.iter().find(|(at, _)| *at == header.start()) {
+            Some(&(_, end)) => (end, false),
+            None => key_lines_end(s.as_bytes(), header.end()),
+        };
         if let Some(end) = end {
             found.push(Span { reached_eof, ..Span::new(header.start(), end, "PRIVATE_KEY") });
         }
     }
-}
-
-/// Returns the start offset of the first `KEY_HEADER` that is NOT covered by a complete
-/// (`!reached_eof`) span in sorted disjoint `rule_spans` AND whose [`key_lines_end`] scan genuinely
-/// reached `buf.len()`. One at the start of the window is passed over; `buf` starts at the window's
-/// byte `origin`. Used in `!at_eof` streaming windows to clamp `commit_end` without clamping
-/// unconditionally on adversarial repeated headers.
-pub(super) fn open_key_clamp_start(buf: &str, origin: usize, rule_spans: &[Span]) -> Option<usize> {
-    if !buf.contains("PRIVATE KEY") {
-        return None;
-    }
-    for header in KEY_HEADER.find_iter(buf) {
-        if origin + header.start() == 0 {
-            continue;
-        }
-        let idx = rule_spans.partition_point(|f| f.end <= header.start());
-        let covered = rule_spans
-            .get(idx)
-            .is_some_and(|f| f.start <= header.start() && f.end >= header.end() && !f.reached_eof);
-        if covered {
-            continue;
-        }
-        let (_, reached_eof) = key_lines_end(buf.as_bytes(), header.end());
-        if reached_eof {
-            return Some(header.start());
-        }
-    }
-    None
 }
 
 pub(super) fn key_base64_tail(line: &[u8]) -> bool {
@@ -888,7 +935,7 @@ pub(super) fn is_pgp_crc(line: &[u8]) -> bool {
         && line[1..].iter().all(|&c| c.is_ascii_alphanumeric() || c == b'+' || c == b'/')
 }
 
-fn is_partial_pgp_crc(line: &[u8]) -> bool {
+pub(super) fn is_partial_pgp_crc(line: &[u8]) -> bool {
     !line.is_empty()
         && line.len() <= 5
         && line[0] == b'='
@@ -908,7 +955,7 @@ pub(super) fn blanks_end(b: &[u8], mut i: usize) -> usize {
     i
 }
 
-fn is_partial_line_break_at_eof(b: &[u8], i: usize) -> bool {
+pub(super) fn is_partial_line_break_at_eof(b: &[u8], i: usize) -> bool {
     let rest = &b[i..];
     !rest.is_empty()
         && [b"\r\n".as_slice(), b"\\r\\n", b"\\n", b"\\t"]
@@ -938,7 +985,7 @@ fn is_partial_end_marker(tail: &[u8]) -> bool {
 /// lines). Every line of a key but its last is as long as its first, 64 or 70 characters, so a
 /// line of another length ends the key; a short last line is taken only when it reads like base64,
 /// not a word (`Done`) on a line of its own after the key.
-fn key_lines_end(b: &[u8], at: usize) -> (Option<usize>, bool) {
+pub(super) fn key_lines_end(b: &[u8], at: usize) -> (Option<usize>, bool) {
     let after_blanks = blanks_end(b, at);
     if after_blanks == b.len() || is_partial_line_break_at_eof(b, after_blanks) {
         return (None, true);

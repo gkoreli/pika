@@ -9,16 +9,19 @@
 //! Whether JSON is valid is known only at its end. Until a window has that, a string in it is read both ways, as the
 //! value of its field and as plain text, and what either way redacts is redacted.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use serde_json::Value;
 
-use super::guards::{contextual_identifier, data_url, field_reference, secret_field, secret_name};
+use super::guards::{contextual_identifier, data_url, field_reference, image_url_end, secret_field, secret_name};
 use super::json::json_leaves;
+use super::keys::{AHEAD_CHUNK_BYTES, EndLine, Fill, KEY_REACH_BYTES, KeyWindow, open_headers, stray_end};
 use super::rules::{
     KEEP_SPAN, Known, MAX_JSON_DEPTH, MAX_JSON_HEIGHT, RuleSet, Span, append_known_echoes, find_plain_spans,
-    first_and_longest, is_marker, secret_byte,
+    find_plain_spans_with, first_and_longest, is_marker, name_byte, secret_byte,
 };
+use super::STREAM_STRING_WINDOW_BYTES;
 use super::window::{DecodedSource, floor_char_boundary};
 use crate::{StoreError, StoreResult};
 
@@ -193,6 +196,17 @@ struct Fragment {
 }
 
 impl Fragment {
+    /// This after `rest`, which has no places of its own.
+    fn after(self, rest: &str) -> Self {
+        if rest.is_empty() {
+            return self;
+        }
+        let Places { start, moved, len, end } = self.places;
+        let moved = (1..=rest.len()).map(|at| (at, start)).chain(moved.into_iter().map(|(at, place)| (at + rest.len(), place)));
+        let places = Places { start, moved: moved.collect(), len: len + rest.len(), end };
+        Self { text: [rest, &self.text].concat(), places }
+    }
+
     /// Decodes the content that starts at `from` in `text`, and says where it stops and why.
     fn decode(text: &str, from: usize) -> (Self, usize, Stop) {
         let (mut out, mut moved) = (String::new(), Vec::new());
@@ -288,6 +302,8 @@ struct OpenString {
     nested: bool,
     /// Whether it is a secret that was redacted before its end.
     skip: bool,
+    /// Whether a private key without an END line is in it: the scrubbers drop what comes after that.
+    gone: bool,
     /// A key so far, up to [`MAX_KEY_BYTES`] and a little.
     head: String,
 }
@@ -355,6 +371,8 @@ struct Scan {
     parts: Vec<Part>,
     /// How much of the text was read: all, but for an unfinished escape at its end.
     used: usize,
+    /// Where the last quoted token ends that ends in the text, whether it is a JSON string or not.
+    closed: Option<usize>,
 }
 
 impl Level {
@@ -368,6 +386,7 @@ impl Level {
             ids: (0..self.frames.len()).collect(),
             parts: Vec::new(),
             used: text.len(),
+            closed: None,
         };
         let b = text.as_bytes();
         let mut at = 0;
@@ -395,7 +414,7 @@ impl Level {
                     if !key && !frame.is_some_and(|f| f.wants_value()) {
                         self.kill(&mut scan);
                     }
-                    let open = OpenString { key, valid: true, nested: false, skip: false, head: String::new() };
+                    let open = OpenString { key, valid: true, nested: false, skip: false, gone: false, head: String::new() };
                     at = self.string(open, text, Some(at), at + 1, all, &mut scan);
                     continue;
                 }
@@ -552,6 +571,7 @@ impl Level {
             });
         }
         if closed {
+            scan.closed = Some(at + 1);
             return at + 1;
         }
         self.token = Token::String(open);
@@ -638,12 +658,6 @@ impl Embedded {
         (texts, ends)
     }
 
-    /// What `buf`, the text that comes next, is in the string that the window's start is `depth` strings deep in.
-    pub(super) fn inside(&self, buf: &str, depth: usize) -> Inside {
-        let (mut texts, ends) = self.texts(buf, depth);
-        Inside { inner: texts.pop().expect("there is the text itself"), ended: ends.is_some() }
-    }
-
     /// Reads on through `text`, which leaves the window.
     pub(super) fn feed(&mut self, text: &str) -> StoreResult<()> {
         self.pending.push_str(text);
@@ -660,6 +674,54 @@ impl Embedded {
             return Err(limit("the keys around embedded JSON are too long to carry"));
         }
         Ok(())
+    }
+
+    /// From here to its end, the string that is `depth` strings deep in the text is redacted already.
+    pub(super) fn skip_rest(&mut self, depth: usize) {
+        self.levels.truncate(depth);
+        self.set_skip(true);
+    }
+
+    /// The scrubbers drop what comes from here to the end of the string that is `depth` strings deep in the text.
+    pub(super) fn drop_rest(&mut self, depth: usize) {
+        if let Some(Level { token: Token::String(open), .. }) = self.levels.get_mut(depth - 1) {
+            open.gone = true;
+        }
+    }
+
+    /// How deep the string is whose rest is dropped, if this is in one.
+    pub(super) fn dropped(&self) -> Option<usize> {
+        let gone = |level: &Level| matches!(&level.token, Token::String(open) if open.gone);
+        self.levels.iter().position(gone).map(|outer| outer + 1)
+    }
+
+    /// Whether all of `text`, which comes next, is in the string whose rest is dropped.
+    pub(super) fn drops(&self, text: &str) -> bool {
+        let mut levels = self.levels.clone();
+        advance(&mut levels, 0, &[self.pending.as_str(), text].concat());
+        Self { levels, pending: String::new() }.dropped().is_some()
+    }
+
+    /// Skips what [`Embedded::dropped`] tells of. A second time there is nothing left to skip.
+    pub(super) fn skip_dropped(&mut self) {
+        if let Some(depth) = self.dropped() {
+            self.skip_rest(depth);
+            if let Some(Level { token: Token::String(open), .. }) = self.levels.last_mut() {
+                open.gone = false;
+            }
+        }
+    }
+
+    /// What was read last is redacted, and may have the start of a secret field's value: then the rest of it goes too,
+    /// since no window sees its quote.
+    pub(super) fn skip_open_secret(&mut self) {
+        let secret = |level: &Level| {
+            matches!(&level.token, Token::String(open) if open.valid && !open.key)
+                && level.frames.iter().rfind(|f| f.object).is_some_and(|f| f.name.secret().is_some())
+        };
+        if let Some(outer) = self.levels.iter().position(secret) {
+            self.skip_rest(outer + 1);
+        }
     }
 
     /// From here to its end, the innermost open string is a secret that is redacted already.
@@ -707,15 +769,17 @@ impl Embedded {
         for Fragment { text, places } in &texts {
             let mut found = find_plain_spans(text, known.rules);
             append_known_echoes(text, &[], known, None, None, None, &mut found);
-            let across = found.iter().filter(|f| f.kind != KEEP_SPAN && places.outer(f.start) < end);
-            let ends = across.map(|f| places.outer(f.end));
-            used = ends.fold(used, usize::max);
+            for f in found.iter().filter(|f| f.kind != KEEP_SPAN && places.outer(f.start) < end) {
+                // a header right before the END line has the next one, when the text after the value is read by itself
+                let stray = if f.kind == "PRIVATE_KEY" { stray_end(&text[..f.end], &text[f.end..]) } else { 0 };
+                used = used.max(places.outer(f.end + stray));
+            }
         }
         self.feed(&buf[..used])?;
         if used == end {
             self.set_skip(false);
-        } else if self.in_secret() {
-            return Err(limit("a value that is known ends in a secret field"));
+        } else {
+            self.skip_open_secret();
         }
         Ok(used)
     }
@@ -731,23 +795,28 @@ impl Embedded {
         self.pending.len() + self.levels.iter().map(Level::carried_bytes).sum::<usize>()
     }
 
-    /// Whether the innermost open string is the value of a secret-named field.
-    fn in_secret(&self) -> bool {
-        let open = self.levels.iter().rfind(|l| matches!(l.token, Token::String(_)));
-        open.is_some_and(|l| {
-            let named = l.frames.iter().rfind(|f| f.object).is_some_and(|f| f.name.secret().is_some());
-            named && !matches!(&l.token, Token::String(open) if open.key)
-        })
-    }
-
     /// Finds the credentials in `buf`, the text that comes next. `more` says that the text goes on after it.
     pub(super) fn read(&self, buf: &str, rules: &RuleSet, more: bool) -> StoreResult<Reading> {
+        self.read_with(buf, rules, more, &[])
+    }
+
+    /// [`Embedded::read`], `decided` being where headers of private keys start in the text whose key lines go on after
+    /// `buf`, and where those lines end, if there are any.
+    pub(super) fn read_with(
+        &self,
+        buf: &str,
+        rules: &RuleSet,
+        more: bool,
+        decided: &[(usize, Option<usize>)],
+    ) -> StoreResult<Reading> {
         if self.pending.is_empty() {
-            return read_text(rules, &self.levels, 0, buf, more);
+            return read_text(rules, &self.levels, 0, buf, more, decided);
         }
         // The text before the window ends in an escape: a value that was redacted to its end broke off there.
         let Fragment { text, places } = self.next_text(buf);
-        let mut reading = read_text(rules, &self.levels, 0, &text, more)?;
+        let dropped = self.pending.len();
+        let decided: Vec<_> = decided.iter().map(|&(at, end)| (at + dropped, end.map(|end| end + dropped))).collect();
+        let mut reading = read_text(rules, &self.levels, 0, &text, more, &decided)?;
         reading.lift(&places);
         reading.from = places.outer(reading.from);
         reading.spans.retain(|f| f.end > 0);
@@ -784,31 +853,54 @@ struct Decoded {
     before: Option<u8>,
 }
 
-/// A part of the text as it is in a string inside it.
-pub(super) struct Inside {
-    inner: Fragment,
-    /// Whether the string ends in this part.
-    pub(super) ended: bool,
-}
-
-impl Inside {
-    pub(super) fn text(&self) -> &str {
-        &self.inner.text
-    }
-
-    /// The place in the window of the text's byte `at`, or of its end.
-    pub(super) fn outer(&self, at: usize) -> usize {
-        self.inner.places.outer(at)
-    }
-}
-
-/// A private key at a window's start whose lines go on after the window.
+/// The header of a private key that has no END line after it in the window.
 #[derive(Clone, Copy)]
-pub(super) struct OpenKey {
-    /// How many strings inside the text it is in.
+pub(super) struct Header {
+    /// Its place in the window.
+    pub(super) start: usize,
+    pub(super) end: usize,
+    /// How much of the text it was found in the window has after it.
+    left: usize,
+    /// Whether it is that text's own, and in no string inside it.
+    pub(super) direct: bool,
+}
+
+/// The text, or the content of a string that goes on after the window, when there are such headers in it.
+pub(super) struct KeyText {
+    /// How many strings it is inside.
     pub(super) depth: usize,
-    /// Whether the window ends in one of its lines.
-    pub(super) mid_line: bool,
+    pub(super) headers: Vec<Header>,
+    strings: Strings,
+    /// The search for the END line after the first of them.
+    line: EndLine,
+}
+
+impl KeyText {
+    /// What `text[from..]` has, if anything. `parts` are the contents of the strings in it, and `strings` is how they leave it.
+    fn read(text: &str, from: usize, depth: usize, parts: &[(usize, usize)], strings: Strings) -> Option<Self> {
+        // the rules read the text after an image by itself
+        let mut start = from;
+        for (at, _) in text[from..].match_indices("data:image/") {
+            if from + at >= start
+                && let Some(len) = image_url_end(&text[from + at..])
+            {
+                start = from + at + len;
+            }
+        }
+        let (found, line) = open_headers(&text[start..])?;
+        let headers = found.into_iter().map(|(a, b)| (start + a, start + b)).map(|(a, b)| Header {
+            start: a,
+            end: b,
+            left: text.len() - b,
+            direct: !parts.iter().any(|&(start, end)| start <= a && a < end),
+        });
+        Some(Self { depth, headers: headers.collect(), strings, line })
+    }
+
+    fn lift(&mut self, places: &Places) {
+        self.headers.iter_mut().for_each(|h| (h.start, h.end) = (places.outer(h.start), places.outer(h.end)));
+        self.strings.each_place(|at| places.outer(at));
+    }
 }
 
 /// The content of a string that goes on after the window.
@@ -848,6 +940,10 @@ impl OpenText {
 pub(super) struct Reading {
     /// Sorted and disjoint. One that ends with the window, in text that goes on, has `reached_eof`.
     pub(super) spans: Vec<Span>,
+    /// What starts with the window and may be a credential only without the text before it, in a string that ends in the
+    /// window. It was one in another reading, or the window would not start there, so it is redacted, but it hides
+    /// nothing that goes on after it.
+    alone: Vec<Span>,
     pub(super) finds: Vec<Find>,
     encoded: Vec<Decoded>,
     /// The strings inside strings that go on after the window, the outermost first.
@@ -861,8 +957,8 @@ pub(super) struct Reading {
     whole: Vec<(usize, usize)>,
     /// Where the containers and strings start that the window leaves open.
     pub(super) starts: Vec<usize>,
-    /// The private key at the window's start that goes on after it, in the outermost text that has its lines as such.
-    pub(super) open_key: Option<OpenKey>,
+    /// The texts that go on after the window with headers of private keys in them that have no END line yet.
+    pub(super) keys: Vec<KeyText>,
 }
 
 impl Reading {
@@ -875,23 +971,55 @@ impl Reading {
         self.spans.iter().any(|f| f.kind != KEEP_SPAN)
     }
 
-    /// Reads `text[from..to]` as plain text, `open` when it goes on after `to`.
-    fn plain(&mut self, rules: &RuleSet, text: &str, from: usize, to: usize, open: bool, found: &mut Vec<Span>) {
-        for f in find_plain_spans(&text[from..to], rules) {
-            let reached_eof = open && (f.reached_eof || f.end == to - from);
+    /// Leaves out the private keys that go on after the window.
+    pub(super) fn forget_open_keys(&mut self) {
+        let strings = self.open.iter_mut().map(|open| &mut open.spans);
+        strings.chain([&mut self.spans]).for_each(|spans| spans.retain(|f| f.kind != "PRIVATE_KEY" || !f.reached_eof));
+    }
+
+    /// Reads `text[from..to]` as plain text, `open` when it goes on after `to`. `prev` is the byte before `text`.
+    #[allow(clippy::too_many_arguments)]
+    fn plain(
+        &mut self,
+        rules: &RuleSet,
+        text: &str,
+        Range { start: from, end: to }: Range<usize>,
+        open: bool,
+        decided: &[(usize, Option<usize>)],
+        prev: Option<u8>,
+        found: &mut Vec<Span>,
+    ) {
+        let decided: Vec<_> = decided
+            .iter()
+            .filter(|(at, _)| (from..to).contains(at))
+            .map(|&(at, end)| (at - from, end.map(|end| end - from)))
+            .collect();
+        let mut spans = find_plain_spans_with(&text[from..to], rules, &decided, None);
+        let mut alone = Vec::new();
+        // a byte that a name or a token may have, or one before a name that makes it a path's last part
+        let prev = prev.filter(|&c| from == 0 && (name_byte(c) || b"/\\".contains(&c)));
+        if prev.is_some() && spans.iter().any(|f| f.context == 0 && f.kind != KEEP_SPAN) {
+            let rest = find_plain_spans_with(&text[from..to], rules, &decided, prev);
+            let same = |f: &Span| rest.iter().any(|r| (r.start, r.end) == (f.start, f.end));
+            alone.extend(spans.into_iter().filter(|f| f.context == 0 && !same(f)));
+            spans = rest;
+        }
+        let doubts = alone.len();
+        for (i, f) in alone.into_iter().chain(spans).enumerate() {
+            let reached_eof = open && f.is_open(to - from);
             let f = Span { reached_eof, ..f.offset(from) };
             if f.kind != KEEP_SPAN && !reached_eof {
                 let value = text[f.start..f.end].to_owned();
                 self.finds.push(Find { context: f.context, end: f.end, value, kind: f.kind, key: None });
             }
-            found.push(f);
+            if i < doubts { &mut self.alone } else { &mut *found }.push(f);
         }
     }
 
     /// Moves what was read in a string's content to its place in the text the string is in.
     fn lift(&mut self, places: &Places) {
         let outer = |at: usize| places.outer(at);
-        for f in &mut self.spans {
+        for f in self.spans.iter_mut().chain(&mut self.alone) {
             (f.context, f.start, f.end) = (outer(f.context), outer(f.start), outer(f.end));
         }
         self.finds.iter_mut().for_each(|f| (f.context, f.end) = (outer(f.context), outer(f.end)));
@@ -899,6 +1027,7 @@ impl Reading {
         self.open.iter_mut().for_each(|o| o.decoded.inner.places.lift(places));
         self.whole.iter_mut().for_each(|(a, b)| (*a, *b) = (outer(*a), outer(*b)));
         self.starts.iter_mut().for_each(|s| *s = outer(*s));
+        self.keys.iter_mut().for_each(|k| k.lift(places));
         self.secret = self.secret.map(|(quote, content)| (outer(quote), outer(content)));
     }
 
@@ -947,9 +1076,21 @@ fn image_data(text: &str, containers: &[Container], mut id: usize) -> Option<((u
     Some(((start, end), leaves.iter().filter(|leaf| leaf.image).map(|leaf| leaf.start).collect()))
 }
 
-fn read_text(rules: &RuleSet, levels: &[Level], depth: usize, text: &str, more: bool) -> StoreResult<Reading> {
+fn read_text(
+    rules: &RuleSet,
+    levels: &[Level],
+    depth: usize,
+    text: &str,
+    more: bool,
+    decided: &[(usize, Option<usize>)],
+) -> StoreResult<Reading> {
     let mut out = Reading::default();
     let mut level = levels.first().cloned().unwrap_or_default();
+    let prev = level.last;
+    let key_strings = (more && text.contains("PRIVATE KEY")).then(|| {
+        let mut strings = Strings::new(depth, level.clone());
+        (strings.read(text, |at| at), strings)
+    });
     let strings = matches!(level.token, Token::String(_)) || text.contains('"');
     let Scan { containers, parts, .. } =
         if depth < MAX_JSON_DEPTH && strings { level.scan(text, true) } else { Scan::default() };
@@ -994,7 +1135,7 @@ fn read_text(rules: &RuleSet, levels: &[Level], depth: usize, text: &str, more: 
         // a string that starts before the window has its own level; its key was seen not to matter
         let inside = if part.quote.is_none() { levels.get(1..).unwrap_or_default() } else { &[] };
         let before = inside.first().and_then(|l| l.last);
-        let mut child = read_text(rules, inside, depth + 1, value, more && !closed)?;
+        let mut child = read_text(rules, inside, depth + 1, value, more && !closed, &[])?;
         // an image that goes on is not waited for: what is read of the rest is no name and no value
         let goes_on = |f: &&Span| f.kind != KEEP_SPAN || !f.reached_eof;
         let child_spans = if closed { Vec::new() } else { child.spans.iter().filter(goes_on).copied().collect() };
@@ -1006,7 +1147,7 @@ fn read_text(rules: &RuleSet, levels: &[Level], depth: usize, text: &str, more: 
         let end = part.end.unwrap_or(text.len());
         if leaf {
             if let Some(quote) = part.quote {
-                out.plain(rules, text, last, quote, false, &mut found);
+                out.plain(rules, text, last..quote, false, decided, prev, &mut found);
             }
             last = end;
         }
@@ -1043,12 +1184,11 @@ fn read_text(rules: &RuleSet, levels: &[Level], depth: usize, text: &str, more: 
             }
         }
 
+        out.alone.append(&mut child.alone);
         out.whole.append(&mut child.whole);
         out.starts.append(&mut child.starts);
         out.secret = child.secret;
-        if part.quote.is_none() && !closed {
-            out.open_key = child.open_key.map(|key| OpenKey { depth: key.depth + 1, ..key });
-        }
+        out.keys.append(&mut child.keys);
         let decoded = Decoded { inner: part.inner, before };
         if closed {
             if part.escaped {
@@ -1075,13 +1215,22 @@ fn read_text(rules: &RuleSet, levels: &[Level], depth: usize, text: &str, more: 
         }
     }
 
-    out.plain(rules, text, last, text.len(), more, &mut found);
+    out.plain(rules, text, last..text.len(), more, decided, prev, &mut found);
     out.from = last;
-    if let Some(f) = found.iter().find(|f| f.start == 0 && f.reached_eof && f.kind == "PRIVATE_KEY") {
-        out.open_key = Some(OpenKey { depth: 0, mid_line: f.end == text.len() });
+    out.keys.extend(key_strings.and_then(|(parts, strings)| KeyText::read(text, last, depth, &parts, strings)));
+    if more && containers.iter().any(|c| c.fate == Fate::Open) {
+        // The text may end where the open container starts, and then what is found there and goes on into it is none: it
+        // may not give way to one of these, since it hides others.
+        let (kept, redacted): (Vec<_>, Vec<_>) = quoted.spans.into_iter().partition(|f| f.kind == KEEP_SPAN);
+        found.extend(kept);
+        doubtful.extend(redacted);
+    } else {
+        found.append(&mut quoted.spans);
     }
-    found.append(&mut quoted.spans);
     out.finds.append(&mut quoted.finds);
+    if more || depth == 0 {
+        doubtful.append(&mut out.alone);
+    }
     out.spans = join(first_and_longest(found), doubtful);
     Ok(out)
 }
@@ -1145,5 +1294,279 @@ impl<S: DecodedSource> DecodedSource for Ahead<S> {
             }
         }
         Ok(out.len() > before)
+    }
+}
+
+/// The strings in a text, as far as it was read. `discover` reads a string that is in JSON, or has JSON in it, by
+/// itself, and the text around it in two parts: no private key goes on through it.
+///
+/// What is in the text comes first here, in its own places, then what is read ahead, in those of the source.
+#[derive(Clone)]
+struct Strings {
+    /// Whether the text is too deep to be looked at for strings.
+    deep: bool,
+    level: Level,
+    /// For each container that is open, where the last string directly in it ends: it is read by itself if the container
+    /// is valid.
+    ends: Vec<Option<usize>>,
+    /// Where the last string ends that is read by itself.
+    apart: Option<usize>,
+    /// Where the last string ends, or what looked like one.
+    closed: Option<usize>,
+    /// The start of an escape at the end of what was read.
+    rest: String,
+}
+
+impl Strings {
+    fn new(depth: usize, mut level: Level) -> Self {
+        // one that is redacted already is a string of the text like the others
+        if let Token::String(open) = &mut level.token {
+            open.skip = false;
+        }
+        Self { deep: depth >= MAX_JSON_DEPTH, level, ends: Vec::new(), apart: None, closed: None, rest: String::new() }
+    }
+
+    /// Whether what was read ends in a string, or in what looks like one.
+    fn in_string(&self) -> bool {
+        matches!(self.level.token, Token::String(_))
+    }
+
+    fn each_place(&mut self, to: impl Fn(usize) -> usize) {
+        let places = self.ends.iter_mut().chain([&mut self.apart, &mut self.closed]);
+        places.flatten().for_each(|at| *at = to(*at));
+    }
+
+    /// Reads on through `text`; `place` says where its bytes are. Returns where the contents of the strings in it are.
+    fn read(&mut self, text: &str, place: impl Fn(usize) -> usize) -> Vec<(usize, usize)> {
+        if self.deep {
+            return Vec::new();
+        }
+        let cut = self.rest.len();
+        let text = [self.rest.as_str(), text].concat();
+        let place = |at: usize| place(at.saturating_sub(cut));
+        let scan = self.level.scan(&text, true);
+        let mut ends = std::mem::take(&mut self.ends);
+        ends.resize(scan.containers.len(), None);
+        for part in &scan.parts {
+            match (part.end, part.parent) {
+                (Some(end), _) if part.nested => self.apart = self.apart.max(Some(place(end))),
+                (Some(end), Some(parent)) => ends[parent] = Some(place(end)),
+                _ => {}
+            }
+        }
+        for (_, end) in scan.containers.iter().zip(&ends).filter(|(c, _)| c.fate == Fate::Valid) {
+            self.apart = self.apart.max(*end);
+        }
+        self.closed = scan.closed.map(place).or(self.closed);
+        self.ends = scan.ids.iter().map(|&id| ends[id]).collect();
+        self.rest = text[scan.used..].to_owned();
+        scan.parts.iter().map(|p| (p.from, p.end.unwrap_or(text.len()))).collect()
+    }
+}
+
+/// What comes after the window in a text or in a string inside it, decoded, with its places in the source.
+#[derive(Clone)]
+struct Onward<S> {
+    src: S,
+    /// How much of the source has been read.
+    read: usize,
+    /// For each string on the way in, what was read of the text around it and is not decoded yet.
+    rest: Vec<String>,
+    /// Whether the string has ended, or the text.
+    ended: bool,
+    /// How much to read next: little at first, as most keys are short, then more, to ask the source less often.
+    step: usize,
+}
+
+impl<S> Onward<S> {
+    fn next(&mut self, fill: &mut Fill<'_, S>) -> StoreResult<Option<Fragment>> {
+        let mut text = String::with_capacity(self.step + 64);
+        if self.ended || !fill(&mut self.src, &mut text, self.step)? {
+            self.ended = true;
+            return Ok(None);
+        }
+        self.step = (2 * self.step).min(STREAM_STRING_WINDOW_BYTES);
+        let places = Places { start: self.read, moved: Vec::new(), len: text.len(), end: self.read + text.len() };
+        self.read += text.len();
+        let mut part = Fragment { text, places };
+        for rest in &mut self.rest {
+            let around = part.after(rest);
+            let (mut inner, used, stop) = Fragment::decode(&around.text, 0);
+            inner.places.lift(&around.places);
+            *rest = around.text[used..].to_owned();
+            self.ended |= stop != Stop::End;
+            part = inner;
+        }
+        Ok(Some(part))
+    }
+}
+
+/// Reads on after the window in a text or in a string inside it.
+#[derive(Clone)]
+pub(super) struct After<S> {
+    ahead: Onward<S>,
+    /// What was read last, and how much of that is behind.
+    part: Fragment,
+    at: usize,
+}
+
+impl<S> After<S> {
+    /// `way` are the strings on the way to the text, and `read` is how much of the source has been read.
+    pub(super) fn new(way: &[OpenText], src: S, read: usize) -> Self {
+        let rest = way.iter().map(|o| o.rest.clone()).collect();
+        let ahead = Onward { src, read, rest, ended: false, step: AHEAD_CHUNK_BYTES };
+        let places = Places { start: read, end: read, ..Places::default() };
+        Self { ahead, part: Fragment { text: String::new(), places }, at: 0 }
+    }
+
+    /// Starts in the window, at `at` in the part of the text that the window has.
+    pub(super) fn within(w: KeyWindow<'_>, way: &[OpenText], src: S, at: usize) -> Self {
+        let from = w.read - w.buf.len();
+        let part = match way.last() {
+            Some(open) => {
+                let Fragment { text, places } = open.decoded.inner.clone();
+                let Places { start, moved, len, end } = places;
+                let moved = moved.into_iter().map(|(at, place)| (at, from + place)).collect();
+                Fragment { text, places: Places { start: from + start, moved, len, end: from + end } }
+            }
+            None => {
+                let places = Places { start: from, moved: Vec::new(), len: w.buf.len(), end: w.read };
+                Fragment { text: w.buf.to_owned(), places }
+            }
+        };
+        Self { part, at, ..Self::new(way, src, w.read) }
+    }
+
+    /// Some of the text that comes next, or none at its end.
+    pub(super) fn text(&mut self, fill: &mut Fill<'_, S>) -> StoreResult<&str> {
+        while self.at == self.part.text.len() {
+            let Some(part) = self.ahead.next(fill)? else { return Ok("") };
+            (self.part, self.at) = (part, 0);
+        }
+        Ok(&self.part.text[self.at..])
+    }
+
+    /// Leaves the next `len` bytes behind.
+    pub(super) fn skip(&mut self, len: usize) {
+        self.at += len;
+    }
+
+    /// How much of what [`After::text`] gave last comes before `place` in the source.
+    pub(super) fn len_to(&self, place: usize) -> usize {
+        self.part.places.inner(place).saturating_sub(self.at)
+    }
+
+    /// How much of the source comes before the text that comes next.
+    pub(super) fn place(&self) -> usize {
+        self.place_of(0)
+    }
+
+    /// How much of the source comes before the byte `at` of the text that comes next.
+    pub(super) fn place_of(&self, at: usize) -> usize {
+        self.part.places.outer(self.at + at)
+    }
+}
+
+/// The search for the END lines in a text that goes on after the window. It goes on from where it was for one header
+/// when the next asks.
+pub(super) struct EndSearch<S> {
+    /// How many strings the text is inside.
+    pub(super) depth: usize,
+    after: After<S>,
+    strings: Strings,
+    line: EndLine,
+    /// How much `line` had read, and how much of the source had been, at the end of the window that it started in.
+    window: (usize, usize),
+    /// The END line that was found last: where it starts in what `line` reads, whether another line ends there, and where
+    /// it ends in the source.
+    found: Option<((usize, bool), usize)>,
+    /// Where the last one ends that was passed over because of such a line.
+    passed: Option<usize>,
+}
+
+impl<S> EndSearch<S> {
+    /// Starts after the window that `text` is in, `way` being the strings on the way to it. The window starts at `from`
+    /// in the source, of which `read` has been read.
+    pub(super) fn new(text: &KeyText, way: &[OpenText], src: S, read: usize, from: usize) -> Self {
+        let mut strings = text.strings.clone();
+        strings.each_place(|at| from + at);
+        Self {
+            depth: text.depth,
+            after: After::new(way, src, read),
+            strings,
+            line: text.line.clone(),
+            window: (text.line.read, read),
+            found: None,
+            passed: None,
+        }
+    }
+
+    /// Whether it is known for a header in a window through which `read` has been read of the source how far away an END
+    /// line is. How much of a string is between two windows is not, where it has escapes.
+    pub(super) fn is_exact(&self, read: usize) -> bool {
+        self.depth == 0 || self.window.1 == read
+    }
+
+    /// Whether this is about the text at the end of such a window.
+    pub(super) fn covers(&self, read: usize) -> bool {
+        // a string that ended before that was another
+        let After { ahead, part, .. } = &self.after;
+        read <= ahead.read && (self.depth == 0 || !ahead.ended || read <= part.places.end)
+    }
+
+    /// How much of the source comes before the end of the END line that belongs to `header`, a header in the window that
+    /// ends where `read` has been read, and whether a string starts or ends between the two, or what may be an image.
+    /// `None` when the text ends first, the line is over [`KEY_REACH_BYTES`] away, or an image is between them, or a string
+    /// that is read by itself.
+    pub(super) fn end(
+        &mut self,
+        header: Header,
+        read: usize,
+        from: usize,
+        fill: &mut Fill<'_, S>,
+    ) -> StoreResult<Option<(usize, bool)>> {
+        let (start, end) = (from + header.start, from + header.end);
+        // where this is not known, this is too much, and a line counts that may be too far away
+        let exact = self.is_exact(read);
+        // the header may end before `line` starts
+        let after = (self.window.0 + (read - self.window.1)) as isize - header.left as isize;
+        let too_far = |at: usize| at as isize - after > KEY_REACH_BYTES as isize;
+        let passed = |search: &Self| Ok(search.passed.filter(|&through| through > end).map(|through| (through, true)));
+        loop {
+            // one that starts right after the header is not it: something has to be between the two
+            let before = |&((at, _), through): &((usize, bool), usize)| through <= end || exact && at as isize <= after;
+            self.found = self.found.filter(|found| !before(found));
+            // neither a string that is read by itself nor an image is a part of a key
+            let (image, maybe_image) = self.line.images();
+            let behind = |at: Option<usize>| at.is_some_and(|at| at as isize >= after);
+            if self.strings.apart.is_some_and(|at| at > start) || behind(image) {
+                return passed(self);
+            }
+            if let Some(((at, touches), through)) = self.found {
+                if exact && too_far(at) {
+                    return passed(self);
+                }
+                let closed = self.strings.closed.is_some_and(|at| at > start)
+                    || header.direct && self.strings.in_string()
+                    || behind(maybe_image);
+                if !touches || header.direct && !closed {
+                    return Ok(Some((through, closed)));
+                }
+                // read by itself, a string between the two may have a header there, whose END line is the next
+                (self.found, self.passed) = (None, Some(through));
+            }
+            if too_far(self.line.next_at()) || self.after.text(fill)?.is_empty() {
+                return passed(self);
+            }
+            let After { part, at, .. } = &self.after;
+            let text = &part.text[*at..];
+            let through = self.line.feed(text.as_bytes());
+            let to = through.unwrap_or(text.len());
+            self.strings.read(&text[..to], |i| part.places.outer(at + i));
+            self.after.skip(to);
+            if through.is_some() {
+                self.found = Some((self.line.found_at(), self.after.place()));
+            }
+        }
     }
 }

@@ -2508,7 +2508,7 @@ mod tests {
     fn plain_text_escape_cursor_large_stream_open_key_keep_span_long_secret_and_budget_fail_closed() {
         // 1. > 256 KiB plain text combining:
         //    - 40 KiB learned secret with 4-byte emoji straddling byte 32_768
-        //    - 100 KiB PEM private key (exercises open_key_skip in pull mode)
+        //    - 100 KiB PEM private key (skipped through its END line in pull mode)
         //    - 120 KiB embedded data:image/png;base64,... URL (exercises KeepDataUrlSkip in pull mode)
         //    - Trailing API key after the data URL
         let mut secret_40k = String::with_capacity(40_960);
