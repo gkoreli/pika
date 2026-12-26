@@ -514,7 +514,12 @@ where
             origin.addr,
             body,
         ) {
-            Ok(()) => HttpResponse::empty(204),
+            Ok(maintenance_at) => {
+                if let Some(at) = maintenance_at {
+                    effects.push_alarm(at);
+                }
+                HttpResponse::empty(204)
+            }
             Err(e) => map_read_err(e),
         };
     }

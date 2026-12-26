@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 
 use pika_core::catalog::{
-    self, RL_VISITOR_PREFIX, VISITOR_LIMIT_WINDOW_MS, VisitorDay, check_rate_limit,
-    record_rate_limit_hit,
+    self, RL_VISITOR_PREFIX, RL_VISITOR_TOTAL, VISITOR_LIMIT_WINDOW_MS, VisitorDay,
+    check_rate_limit, record_rate_limit_hit,
 };
 use pika_core::sql_params;
 use pika_core::traits::{Clock, IdGen, Meta, MetaRead, MetaReadExt, MetaTx, SqlVal};
@@ -228,7 +228,9 @@ fn add_view(
     catalog::set_visitor_day(tx, today)
 }
 
-/// Records one valid view. A view over a limit is refused with 429 and writes nothing.
+/// Records one valid view and returns when maintenance has to run to delete visitor data on time.
+/// Only the first view of a window of the total names a time, so two that do are at least
+/// [`VISITOR_LIMIT_WINDOW_MS`] apart. A view over a limit is refused with 429 and writes nothing.
 pub fn handle_record_visitor_view<M: Meta>(
     meta: &M,
     clock: &dyn Clock,
@@ -236,13 +238,14 @@ pub fn handle_record_visitor_view<M: Meta>(
     country_hdr: Option<&str>,
     client_ip: Option<IpAddr>,
     req: VisitorViewRequest,
-) -> Result<(), ReadError> {
+) -> Result<Option<i64>, ReadError> {
     let country: String = country_hdr
         .and_then(normalize_visitor_country)
         .unwrap_or("")
         .to_owned();
 
-    let refused_for_ms = meta.tx(|tx| {
+    // The inner error is how long the view is refused for, in ms.
+    let recorded = meta.tx(|tx| {
         // Read inside the transaction: views commit in the order of their days, so none brings back
         // a day that has already been replaced.
         let now = clock.now_ms();
@@ -256,18 +259,21 @@ pub fn handle_record_visitor_view<M: Meta>(
 
         // The client comes first, so that a refused client takes nothing from the total.
         let client = client_counter(&today, client_ip);
-        let total = format!("{RL_VISITOR_PREFIX}total");
-        for (key, max) in [(&client, CLIENT_VIEWS_PER_MINUTE), (&total, TOTAL_VIEWS_PER_MINUTE)] {
-            let refused = check_rate_limit(tx, key, now, VISITOR_LIMIT_WINDOW_MS, max)?;
-            if refused.is_some() {
-                return Ok(refused);
+        for (key, max) in [
+            (client.as_str(), CLIENT_VIEWS_PER_MINUTE),
+            (RL_VISITOR_TOTAL, TOTAL_VIEWS_PER_MINUTE),
+        ] {
+            if let Some(ms) = check_rate_limit(tx, key, now, VISITOR_LIMIT_WINDOW_MS, max)? {
+                return Ok(Err(ms));
             }
         }
         if is_new_day {
             catalog::set_visitor_day(tx, &today)?;
         }
         record_rate_limit_hit(tx, &client, now, VISITOR_LIMIT_WINDOW_MS)?;
-        if record_rate_limit_hit(tx, &total, now, VISITOR_LIMIT_WINDOW_MS)?.count == 1 {
+        let total = record_rate_limit_hit(tx, RL_VISITOR_TOTAL, now, VISITOR_LIMIT_WINDOW_MS)?;
+        let begins_window = total.count == 1;
+        if begins_window {
             // Once per window of the total, so at most two windows' worth of counters exist.
             catalog::prune_visitor_counters(tx, now)?;
         }
@@ -307,19 +313,19 @@ pub fn handle_record_visitor_view<M: Meta>(
                         .then(|| proj.or(pkey).unwrap_or_default())
                 }),
         };
-        let Some(project) = project else {
-            return Ok(None);
-        };
-        let visitor = client_ip.map(|ip| hmac_sha256(&today.key, ip.to_string().as_bytes()));
-        add_view(tx, &mut today, &country, &project, visitor)?;
-        Ok(None)
+        if let Some(project) = project {
+            let visitor = client_ip.map(|ip| hmac_sha256(&today.key, ip.to_string().as_bytes()));
+            add_view(tx, &mut today, &country, &project, visitor)?;
+        }
+        if !begins_window {
+            return Ok(Ok(None));
+        }
+        // After the writes, and also for a view that counts for no project: its day has a key.
+        Ok(Ok(catalog::next_visitor_expiry_ms(tx)?.map(|at| at.max(now))))
     })
     .map_err(ReadError::from_err)?;
-    match refused_for_ms {
-        None => Ok(()),
-        Some(ms) => Err(ReadError {
-            retry_after_secs: Some(ms.max(1).unsigned_abs().div_ceil(1_000)),
-            ..ReadError::new(429, "rate_limited")
-        }),
-    }
+    recorded.map_err(|ms| ReadError {
+        retry_after_secs: Some(ms.max(1).unsigned_abs().div_ceil(1_000)),
+        ..ReadError::new(429, "rate_limited")
+    })
 }

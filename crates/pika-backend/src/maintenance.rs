@@ -251,12 +251,14 @@ fn is_gc_due(r: &dyn MetaRead, now_ms: i64) -> anyhow::Result<bool> {
 /// The earliest time after `now_ms` at which something in this database becomes due. What is due
 /// already is no deadline: whoever could not finish it says so itself, or it would ask for a run
 /// every second while a lease or a quarantine holds it back. For the same reason the end of a
-/// quarantine is none.
+/// quarantine is none. Without `ws_ran`, [`ws_maintenance_tick`] failed: that is reported and tried
+/// again soon, and visitor data that stopped it would make its deadline unreadable too.
 fn next_deadline(
     cfg: &EngineConfig,
     r: &dyn MetaRead,
     hot: &SearchHotState,
     now_ms: i64,
+    ws_ran: bool,
 ) -> anyhow::Result<Option<i64>> {
     // `sql` selects the smallest time above `?1`; that row is due `delay_ms` later.
     let after = |sql: &str, delay_ms: i64| -> anyhow::Result<Option<i64>> {
@@ -269,6 +271,15 @@ fn next_deadline(
     };
     let room_ttl_ms = pika_core::gc::ARCHIVED_PROJECT_ROOM_TTL_MS;
     let rewrite_age_ms = cfg.tombstone_rewrite_age_ms;
+    // Also while visitor analytics is off, as in `ws_maintenance_tick`.
+    let visitors = if ws_ran {
+        [
+            catalog::next_visitor_expiry_ms(r)?,
+            catalog::visitor_window_over_midnight_end_ms(r, now_ms)?,
+        ]
+    } else {
+        [None; 2]
+    };
     let deadlines = [
         after("SELECT MIN(expires_at) FROM object_intents WHERE expires_at > ?1", 0)?,
         after("SELECT MIN(delete_after) FROM retired_objects WHERE delete_after > ?1", 0)?,
@@ -282,7 +293,7 @@ fn next_deadline(
         catalog::next_seal_due_ms(r, now_ms)?,
         plan_hot_flush(cfg, r, hot, now_ms)?.1,
     ];
-    Ok(deadlines.into_iter().flatten().filter(|&t| t > now_ms).min())
+    Ok(deadlines.into_iter().chain(visitors).flatten().filter(|&t| t > now_ms).min())
 }
 
 /// Size of rows of `search_hot` in the two measures that make a flush due.
@@ -908,7 +919,8 @@ pub fn plan_alarm_jobs<M: Meta>(
             }
 
             let next_seals = more_seals.then(|| now_ms.saturating_add(LEFTOVER_RETRY_MS));
-            let next = [next_deadline(cfg, r, &hot, now_ms)?, cloud_deadlines.next_future_ms, next_seals]
+            let deadline = next_deadline(cfg, r, &hot, now_ms, true)?;
+            let next = [deadline, cloud_deadlines.next_future_ms, next_seals]
                 .into_iter()
                 .flatten()
                 .filter(|&t| t > now_ms)
@@ -1172,10 +1184,11 @@ impl<M: Meta, O: Objects> AlarmTick<'_, M, O> {
     /// that was put off asks for nothing.
     fn next_alarm(&self) -> CoreResult<Option<i64>> {
         let now_ms = self.now_ms;
+        let ws_ran = !self.report.failures.iter().any(|f| f.step == STEP_WS);
         let (deadline, last_reconcile) = self.read(|r| {
             let hot = read_search_hot_state(r)?;
             Ok((
-                next_deadline(self.cfg, r, &hot, now_ms)?,
+                next_deadline(self.cfg, r, &hot, now_ms, ws_ran)?,
                 read_u64_as_i64(r, SETTING_LAST_RECONCILE_MS)?,
             ))
         })?;

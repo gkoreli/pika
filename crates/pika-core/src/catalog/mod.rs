@@ -164,8 +164,9 @@ pub use streams::{
     update_stream_ingest, update_stream_seal,
 };
 pub use visitors::{
-    RL_VISITOR_PREFIX, VISITOR_LIMIT_WINDOW_MS, VisitorDay, get_visitor_day,
-    prune_visitor_counters, prune_visitor_days, set_visitor_day,
+    RL_VISITOR_PREFIX, RL_VISITOR_TOTAL, VISITOR_LIMIT_WINDOW_MS, VisitorDay, get_visitor_day,
+    next_visitor_expiry_ms, prune_visitor_counters, prune_visitor_days, set_visitor_day,
+    visitor_window_over_midnight_end_ms,
 };
 
 pub const MAX_ENCODED_ROW_BYTES: usize = 512 * 1024;
