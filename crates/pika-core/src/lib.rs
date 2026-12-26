@@ -62,6 +62,10 @@ pub const DEFAULT_TOMBSTONE_REWRITE_AGE_MS: i64 = 18 * 3_600_000;
 pub const DEFAULT_TOMBSTONE_ALERT_AGE_MS: i64 = 22 * 3_600_000;
 pub const DEFAULT_TOMBSTONE_DEAD_RATIO_PCT: u8 = 20;
 pub const DEFAULT_FLUSH_LEASE_TTL_MS: i64 = 900_000;
+pub const DEFAULT_SEAL_TAIL_BYTES: usize = 512 * 1024;
+/// Smaller on the Edge, where a read plan holds the tail in its first page only while its base64 is
+/// at most about 200 KiB. Above that, every chunk costs one more call to the Durable Object.
+pub const EDGE_SEAL_TAIL_BYTES: usize = 128 * 1024;
 
 pub const DEFAULT_UID: &str = "default";
 
@@ -89,6 +93,13 @@ pub struct EngineConfig {
     pub tombstone_alert_age_ms: i64,
     pub tombstone_dead_ratio_pct: u8,
     pub flush_lease_ttl_ms: i64,
+    /// Unsealed bytes from which a stream is sealed without waiting until it is idle.
+    #[serde(default = "default_seal_tail_bytes")]
+    pub seal_tail_bytes: usize,
+}
+
+fn default_seal_tail_bytes() -> usize {
+    DEFAULT_SEAL_TAIL_BYTES
 }
 
 impl Default for EngineConfig {
@@ -116,6 +127,7 @@ impl Default for EngineConfig {
             tombstone_alert_age_ms: DEFAULT_TOMBSTONE_ALERT_AGE_MS,
             tombstone_dead_ratio_pct: DEFAULT_TOMBSTONE_DEAD_RATIO_PCT,
             flush_lease_ttl_ms: DEFAULT_FLUSH_LEASE_TTL_MS,
+            seal_tail_bytes: DEFAULT_SEAL_TAIL_BYTES,
         }
     }
 }
@@ -124,6 +136,14 @@ impl EngineConfig {
     pub fn rpc_default() -> Self {
         Self {
             max_batch_bytes: DEFAULT_RPC_MAX_BATCH_BYTES,
+            ..Self::default()
+        }
+    }
+
+    /// For the Durable Object and its queue worker.
+    pub fn edge_default() -> Self {
+        Self {
+            seal_tail_bytes: EDGE_SEAL_TAIL_BYTES,
             ..Self::default()
         }
     }

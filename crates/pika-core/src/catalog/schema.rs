@@ -17,6 +17,22 @@ pub const SETTING_TOMBSTONE_GEN: &str = "tombstone_gen";
 pub const SETTING_CATALOG_REV: &str = "catalog_rev";
 pub const SETTING_PRICE_GEN: &str = "price_gen";
 pub const SETTING_DERIVED_GENERATION: &str = "derived_generation";
+/// Set once `streams.seal_due_ms` exists.
+const SETTING_STREAMS_SEAL_DUE_ADDED: &str = "migration:streams_seal_due_ms";
+
+/// Index and trigger of `streams.seal_due_ms`, the time from which maintenance seals the tail of a
+/// stream; `NULL` means at once. A build that does not know the column leaves it as it is when it
+/// appends, while every append of this one changes it, so an unchanged value is out of date and the
+/// trigger clears it. No statement may therefore name `length` in a `SET` without meaning an append.
+const STREAMS_SEAL_DUE_SQL: &str = "
+CREATE INDEX IF NOT EXISTS streams_seal_due ON streams(seal_due_ms, id)
+    WHERE length > sealed_len AND quarantined_at IS NULL;
+CREATE TRIGGER IF NOT EXISTS streams_seal_due_unknown AFTER UPDATE OF length ON streams
+WHEN NEW.length > OLD.length AND NEW.seal_due_ms IS NOT NULL AND NEW.seal_due_ms IS OLD.seal_due_ms
+BEGIN
+    UPDATE streams SET seal_due_ms = NULL WHERE id = NEW.id;
+END;
+";
 
 pub fn init_schema(tx: &mut dyn MetaTx) -> Result<()> {
     tx.execute_batch(CATALOG_SCHEMA_SQL)?;
@@ -46,6 +62,14 @@ pub fn init_schema(tx: &mut dyn MetaTx) -> Result<()> {
             sql_params!(key, 0u64.to_be_bytes().as_slice()),
         )?;
     }
+
+    // New databases take the same way as existing ones. The key, stored in the transaction of the
+    // `ALTER`, tells that it ran: a second one would fail.
+    if get_u64_setting(tx, SETTING_STREAMS_SEAL_DUE_ADDED)?.is_none() {
+        tx.execute_batch("ALTER TABLE streams ADD COLUMN seal_due_ms INTEGER;")?;
+        set_u64_setting(tx, SETTING_STREAMS_SEAL_DUE_ADDED, 1)?;
+    }
+    tx.execute_batch(STREAMS_SEAL_DUE_SQL)?;
 
     Ok(())
 }

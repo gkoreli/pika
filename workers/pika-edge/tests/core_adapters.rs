@@ -587,6 +587,8 @@ async fn alarm_tick_runs_full_maintenance_daily_reconcile_and_ws() {
 
     // 1. Pending ingest (seal) + SearchBusy flush + unpriced session + WS state + orphan R2 objects
     env.ingest_session("sess-alarm-1", "2026-01-01T00:00:00Z").await;
+    // Its short tail is sealed once the session has been idle.
+    env.clock.advance(35 * 60_000);
     env.insert_priced_session(50, "sess-reprice-alarm", 0);
 
     // 3 R2 objects for daily reconciliation: old orphan (retire), fresh orphan (keep), old live (keep)

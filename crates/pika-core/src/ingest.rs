@@ -24,6 +24,7 @@ use crate::pjl::{
 };
 use crate::pricing::PriceTable;
 use crate::reprice;
+use crate::seal::seal_due_after_append;
 use crate::traits::{
     Clock, IdGen, IntentSink, IntentUploadSink, Meta, MetaIntentSink, MetaRead, MetaReadExt,
     MetaTx, Objects, ObjectsError, ZstdCodec,
@@ -2174,14 +2175,24 @@ pub fn commit_batch_for_caller(
             let fold_bytes = fold.encode_bounded()?;
             let new_length = cur_len.max(stream.end_off);
             let new_line_count = i64::from(next_seq);
+            let new_length_i64 = i64::try_from(new_length)?;
+            let first_chunk_seq =
+                catalog::min_tail_chunk_seq(tx, sr.id)?.unwrap_or(next_chunk_seq);
+            let seal_due_ms = seal_due_after_append(
+                cfg,
+                new_length_i64.saturating_sub(sr.sealed_len),
+                next_chunk_seq.saturating_sub(first_chunk_seq),
+                now_ms,
+            );
             catalog::update_stream_ingest(
                 tx,
                 sr.id,
-                i64::try_from(new_length)?,
+                new_length_i64,
                 new_line_count,
                 stream.meta_json.as_deref(),
                 Some(&fold_bytes),
-                i64::try_from(new_length)?,
+                new_length_i64,
+                Some(seal_due_ms),
             )?;
 
             response.streams.insert(
@@ -2202,6 +2213,7 @@ pub fn commit_batch_for_caller(
                     stream.meta_json.as_deref(),
                     Some(&fold_bytes),
                     sr.fold_off,
+                    None,
                 )?;
             }
             response.streams.insert(

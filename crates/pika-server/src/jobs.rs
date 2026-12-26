@@ -1,8 +1,8 @@
 //! Thin background job scheduler delegating directly to `pika_backend::{jobs, maintenance, ws_hub}`.
 
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -26,7 +26,13 @@ use crate::runtime::{RealZstd, SystemClock, UlidIdGen};
 use crate::users::{UserHandle, UserRegistry};
 
 const SETTING_PRICE_SIG: &str = "price_table_sig";
+/// The longest time between two maintenance ticks. Several things have no deadline that anybody
+/// computes: expired browser sessions, webhook deliveries that expire, the mailbox of sessions without
+/// a connection, the counters in `rate_limits`, and `evict_idle`. Overdue work that cannot be done yet
+/// waits for this too.
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(30);
+/// How long a tick that is due waits, so that a burst of requests gives one tick.
+const REQUEST_BURST: Duration = Duration::from_millis(250);
 const RETRY_BASE_DELAY_MS: u64 = 50;
 const RETRY_MAX_DELAY_MS: u64 = 2_000;
 /// How often the log repeats a maintenance failure that goes on.
@@ -92,6 +98,71 @@ pub fn sync_user_price_gen(
     })
 }
 
+/// What wakes the maintenance loop besides the report of its last tick.
+#[derive(Debug, Default)]
+struct Wakeups {
+    /// The earliest time in Unix ms that a request named and no tick has served yet.
+    requested_ms: Option<i64>,
+    /// Users whose last tick put a step off.
+    put_off: BTreeSet<String>,
+    /// Users for whom a job has ended since their last tick began.
+    job_ended: BTreeSet<String>,
+}
+
+impl Wakeups {
+    fn request(&mut self, at_ms: i64) {
+        self.requested_ms = Some(self.requested_ms.map_or(at_ms, |at| at.min(at_ms)));
+    }
+
+    /// Takes the request that a tick starting at `now_ms` serves. One for later stays.
+    fn take_due(&mut self, now_ms: i64) {
+        self.requested_ms = self.requested_ms.filter(|&at| at > now_ms);
+    }
+
+    fn tick_began(&mut self, uid: &str) {
+        self.put_off.remove(uid);
+        self.job_ended.remove(uid);
+    }
+
+    /// The job loop holds what a step that was put off waits for, so the end of its job is the time
+    /// to try again, also when it came before the end of the tick.
+    fn tick_ended(&mut self, uid: &str, put_off: bool, now_ms: i64) {
+        if put_off {
+            if self.job_ended.contains(uid) {
+                self.request(now_ms);
+            } else {
+                self.put_off.insert(uid.to_owned());
+            }
+        }
+    }
+
+    /// Whether the end of the job requests a tick.
+    fn job_ended(&mut self, uid: &str, now_ms: i64) -> bool {
+        self.job_ended.insert(uid.to_owned());
+        let waited = self.put_off.remove(uid);
+        if waited {
+            self.request(now_ms);
+        }
+        waited
+    }
+}
+
+/// How long the maintenance loop still sleeps at `now_ms`: until the earliest of the requested time,
+/// the one that the last tick named, and [`MAINTENANCE_INTERVAL`] after that tick. The interval does
+/// not depend on the clock of the other two, which may be set back.
+fn until_next_tick(
+    now_ms: i64,
+    since_last_tick: Duration,
+    requested_ms: Option<i64>,
+    reported_ms: Option<i64>,
+) -> Duration {
+    [requested_ms, reported_ms]
+        .into_iter()
+        .flatten()
+        .map(|at| Duration::from_millis(u64::try_from(at.saturating_sub(now_ms)).unwrap_or(0)))
+        .fold(MAINTENANCE_INTERVAL.saturating_sub(since_last_tick), Duration::min)
+}
+
 #[derive(Clone)]
 pub struct JobScheduler {
     inner: Arc<SchedulerInner>,
@@ -105,6 +176,8 @@ struct SchedulerInner {
     model_catalog: Arc<ModelCatalogState>,
     tx: mpsc::UnboundedSender<JobMessage>,
     pending_keys: Mutex<HashSet<JobKey>>,
+    wakeups: Mutex<Wakeups>,
+    /// Makes the maintenance loop compute the time of its next tick again.
     alarm_wake: Notify,
     shutdown_tx: watch::Sender<bool>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
@@ -129,6 +202,21 @@ impl SchedulerInner {
         let mut pending = self.pending_keys.lock().unwrap_or_else(|e| e.into_inner());
         pending.remove(key);
     }
+
+    fn wakeups(&self) -> MutexGuard<'_, Wakeups> {
+        self.wakeups.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn request_maintenance(&self, at_ms: i64) {
+        self.wakeups().request(at_ms);
+        self.alarm_wake.notify_one();
+    }
+
+    fn job_ended(&self, uid: &str) {
+        if self.wakeups().job_ended(uid, SystemClock.now_ms()) {
+            self.alarm_wake.notify_one();
+        }
+    }
 }
 
 impl JobScheduler {
@@ -149,6 +237,7 @@ impl JobScheduler {
             model_catalog,
             tx,
             pending_keys: Mutex::new(HashSet::new()),
+            wakeups: Mutex::default(),
             alarm_wake: Notify::new(),
             shutdown_tx,
             tasks: Mutex::new(Vec::new()),
@@ -193,8 +282,8 @@ impl JobScheduler {
                 self.enqueue(msg);
             }
         }
-        if effects.schedule_alarm_ms.is_some() {
-            self.inner.alarm_wake.notify_one();
+        if let Some(at_ms) = effects.schedule_alarm_ms {
+            self.inner.request_maintenance(at_ms);
         }
     }
 
@@ -281,6 +370,7 @@ async fn run_job_loop(
             ))
         })
         .await;
+        inner.job_ended(msg.uid());
 
         match res {
             Ok(Ok(JobRunOutcome::Seal(SealOutcome::RetryConcurrent))) => {
@@ -475,18 +565,28 @@ impl FailureLog {
 async fn run_maintenance_loop(inner: Arc<SchedulerInner>, mut shutdown_rx: watch::Receiver<bool>) {
     let rt_handle = tokio::runtime::Handle::current();
     let mut failure_log = FailureLog::default();
+    let mut last_tick = Instant::now();
+    // The earliest time that the last tick named for any user.
+    let mut reported_ms: Option<i64> = None;
     loop {
-        tokio::select! {
-            _ = shutdown_rx.changed() => break,
-            _ = inner.alarm_wake.notified() => {
-                // Coalesce bursty wakeups briefly before running a tick.
-                tokio::time::sleep(Duration::from_millis(250)).await;
+        let requested_ms = inner.wakeups().requested_ms;
+        let wait =
+            until_next_tick(SystemClock.now_ms(), last_tick.elapsed(), requested_ms, reported_ms);
+        if !wait.is_zero() {
+            tokio::select! {
+                _ = shutdown_rx.changed() => break,
+                _ = inner.alarm_wake.notified() => {}
+                _ = tokio::time::sleep(wait) => {}
             }
-            _ = tokio::time::sleep(MAINTENANCE_INTERVAL) => {}
+            continue;
         }
+        tokio::time::sleep(REQUEST_BURST).await;
         if *shutdown_rx.borrow() {
             break;
         }
+        // Before the tick, so that a request that arrives during it is kept.
+        inner.wakeups().take_due(SystemClock.now_ms());
+        reported_ms = None;
         let mut uids: HashSet<String> = inner
             .users
             .loaded_handles()
@@ -509,6 +609,7 @@ async fn run_maintenance_loop(inner: Arc<SchedulerInner>, mut shutdown_rx: watch
                     continue;
                 }
             };
+            inner.wakeups().tick_began(&uid);
             let prices = inner.model_catalog.price_snapshot().table;
             let inner_c = Arc::clone(&inner);
             let uid_c = uid.clone();
@@ -529,7 +630,12 @@ async fn run_maintenance_loop(inner: Arc<SchedulerInner>, mut shutdown_rx: watch
             .await;
             let now = Instant::now();
             let lines = match res {
-                Ok(Ok(report)) => failure_log.tick_ended(&uid, &report, now),
+                Ok(Ok(report)) => {
+                    let put_off = !report.deferred.is_empty();
+                    inner.wakeups().tick_ended(&uid, put_off, SystemClock.now_ms());
+                    reported_ms = reported_ms.into_iter().chain(report.next_alarm_ms).min();
+                    failure_log.tick_ended(&uid, &report, now)
+                }
                 Ok(Err(e)) => {
                     let StepFailure { code, message, .. } = StepFailure::new(STEP_TICK, &e);
                     failure_log.tick_stopped(&uid, &code, message, now)
@@ -542,6 +648,7 @@ async fn run_maintenance_loop(inner: Arc<SchedulerInner>, mut shutdown_rx: watch
         }
         let inner_evict = Arc::clone(&inner);
         let _ = tokio::task::spawn_blocking(move || inner_evict.users.evict_idle()).await;
+        last_tick = Instant::now();
     }
 }
 
@@ -761,6 +868,99 @@ mod tests {
             }
         }
         assert!(warnings > 1_000 && recoveries > 1_000, "{warnings} warnings, {recoveries} recoveries");
+    }
+
+    const NOW: i64 = 1_700_000_000_000;
+
+    fn secs(n: u64) -> Duration {
+        Duration::from_secs(n)
+    }
+
+    #[test]
+    fn audit_16_next_tick_is_at_the_earliest_of_request_report_and_interval() {
+        let at = |s: i64| Some(NOW + s * 1_000);
+        // (since the last tick, requested, reported) -> how long the loop still sleeps
+        let cases = [
+            ((0, None, None), 30),
+            ((12, None, None), 18),
+            ((30, None, None), 0),
+            ((95, None, None), 0),
+            // A request for later does not start a tick before its time, nor put the interval off.
+            ((0, at(10), None), 10),
+            ((0, at(60), None), 30),
+            ((25, at(60), None), 5),
+            // Work that is due now, or was before.
+            ((0, at(0), None), 0),
+            ((0, at(-100), None), 0),
+            ((0, Some(i64::MIN), None), 0),
+            // What the last tick named.
+            ((0, None, at(1)), 1),
+            ((0, None, at(1_800)), 30),
+            ((0, at(7), at(3)), 3),
+            ((0, at(3), at(7)), 3),
+            ((0, Some(i64::MAX), Some(i64::MAX)), 30),
+        ];
+        for ((since, requested, reported), sleep) in cases {
+            assert_eq!(
+                until_next_tick(NOW, secs(since), requested, reported),
+                secs(sleep),
+                "{since} s after a tick, requested {requested:?}, reported {reported:?}"
+            );
+        }
+        // A clock that was set back by a day holds nothing up for longer than the interval.
+        assert_eq!(until_next_tick(NOW - 86_400_000, secs(4), at(0), at(1)), secs(26));
+    }
+
+    #[test]
+    fn audit_16_request_is_kept_until_a_tick_serves_it() {
+        let mut wakeups = Wakeups::default();
+        wakeups.request(NOW + 60_000);
+        wakeups.request(NOW + 5_000);
+        wakeups.request(NOW + 90_000);
+        assert_eq!(wakeups.requested_ms, Some(NOW + 5_000));
+        // A tick for another reason serves no request for later.
+        wakeups.take_due(NOW + 4_999);
+        assert_eq!(wakeups.requested_ms, Some(NOW + 5_000));
+        wakeups.take_due(NOW + 5_000);
+        assert_eq!(wakeups.requested_ms, None);
+
+        // This one arrives while the tick runs.
+        wakeups.tick_began("ann");
+        wakeups.request(NOW + 5_100);
+        wakeups.tick_ended("ann", false, NOW + 6_000);
+        assert_eq!(wakeups.requested_ms, Some(NOW + 5_100));
+    }
+
+    #[test]
+    fn audit_16_end_of_a_job_requests_a_tick_only_for_a_step_that_was_put_off() {
+        let mut wakeups = Wakeups::default();
+        let tick = |wakeups: &mut Wakeups, uid: &str, put_off: bool| {
+            wakeups.tick_began(uid);
+            wakeups.tick_ended(uid, put_off, NOW);
+        };
+        tick(&mut wakeups, "ann", true);
+        tick(&mut wakeups, "bob", false);
+        assert_eq!(wakeups.requested_ms, None, "nobody polls while a job runs");
+        assert!(!wakeups.job_ended("bob", NOW + 1));
+        assert_eq!(wakeups.requested_ms, None);
+        assert!(wakeups.job_ended("ann", NOW + 2));
+        assert_eq!(wakeups.requested_ms, Some(NOW + 2));
+        // Once: the tick that follows looks again.
+        wakeups.take_due(NOW + 3);
+        assert!(!wakeups.job_ended("ann", NOW + 4));
+        assert_eq!(wakeups.requested_ms, None);
+
+        // The job can end while the tick that found the pool busy still runs its other steps.
+        wakeups.tick_began("ann");
+        assert!(!wakeups.job_ended("ann", NOW + 5));
+        wakeups.tick_ended("ann", true, NOW + 6);
+        assert_eq!(wakeups.requested_ms, Some(NOW + 6));
+
+        // A job that had ended before the tick began held nothing.
+        let mut wakeups = Wakeups::default();
+        wakeups.job_ended("ann", NOW);
+        tick(&mut wakeups, "ann", true);
+        assert_eq!(wakeups.requested_ms, None);
     }
 
     #[derive(Clone, Default)]

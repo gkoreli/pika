@@ -313,7 +313,7 @@ mod wasm_do {
                 Err(code) => return body_read_err(code),
             };
 
-            let engine_cfg = EngineConfig::default();
+            let engine_cfg = EngineConfig::edge_default();
             let clock = WasmClock;
             let codec = StructuredZstdCodec;
             let prices = PriceTable::default();
@@ -946,7 +946,7 @@ mod wasm_do {
                 peer_ip: None,
             };
 
-            let engine_cfg = EngineConfig::default();
+            let engine_cfg = EngineConfig::edge_default();
             let id_gen = WasmIdGen::default();
             let codec = StructuredZstdCodec;
             let prices = PriceTable::default();
@@ -1005,7 +1005,7 @@ mod wasm_do {
             let counted_meta = CountedMeta::new(&self.meta, Arc::clone(&counters));
 
             let uid = self.stored_uid()?;
-            let cfg = EngineConfig::default();
+            let cfg = EngineConfig::edge_default();
             let clock = WasmClock;
             let ws_transport = WasmWsTransport { state: &self.state };
 

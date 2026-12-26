@@ -40,6 +40,8 @@ const MINUTE_MS: i64 = 60 * SECOND_MS;
 const HOUR_MS: i64 = 60 * MINUTE_MS;
 /// Longer than any idle time that delays a seal or a flush.
 const SETTLED_MS: i64 = 35 * MINUTE_MS;
+/// When a tick tries a stream again that it did not seal.
+const SEAL_RETRY_MS: i64 = MINUTE_MS;
 
 // =========================================================================
 // Helpers
@@ -473,7 +475,7 @@ async fn audit_15_outage_of_the_store_stops_only_the_steps_that_need_it() {
         for step in ["seal", "flush", "compact"] {
             assert_eq!(attempts(h, step), (0, false), "{step} in tick {n}");
         }
-        h.clock.advance(30 * SECOND_MS);
+        h.clock.advance(SEAL_RETRY_MS);
     }
     assert_eq!(quarantine_anomalies(h), 0);
 
@@ -700,6 +702,7 @@ async fn audit_15_seal_that_lost_its_race_is_put_off() {
         assert!(report.failures.is_empty(), "{:?}", report.failures);
         assert_eq!(report.deferred, ["seal"]);
         assert_eq!(attempts(&h, "seal"), (0, false));
+        h.clock.advance(SEAL_RETRY_MS);
     }
 }
 
@@ -740,6 +743,7 @@ async fn quarantine(h: &WorkerHarness, step: &str) {
     for attempt in 1..MAX_JOB_ATTEMPTS {
         assert_eq!(failing_tick(h, true).await, failure(step, "bad_request"));
         assert_eq!(attempts(h, step), (attempt, false), "{step}");
+        h.clock.advance(SEAL_RETRY_MS);
     }
     let report = tick(h).await;
     assert_eq!(failures(&report), [(step, "quarantined")]);
@@ -754,6 +758,7 @@ async fn audit_15_unavailable_store_counts_no_attempt() {
         for _ in 0..5 {
             assert_eq!(failing_tick(&h, false).await, failure(step, "service_unavailable"));
             assert_eq!(attempts(&h, step), (0, false), "{step}");
+            h.clock.advance(SEAL_RETRY_MS);
         }
         assert_eq!(quarantine_anomalies(&h), 0);
         let report = tick(&h).await;
@@ -822,6 +827,7 @@ async fn audit_15_failure_of_any_store_call_counts_by_its_kind() {
                 let code = if for_good { "bad_request" } else { "service_unavailable" };
                 assert_eq!(failures(&report), [(step, code)], "{kind}: {op} {index}");
                 assert_eq!(attempts(&h, step), (i64::from(for_good), false), "{kind}: {op} {index} for good: {for_good}");
+                h.clock.advance(SEAL_RETRY_MS);
                 let report = tick(&h).await;
                 assert!(report.failures.is_empty() && report.deferred.is_empty(), "{kind}: {op} {index}: {report:?}");
                 assert_eq!(attempts(&h, step), (0, false), "{kind}: {op} {index} for good: {for_good}");
@@ -1278,6 +1284,8 @@ async fn audit_15_step_that_did_nothing_does_not_ask_for_the_next_second() {
     assert_eq!(report.failures.iter().filter(|f| f.step == "seal").count(), 8, "{:?}", report.failures);
     assert_eq!(report.next_alarm_ms, Some(now + 30 * SECOND_MS), "failed");
 
+    h.clock.advance(SEAL_RETRY_MS);
+    let now = h.clock.now_ms();
     let report = tick(&h).await;
     assert_eq!((report.sealed_count, report.next_alarm_ms), (8, Some(now + SECOND_MS)));
 }

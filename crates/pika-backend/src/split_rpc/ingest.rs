@@ -4,7 +4,7 @@
 
 use std::io::Write;
 
-use pika_core::catalog::{self, CLOUD_NODE_ID};
+use pika_core::catalog::CLOUD_NODE_ID;
 use pika_core::ingest::{
     Batch, BatchResponse, CloudIngestCaller, CommitOutcome, IngestCaller, IngestHeadQuery,
     IngestPlan, PrepareOutcome, PreparedBatch, commit_batch_tx_for_caller,
@@ -19,8 +19,7 @@ use pika_core::{CoreError, CoreResult, EngineConfig, MAX_INGEST_BATCH_STREAMS};
 use serde::{Deserialize, Serialize};
 
 use crate::handlers::DispatchEffects;
-use crate::jobs::JobMessage;
-use crate::maintenance::{IDLE_FLUSH_HOT_MS, request_hot_flush};
+use crate::maintenance::{request_hot_flush, request_seals};
 use crate::platform::{DO_MAX_COMMIT_BATCH_BYTES, IsolateCaps};
 
 use super::common::downcast_core_err;
@@ -413,32 +412,15 @@ pub async fn do_commit_batch<M: Meta>(
     match outcome {
         CommitOutcome::Committed(response) => {
             request_hot_flush(engine_cfg, meta, caps, &rpc.uid, now_ms, &mut effects);
-            if let Ok(seal_ids) = meta.read(|r| {
-                let rt = r.tagged(QueryTag::IngestCommit);
-                let mut ids = Vec::new();
-                for sk in response.streams.keys().take(DO_MAX_SQL_LIMIT) {
-                    if let Some(sr) = catalog::get_stream_by_key(&rt, sk)? {
-                        let tail_bytes = sr.length.saturating_sub(sr.sealed_len);
-                        if tail_bytes >= engine_cfg.max_inline_tail_bytes as i64 {
-                            ids.push(sr.id);
-                        }
-                    }
-                }
-                Ok(ids)
-            }) {
-                for sid in seal_ids {
-                    effects.queued_jobs.push((
-                        JobMessage::Seal {
-                            uid: rpc.uid.clone(),
-                            stream_id: sid,
-                            req_id: rpc.req_id.clone(),
-                        },
-                        None,
-                    ));
-                }
-            }
-            // Also without a backlog: the alarm seals short tails too.
-            effects.push_alarm(now_ms.saturating_add(IDLE_FLUSH_HOT_MS));
+            request_seals(
+                engine_cfg,
+                meta,
+                &rpc.uid,
+                rpc.req_id.as_deref(),
+                response.streams.keys().map(String::as_str),
+                now_ms,
+                &mut effects,
+            );
             Ok((CommitBatchRpcResp::Committed { response }, effects))
         }
         CommitOutcome::Reprepare => Ok((CommitBatchRpcResp::Reprepare, effects)),

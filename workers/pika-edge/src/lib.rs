@@ -3059,7 +3059,7 @@ mod entrypoints {
         let namespace = env.durable_object("PIKA_DO")?;
         let caps = QUEUE_CAPS.with(Clone::clone);
         let mut r2_objs: Option<R2Objects> = None;
-        let engine_cfg = EngineConfig::default();
+        let engine_cfg = EngineConfig::edge_default();
         let clock = WasmClock;
         let codec = StructuredZstdCodec;
         let id_gen = WasmIdGen::default();

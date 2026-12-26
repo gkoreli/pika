@@ -230,6 +230,7 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "idx_pending_cloud_purges_due",
         "idx_cloud_idempotency_expires",
         "idx_cloud_memory_saves_rate",
+        "streams_seal_due",
     ] {
         assert!(indexes.contains(idx), "missing index {idx}");
     }

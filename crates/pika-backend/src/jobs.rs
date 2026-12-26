@@ -628,7 +628,7 @@ pub async fn run_job<M: Meta, O: Objects>(
 
 /// Failures that say nothing about the job's own data, as `is_transient_stage2_err` and the
 /// `Conflict` arms of `do_job_commit` decide on the Edge.
-fn is_transient_job_err(err: &CoreError) -> bool {
+pub(crate) fn is_transient_job_err(err: &CoreError) -> bool {
     matches!(
         err,
         CoreError::ServiceUnavailable(_) | CoreError::Conflict(_) | CoreError::MemPoolBusy(_)

@@ -33,6 +33,61 @@ pub const MAX_SEAL_SLICE_LINES: usize = 1_024;
 /// Maximum combined `facts + line_index` metadata bytes admitted into a single `plan_seal` slice
 /// (`RFC-009` §6.1 `4A.2`: keeps `JobBeginRpcResp::Seal` `< 1 MiB` and `PikaDO` `< 2 MiB`).
 pub const MAX_SEAL_PLAN_META_BYTES: usize = 512 * 1024;
+/// Chunks from which a tail is sealed without waiting until its stream is idle: a read pages the
+/// tail, 500 rows at a time.
+pub const SEAL_TAIL_CHUNKS: i64 = 128;
+/// How long a stream gets no line before its short tail is sealed.
+pub const SEAL_IDLE_MS: i64 = 30 * 60_000;
+/// Idle streams fall due at full minutes, so that one tick seals many of them.
+const SEAL_IDLE_ROUND_MS: i64 = 60_000;
+/// How long a stream that was handed out to be sealed is not handed out again.
+pub const SEAL_HANDOUT_MS: i64 = 120_000;
+
+/// Whether a tail is long enough to be sealed at once.
+fn is_long_tail(cfg: &EngineConfig, tail_bytes: i64, tail_chunks: i64) -> bool {
+    let long_bytes = i64::try_from(cfg.seal_tail_bytes).unwrap_or(i64::MAX);
+    tail_bytes >= long_bytes || tail_chunks >= SEAL_TAIL_CHUNKS
+}
+
+/// When a tail that got lines at `now_ms` is due to be sealed.
+pub(crate) fn seal_due_after_append(
+    cfg: &EngineConfig,
+    tail_bytes: i64,
+    tail_chunks: i64,
+    now_ms: i64,
+) -> i64 {
+    if is_long_tail(cfg, tail_bytes, tail_chunks) {
+        return now_ms;
+    }
+    let idle_at = now_ms.saturating_add(SEAL_IDLE_MS);
+    let past_minute = idle_at.rem_euclid(SEAL_IDLE_ROUND_MS);
+    if past_minute == 0 {
+        idle_at
+    } else {
+        idle_at.saturating_add(SEAL_IDLE_ROUND_MS - past_minute)
+    }
+}
+
+/// When what a seal left of the tail is due, given the `due_ms` stored before. `None` for an empty
+/// tail, so that the append of a build that does not know the due time makes the stream due at once.
+fn seal_due_after_seal(
+    cfg: &EngineConfig,
+    tail_bytes: i64,
+    tail_chunks: i64,
+    due_ms: Option<i64>,
+    now_ms: i64,
+) -> Option<i64> {
+    if tail_bytes <= 0 {
+        return None;
+    }
+    // Only an append during the seal can have set a time beyond that of the hand-out. The rest of a
+    // slice has waited as long as the slice.
+    let appended = due_ms.filter(|&due| due > now_ms.saturating_add(SEAL_HANDOUT_MS));
+    match appended {
+        Some(due) if !is_long_tail(cfg, tail_bytes, tail_chunks) => Some(due),
+        _ => Some(now_ms),
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SealOutcome {
@@ -292,10 +347,20 @@ pub fn plan_seal(
     let snap_has_more = slice_len < proj_rows.len();
 
     let prev_sidecar = if sr.sealed_len > 0 {
-        catalog::list_segments_covering(r, stream_id, sr.sealed_len - 1, sr.sealed_len, Some(1))?
-            .into_iter()
-            .last()
-            .map(|s| s.sidecar)
+        match catalog::last_segment_before(r, stream_id, sr.sealed_len)? {
+            Some(seg) if seg.end_off == sr.sealed_len => Some(seg.sidecar),
+            other => {
+                // Native reads are no transaction: the stream may be gone since its row was read.
+                if catalog::get_stream_by_id(r, stream_id)?.is_none() {
+                    return Ok(None);
+                }
+                return Err(CoreError::StorageInconsistency(format!(
+                    "stream {stream_id} is sealed up to {}, but its last segment ends at {:?}",
+                    sr.sealed_len,
+                    other.map(|seg| seg.end_off)
+                )));
+            }
+        }
     } else {
         None
     };
@@ -942,6 +1007,14 @@ pub fn commit_seal_tx(
     }
 
     let new_fold_off = cur_sr.fold_off.max(end_off_i64);
+    let left_chunks = cur_max_seq.map_or(0, |max| max.saturating_sub(exec.slice_max_chunk_seq));
+    let seal_due_ms = seal_due_after_seal(
+        cfg,
+        cur_sr.length.saturating_sub(end_off_i64),
+        left_chunks,
+        cur_sr.seal_due_ms,
+        commit_now,
+    );
     catalog::update_stream_seal(
         tx,
         exec.stream_id,
@@ -949,6 +1022,7 @@ pub fn commit_seal_tx(
         end_seq_i64,
         None,
         new_fold_off,
+        seal_due_ms,
     )?;
     catalog::reset_stream_seal_attempt(tx, exec.stream_id)?;
     if let Some(lid) = lease_id {
@@ -1060,6 +1134,7 @@ mod tests {
                         sr.line_count,
                         None,
                         sr.length,
+                        None,
                     )?;
                     catalog::delete_tail_chunks_upto(tx, self.stream_id, i64::MAX)?;
                     Ok(())

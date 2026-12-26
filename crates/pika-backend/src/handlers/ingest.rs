@@ -5,7 +5,7 @@ use pika_core::ingest::{
     prepare_batch_with_permit,
 };
 use pika_core::object_writer::BufferedObjectWriter;
-use pika_core::traits::{Meta, Objects, SqlVal, ZstdCodec};
+use pika_core::traits::{Meta, Objects, ZstdCodec};
 use pika_core::{
     CoreError, MAX_COMMIT_BATCH_RPC_BYTES, MAX_INGEST_BATCH_STREAMS, MAX_STAGED_LINES_PER_BATCH,
     ObjectsError, staging_key,
@@ -16,8 +16,7 @@ use sha2::{Digest, Sha256};
 
 use crate::api_error::ApiError;
 use crate::auth::{NodePrincipal, TurnHttpClient};
-use crate::jobs::JobMessage;
-use crate::maintenance::request_hot_flush;
+use crate::maintenance::{request_hot_flush, request_seals};
 use crate::platform::{
     ChunkedGzipDecoder, GZIP_COMPRESSED_OVERHEAD_BYTES, MAX_BATCH_RAW_BYTES,
     MAX_STAGE_LINE_RAW_BYTES, MemOpClass, decode_gzip_body, is_gzip_content_encoding,
@@ -598,9 +597,9 @@ pub async fn resolve_staged_batch<O: Objects>(
     ))
 }
 
-fn enqueue_post_ingest_jobs<M, O, Z, T>(
+fn enqueue_post_ingest_jobs<'a, M, O, Z, T>(
     env: &DispatchEnv<'_, '_, M, O, Z, T>,
-    stream_keys: impl Iterator<Item = String>,
+    stream_keys: impl Iterator<Item = &'a str>,
     now: i64,
     effects: &mut DispatchEffects,
 ) where
@@ -609,40 +608,7 @@ fn enqueue_post_ingest_jobs<M, O, Z, T>(
     Z: ZstdCodec,
     T: TurnHttpClient,
 {
-    let keys: Vec<String> = stream_keys.collect();
-    let seal_ids = env.meta.read(|tx| {
-        let mut ids = Vec::new();
-        for k in &keys {
-            if let Some(r) = tx.query_opt(
-                "SELECT id, length - sealed_len FROM streams WHERE key = ?1",
-                &[SqlVal::Text(k.clone())],
-            )? {
-                let sid = r.get_i64(0)?;
-                let unsealed = r.get_i64(1).unwrap_or(0);
-                if unsealed >= env.engine_cfg.max_inline_tail_bytes as i64 {
-                    ids.push(sid);
-                }
-            }
-        }
-        Ok(ids)
-    });
-    let seal_ids = seal_ids.unwrap_or_else(|err| {
-        // Maintenance looks for streams to seal by itself.
-        effects.warnings.push(format!("ingest({}): finding streams to seal failed: {err:#}", env.uid));
-        effects.push_alarm(now);
-        Vec::new()
-    });
-
-    for sid in seal_ids {
-        effects.queued_jobs.push((
-            JobMessage::Seal {
-                uid: env.uid.to_owned(),
-                stream_id: sid,
-                req_id: Some(env.req_id.to_owned()),
-            },
-            None,
-        ));
-    }
+    request_seals(env.engine_cfg, env.meta, env.uid, Some(env.req_id), stream_keys, now, effects);
     // Never queue `FlushHot` here: searches scan `search_hot` directly, and a job per batch would
     // write one split per batch. The alarm tick flushes at the trigger, for which it is asked here,
     // or after `IDLE_FLUSH_HOT_MS` without writes.
@@ -745,7 +711,7 @@ where
             }
             CommitOutcome::Gap { key, length } => return conflict_gap_resp("gap", key, length),
             CommitOutcome::Committed(resp) => {
-                enqueue_post_ingest_jobs(env, resp.streams.keys().cloned(), now, effects);
+                enqueue_post_ingest_jobs(env, resp.streams.keys().map(String::as_str), now, effects);
                 return HttpResponse::json(200, &json!(resp));
             }
             CommitOutcome::ConversationDeleted {

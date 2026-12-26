@@ -15,7 +15,7 @@ use pika_core::pjl_cursor::stream_pinned_lines;
 use pika_core::pricing::PriceTable;
 use pika_core::read_pin::{ReadScope, acquire_read_pin};
 use pika_core::reprice::{RepriceChunkResult, reprice_chunk, reprice_session};
-use pika_core::seal::SealOutcome;
+use pika_core::seal::{SEAL_HANDOUT_MS, SealOutcome};
 use pika_core::search_index::ops::{
     flush_search_hot, has_eligible_tombstone_purge, plan_size_tiered_merges,
     sweep_search_tombstones, tombstone_gc_status,
@@ -35,9 +35,10 @@ use crate::handlers::DispatchEffects;
 use crate::jobs::{
     CompactOutcome, DEFAULT_GC_BATCH_LIMIT, JobMessage, JobRunOutcome,
     SETTING_COMPACT_QUARANTINED_AT, SETTING_FLUSH_HOT_QUARANTINED_AT, downcast_core_err,
-    job_was_put_off, quarantine_holds, run_job,
+    is_transient_job_err, job_was_put_off, quarantine_holds, run_job,
 };
 use crate::platform::IsolateCaps;
+use crate::split_rpc::EDGE_QUEUE_LEASE_TTL_MS;
 
 pub const SETTING_WORKER_UID: &str = "worker_uid";
 pub const SETTING_SEARCH_BUSY_FLUSH: &str = "worker_search_busy_flush";
@@ -58,6 +59,11 @@ pub const MAX_JS_DATE_MS: i64 = 8_640_000_000_000_000;
 pub const LEFTOVER_RETRY_MS: i64 = 1_000;
 /// When a tick asks to run again after a failed step.
 pub const FAILED_STEP_RETRY_MS: i64 = 30_000;
+/// When a native tick tries a stream again that it did not seal.
+pub const SEAL_RETRY_MS: i64 = 60_000;
+
+// A dispatched seal that never comes back is handed out again when its lease ends.
+const _: () = assert!(SEAL_HANDOUT_MS == EDGE_QUEUE_LEASE_TTL_MS);
 
 /// Steps of [`run_alarm_tick`], in the order in which they run.
 pub const STEP_WS: &str = "ws";
@@ -82,7 +88,12 @@ pub fn validate_js_date_ms(ts_ms: i64) -> CoreResult<i64> {
 pub fn job_outcome_needs_followup_alarm(outcome: &JobRunOutcome) -> bool {
     matches!(outcome, JobRunOutcome::CompactSplits(c) if c.has_more)
         || matches!(outcome, JobRunOutcome::RepriceChunk(r) if r.has_more)
-        || matches!(outcome, JobRunOutcome::Seal(SealOutcome::RetryConcurrent))
+        || matches!(
+            outcome,
+            JobRunOutcome::Seal(
+                SealOutcome::RetryConcurrent | SealOutcome::Sealed { has_more: true, .. }
+            )
+        )
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -267,21 +278,11 @@ fn next_deadline(
         after("SELECT MIN(at) FROM index_dead_doc WHERE at > ?1", rewrite_age_ms)?,
         catalog::inspect_cloud_idempotency_deadlines(r, now_ms)?.next_future_ms,
         catalog::next_join_response_clear_at(r)?,
+        // Seals an idle stream when nothing else happens.
+        catalog::next_seal_due_ms(r, now_ms)?,
         plan_hot_flush(cfg, r, hot, now_ms)?.1,
     ];
     Ok(deadlines.into_iter().flatten().filter(|&t| t > now_ms).min())
-}
-
-fn pending_seal_streams(r: &dyn MetaRead, limit: usize) -> anyhow::Result<Vec<i64>> {
-    r.query_col(
-        "SELECT DISTINCT tc.stream_id
-         FROM tail_chunks tc
-         JOIN streams s ON s.id = tc.stream_id
-         WHERE s.quarantined_at IS NULL
-         ORDER BY tc.stream_id ASC
-         LIMIT ?1",
-        sql_params!(i64::try_from(limit).unwrap_or(8)),
-    )
 }
 
 /// Size of rows of `search_hot` in the two measures that make a flush due.
@@ -505,6 +506,78 @@ pub(crate) fn request_hot_flush<M: Meta>(
     });
     if let Err(err) = recorded {
         effects.warnings.push(format!("ingest({uid}): recording the hot write failed: {err:#}"));
+    }
+}
+
+/// Looks at the tails of the streams that an ingest committed at `now_ms`: queues a `Seal` for each
+/// one that no read holds in its first page any more, and asks for maintenance when the others are
+/// due. The ingest is committed: an error here only becomes a warning, and maintenance at once looks
+/// for itself.
+pub(crate) fn request_seals<'a, M: Meta>(
+    cfg: &EngineConfig,
+    meta: &M,
+    uid: &str,
+    req_id: Option<&str>,
+    stream_keys: impl Iterator<Item = &'a str>,
+    now_ms: i64,
+    effects: &mut DispatchEffects,
+) {
+    let handed_out_ms = now_ms.saturating_add(SEAL_HANDOUT_MS);
+    let queue_from_bytes = i64::try_from(cfg.max_inline_tail_bytes).unwrap_or(i64::MAX);
+    let found = meta.read(|r| {
+        let r = r.tagged(QueryTag::IngestCommit);
+        let mut queued: Vec<i64> = Vec::new();
+        let mut due_ms: Vec<i64> = Vec::new();
+        for key in stream_keys {
+            let Some(row) = r.query_opt(
+                "SELECT id, length - sealed_len, seal_due_ms, quarantined_at FROM streams
+                 WHERE key = ?1 AND length > sealed_len",
+                sql_params!(key),
+            )?
+            else {
+                continue;
+            };
+            let queue = row.get_i64(1)? >= queue_from_bytes;
+            if queue {
+                queued.push(row.get_i64(0)?);
+            }
+            if row.get_opt_i64(3)?.is_none() {
+                due_ms.push(if queue {
+                    handed_out_ms
+                } else {
+                    row.get_opt_i64(2)?.unwrap_or(now_ms).max(now_ms)
+                });
+            }
+        }
+        Ok((queued, due_ms))
+    });
+    let handed_out = found.and_then(|(queued, due_ms)| {
+        if !queued.is_empty() {
+            // As in `plan_alarm_jobs`, so that the next run does not seal the same streams.
+            meta.tx(|tx| {
+                let mut t = tx.tagged_tx(QueryTag::IngestCommit);
+                for &id in &queued {
+                    catalog::defer_due_seal(&mut t, id, handed_out_ms, handed_out_ms)?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok((queued, due_ms))
+    });
+    match handed_out {
+        Ok((queued, due_ms)) => {
+            effects.queued_jobs.extend(queued.into_iter().map(|stream_id| {
+                let req_id = req_id.map(str::to_owned);
+                (JobMessage::Seal { uid: uid.to_owned(), stream_id, req_id }, None)
+            }));
+            if let Some(at_ms) = due_ms.into_iter().min() {
+                effects.push_alarm(at_ms);
+            }
+        }
+        Err(err) => {
+            effects.warnings.push(format!("ingest({uid}): finding streams to seal failed: {err:#}"));
+            effects.push_alarm(now_ms);
+        }
     }
 }
 
@@ -755,15 +828,22 @@ pub fn plan_alarm_jobs<M: Meta>(
     let mut jobs = Vec::new();
     let mut cloud_jobs = Vec::new();
     let (alert_over_22h, next_alarm_ms) = meta
-        .read(|r| {
-            // 1. Unsealed, non-quarantined streams
-            for stream_id in pending_seal_streams(r, MAX_SEALS_PER_TICK)? {
+        .tx(|tx| {
+            // 1. Streams that are due to be sealed. Each is moved on when it is handed out: the next
+            //    run takes others, and a lost message is repeated.
+            let mut due = catalog::list_seal_due_streams(tx, now_ms, MAX_SEALS_PER_TICK + 1)?;
+            let more_seals = due.len() > MAX_SEALS_PER_TICK;
+            due.truncate(MAX_SEALS_PER_TICK);
+            for stream_id in due {
+                let handed_out_ms = now_ms.saturating_add(SEAL_HANDOUT_MS);
+                catalog::defer_due_seal(tx, stream_id, now_ms, handed_out_ms)?;
                 jobs.push(JobMessage::Seal {
                     uid: uid.to_owned(),
                     stream_id,
                     req_id: None,
                 });
             }
+            let r: &dyn MetaRead = tx;
 
             // 2. SearchHot flush (unless quarantined; an hour later it gets one try)
             let hot = read_search_hot_state(r)?;
@@ -827,7 +907,8 @@ pub fn plan_alarm_jobs<M: Meta>(
                 });
             }
 
-            let next = [next_deadline(cfg, r, &hot, now_ms)?, cloud_deadlines.next_future_ms]
+            let next_seals = more_seals.then(|| now_ms.saturating_add(LEFTOVER_RETRY_MS));
+            let next = [next_deadline(cfg, r, &hot, now_ms)?, cloud_deadlines.next_future_ms, next_seals]
                 .into_iter()
                 .flatten()
                 .filter(|&t| t > now_ms)
@@ -916,18 +997,32 @@ impl<M: Meta, O: Objects> AlarmTick<'_, M, O> {
         Ok(())
     }
 
-    /// Seals up to `MAX_SEALS_PER_TICK` streams that are not quarantined, each on its own.
+    /// Seals up to `MAX_SEALS_PER_TICK` due streams, the longest-waiting first and each on its own.
+    /// One that stays unsealed is moved on, so that it does not keep others waiting. A busy pool says
+    /// nothing about the stream: it stays due, for the tick after the job that holds the permit.
     async fn seal(&mut self) -> CoreResult<()> {
-        let pending = self.read(|r| pending_seal_streams(r, MAX_SEALS_PER_TICK + 1))?;
-        for &stream_id in pending.iter().take(MAX_SEALS_PER_TICK) {
+        let now_ms = self.now_ms;
+        let due = self.read(|r| catalog::list_seal_due_streams(r, now_ms, MAX_SEALS_PER_TICK))?;
+        let mut progress = false;
+        for stream_id in due {
             self.report.seals_attempted += 1;
             let msg = JobMessage::Seal {
                 uid: self.uid.to_owned(),
                 stream_id,
                 req_id: None,
             };
-            match self.run(msg).await {
-                Ok(JobRunOutcome::Seal(SealOutcome::Sealed { .. })) => self.report.sealed_count += 1,
+            let result = self.run(msg).await;
+            // While the store is unavailable the streams behind these would fail too.
+            progress |= !result.as_ref().is_err_and(is_transient_job_err);
+            match result {
+                Ok(JobRunOutcome::Seal(SealOutcome::Sealed { .. })) => {
+                    self.report.sealed_count += 1;
+                    continue;
+                }
+                Err(err @ CoreError::MemPoolBusy(_)) => {
+                    self.failed(STEP_SEAL, &err);
+                    continue;
+                }
                 Ok(JobRunOutcome::Seal(SealOutcome::RetryConcurrent)) => self.defer(STEP_SEAL),
                 Ok(JobRunOutcome::Quarantined {
                     target, attempts, ..
@@ -935,16 +1030,21 @@ impl<M: Meta, O: Objects> AlarmTick<'_, M, O> {
                 Ok(_) => {}
                 Err(err) => self.failed(STEP_SEAL, &err),
             }
+            let retry_ms = self.clock.now_ms().saturating_add(SEAL_RETRY_MS);
+            let moved = self.tx(|tx| catalog::defer_due_seal(tx, stream_id, now_ms, retry_ms));
+            self.end(STEP_SEAL, moved);
         }
-        self.leftover |= self.report.sealed_count > 0 && pending.len() > MAX_SEALS_PER_TICK;
+        // Streams beyond the limit, and what a slice left of a long tail.
+        let at_ms = self.clock.now_ms();
+        self.leftover |=
+            progress && self.read(|r| Ok(!catalog::list_seal_due_streams(r, at_ms, 1)?.is_empty()))?;
         Ok(())
     }
 
-    /// Flushes `search_hot` when it is due. The request of a busy search stays until a flush wrote a
-    /// split or nothing is left to flush.
+    /// Flushes `search_hot` when it is due. One flush writes a limited part of a long backlog; the
+    /// request of a busy search stays until nothing is left.
     async fn flush(&mut self) -> CoreResult<()> {
-        let hot = self.read(read_search_hot_state)?;
-        let mut empty = hot.count == 0;
+        let mut hot = self.read(read_search_hot_state)?;
         if let (Some(force_all), _) = decide_hot_flush(self.cfg, &hot, self.now_ms) {
             let msg = JobMessage::FlushHot {
                 uid: self.uid.to_owned(),
@@ -958,10 +1058,13 @@ impl<M: Meta, O: Objects> AlarmTick<'_, M, O> {
                 } => self.quarantined(STEP_FLUSH, target, *attempts),
                 JobRunOutcome::FlushHot { flushed: true, .. } => self.report.flushed_hot = true,
                 _ if self.was_put_off(&outcome)? => self.defer(STEP_FLUSH),
-                _ => empty = true,
+                _ => {}
             }
+            hot = self.read(read_search_hot_state)?;
+            self.leftover |= self.report.flushed_hot
+                && decide_hot_flush(self.cfg, &hot, self.now_ms).0.is_some();
         }
-        if hot.busy && (empty || self.report.flushed_hot) {
+        if hot.busy && hot.count == 0 {
             self.tx(|tx| catalog::set_u64_setting(tx, SETTING_SEARCH_BUSY_FLUSH, 0))?;
         }
         Ok(())

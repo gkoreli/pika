@@ -214,6 +214,7 @@ sql_table_row! {
         pub fold_off: i64,
         pub attempt_count: i64,
         pub quarantined_at: Option<i64>,
+        pub seal_due_ms: Option<i64>,
     }
 }
 
@@ -289,6 +290,7 @@ pub fn quarantine_stream(tx: &mut dyn MetaTx, stream_id: i64, now_ms: i64) -> Re
     Ok(())
 }
 
+/// Sets the head of a stream without a due time, so that a longer tail is due to be sealed at once.
 pub fn update_stream_head(
     tx: &mut dyn MetaTx,
     id: i64,
@@ -663,6 +665,10 @@ pub fn insert_deleted_streams(tx: &mut dyn MetaTx, keys: &[String], now_ms: i64)
     Ok(())
 }
 
+/// Stores what an ingest changed. One that appended lines passes the `seal_due_ms` of the new tail,
+/// which is stored 1 ms later when it equals the old one: an append that leaves the value unchanged
+/// counts as one of a build that does not know the column. `None` keeps the stored value.
+#[allow(clippy::too_many_arguments)]
 pub fn update_stream_ingest(
     tx: &mut dyn MetaTx,
     id: i64,
@@ -671,15 +677,17 @@ pub fn update_stream_ingest(
     meta: Option<&str>,
     fold: Option<&[u8]>,
     fold_off: i64,
+    seal_due_ms: Option<i64>,
 ) -> Result<()> {
     if let Some(f) = fold {
         assert_fold_bound(f)?;
     }
     tx.execute(
         "UPDATE streams
-         SET length = ?2, line_count = ?3, meta = COALESCE(?4, meta), fold = ?5, fold_off = ?6
+         SET length = ?2, line_count = ?3, meta = COALESCE(?4, meta), fold = ?5, fold_off = ?6,
+             seal_due_ms = COALESCE(?7 + (seal_due_ms IS ?7), seal_due_ms)
          WHERE id = ?1",
-        sql_params!(id, length, line_count, meta, fold, fold_off),
+        sql_params!(id, length, line_count, meta, fold, fold_off, seal_due_ms),
     )?;
     Ok(())
 }
@@ -691,17 +699,81 @@ pub fn update_stream_seal(
     sealed_seq: i64,
     fold: Option<&[u8]>,
     fold_off: i64,
+    seal_due_ms: Option<i64>,
 ) -> Result<()> {
     if let Some(f) = fold {
         assert_fold_bound(f)?;
     }
     tx.execute(
         "UPDATE streams
-         SET sealed_len = ?2, sealed_seq = ?3, fold = COALESCE(?4, fold), fold_off = ?5
+         SET sealed_len = ?2, sealed_seq = ?3, fold = COALESCE(?4, fold), fold_off = ?5,
+             seal_due_ms = ?6
          WHERE id = ?1",
-        sql_params!(id, sealed_len, sealed_seq, fold, fold_off),
+        sql_params!(id, sealed_len, sealed_seq, fold, fold_off, seal_due_ms),
     )?;
     Ok(())
+}
+
+/// Up to `limit` streams whose tail is due to be sealed at `now_ms`, the longest-waiting first: those
+/// without a due time, by id, then the others by theirs. Two queries, each with its own range of
+/// `streams_seal_due`: one with `OR` would walk the whole index.
+pub fn list_seal_due_streams(r: &dyn MetaRead, now_ms: i64, limit: usize) -> Result<Vec<i64>> {
+    let limit = i64::try_from(limit)?;
+    let mut ids: Vec<i64> = r.query_col(
+        "SELECT id FROM streams
+         WHERE length > sealed_len AND quarantined_at IS NULL AND seal_due_ms IS NULL
+         ORDER BY id ASC LIMIT ?1",
+        sql_params!(limit),
+    )?;
+    let left = limit - i64::try_from(ids.len())?;
+    if left > 0 {
+        ids.extend(r.query_col::<i64>(
+            "SELECT id FROM streams
+             WHERE length > sealed_len AND quarantined_at IS NULL AND seal_due_ms <= ?1
+             ORDER BY seal_due_ms ASC, id ASC LIMIT ?2",
+            sql_params!(now_ms, left),
+        )?);
+    }
+    Ok(ids)
+}
+
+/// The earliest due time after `now_ms` of a tail that is not due yet.
+pub fn next_seal_due_ms(r: &dyn MetaRead, now_ms: i64) -> Result<Option<i64>> {
+    Ok(r.query_scalar::<Option<i64>>(
+        "SELECT MIN(seal_due_ms) FROM streams
+         WHERE length > sealed_len AND quarantined_at IS NULL AND seal_due_ms > ?1",
+        sql_params!(now_ms),
+    )?
+    .flatten())
+}
+
+/// Moves the due time of a tail on to `next_ms` unless it is after `upto_ms`: then an append has set
+/// it since the stream was chosen, and it holds.
+pub fn defer_due_seal(tx: &mut dyn MetaTx, id: i64, upto_ms: i64, next_ms: i64) -> Result<()> {
+    tx.execute(
+        "UPDATE streams SET seal_due_ms = ?3
+         WHERE id = ?1 AND length > sealed_len AND (seal_due_ms IS NULL OR seal_due_ms <= ?2)",
+        sql_params!(id, upto_ms, next_ms),
+    )?;
+    Ok(())
+}
+
+/// The last segment that starts before `sealed_len`, which is where the next one has to start.
+pub fn last_segment_before(
+    r: &dyn MetaRead,
+    stream_id: i64,
+    sealed_len: i64,
+) -> Result<Option<SegmentRow>> {
+    r.query_opt_map(
+        &format!(
+            "SELECT {} FROM {}
+             WHERE stream_id = ?1 AND start_off < ?2 ORDER BY start_off DESC LIMIT 1",
+            SegmentRow::COLS,
+            SegmentRow::TABLE,
+        ),
+        sql_params!(stream_id, sealed_len),
+        SegmentRow::from_row,
+    )
 }
 
 pub fn list_segments_covering(
@@ -988,6 +1060,14 @@ pub fn list_tail_chunks_range(
         sql_params!(stream_id, start_off, end_off),
         TailChunkRow::from_row,
     )
+}
+
+pub fn min_tail_chunk_seq(r: &dyn MetaRead, stream_id: i64) -> Result<Option<i64>> {
+    Ok(r.query_scalar::<Option<i64>>(
+        "SELECT MIN(chunk_seq) FROM tail_chunks WHERE stream_id = ?1",
+        sql_params!(stream_id),
+    )?
+    .flatten())
 }
 
 pub fn max_tail_chunk_seq(r: &dyn MetaRead, stream_id: i64) -> Result<Option<i64>> {
