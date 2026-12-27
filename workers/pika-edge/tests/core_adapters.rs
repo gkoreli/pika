@@ -842,7 +842,7 @@ fn semaphore_continuous_barging_never_starves_parked_waiter() {
     let mut cxb = Context::from_waker(&wb);
     for round in 0..100 {
         assert!(sem.try_acquire().is_none(), "try_acquire barged in round {round}");
-        let mut fut_barger = Box::pin(sem.acquire());
+        let mut fut_barger = std::pin::pin!(sem.acquire());
         assert!(fut_barger.as_mut().poll(&mut cxb).is_pending(), "fresh acquire() barged in round {round}");
     }
 

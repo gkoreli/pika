@@ -229,8 +229,8 @@ impl StatMetricsAcc {
             failed: self.failed,
             aborted: self.aborted,
             unknown: self.unknown,
-            ttft_ms: (self.ttft_calls > 0).then(|| self.ttft / self.ttft_calls as f64),
-            tokens_per_second: (self.elapsed > 0.0).then(|| self.output * 1000.0 / self.elapsed),
+            ttft_ms: (self.ttft_calls > 0).then_some(self.ttft / self.ttft_calls as f64),
+            tokens_per_second: (self.elapsed > 0.0).then_some(self.output * 1000.0 / self.elapsed),
             ttft_calls: self.ttft_calls,
             rate_calls: self.rate_calls,
         }
