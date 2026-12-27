@@ -4,7 +4,7 @@ use std::sync::LazyLock;
 use aho_corasick::{AhoCorasick, AhoCorasickKind};
 use regex::Regex;
 
-use super::rules::{REDACTION_MARKERS, Span};
+use super::rules::{REDACTION_MARKERS, Span, floor_char_boundary};
 
 /// Says a field called `name` holds a secret: a token, a key, a password, a credential, a cookie, an authorization;
 /// not a count of tokens (`max_tokens`, `token_count`).
@@ -32,7 +32,8 @@ pub(super) fn data_url(s: &str) -> bool {
 /// A data URL ends at text delimiters. Protect just that span, never the subsequent command or log line, nor a PEM header
 /// right after it, whose dashes and BEGIN look like a part of the URL.
 pub(super) fn image_url_end(s: &str) -> Option<usize> {
-    if !s.starts_with("data:image/") { return None; }
+    // the comma comes after a media type, and a text full of such starts is not read to its end for each
+    if !s.starts_with("data:image/") || !s.as_bytes().iter().take(256).any(|&c| c == b',') { return None; }
     let mut end = s.find(|c: char| c.is_whitespace() || "\"'<>`\\".contains(c)).unwrap_or(s.len());
     if s[end..].starts_with(' ') && let Some(image) = s[..end].strip_suffix("-----BEGIN") { end = image.len(); }
     s[..end].contains(',').then_some(end)
@@ -285,9 +286,10 @@ pub(super) fn hidden_in_url(s: &str, a: usize, b: usize) -> bool {
     if &s[i + 2..a - 1] == pw {
         return false; // the user name
     }
-    // the host and the path, to the URL's end
+    // the host and the path, to the URL's end or as far as an address goes that has the password in it
+    let most = floor_char_boundary(s, b + 1 + 4096 + pw.len());
     let mut end = b + 1;
-    while end < bytes.len() && !b" \t\r\n\"'<>`\\)]}".contains(&bytes[end]) {
+    while end < most && !b" \t\r\n\"'<>`\\)]}".contains(&bytes[end]) {
         end += 1;
     }
     !s[b + 1..end].split(|c: char| "/:.?#&=;,@".contains(c)).any(|part| part == pw)

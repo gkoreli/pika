@@ -864,9 +864,8 @@ impl Rule {
     }
 }
 
-/// The header of a PEM private key. In a text that was redacted before RULES_VERSION 18 the marker of a value right before
-/// it may stand for the dashes and BEGIN too.
-const KEY_BEGIN: &str = r"(?:-----BEGIN|\[REDACTED(?::[A-Z_]+)?\]) (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----";
+/// The header of a PEM private key.
+const KEY_BEGIN: &str = r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----";
 
 /// [`KEY_BEGIN`], as the PRIVATE_KEY rule has it.
 pub(super) static KEY_HEADER: LazyLock<Regex> = LazyLock::new(|| Regex::new(KEY_BEGIN).unwrap());

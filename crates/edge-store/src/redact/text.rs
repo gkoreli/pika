@@ -162,12 +162,11 @@ pub(super) fn learn_pieces(buffer: &mut String, known: &mut Known, mut fill: imp
     buffer.clear();
     let mut within = None;
     loop {
-        let before = buffer.len();
         while buffer.len() <= MAX_TEXT_BYTES && fill(buffer, MAX_TEXT_BYTES + 1) {}
         let goes_on = buffer.len() > MAX_TEXT_BYTES;
         if within.is_none() && !goes_on {
             learn_text(buffer, known);
-        } else if buffer.len() > before {
+        } else {
             // An END line may be in another string than the header before it, and then what is between the two is no key.
             // The rules find a key wherever it occurs, so none has to be learned. A blank leaves JSON what it is.
             learn_part(&KEY_HEADER.replace_all(buffer, " "), Part { within, goes_on }, known);

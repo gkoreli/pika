@@ -743,6 +743,8 @@ fn audit_21_hostile_text_is_read_in_bounded_time() {
         ("a string that never ends", format!("say \"{}", run("some words "))),
         ("a number that never ends", format!("[{}", run("1"))),
         ("headers of private keys", run(&format!("{}\n", armor("BEGIN")))),
+        ("starts of images", run("data:image/png;base64")),
+        ("URLs with passwords", run("s://u:pw1x@h,")),
         ("small images", format!("[{}1]", run(r#"{"type":"image","data":"QUJD"},"#))),
     ];
     in_parallel(cases, |(case, text)| {
@@ -1247,55 +1249,6 @@ fn audit_46_a_private_key_right_after_another_credential_is_hidden_with_it() {
 
 /// A text that was redacted before RULES_VERSION 18 may have a marker for a value and the start of a key's header, and the
 /// rest of the header and the key after it. The marker stands for the dashes and BEGIN then.
-#[test]
-fn audit_46_a_key_after_a_marker_that_took_the_start_of_its_header_is_hidden() {
-    let lines = make_b64_lines(25, 64, 5);
-    let edge = |edge: &str, label: &str, rest: &str| ["-----", edge, " ", label, "PRIVATE ", "KEY", rest, "-----"].concat();
-    let mut cases = Vec::new();
-    for (i, marker) in ["[REDACTED:SECRET]", "[REDACTED:TOKEN]", "[REDACTED:API_KEY]", "[REDACTED:PASSWORD]", "[REDACTED]"].into_iter().enumerate() {
-        for (label, rest) in [("", ""), ("RSA ", ""), ("PGP ", " BLOCK")] {
-            let (begin, end) = (edge("BEGIN", label, rest), edge("END", label, rest));
-            let start = begin.strip_prefix("-----BEGIN").unwrap();
-            let armor = if i % 2 == 0 { "" } else { "Proc-Type: 4,ENCRYPTED\nDEK-Info: none\n\n" };
-            cases.push((format!("{marker}{start}\n{armor}{lines}{end}"), "an ended key"));
-            cases.push((format!("{marker}{start}\n{armor}{}", lines.trim_end()), "a key without an end"));
-        }
-    }
-    in_parallel(cases, |(stored, case)| {
-        let texts = |key: &str| {
-            let text = format!("see\nclient_secret={key}\nand so on\n");
-            [text.clone(), inside_strings(&text, 1), inside_strings(&text, 2)]
-        };
-        for (text, scrubbed) in texts(stored).iter().zip(texts("[REDACTED:PRIVATE_KEY]")) {
-            let at = format!("{case} after {:.22}", stored);
-            assert_same(&redacted(text, known(&[]), &at), &scrubbed, &at);
-            for cut in [10, 60, text.len() - 60] {
-                let out = redacted(&around_cut(text, cut), known(&[]), &at);
-                assert!(lines.lines().all(|line| !out.contains(line)), "{at}, cut {cut} bytes in: a line is shown");
-            }
-            // and stored cut, at the first line or later
-            for end in [text.find(&lines[..64]).unwrap() + 9, text.len() - 200] {
-                let out = super::scrub_cut_text_with(&STD_RULES, &text[..end]);
-                assert!(!out.contains(&lines[..9]), "{at}, stored cut after {end} bytes: some of the key is shown");
-            }
-        }
-        let mut learned = Known::new(&STD_RULES);
-        learn_text(stored, &mut learned);
-        assert!(learned.entries().is_empty(), "{case}");
-    });
-    // what only looks like it stays
-    let kind = ["PRIVATE", "KEY"].join(" ");
-    for text in [
-        format!("client_secret=[REDACTED:SECRET] {kind}----- is what is left of it\n{}", plain_lines(300)),
-        format!("[REDACTED:SECRET] {kind}\n{lines}"),
-        format!("[REDACTED:SECRET]\n{kind}-----\n{lines}"),
-        format!("[REDACTED:SECRET] and {kind}-----\n{lines}"),
-    ] {
-        assert_same(&redacted(&text, known(&[]), "no header"), &text, "no header");
-    }
-}
-
-/// An image's URL goes on to the next blank, which is in a key's header if that comes right after it.
 #[test]
 fn audit_46_a_key_right_after_an_image_is_hidden() {
     let lines = make_b64_lines(25, 64, 5);
@@ -1872,15 +1825,6 @@ fn audit_43_a_prefix_waits_for_the_end_line_of_a_key() {
     assert_the_end_counts("a key in a string", &quoted, [&format!("{end}\"}}"), "\"}"], &none);
 }
 
-#[test]
-fn audit_43_a_prefix_waits_for_the_end_of_a_data_url() {
-    let none = Known::new(&STD_RULES);
-    let url = format!("data:image/png;https://user:{}@example.org/{}", mixed(), "q7RtZk29".repeat(700));
-    assert_the_end_counts("a data URL", &format!("see {url}"), [",", ";"], &none);
-    assert_the_end_counts("only a data URL", &url, [",", ";"], &none);
-    assert_the_end_counts("one in a string", &format!("{{\"url\":\"{url}"), [",\"}", ";\"}"], &none);
-}
-
 /// Writes documents of all kinds: fields, references, images, credentials, keys and JSON in strings, spelled with and
 /// without escapes, and broken.
 struct Documents(Records);
@@ -2104,4 +2048,18 @@ fn audit_43_bench_a_prefix_takes_half_of_the_time_of_the_whole_text_at_most() {
         println!("{case}: {prefix:.3} ms for the prefix, {whole:.3} ms for the whole text, {:.3} of it", prefix / whole);
         assert!(prefix <= whole / 2.0, "{case}: {prefix:.3} ms of {whole:.3} ms");
     }
+}
+
+/// The last piece may have no more than what the one before it left out at its end.
+#[test]
+fn audit_46_a_value_at_the_very_end_of_a_long_text_is_known() {
+    let secret = mixed();
+    let line = format!("client_secret={secret}");
+    in_parallel((0..8).collect(), |&more| {
+        let text = [&plain_lines(MAX_TEXT_BYTES + more - line.len() - 1), "\n", &line].concat();
+        assert_eq!(text.len(), MAX_TEXT_BYTES + more);
+        let mut learned = Known::new(&STD_RULES);
+        learn_plain(&text, &mut learned).unwrap();
+        assert!(learned.entries().iter().any(|(value, _)| *value == secret), "{more} bytes over");
+    });
 }
