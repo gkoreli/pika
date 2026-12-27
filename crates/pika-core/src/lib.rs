@@ -45,7 +45,6 @@ pub const DEFAULT_RPC_MAX_BATCH_BYTES: usize = 32 << 20;
 pub const DEFAULT_FLUSH_HOT_BYTES: usize = 4 << 20;
 pub const DEFAULT_FAN_IN: usize = 4;
 pub const DEFAULT_MAX_SPLIT_DOCS: usize = 100_000;
-pub const DEFAULT_MAX_PDC_FETCHES: usize = 64;
 pub const DEFAULT_HOT_SCAN_BUDGET_BYTES: usize = 16 << 20;
 pub const DEFAULT_HOT_SCAN_BUDGET_MS: u64 = 200;
 pub const DEFAULT_PIN_TTL_MS: i64 = 600_000;
@@ -76,7 +75,6 @@ pub struct EngineConfig {
     pub flush_hot_bytes: usize,
     pub fan_in: usize,
     pub max_split_docs: usize,
-    pub max_pdc_fetches: usize,
     pub hot_scan_budget_bytes: usize,
     pub hot_scan_budget_ms: u64,
     pub pin_ttl_ms: i64,
@@ -110,7 +108,6 @@ impl Default for EngineConfig {
             flush_hot_bytes: DEFAULT_FLUSH_HOT_BYTES,
             fan_in: DEFAULT_FAN_IN,
             max_split_docs: DEFAULT_MAX_SPLIT_DOCS,
-            max_pdc_fetches: DEFAULT_MAX_PDC_FETCHES,
             hot_scan_budget_bytes: DEFAULT_HOT_SCAN_BUDGET_BYTES,
             hot_scan_budget_ms: DEFAULT_HOT_SCAN_BUDGET_MS,
             pin_ttl_ms: DEFAULT_PIN_TTL_MS,

@@ -72,6 +72,7 @@ pub struct SearchPlanRpcReq {
 #[allow(clippy::large_enum_variant)]
 pub enum SearchResolveRpcReq {
     ResolveGroups(ResolveGroupsInput),
+    /// Sent by a Worker of 0.9.1, not by this build.
     LoadSessionMetas { sids: BTreeSet<u32> },
     CatalogRev,
 }
@@ -210,7 +211,6 @@ pub fn search_params_from_query_map<'a>(
 /// (outside `PikaDO`) via [`SearchCatalog`], returning `(json_payload, r2_collect_ms, r2_project_ms)`.
 #[allow(clippy::too_many_arguments)]
 pub async fn worker_execute_search<C: SearchCatalog, O: Objects, Z: ZstdCodec>(
-    cfg: &EngineConfig,
     catalog: &C,
     objs: &O,
     codec: &Z,
@@ -221,7 +221,7 @@ pub async fn worker_execute_search<C: SearchCatalog, O: Objects, Z: ZstdCodec>(
 ) -> CoreResult<(Value, f64, f64)> {
     let _permit = caps.try_acquire(MemOpClass::EdgeSearch)?;
     let (res, r2_collect_ms, r2_project_ms) =
-        run_search_with_catalog(cfg, catalog, objs, codec, clock, params).await?;
+        run_search_with_catalog(catalog, objs, codec, clock, params).await?;
     let mut val = serde_json::to_value(&res).map_err(|e| CoreError::Internal(e.into()))?;
     if scope != ReadScope::Owner {
         scrub_content(&mut val)?;
@@ -264,27 +264,6 @@ impl<M: Meta> SearchCatalog for LocalSplitSearchCatalog<'_, M> {
             .map_err(|e| CoreError::Internal(e.into()))?
         {
             SearchResolveRpcResp::Resolved(out) => Ok(out),
-            _ => Err(CoreError::Internal(anyhow::anyhow!(
-                "unexpected search-resolve response variant"
-            ))),
-        }
-    }
-
-    async fn load_session_metas(
-        &self,
-        sids: &BTreeSet<u32>,
-    ) -> CoreResult<HashMap<u32, SessionMeta>> {
-        let req_bytes =
-            serde_json::to_vec(&SearchResolveRpcReq::LoadSessionMetas { sids: sids.clone() })
-                .map_err(|e| CoreError::Internal(e.into()))?;
-        let wire_req: SearchResolveRpcReq =
-            serde_json::from_slice(&req_bytes).map_err(|e| CoreError::Internal(e.into()))?;
-        let resp = do_search_resolve(self.meta, &wire_req)?;
-        let resp_bytes = serde_json::to_vec(&resp).map_err(|e| CoreError::Internal(e.into()))?;
-        match serde_json::from_slice::<SearchResolveRpcResp>(&resp_bytes)
-            .map_err(|e| CoreError::Internal(e.into()))?
-        {
-            SearchResolveRpcResp::SessionMetas(m) => Ok(m.into_iter().collect()),
             _ => Err(CoreError::Internal(anyhow::anyhow!(
                 "unexpected search-resolve response variant"
             ))),

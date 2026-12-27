@@ -5,13 +5,11 @@ use common::{
     cookie_origin_hdrs, extract_cookie_pair, gzip_bytes, json_body, pbkdf2_hash, session_hdr,
     sign_node_join, user_msg,
 };
-use pika_core::catalog::get_u64_setting;
 use pika_core::fold::SessionDayAgg;
 use pika_core::traits::{Clock, Meta, MetaRead, Objects, SqlVal};
 use pika_core::util::base64url_encode;
 use pika_core::CoreError;
 use pika_edge::auth::{AuthMode, CookieSecure, WorkerConfig, mint_owner_token};
-use pika_edge::durable_object::SETTING_SEARCH_BUSY_FLUSH;
 use pika_edge::handlers::{HttpRequest, HttpResponse, handle_http_request};
 use pika_edge::jobs::JobMessage;
 use pika_edge::read::{SearchQuery, handle_search};
@@ -913,6 +911,7 @@ async fn group7_remediation_item_coverage() {
 // =========================================================================
 
 async fn verify_r4_search(h: &mut WorkerHarness, auth_hdr: &str) {
+    assert_eq!(h.get("/api/v1/search?q=needle_tok&sort=bogus").await.status, 400);
     let p1 = h.get_auth("/api/node/agent/search?q=needle_tok&limit=2", auth_hdr).await;
     assert_eq!(p1.status, 200);
     let p1_j = json_body(&p1);
@@ -1051,57 +1050,6 @@ async fn group8_r4_visibility_search_and_image_header_regressions() {
     h.engine_cfg.hot_scan_budget_bytes = prev_budget;
     h.drain_immediate_jobs().await;
     verify_r4_search(&mut h, &auth_dev).await;
-}
-
-#[tokio::test]
-async fn group9_search_stale_rules_ver_max_pdc_fetches_returns_503() {
-    let mut h = WorkerHarness::none_auth();
-    let (nid, dev_tok) = h.create_node("r5-dev", true, None).await;
-    let auth_dev = format!("Bearer {dev_tok}");
-    let pub_key = pika_core::util::local_project_key(&nid, "/w/pubproj");
-    assert_eq!(h.patch_json("/api/v1/settings/publishing", vec![], json!({"projectKey": pub_key, "published": true})).await.status, 200);
-
-    let streams = json!({
-        "streams": [
-            session_stream("stale-s1", "/w/pubproj", "2026-06-02T10:00:00Z", vec![user_msg("m1", "2026-06-02T10:00:01Z", "first doc stale_pdc_limit_tok")]),
-            session_stream("stale-s2", "/w/pubproj", "2026-06-02T10:00:02Z", vec![user_msg("m2", "2026-06-02T10:00:03Z", "second doc stale_pdc_limit_tok")]),
-            session_stream("stale-s3", "/w/pubproj", "2026-06-02T10:00:04Z", vec![user_msg("m3", "2026-06-02T10:00:05Z", "third doc stale_pdc_limit_tok")]),
-        ]
-    });
-    assert_eq!(h.ingest_batch(&auth_dev, streams).await.status, 200);
-
-    h.queued.clear();
-    h.queued.push((JobMessage::FlushHot { uid: "default".into(), force_all: true, req_id: None }, None));
-    h.drain_immediate_jobs().await;
-    assert!(h.queued.is_empty());
-
-    h.exec("UPDATE index_segments SET rules_ver = 1", &[]);
-    let prev_max = h.engine_cfg.max_pdc_fetches;
-    h.engine_cfg.max_pdc_fetches = 1;
-
-    let resps = [
-        ("owner", h.get("/api/v1/search?q=stale_pdc_limit_tok&limit=2").await),
-        ("agent", h.get_auth("/api/node/agent/search?q=stale_pdc_limit_tok&limit=2", &auth_dev).await),
-        ("public", h.get("/api/public/search?q=stale_pdc_limit_tok&limit=2").await),
-    ];
-    for (label, resp) in resps {
-        assert_eq!(resp.status, 503, "{label}");
-        assert_eq!(resp.header("retry-after"), None, "{label}");
-        let body = json_body(&resp);
-        assert_eq!(body["error"], "service_unavailable", "{label}");
-        assert!(body["message"].as_str().unwrap_or("").contains("max_pdc_fetches"), "{label}: {body}");
-    }
-    assert!(!h.queued.iter().any(|(j, _)| matches!(j, JobMessage::FlushHot { .. })));
-    assert_eq!(h.meta.read(|r| get_u64_setting(r, SETTING_SEARCH_BUSY_FLUSH)).unwrap(), None);
-
-    let bad_req = h.get("/api/v1/search?q=stale_pdc_limit_tok&sort=bogus").await;
-    assert_eq!(bad_req.status, 400);
-    assert_eq!(json_body(&bad_req)["error"], "bad_request");
-
-    h.engine_cfg.max_pdc_fetches = prev_max;
-    assert_eq!(h.get("/api/v1/search?q=stale_pdc_limit_tok&limit=2").await.status, 200);
-    assert_eq!(h.get_auth("/api/node/agent/search?q=stale_pdc_limit_tok&limit=2", &auth_dev).await.status, 200);
-    assert_eq!(h.get("/api/public/search?q=stale_pdc_limit_tok&limit=2").await.status, 200);
 }
 
 #[tokio::test]

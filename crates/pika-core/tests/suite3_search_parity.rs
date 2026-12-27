@@ -6,7 +6,6 @@
 //! - Zero `.ppos` Range GETs on single-token / empty-intersection queries
 //! - `group=session` + `R(pub) -> C(priv) -> G(pub)` `exclude=R` visibility-stopped `root_of`
 //! - Tombstone purge (`index_dead_upto` / `index_dead_doc`) to `0` rows with zero R2 reads during GC check
-//! - All-caller `.pdc` sibling-scope query-time scrubbing & `MAX_PDC_FETCHES` `503`
 //! - In-memory `memory/search` BM25, fallback modes, validation parity, and `SqliteFts5` parity
 
 mod common;
@@ -35,7 +34,7 @@ use pika_core::search_index::{
     purge_eligible_tombstones, sweep_search_tombstones, tombstone_gc_status,
 };
 use pika_core::search_seam::{
-    Retraction, SearchDoc, SearchKind, add_search_docs, retract_dream_upto, retract_search,
+    Retraction, SearchKind, add_search_docs, retract_dream_upto, retract_search,
 };
 use pika_core::tokenizer::{
     Piece, is_cjk, parse_search_query, parsed_query_matches_text, pieces, tokenize,
@@ -331,12 +330,6 @@ impl SqliteTokenizerHandle {
 
 fn s3_harness() -> CoreHarness {
     CoreHarness::with_clock(1_000_000)
-}
-
-fn stale_doc(at_ms: i64, sid: u32, seq: u32, part: u16, kind: SearchKind, eid: Option<&str>, text: &str) -> SearchDoc {
-    let mut d = make_search_doc(at_ms, sid, seq, part, kind, eid, text);
-    d.rules_ver = 1;
-    d
 }
 
 fn patch_pix_footer(orig: &[u8], mutate: impl FnOnce(&mut PixFooter)) -> Vec<u8> {
@@ -972,53 +965,6 @@ async fn suite3_tombstone_purge_to_zero_rows_with_zero_r2_reads_and_sla() {
 }
 
 // ============================================================================
-// Test 6: All-caller `.pdc` sibling-scope scrubbing (`rules_ver < RULES_VERSION`),
-// drop/backfill, and `MAX_PDC_FETCHES` `503`
-// ============================================================================
-
-#[tokio::test]
-async fn suite3_stale_rules_ver_pdc_sibling_scope_scrubbing_and_503() {
-    let mut h = s3_harness();
-    let secret = format!("pko_{}", "0123456789abcdef0123456789abcdef0123456789A");
-    let secret_query_tok = format!("pko_{}", "matchsecret00000000000000000000000000000000");
-
-    h.meta
-        .tx(|tx| {
-            catalog::set_published_projects(
-                tx,
-                &["repo:https://github.com/org/p".to_owned()].into_iter().collect(),
-            )?;
-            seed_session(tx, 1, "s1", Some("p"), Some("Title"), None, 20_000, 10)?;
-            let mut docs = vec![
-                stale_doc(20_000, 1, 1, 0, SearchKind::ToolCall, Some("e1"), &format!("part0 prefix {secret} matchme")),
-                stale_doc(20_000, 1, 1, 1, SearchKind::Assistant, Some("e1"), &format!("part1 {secret} surviving_term")),
-                stale_doc(25_000, 1, 5, 0, SearchKind::User, Some("e5"), "clean hit visible_marker"),
-            ];
-            let padded = format!("{} {secret}", "x ".repeat((SearchKind::ToolCall.cap() / 2).saturating_sub(40)));
-            for seq in 10..16u32 {
-                docs.push(stale_doc(30_000 + i64::from(seq), 1, seq, 0, SearchKind::ToolCall, Some(&format!("e{seq}")), &format!("{padded} {secret_query_tok}")));
-            }
-            add_search_docs(tx, &docs)?;
-            Ok(())
-        })
-        .unwrap();
-    h.flush_hot(true).await;
-
-    for scope in [ReadScope::Owner, ReadScope::Public, ReadScope::Agent] {
-        let page = h.search_entries(&SearchRequestParams { q: Some("surviving_term"), scope, ..Default::default() }).await;
-        assert_eq!(page.items.len(), 1);
-        assert!(!page.items[0].snippet.contains("pko_"), "leaked secret in {scope:?}: {}", page.items[0].snippet);
-    }
-
-    let zp = h.search_entries(&SearchRequestParams { q: Some(&secret_query_tok), limit: Some(2), ..Default::default() }).await;
-    assert!(zp.items.is_empty());
-
-    h.cfg.max_pdc_fetches = 3;
-    let err = h.search(&SearchRequestParams { q: Some(&secret_query_tok), limit: Some(2), ..Default::default() }).await.unwrap_err();
-    assert_eq!(err.http_status(), 503);
-}
-
-// ============================================================================
 // Test 7: `memory/search` unit & SQLite FTS5 parity (`<= 1,400` notes)
 // ============================================================================
 
@@ -1083,52 +1029,6 @@ fn suite3_memory_search_bm25_and_sqlite_fts5_parity() {
         .unwrap()
         .unwrap_err();
     assert_eq!(bad_limit.http_status(), 400);
-}
-
-// ============================================================================
-// Test 8 (Regression): Hot stale-`rules_ver` sibling-scope scrub across cur: cursor
-// ============================================================================
-
-#[tokio::test]
-async fn suite3_hot_stale_rules_ver_cursor_sibling_scope_no_leak() {
-    let h = s3_harness();
-    let secret = "HOTSECRETVALUE999";
-
-    h.meta
-        .tx(|tx| {
-            catalog::set_published_projects(
-                tx,
-                &["repo:https://github.com/org/p".to_owned()].into_iter().collect(),
-            )?;
-            seed_session(tx, 1, "s1", Some("p"), Some("Hot Cursor"), None, 90_000, 10)?;
-            add_search_docs(
-                tx,
-                &[
-                    stale_doc(90_000, 1, 9, 0, SearchKind::Assistant, Some("e9"), &format!("hot_cursor_probe {secret}")),
-                    stale_doc(90_000, 1, 9, 1, SearchKind::ToolCall, Some("e9"), &format!("hot_cursor_probe\napi_key: {secret}")),
-                    make_search_doc(80_000, 1, 8, 0, SearchKind::User, Some("e8"), "hot_cursor_probe clean_tail"),
-                ],
-            )?;
-            Ok(())
-        })
-        .unwrap();
-
-    for scope in [ReadScope::Owner, ReadScope::Public, ReadScope::Agent] {
-        let page1 = h.search_entries(&SearchRequestParams { q: Some("hot_cursor_probe"), limit: Some(1), scope, ..Default::default() }).await;
-        assert_eq!((page1.items.len(), page1.items[0].key.seq, page1.items[0].key.part), (1, 9, 1));
-        assert!(!page1.items[0].snippet.contains(secret), "page 1 leaked raw secret in {scope:?}: {}", page1.items[0].snippet);
-        let c1 = page1.next_cursor.expect("expected next_cursor after part=1");
-
-        let page2 = h.search_entries(&SearchRequestParams { q: Some("hot_cursor_probe"), limit: Some(1), cursor: Some(&c1), scope, ..Default::default() }).await;
-        assert_eq!((page2.items.len(), page2.items[0].key.seq, page2.items[0].key.part), (1, 9, 0));
-        assert!(!page2.items[0].snippet.contains(secret), "page 2 leaked sibling echo in {scope:?}: {}", page2.items[0].snippet);
-        assert!(page2.items[0].snippet.contains("[REDACTED"), "expected [REDACTED...] marker in page 2 snippet for {scope:?}");
-
-        for cur in [None, Some(c1.as_str())] {
-            let sp = h.search_entries(&SearchRequestParams { q: Some(secret), limit: Some(1), cursor: cur, scope, ..Default::default() }).await;
-            assert!(sp.items.is_empty(), "stale hot secret matched in {scope:?} (cursor={cur:?}): {:?}", sp.items);
-        }
-    }
 }
 
 // ============================================================================
@@ -1272,7 +1172,7 @@ async fn suite3_missing_and_corrupt_index_objects_return_503() {
                 tx,
                 &[
                     make_search_doc(10_000, 1, 0, 0, SearchKind::User, Some("e0"), "alpha_fault_probe alpha beta"),
-                    stale_doc(10_001, 1, 1, 0, SearchKind::Assistant, Some("e1"), "beta_stale_probe gamma"),
+                    make_search_doc(10_001, 1, 1, 0, SearchKind::Assistant, Some("e1"), "beta_stale_probe gamma"),
                 ],
             )?;
             Ok(())
@@ -1603,17 +1503,14 @@ async fn suite3_adversarial_merge_index_segments_corrupt_inputs_never_panic_or_o
 }
 
 /// RFC-009 §3.2 seam 5 / §8 Step 1 mandatory test:
-/// Inject invalid `.pdc` `kind` bytes (`5` and `255`) across ALL 3 production `ValidatedPdcReader`
-/// sites (`ops.rs:1032` compaction, `pipeline.rs:2147` stale-rules sibling re-redaction, and
-/// `pipeline.rs:2222` current-rules candidate fetch), verifying fail-closed rejection and zero
-/// corrupt segments published.
+/// Inject invalid `.pdc` `kind` bytes (`5` and `255`) across BOTH production `ValidatedPdcReader`
+/// sites (`ops.rs` compaction and the candidate fetch of `pipeline.rs`), verifying fail-closed
+/// rejection and zero corrupt segments published.
 #[tokio::test]
-async fn suite3_invalid_pdc_kind_rejected_across_all_three_production_paths() {
+async fn suite3_invalid_pdc_kind_rejected_across_both_production_paths() {
     use pika_core::catalog::list_index_segments;
     use pika_core::index_triplet_keys;
-    use pika_core::redact::RULES_VERSION;
     use pika_core::search_index::codec::{PdcDoc, PdcWriter};
-    use pika_core::search_seam::SearchDoc;
 
     for bad_kind in [5u8, 255u8] {
         // --- Path 1: ops.rs:1032 (merge_index_segments / execute_compact_splits) ---
@@ -1688,51 +1585,7 @@ async fn suite3_invalid_pdc_kind_rejected_across_all_three_production_paths() {
             assert!(remaining.contains(&seg2.id));
         }
 
-        // --- Path 2: pipeline.rs:2147 (stale rules_ver < RULES_VERSION sibling re-redaction) ---
-        {
-            let h = s3_harness();
-            let mut stale_doc: SearchDoc = make_search_doc(
-                20_000,
-                1,
-                0,
-                0,
-                SearchKind::Assistant,
-                Some("e-stale"),
-                "quartz stale candidate",
-            );
-            stale_doc.rules_ver = RULES_VERSION.saturating_sub(1);
-            h.meta
-                .tx(|tx| {
-                    seed_session(tx, 1, "s-stale", Some("p"), Some("Stale"), None, 50_000, 1)?;
-                    add_search_docs(tx, &[stale_doc])?;
-                    Ok(())
-                })
-                .unwrap();
-            let seg = h.flush_hot(true).await.unwrap();
-
-            let (_, _, pdc_key) = index_triplet_keys("default", &seg.id);
-            let mut w = PdcWriter::new(&h.codec);
-            w.push(&PdcDoc::<u8> {
-                part: 0,
-                kind: bad_kind,
-                entry_id: Some("e-stale".into()),
-                text: "quartz stale candidate".into(),
-            })
-            .unwrap();
-            h.objs.insert(pdc_key, w.finish().unwrap());
-
-            let err = h
-                .search(&SearchRequestParams {
-                    q: Some("quartz"),
-                    ..Default::default()
-                })
-                .await
-                .unwrap_err();
-            assert_eq!(err.http_status(), 503);
-            assert!(err.to_string().contains("invalid pdc kind"), "{err}");
-        }
-
-        // --- Path 3: pipeline.rs:2222 (current rules_ver == RULES_VERSION candidate fetch) ---
+        // --- Path 2: pipeline.rs (candidate fetch) ---
         {
             let h = s3_harness();
             h.meta

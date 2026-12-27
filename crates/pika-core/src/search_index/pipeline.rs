@@ -14,9 +14,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::catalog::{self, SETTING_CATALOG_REV, chunk_params, placeholders};
 use crate::fold::{MARK_END, MARK_START, TITLE_CHARS};
-use crate::redact::{self, PikaScope};
+use crate::redact::PikaScope;
 use crate::search_seam::{DocKey, SearchKind};
-use crate::tokenizer::{ParsedQuery, QueryToken, Token, parsed_query_matches_tokens, tokenize};
+use crate::tokenizer::{ParsedQuery, QueryToken, Token, tokenize};
 use crate::traits::{Clock, MetaRead, MetaReadExt, Objects, SqlVal, ZstdCodec, assert_bind_limit};
 use crate::util::{base64_decode, base64url_encode, escape_html, format_iso_ms};
 use crate::{CoreError, CoreResult, EngineConfig, index_triplet_keys, sql_params};
@@ -43,9 +43,11 @@ pub const SNIPPET_TOKENS: usize = 24;
 pub const RECENCY_SECS: f64 = 30.0 * 86_400.0;
 pub const MAX_TREE_DEPTH: usize = 32;
 const SEARCH_HOT_SQL_PAGE_LIMIT: usize = 16;
-/// Hard serialized JSON-escaped text ceiling across `hot_docs` + `hot_siblings` + stale
-/// `skipped_for_cursor` inside `begin_search` (`RFC-009` §6.1 `4A.2`).
+/// Hard serialized JSON-escaped text ceiling of `hot_docs` inside `begin_search` (`RFC-009` §6.1
+/// `4A.2`).
 pub const MAX_SEARCH_PLAN_HOT_JSON_BYTES: usize = 2 * 1024 * 1024;
+/// [`SearchPlan::max_pdc_fetches`], the limit of 0.9.1.
+const PEER_MAX_PDC_FETCHES: usize = 64;
 
 const CURSOR_PREFIX: &str = "cur:";
 const HIDDEN_FILTER_SQL: &str =
@@ -362,13 +364,14 @@ pub struct SearchPlan {
     pub dead_docs: BTreeSet<(u32, u32, u16)>,
     pub active_segments: Vec<IndexSegmentInfo>,
     pub hot_docs: Vec<HotDocEntry>,
-    /// Sibling `search_hot` parts for `(sid, seq)` entries in `hot_docs` with
-    /// `rules_ver < redact::RULES_VERSION` whose other parts had `key >= cursor_key`.
-    #[serde(default, with = "serde_kv_map")]
-    pub hot_siblings: HashMap<(u32, u32), Vec<HotDocEntry>>,
     pub total_corpus_docs: u64,
     pub total_corpus_tokens: u64,
+    /// Always `false`, and read by nothing here: a Worker of 0.9.1 requires it, and collects no
+    /// more than a page then.
+    #[serde(default)]
     pub has_stale_rules_ver: bool,
+    /// Like `has_stale_rules_ver`. A Worker of 0.9.1 puts its own limit in its place.
+    #[serde(default)]
     pub max_pdc_fetches: usize,
 }
 
@@ -377,7 +380,6 @@ pub enum CandidateSource {
     Hot,
     Split {
         seg_id: String,
-        local_ord: u32,
         pdc_block: u32,
         pdc_slot: u16,
     },
@@ -400,7 +402,6 @@ pub struct Candidate {
     pub key: DocKey,
     pub kind: Option<SearchKind>,
     pub entry_id: Option<String>,
-    pub rules_ver: u32,
     pub dl: u32,
     pub rank: f64,
     pub source: CandidateSource,
@@ -410,8 +411,6 @@ pub struct Candidate {
 #[derive(Clone, Debug)]
 pub struct CandidateWindow {
     pub candidates: Vec<Candidate>,
-    pub exhausted_early: bool,
-    pub last_checked_key: Option<DocKey>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -442,10 +441,14 @@ pub struct ResolveGroupsInput {
     pub req: SearchRequest,
     pub now_ms: i64,
     pub catalog_rev: u64,
+    /// Always `false`, and read by nothing here: a Durable Object of 0.9.1 requires it, and answers
+    /// with one page then.
+    #[serde(default)]
     pub has_stale_rules_ver: bool,
     pub candidates: Vec<CandidateKeyRank>,
+    /// Always `false`: a Durable Object of 0.9.1 requires it, and only sends it back.
+    #[serde(default)]
     pub exhausted_early: bool,
-    pub last_checked_key: Option<DocKey>,
 }
 
 impl ResolveGroupsInput {
@@ -454,7 +457,7 @@ impl ResolveGroupsInput {
             req: plan.req.clone(),
             now_ms: plan.now_ms,
             catalog_rev: plan.catalog_rev,
-            has_stale_rules_ver: plan.has_stale_rules_ver,
+            has_stale_rules_ver: false,
             candidates: window
                 .candidates
                 .iter()
@@ -465,8 +468,7 @@ impl ResolveGroupsInput {
                     rank: c.rank,
                 })
                 .collect(),
-            exhausted_early: window.exhausted_early,
-            last_checked_key: window.last_checked_key,
+            exhausted_early: false,
         }
     }
 }
@@ -486,8 +488,9 @@ pub enum CompactProjectionPlan {
     Entries {
         limit: usize,
         candidate_indices: Vec<usize>,
+        /// Always `false`: a Worker of 0.9.1 requires it, and looks for no more hits then.
+        #[serde(default)]
         exhausted_early: bool,
-        last_checked_key: Option<DocKey>,
     },
     Sessions {
         limit: usize,
@@ -515,8 +518,7 @@ impl ResolveGroupsOutput {
             CompactProjectionPlan::Entries {
                 limit,
                 candidate_indices,
-                exhausted_early,
-                last_checked_key,
+                ..
             } => {
                 let mut candidates = Vec::with_capacity(candidate_indices.len());
                 for idx in candidate_indices {
@@ -527,12 +529,7 @@ impl ResolveGroupsOutput {
                         groups: Vec::new(),
                         session_meta: self.session_meta,
                     },
-                    ProjectionPlan::Entries {
-                        limit,
-                        candidates,
-                        exhausted_early,
-                        last_checked_key,
-                    },
+                    ProjectionPlan::Entries { limit, candidates },
                 ))
             }
             CompactProjectionPlan::Sessions { limit, groups } => {
@@ -579,12 +576,6 @@ pub trait SearchCatalog: crate::traits::MaybeSend + crate::traits::MaybeSync {
         input: &ResolveGroupsInput,
     ) -> impl std::future::Future<Output = CoreResult<ResolveGroupsOutput>> + crate::traits::MaybeSend;
 
-    fn load_session_metas(
-        &self,
-        sids: &BTreeSet<u32>,
-    ) -> impl std::future::Future<Output = CoreResult<HashMap<u32, SessionMeta>>>
-    + crate::traits::MaybeSend;
-
     fn current_catalog_rev(
         &self,
     ) -> impl std::future::Future<Output = CoreResult<u64>> + crate::traits::MaybeSend;
@@ -609,8 +600,6 @@ pub enum ProjectionPlan {
     Entries {
         limit: usize,
         candidates: Vec<Candidate>,
-        exhausted_early: bool,
-        last_checked_key: Option<DocKey>,
     },
     Sessions {
         limit: usize,
@@ -639,7 +628,6 @@ pub enum ProjectedHits {
     Entries {
         hits: Vec<ProjectedEntry>,
         has_more: bool,
-        need_backfill_cursor: Option<DocKey>,
     },
     Sessions {
         groups: Vec<ProjectedGroup>,
@@ -744,11 +732,10 @@ pub fn begin_search(
             dead_docs: BTreeSet::new(),
             active_segments: Vec::new(),
             hot_docs: Vec::new(),
-            hot_siblings: HashMap::new(),
             total_corpus_docs: 0,
             total_corpus_tokens: 0,
             has_stale_rules_ver: false,
-            max_pdc_fetches: cfg.max_pdc_fetches,
+            max_pdc_fetches: PEER_MAX_PDC_FETCHES,
         });
     }
 
@@ -765,7 +752,6 @@ pub fn begin_search(
     let mut total_seg_docs = 0u64;
     let mut total_seg_tokens = 0u64;
     let mut active_segments = Vec::new();
-    let mut has_stale_rules_ver = false;
 
     for row in &all_segs {
         let seg = IndexSegmentInfo::from_row(row)?;
@@ -777,22 +763,9 @@ pub fn begin_search(
         if req.group == GroupMode::Entry
             && req.sort == SortOrder::Newest
             && let Some(cursor_key) = req.cursor
+            && seg.min_key >= cursor_key
         {
-            // For stale `rules_ver < RULES_VERSION`, skip ONLY on strict `>` over
-            // `(at_ms, sid, seq)` so sibling parts of the cursor entry split across segments
-            // remain available for cross-source sibling redaction (`RFC-009` §6.1 `4A.2`).
-            let skip = if seg.rules_ver < redact::RULES_VERSION {
-                (seg.min_key.at_ms, seg.min_key.sid, seg.min_key.seq)
-                    > (cursor_key.at_ms, cursor_key.sid, cursor_key.seq)
-            } else {
-                seg.min_key >= cursor_key
-            };
-            if skip {
-                continue;
-            }
-        }
-        if seg.rules_ver < redact::RULES_VERSION {
-            has_stale_rules_ver = true;
+            continue;
         }
         active_segments.push(seg);
     }
@@ -803,7 +776,6 @@ pub fn begin_search(
     // (`collect`) already tokenizes every `plan.hot_docs` row and adds exact hot token counts.
     let need_ranking_stats = req.sort == SortOrder::Relevance;
     let mut hot_docs = Vec::new();
-    let mut skipped_for_cursor: Vec<HotDocEntry> = Vec::new();
     let mut seen_hot_keys: BTreeSet<[u8; 18]> = BTreeSet::new();
     let mut hot_corpus_docs = 0u64;
     let mut hot_excluded_tokens_est = 0u64;
@@ -859,74 +831,32 @@ pub fn begin_search(
                 rules_ver: row.rules_ver,
                 text: row.text,
             };
-            let entry_json_bytes = || -> usize {
-                edge_store::redact::json::escaped_json_len(&entry.text)
-                    .saturating_add(
-                        entry
-                            .entry_id
-                            .as_deref()
-                            .map_or(0, edge_store::redact::json::escaped_json_len),
-                    )
-                    .saturating_add(128)
-            };
             if req.group == GroupMode::Entry
                 && req.sort == SortOrder::Newest
                 && let Some(cursor_key) = req.cursor
                 && key >= cursor_key
             {
-                // Buffer cursor-skipped rows ONLY when `rules_ver < RULES_VERSION` so current-version
-                // rows never bloat `skipped_for_cursor` inside `PikaDO`'s 16 MiB pool.
-                if entry.rules_ver < redact::RULES_VERSION {
-                    let next_json = hot_json_bytes.saturating_add(entry_json_bytes());
-                    if next_json > MAX_SEARCH_PLAN_HOT_JSON_BYTES {
-                        return Err(CoreError::BusySearch(
-                            "hot scan JSON budget exceeded, flush scheduled".into(),
-                        ));
-                    }
-                    hot_json_bytes = next_json;
-                    skipped_for_cursor.push(entry);
-                }
                 continue;
             }
-            let next_json = hot_json_bytes.saturating_add(entry_json_bytes());
+            let entry_json_bytes = edge_store::redact::json::escaped_json_len(&entry.text)
+                .saturating_add(
+                    entry
+                        .entry_id
+                        .as_deref()
+                        .map_or(0, edge_store::redact::json::escaped_json_len),
+                )
+                .saturating_add(128);
+            let next_json = hot_json_bytes.saturating_add(entry_json_bytes);
             if next_json > MAX_SEARCH_PLAN_HOT_JSON_BYTES {
                 return Err(CoreError::BusySearch(
                     "hot scan JSON budget exceeded, flush scheduled".into(),
                 ));
             }
             hot_json_bytes = next_json;
-            if entry.rules_ver < redact::RULES_VERSION {
-                has_stale_rules_ver = true;
-            }
             hot_docs.push(entry);
         }
         if fetched < SEARCH_HOT_SQL_PAGE_LIMIT {
             break;
-        }
-    }
-
-    // Preserve all sibling parts of any stale-rules_ver hot `(sid, seq)` matching either
-    // surviving `hot_docs` OR the cursor entry `(at_ms, sid, seq)` so cross-source Split↔Hot
-    // sibling-scope scrubbing never loses earlier/later parts (`RFC-009` §6.1 `4A.2`).
-    let mut hot_siblings: HashMap<(u32, u32), Vec<HotDocEntry>> = HashMap::new();
-    if !skipped_for_cursor.is_empty() {
-        let stale_sid_seqs: BTreeSet<(u32, u32)> = hot_docs
-            .iter()
-            .filter(|h| h.rules_ver < redact::RULES_VERSION)
-            .map(|h| (h.key.sid, h.key.seq))
-            .collect();
-        let cursor_triple = req.cursor.map(|c| (c.at_ms, c.sid, c.seq));
-        for h in skipped_for_cursor {
-            let matches_hot = stale_sid_seqs.contains(&(h.key.sid, h.key.seq));
-            let matches_cursor =
-                cursor_triple == Some((h.key.at_ms, h.key.sid, h.key.seq));
-            if matches_hot || matches_cursor {
-                has_stale_rules_ver = true;
-                hot_siblings
-                    .entry((h.key.sid, h.key.seq))
-                    .or_default()
-                    .push(h);
-            }
         }
     }
 
@@ -952,11 +882,10 @@ pub fn begin_search(
         dead_docs,
         active_segments,
         hot_docs,
-        hot_siblings,
         total_corpus_docs,
         total_corpus_tokens,
-        has_stale_rules_ver,
-        max_pdc_fetches: cfg.max_pdc_fetches,
+        has_stale_rules_ver: false,
+        max_pdc_fetches: PEER_MAX_PDC_FETCHES,
     })
 }
 
@@ -1603,9 +1532,9 @@ async fn eval_split_all_clauses_newest<O: Objects>(
     cursor_cutoff: Option<DocKey>,
     early_cutoff: Option<DocKey>,
     max_needed: usize,
-) -> CoreResult<(Vec<(u32, DocMeta)>, bool)> {
+) -> CoreResult<Vec<DocMeta>> {
     if max_needed == 0 {
-        return Ok((Vec::new(), true));
+        return Ok(Vec::new());
     }
     let (pix_key, ppos_key, _) = index_triplet_keys(uid, &seg.id);
     let mut pix = PixReader::open(objs, &pix_key).await?;
@@ -1615,19 +1544,19 @@ async fn eval_split_all_clauses_newest<O: Objects>(
 
     for clause in &q.clauses {
         if clause.is_unsatisfiable || clause.tokens.is_empty() {
-            return Ok((Vec::new(), false));
+            return Ok(Vec::new());
         }
         if clause.tokens.len() == 1 {
             let Some(m) = eval_split_query_token(objs, &pix, &clause.tokens[0], false).await?
             else {
-                return Ok((Vec::new(), false));
+                return Ok(Vec::new());
             };
             clause_ord_lists.push(m.postings.into_iter().map(|(o, _)| o).collect());
         } else {
             let Some((cand_ords, states_for_clause)) =
                 load_phrase_clause_states(objs, &pix, clause).await?
             else {
-                return Ok((Vec::new(), false));
+                return Ok(Vec::new());
             };
             clause_ord_lists.push(cand_ords);
             phrase_clauses.push(states_for_clause);
@@ -1636,7 +1565,7 @@ async fn eval_split_all_clauses_newest<O: Objects>(
 
     let common_ords = intersect_sorted_ords(clause_ord_lists);
     if common_ords.is_empty() {
-        return Ok((Vec::new(), false));
+        return Ok(Vec::new());
     }
     share_phrase_ppos_bytes(phrase_clauses.iter_mut().flatten().flatten());
 
@@ -1660,7 +1589,6 @@ async fn eval_split_all_clauses_newest<O: Objects>(
 
     let live = SplitLiveFilter::new(seg, allowed_sids, dead_upto, dead_docs);
     let mut matches = Vec::with_capacity(max_needed.min(common_ords.len().saturating_sub(start_idx)));
-    let mut stopped_early = false;
 
     'ords: for &ord in &common_ords[start_idx..] {
         let meta = pix.get_doc_meta(objs, ord).await?;
@@ -1676,7 +1604,6 @@ async fn eval_split_all_clauses_newest<O: Objects>(
         if let Some(cut) = early_cutoff
             && key < cut
         {
-            stopped_early = true;
             break;
         }
         for states in &mut phrase_clauses {
@@ -1684,14 +1611,13 @@ async fn eval_split_all_clauses_newest<O: Objects>(
                 continue 'ords;
             }
         }
-        matches.push((ord, meta));
+        matches.push(meta);
         if matches.len() >= max_needed {
-            stopped_early = true;
             break;
         }
     }
 
-    Ok((matches, stopped_early))
+    Ok(matches)
 }
 
 /// Evaluates all clauses of `q` on a single split for `SortOrder::Relevance` or `GroupMode::Session`.
@@ -1709,7 +1635,7 @@ async fn eval_split_all_clauses<O: Objects>(
     dead_docs: &BTreeSet<(u32, u32, u16)>,
     need_idf: bool,
     min_kept_key: Option<DocKey>,
-) -> CoreResult<(Vec<u64>, Vec<(u32, DocMeta, Vec<u32>)>)> {
+) -> CoreResult<(Vec<u64>, Vec<(DocMeta, Vec<u32>)>)> {
     let n_clauses = q.clauses.len();
     let mut per_clause_df = vec![0u64; n_clauses];
     if let Some(mk) = min_kept_key
@@ -1853,7 +1779,7 @@ async fn eval_split_all_clauses<O: Objects>(
             }
             tfs[*ci] = tf;
         }
-        matches.push((ord, meta, tfs));
+        matches.push((meta, tfs));
     }
     if need_idf && n_clauses == 1 && !phrase_clauses.is_empty() && min_kept_key.is_none() {
         per_clause_df[0] = matches.len() as u64;
@@ -1864,22 +1790,12 @@ async fn eval_split_all_clauses<O: Objects>(
 impl<'a, O: Objects, Z: ZstdCodec> SearchIndex for ObjectSearchIndex<'a, O, Z> {
     async fn collect(&self, plan: &SearchPlan, q: &ParsedQuery) -> CoreResult<CandidateWindow> {
         if plan.allowed_sids.is_empty() || q.has_unsatisfiable() {
-            return Ok(CandidateWindow {
-                candidates: Vec::new(),
-                exhausted_early: false,
-                last_checked_key: None,
-            });
+            return Ok(CandidateWindow { candidates: Vec::new() });
         }
 
         // Fast path: sort=newest & group=entry (zero ranking stats, early stop when unopened.max_key < cutoff).
         if plan.req.sort == SortOrder::Newest && plan.req.group == GroupMode::Entry {
             let need = plan.req.limit + 1;
-            let collect_target = if plan.has_stale_rules_ver {
-                (need * 4).max(128)
-            } else {
-                need
-            };
-
             let mut collected: Vec<Candidate> = Vec::new();
             for h in &plan.hot_docs {
                 let toks = tokenize(&h.text);
@@ -1895,7 +1811,6 @@ impl<'a, O: Objects, Z: ZstdCodec> SearchIndex for ObjectSearchIndex<'a, O, Z> {
                         key: h.key,
                         kind: Some(h.kind),
                         entry_id: h.entry_id.clone(),
-                        rules_ver: h.rules_ver,
                         dl: toks.len() as u32,
                         rank: 0.0,
                         source: CandidateSource::Hot,
@@ -1904,42 +1819,19 @@ impl<'a, O: Objects, Z: ZstdCodec> SearchIndex for ObjectSearchIndex<'a, O, Z> {
                 }
             }
 
-            let current_cutoff = |items: &[Candidate]| -> Option<DocKey> {
-                let mut current_cnt = 0usize;
-                for c in items {
-                    if c.rules_ver >= redact::RULES_VERSION {
-                        current_cnt += 1;
-                        if current_cnt == need {
-                            return Some(c.key);
-                        }
-                    }
-                }
-                if items.len() >= collect_target {
-                    return items.get(collect_target - 1).map(|c| c.key);
-                }
-                None
-            };
-
             collected.sort_by_key(|a| std::cmp::Reverse(a.key.to_be_bytes()));
 
             let mut segs_sorted = plan.active_segments.clone();
             segs_sorted.sort_by_key(|a| std::cmp::Reverse(a.max_key.to_be_bytes()));
 
-            let mut exhausted_early = false;
             for seg in &segs_sorted {
-                let cutoff = current_cutoff(&collected);
+                let cutoff = collected.get(need - 1).map(|c| c.key);
                 if let Some(c) = cutoff
                     && seg.max_key < c
                 {
-                    exhausted_early = true;
                     break;
                 }
-                let max_needed = if seg.rules_ver >= redact::RULES_VERSION {
-                    need
-                } else {
-                    collect_target
-                };
-                let (matches, stopped_in_split) = eval_split_all_clauses_newest(
+                let matches = eval_split_all_clauses_newest(
                     self.objs,
                     &plan.uid,
                     seg,
@@ -1949,24 +1841,19 @@ impl<'a, O: Objects, Z: ZstdCodec> SearchIndex for ObjectSearchIndex<'a, O, Z> {
                     &plan.dead_docs,
                     plan.req.cursor,
                     cutoff,
-                    max_needed,
+                    need,
                 )
                 .await
                 .map_err(map_index_object_err)?;
-                if stopped_in_split {
-                    exhausted_early = true;
-                }
-                for (ord, meta) in matches {
+                for meta in matches {
                     collected.push(Candidate {
                         key: meta.doc_key(),
                         kind: None,
                         entry_id: None,
-                        rules_ver: seg.rules_ver,
                         dl: meta.dl,
                         rank: 0.0,
                         source: CandidateSource::Split {
                             seg_id: seg.id.clone(),
-                            local_ord: ord,
                             pdc_block: meta.pdc_block,
                             pdc_slot: meta.pdc_slot,
                         },
@@ -1982,16 +1869,8 @@ impl<'a, O: Objects, Z: ZstdCodec> SearchIndex for ObjectSearchIndex<'a, O, Z> {
                 collected.dedup_by(|a, b| a.key == b.key);
             }
 
-            let last_checked_key = collected.get(collect_target.saturating_sub(1)).map(|c| c.key);
-            if collected.len() > collect_target {
-                exhausted_early = true;
-                collected.truncate(collect_target);
-            }
-            return Ok(CandidateWindow {
-                candidates: collected,
-                exhausted_early,
-                last_checked_key,
-            });
+            collected.truncate(need);
+            return Ok(CandidateWindow { candidates: collected });
         }
 
         // Relevance or group=session: collect up to RELEVANCE_WINDOW = 20_000 newest filtered live matches
@@ -2002,7 +1881,6 @@ impl<'a, O: Objects, Z: ZstdCodec> SearchIndex for ObjectSearchIndex<'a, O, Z> {
             key: DocKey,
             kind: Option<SearchKind>,
             entry_id: Option<String>,
-            rules_ver: u32,
             dl: u32,
             tfs: Vec<u32>,
             source: CandidateSource,
@@ -2030,7 +1908,6 @@ impl<'a, O: Objects, Z: ZstdCodec> SearchIndex for ObjectSearchIndex<'a, O, Z> {
                     key: h.key,
                     kind: Some(h.kind),
                     entry_id: h.entry_id.clone(),
-                    rules_ver: h.rules_ver,
                     dl: toks.len() as u32,
                     tfs,
                     source: CandidateSource::Hot,
@@ -2086,17 +1963,15 @@ impl<'a, O: Objects, Z: ZstdCodec> SearchIndex for ObjectSearchIndex<'a, O, Z> {
                     clause_dfs[ci] = clause_dfs[ci].saturating_add(df);
                 }
             }
-            for (ord, meta, tfs) in seg_matches {
+            for (meta, tfs) in seg_matches {
                 all_matches.push(RawMatch {
                     key: meta.doc_key(),
                     kind: None,
                     entry_id: None,
-                    rules_ver: seg.rules_ver,
                     dl: meta.dl,
                     tfs,
                     source: CandidateSource::Split {
                         seg_id: seg.id.clone(),
-                        local_ord: ord,
                         pdc_block: meta.pdc_block,
                         pdc_slot: meta.pdc_slot,
                     },
@@ -2125,18 +2000,13 @@ impl<'a, O: Objects, Z: ZstdCodec> SearchIndex for ObjectSearchIndex<'a, O, Z> {
                     key: m.key,
                     kind: m.kind,
                     entry_id: m.entry_id,
-                    rules_ver: m.rules_ver,
                     dl: m.dl,
                     rank: 0.0,
                     source: m.source,
                     inline_text: m.inline_text,
                 })
                 .collect();
-            return Ok(CandidateWindow {
-                candidates,
-                exhausted_early: false,
-                last_checked_key: None,
-            });
+            return Ok(CandidateWindow { candidates });
         }
 
         let n_docs = plan.total_corpus_docs.max(1) as f64;
@@ -2171,7 +2041,6 @@ impl<'a, O: Objects, Z: ZstdCodec> SearchIndex for ObjectSearchIndex<'a, O, Z> {
                     key: m.key,
                     kind: m.kind,
                     entry_id: m.entry_id,
-                    rules_ver: m.rules_ver,
                     dl: m.dl,
                     rank: -score,
                     source: m.source,
@@ -2180,11 +2049,7 @@ impl<'a, O: Objects, Z: ZstdCodec> SearchIndex for ObjectSearchIndex<'a, O, Z> {
             })
             .collect();
 
-        Ok(CandidateWindow {
-            candidates,
-            exhausted_early: false,
-            last_checked_key: None,
-        })
+        Ok(CandidateWindow { candidates })
     }
 
     async fn project(
@@ -2193,8 +2058,41 @@ impl<'a, O: Objects, Z: ZstdCodec> SearchIndex for ObjectSearchIndex<'a, O, Z> {
         q: &ParsedQuery,
         picks: &ProjectionPlan,
     ) -> CoreResult<ProjectedHits> {
-        let (hits, _) = self.project_with_fetches(plan, q, picks).await?;
-        Ok(hits)
+        match picks {
+            ProjectionPlan::Entries { limit, candidates } => {
+                let has_more =
+                    plan.req.sort == SortOrder::Newest && candidates.len() > *limit;
+                let shown = &candidates[..candidates.len().min(*limit)];
+                let frames =
+                    fetch_pdc_frames(self.objs, self.codec, &plan.uid, shown.iter()).await?;
+                let hits = shown
+                    .iter()
+                    .map(|cand| project_candidate(q, cand, &frames))
+                    .collect::<CoreResult<_>>()?;
+                Ok(ProjectedHits::Entries { hits, has_more })
+            }
+            ProjectionPlan::Sessions { limit, groups } => {
+                let shown = &groups[..groups.len().min(*limit)];
+                let members = shown.iter().flat_map(|g| g.members.iter().take(GROUP_HITS));
+                let frames = fetch_pdc_frames(self.objs, self.codec, &plan.uid, members).await?;
+                let groups = shown
+                    .iter()
+                    .map(|g| {
+                        Ok(ProjectedGroup {
+                            root_sid: g.root_sid,
+                            matches: g.members.len() as i64,
+                            hits: g
+                                .members
+                                .iter()
+                                .take(GROUP_HITS)
+                                .map(|cand| project_candidate(q, cand, &frames))
+                                .collect::<CoreResult<_>>()?,
+                        })
+                    })
+                    .collect::<CoreResult<_>>()?;
+                Ok(ProjectedHits::Sessions { groups })
+            }
+        }
     }
 }
 
@@ -2250,27 +2148,20 @@ where
 }
 
 type PdcFrameCache = HashMap<(String, u32), Vec<PdcDoc<SearchKind>>>;
-type StaleScrubCache = HashMap<(i64, u32, u32), BTreeMap<u16, (SearchKind, Option<String>, String)>>;
 
-/// Deduplicates and batch-prefetches `.pdc` readers and frames for current-version Split
-/// candidates with bounded concurrency (`PDC_FETCH_CONCURRENCY`), coalescing adjacent blocks.
-async fn prefetch_current_pdc_frames<O: Objects, Z: ZstdCodec>(
+/// Fetches the `.pdc` frames of all Split candidates, each once, with bounded concurrency
+/// (`PDC_FETCH_CONCURRENCY`), coalescing adjacent blocks.
+async fn fetch_pdc_frames<O: Objects, Z: ZstdCodec>(
     objs: &O,
     codec: &Z,
     uid: &str,
-    candidates: &[&Candidate],
-    pdc_cache: &mut HashMap<String, ValidatedPdcReader>,
-    frame_cache: &mut PdcFrameCache,
-) -> CoreResult<()> {
+    candidates: impl Iterator<Item = &Candidate>,
+) -> CoreResult<PdcFrameCache> {
     let mut blocks_by_seg: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
     for cand in candidates {
-        if cand.rules_ver < redact::RULES_VERSION {
-            continue;
-        }
         if let CandidateSource::Split {
             seg_id, pdc_block, ..
         } = &cand.source
-            && !frame_cache.contains_key(&(seg_id.clone(), *pdc_block))
         {
             blocks_by_seg
                 .entry(seg_id.clone())
@@ -2278,31 +2169,21 @@ async fn prefetch_current_pdc_frames<O: Objects, Z: ZstdCodec>(
                 .insert(*pdc_block);
         }
     }
-    if blocks_by_seg.is_empty() {
-        return Ok(());
-    }
 
-    // 1. Open missing `.pdc` readers concurrently.
-    let missing_segs: Vec<String> = blocks_by_seg
+    // 1. Open the `.pdc` readers concurrently.
+    let open_futs: Vec<_> = blocks_by_seg
         .keys()
-        .filter(|s| !pdc_cache.contains_key(*s))
         .cloned()
+        .map(|seg_id| async move {
+            let (_, _, pdc_key) = index_triplet_keys(uid, &seg_id);
+            let reader = ValidatedPdcReader::open(objs, &pdc_key)
+                .await
+                .map_err(map_index_object_err)?;
+            Ok::<_, CoreError>((seg_id, reader))
+        })
         .collect();
-    if !missing_segs.is_empty() {
-        let open_futs: Vec<_> = missing_segs
-            .into_iter()
-            .map(|seg_id| async move {
-                let (_, _, pdc_key) = index_triplet_keys(uid, &seg_id);
-                let reader = ValidatedPdcReader::open(objs, &pdc_key)
-                    .await
-                    .map_err(map_index_object_err)?;
-                Ok::<_, CoreError>((seg_id, reader))
-            })
-            .collect();
-        for (seg_id, reader) in try_join_bounded(open_futs, PDC_FETCH_CONCURRENCY).await? {
-            pdc_cache.insert(seg_id, reader);
-        }
-    }
+    let readers: HashMap<String, ValidatedPdcReader> =
+        try_join_bounded(open_futs, PDC_FETCH_CONCURRENCY).await?.into_iter().collect();
 
     // 2. Coalesce contiguous block runs (up to `PDC_COALESCE_MAX_FRAMES`) per segment and fetch
     //    unique frame runs concurrently.
@@ -2325,7 +2206,7 @@ async fn prefetch_current_pdc_frames<O: Objects, Z: ZstdCodec>(
         runs.push((seg_id, run_start, run_end));
     }
 
-    let pdc_ref: &HashMap<String, ValidatedPdcReader> = pdc_cache;
+    let pdc_ref = &readers;
     let fetch_futs: Vec<_> = runs
         .into_iter()
         .map(|(seg_id, b_start, b_end)| async move {
@@ -2339,516 +2220,49 @@ async fn prefetch_current_pdc_frames<O: Objects, Z: ZstdCodec>(
             Ok::<_, CoreError>((seg_id, frames))
         })
         .collect();
+    let mut frame_cache = PdcFrameCache::new();
     for (seg_id, frames) in try_join_bounded(fetch_futs, PDC_FETCH_CONCURRENCY).await? {
         for (blk, docs) in frames {
             frame_cache.insert((seg_id.clone(), blk), docs);
         }
     }
-    Ok(())
+    Ok(frame_cache)
 }
 
-impl<'a, O: Objects, Z: ZstdCodec> ObjectSearchIndex<'a, O, Z> {
-    async fn project_with_fetches(
-        &self,
-        plan: &SearchPlan,
-        q: &ParsedQuery,
-        picks: &ProjectionPlan,
-    ) -> CoreResult<(ProjectedHits, usize)> {
-        let mut pdc_fetches = 0usize;
-        let mut pix_cache: HashMap<String, PixReader> = HashMap::new();
-        let mut pdc_cache: HashMap<String, ValidatedPdcReader> = HashMap::new();
-        let mut frame_cache: PdcFrameCache = HashMap::new();
-        let mut stale_scrub_cache: StaleScrubCache = HashMap::new();
-
-        match picks {
-            ProjectionPlan::Entries {
-                limit,
-                candidates,
-                exhausted_early,
-                last_checked_key,
-            } => {
-                let target_with_more = if plan.req.sort == SortOrder::Relevance {
-                    *limit
-                } else {
-                    limit + 1
-                };
-                let prefetch_slice: Vec<&Candidate> = candidates
-                    .iter()
-                    .take(target_with_more)
-                    .collect();
-                prefetch_current_pdc_frames(
-                    self.objs,
-                    self.codec,
-                    &plan.uid,
-                    &prefetch_slice,
-                    &mut pdc_cache,
-                    &mut frame_cache,
-                )
-                .await?;
-
-                let mut surviving = Vec::with_capacity(target_with_more.min(candidates.len()));
-                let mut last_dropped_key = None;
-
-                for cand in candidates {
-                    if surviving.len() >= target_with_more {
-                        break;
-                    }
-                    if let Some(proj) = project_single_candidate(
-                        self.objs,
-                        self.codec,
-                        plan,
-                        q,
-                        cand,
-                        &mut pdc_fetches,
-                        &mut pix_cache,
-                        &mut pdc_cache,
-                        &mut frame_cache,
-                        &mut stale_scrub_cache,
-                    )
-                    .await
-                    .map_err(map_index_object_err)?
-                    {
-                        surviving.push(proj);
-                    } else {
-                        last_dropped_key = Some(cand.key);
-                    }
-                }
-
-                let has_more = plan.req.sort == SortOrder::Newest && surviving.len() > *limit;
-                let need_backfill_cursor = if plan.req.sort == SortOrder::Newest
-                    && surviving.len() < target_with_more
-                    && *exhausted_early
-                {
-                    last_checked_key.or(last_dropped_key)
-                } else {
-                    None
-                };
-                surviving.truncate(*limit);
-                Ok((
-                    ProjectedHits::Entries {
-                        hits: surviving,
-                        has_more,
-                        need_backfill_cursor,
-                    },
-                    pdc_fetches,
-                ))
-            }
-            ProjectionPlan::Sessions { limit, groups } => {
-                let mut prefetch_refs: Vec<&Candidate> = Vec::new();
-                for group in groups.iter().take(*limit) {
-                    for member in group.members.iter().take(GROUP_HITS) {
-                        prefetch_refs.push(member);
-                    }
-                }
-                prefetch_current_pdc_frames(
-                    self.objs,
-                    self.codec,
-                    &plan.uid,
-                    &prefetch_refs,
-                    &mut pdc_cache,
-                    &mut frame_cache,
-                )
-                .await?;
-
-                let mut out_groups = Vec::with_capacity((*limit).min(groups.len()));
-                for group in groups {
-                    if out_groups.len() >= *limit {
-                        break;
-                    }
-                    let mut group_hits = Vec::with_capacity(GROUP_HITS);
-                    let mut dropped_count = 0i64;
-                    for member in &group.members {
-                        if group_hits.len() >= GROUP_HITS {
-                            break;
-                        }
-                        if let Some(proj) = project_single_candidate(
-                            self.objs,
-                            self.codec,
-                            plan,
-                            q,
-                            member,
-                            &mut pdc_fetches,
-                            &mut pix_cache,
-                            &mut pdc_cache,
-                            &mut frame_cache,
-                            &mut stale_scrub_cache,
-                        )
-                        .await
-                        .map_err(map_index_object_err)?
-                        {
-                            group_hits.push(proj);
-                        } else {
-                            dropped_count += 1;
-                        }
-                    }
-                    if group_hits.is_empty() {
-                        continue;
-                    }
-                    out_groups.push(ProjectedGroup {
-                        root_sid: group.root_sid,
-                        matches: (group.members.len() as i64 - dropped_count).max(1),
-                        hits: group_hits,
-                    });
-                }
-                Ok((
-                    ProjectedHits::Sessions { groups: out_groups },
-                    pdc_fetches,
-                ))
-            }
-        }
-    }
-}
-
-async fn get_or_open_pix<'c, O: Objects>(
-    objs: &O,
-    uid: &str,
-    seg_id: &str,
-    cache: &'c mut HashMap<String, PixReader>,
-) -> CoreResult<&'c mut PixReader> {
-    if !cache.contains_key(seg_id) {
-        let (pix_key, _, _) = index_triplet_keys(uid, seg_id);
-        let reader = PixReader::open(objs, &pix_key).await?;
-        cache.insert(seg_id.to_owned(), reader);
-    }
-    Ok(cache.get_mut(seg_id).unwrap())
-}
-
-async fn get_or_open_pdc<'c, O: Objects>(
-    objs: &O,
-    uid: &str,
-    seg_id: &str,
-    cache: &'c mut HashMap<String, ValidatedPdcReader>,
-) -> CoreResult<&'c mut ValidatedPdcReader> {
-    if !cache.contains_key(seg_id) {
-        let (_, _, pdc_key) = index_triplet_keys(uid, seg_id);
-        let reader = ValidatedPdcReader::open(objs, &pdc_key).await?;
-        cache.insert(seg_id.to_owned(), reader);
-    }
-    Ok(cache.get_mut(seg_id).unwrap())
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn load_split_siblings_for_ord<O: Objects, Z: ZstdCodec>(
-    objs: &O,
-    codec: &Z,
-    plan: &SearchPlan,
-    seg_id: &str,
-    anchor_ord: u32,
-    target_sid: u32,
-    target_seq: u32,
-    pdc_fetches: &mut usize,
-    pix_cache: &mut HashMap<String, PixReader>,
-    pdc_cache: &mut HashMap<String, ValidatedPdcReader>,
-    frame_cache: &mut PdcFrameCache,
-) -> CoreResult<Vec<PdcDoc<SearchKind>>> {
-    *pdc_fetches += 1;
-    if *pdc_fetches > plan.max_pdc_fetches {
-        return Err(CoreError::ServiceUnavailable(
-            "max_pdc_fetches exceeded during stale rules_ver backfill".into(),
-        ));
-    }
-    let (min_block, max_block, metas_for_seq) = {
-        let pix = get_or_open_pix(objs, &plan.uid, seg_id, pix_cache).await?;
-        let doc_count = pix.footer.doc_count;
-        let mut lo = anchor_ord;
-        while lo > 0 {
-            let m = pix.get_doc_meta(objs, lo - 1).await?;
-            if m.sid == target_sid && m.seq == target_seq {
-                lo -= 1;
-            } else {
-                break;
-            }
-        }
-        let mut hi = anchor_ord;
-        while hi + 1 < doc_count {
-            let m = pix.get_doc_meta(objs, hi + 1).await?;
-            if m.sid == target_sid && m.seq == target_seq {
-                hi += 1;
-            } else {
-                break;
-            }
-        }
-        let mut metas = Vec::with_capacity((hi - lo + 1) as usize);
-        let mut min_b = u32::MAX;
-        let mut max_b = 0u32;
-        for ord in lo..=hi {
-            let m = pix.get_doc_meta(objs, ord).await?;
-            min_b = min_b.min(m.pdc_block);
-            max_b = max_b.max(m.pdc_block);
-            metas.push(m);
-        }
-        (min_b, max_b, metas)
-    };
-    let mut miss_min = u32::MAX;
-    let mut miss_max = 0u32;
-    let mut any_miss = false;
-    for b in min_block..=max_block {
-        if !frame_cache.contains_key(&(seg_id.to_owned(), b)) {
-            miss_min = miss_min.min(b);
-            miss_max = miss_max.max(b);
-            any_miss = true;
-        }
-    }
-    if any_miss {
-        let pdc = get_or_open_pdc(objs, &plan.uid, seg_id, pdc_cache).await?;
-        let frames = pdc.read_frames(objs, codec, miss_min, miss_max).await?;
-        for (blk, docs) in frames {
-            frame_cache.insert((seg_id.to_owned(), blk), docs);
-        }
-    }
-
-    let mut out = Vec::with_capacity(metas_for_seq.len());
-    for m in metas_for_seq {
-        let doc = frame_cache
-            .get(&(seg_id.to_owned(), m.pdc_block))
-            .and_then(|docs| docs.get(m.pdc_slot as usize))
-            .ok_or_else(|| {
-                CoreError::BadRequest(format!(
-                    "missing pdc slot ({}, {})",
-                    m.pdc_block, m.pdc_slot
-                ))
-            })?;
-        out.push(doc.clone());
-    }
-    Ok(out)
-}
-
-/// Binary-searches a `.pix` segment's descending `DocMeta` table for `(at_ms, sid, seq)`.
-async fn find_split_sibling_anchor<O: Objects>(
-    objs: &O,
-    plan: &SearchPlan,
-    seg_id: &str,
-    target: (i64, u32, u32),
-    pix_cache: &mut HashMap<String, PixReader>,
-) -> CoreResult<Option<u32>> {
-    let pix = get_or_open_pix(objs, &plan.uid, seg_id, pix_cache).await?;
-    let mut lo = 0u32;
-    let mut hi = pix.footer.doc_count;
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        let m = pix.get_doc_meta(objs, mid).await?;
-        let key = (m.at_ms, m.sid, m.seq);
-        if key == target {
-            return Ok(Some(mid));
-        } else if key > target {
-            // Descending order: larger keys sit at lower ordinals.
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    Ok(None)
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn project_single_candidate<O: Objects, Z: ZstdCodec>(
-    objs: &O,
-    codec: &Z,
-    plan: &SearchPlan,
+fn project_candidate(
     q: &ParsedQuery,
     cand: &Candidate,
-    pdc_fetches: &mut usize,
-    pix_cache: &mut HashMap<String, PixReader>,
-    pdc_cache: &mut HashMap<String, ValidatedPdcReader>,
-    frame_cache: &mut PdcFrameCache,
-    stale_scrub_cache: &mut StaleScrubCache,
-) -> CoreResult<Option<ProjectedEntry>> {
-    if cand.rules_ver < redact::RULES_VERSION {
-        let cache_key = (cand.key.at_ms, cand.key.sid, cand.key.seq);
-        if let std::collections::hash_map::Entry::Vacant(e) = stale_scrub_cache.entry(cache_key) {
-            // All-caller sibling-scope scrubbing (Owner, Public, Agent) across BOTH `hot_docs` +
-            // `hot_siblings` AND every matching split in `plan.active_segments` (`RFC-009` §6.1 `4A.2`).
-            let mut parts_by_part: BTreeMap<u16, (SearchKind, Option<String>, String)> =
-                BTreeMap::new();
-
-            // 1. Gather any sibling parts present in `hot_docs` + `hot_siblings` (newest first).
-            for h in plan
-                .hot_docs
-                .iter()
-                .filter(|h| h.key.sid == cand.key.sid && h.key.seq == cand.key.seq)
-            {
-                parts_by_part
-                    .entry(h.key.part)
-                    .or_insert_with(|| (h.kind, h.entry_id.clone(), h.text.clone()));
-            }
-            if let Some(siblings) = plan.hot_siblings.get(&(cand.key.sid, cand.key.seq)) {
-                for h in siblings {
-                    parts_by_part
-                        .entry(h.key.part)
-                        .or_insert_with(|| (h.kind, h.entry_id.clone(), h.text.clone()));
-                }
-            }
-            if matches!(cand.source, CandidateSource::Hot)
-                && !parts_by_part.contains_key(&cand.key.part)
-                && let Some(txt) = &cand.inline_text
-            {
-                parts_by_part.insert(
-                    cand.key.part,
-                    (
-                        cand.kind.unwrap_or(SearchKind::Assistant),
-                        cand.entry_id.clone(),
-                        txt.clone(),
-                    ),
-                );
-            }
-
-            // 2. If candidate comes from a specific Split, load its segment directly around `local_ord`.
-            let mut scanned_seg_id: Option<&str> = None;
-            if let CandidateSource::Split {
-                seg_id, local_ord, ..
-            } = &cand.source
-            {
-                scanned_seg_id = Some(seg_id.as_str());
-                let docs = load_split_siblings_for_ord(
-                    objs,
-                    codec,
-                    plan,
-                    seg_id,
-                    *local_ord,
-                    cand.key.sid,
-                    cand.key.seq,
-                    pdc_fetches,
-                    pix_cache,
-                    pdc_cache,
-                    frame_cache,
-                )
-                .await?;
-                for doc in docs {
-                    parts_by_part
-                        .entry(doc.part)
-                        .or_insert((doc.kind, doc.entry_id, doc.text));
-                }
-            }
-
-            // 3. Cross-source sibling gathering across all other active segments whose `sid_bitmap`
-            //    and `[min_key, max_key]` cover `(cand.key.at_ms, cand.key.sid, cand.key.seq)`.
-            let target_triple = (cand.key.at_ms, cand.key.sid, cand.key.seq);
-            for seg in &plan.active_segments {
-                if scanned_seg_id == Some(seg.id.as_str()) {
-                    continue;
-                }
-                if !seg.sid_bitmap.contains(cand.key.sid) {
-                    continue;
-                }
-                let seg_min = (seg.min_key.at_ms, seg.min_key.sid, seg.min_key.seq);
-                let seg_max = (seg.max_key.at_ms, seg.max_key.sid, seg.max_key.seq);
-                if target_triple < seg_min || target_triple > seg_max {
-                    continue;
-                }
-                if let Some(anchor_ord) =
-                    find_split_sibling_anchor(objs, plan, &seg.id, target_triple, pix_cache).await?
-                {
-                    let docs = load_split_siblings_for_ord(
-                        objs,
-                        codec,
-                        plan,
-                        &seg.id,
-                        anchor_ord,
-                        cand.key.sid,
-                        cand.key.seq,
-                        pdc_fetches,
-                        pix_cache,
-                        pdc_cache,
-                        frame_cache,
-                    )
-                    .await?;
-                    for doc in docs {
-                        parts_by_part
-                            .entry(doc.part)
-                            .or_insert((doc.kind, doc.entry_id, doc.text));
-                    }
-                }
-            }
-
-            let mut parts: Vec<(u16, SearchKind, Option<String>, String)> = parts_by_part
-                .into_iter()
-                .map(|(part, (kind, eid, text))| (part, kind, eid, text))
-                .collect();
-
-            // Scrub all sibling parts together in ONE Scope using byte-cap `maybe_cut_text`.
-            let flags: Vec<bool> = parts
-                .iter()
-                .map(|(_, kind, _, text)| text.len() + 3 >= kind.cap())
-                .collect();
-            {
-                let mut scope = PikaScope::new();
-                for ((_, _, _, text), &cut) in parts.iter_mut().zip(&flags) {
-                    scope.maybe_cut_text(text, cut);
-                }
-                // Hit-scoped, fail-closed (`RFC-009` §3.3): stale-rules sibling re-redaction never
-                // projects partially scrubbed `.pdc` text; overflow is `503 scope_limit_exceeded`.
-                scope.finish()?;
-            }
-
-            let scrubbed_map: BTreeMap<u16, (SearchKind, Option<String>, String)> = parts
-                .into_iter()
-                .map(|(part, kind, eid, text)| {
-                    (part, (kind, eid, text.replace([MARK_START, MARK_END], " ")))
-                })
-                .collect();
-            e.insert(scrubbed_map);
-        }
-
-        let Some((cand_kind, entry_id, scrubbed_text)) = stale_scrub_cache
-            .get(&cache_key)
-            .and_then(|m| m.get(&cand.key.part))
-        else {
-            return Ok(None);
-        };
-        let tokens = tokenize(scrubbed_text);
-        if !parsed_query_matches_tokens(q, &tokens) {
-            return Ok(None);
-        }
-        let marked_snippet = build_snippet(scrubbed_text, &tokens, q, SNIPPET_TOKENS);
-        return Ok(Some(ProjectedEntry {
-            key: cand.key,
-            sid: cand.key.sid,
-            kind: *cand_kind,
-            entry_id: entry_id.clone(),
-            marked_snippet,
-        }));
-    }
-
-    // Current rules_ver: read directly from deduplicated `frame_cache` (or fetch once on miss).
+    frames: &PdcFrameCache,
+) -> CoreResult<ProjectedEntry> {
     let (kind, entry_id, text) = match &cand.source {
         CandidateSource::Hot => (
             cand.kind.unwrap_or(SearchKind::Assistant),
-            cand.entry_id.clone(),
-            cand.inline_text.clone().unwrap_or_default(),
+            &cand.entry_id,
+            cand.inline_text.as_deref().unwrap_or_default(),
         ),
         CandidateSource::Split {
             seg_id,
-            local_ord: _,
             pdc_block,
             pdc_slot,
         } => {
-            let fkey = (seg_id.clone(), *pdc_block);
-            if !frame_cache.contains_key(&fkey) {
-                let pdc = get_or_open_pdc(objs, &plan.uid, seg_id, pdc_cache).await?;
-                let frames = pdc.read_frames(objs, codec, *pdc_block, *pdc_block).await?;
-                for (blk, docs) in frames {
-                    frame_cache.insert((seg_id.clone(), blk), docs);
-                }
-            }
-            let doc = frame_cache
-                .get(&fkey)
+            let doc = frames
+                .get(&(seg_id.clone(), *pdc_block))
                 .and_then(|docs| docs.get(*pdc_slot as usize))
                 .ok_or_else(|| {
-                    CoreError::BadRequest(format!("missing pdc slot ({pdc_block}, {pdc_slot})"))
+                    map_index_object_err(CoreError::BadRequest(format!(
+                        "missing pdc slot ({pdc_block}, {pdc_slot})"
+                    )))
                 })?;
-            (doc.kind, doc.entry_id.clone(), doc.text.clone())
+            (doc.kind, &doc.entry_id, doc.text.as_str())
         }
     };
-
-    let tokens = tokenize(&text);
-    let marked_snippet = build_snippet(&text, &tokens, q, SNIPPET_TOKENS);
-    Ok(Some(ProjectedEntry {
+    Ok(ProjectedEntry {
         key: cand.key,
         sid: cand.key.sid,
         kind,
-        entry_id,
-        marked_snippet,
-    }))
+        entry_id: entry_id.clone(),
+        marked_snippet: build_snippet(text, &tokenize(text), q, SNIPPET_TOKENS),
+    })
 }
 
 // ============================================================================
@@ -3034,14 +2448,12 @@ pub fn resolve_groups_compact(
         } else {
             sorted.sort_by_key(|a| std::cmp::Reverse(a.key.to_be_bytes()));
         }
-        if !input.has_stale_rules_ver {
-            let keep_n = if input.req.sort == SortOrder::Relevance {
-                input.req.limit
-            } else {
-                input.req.limit + 1
-            };
-            sorted.truncate(keep_n);
-        }
+        let keep_n = if input.req.sort == SortOrder::Relevance {
+            input.req.limit
+        } else {
+            input.req.limit + 1
+        };
+        sorted.truncate(keep_n);
         let sids: BTreeSet<u32> = sorted.iter().map(|c| c.key.sid).collect();
         let session_meta = load_session_metas(r, &sids)?;
         return Ok(ResolveGroupsOutput {
@@ -3049,8 +2461,7 @@ pub fn resolve_groups_compact(
             picks: CompactProjectionPlan::Entries {
                 limit: input.req.limit,
                 candidate_indices: sorted.into_iter().map(|c| c.idx).collect(),
-                exhausted_early: input.exhausted_early,
-                last_checked_key: input.last_checked_key,
+                exhausted_early: false,
             },
         });
     }
@@ -3135,19 +2546,12 @@ pub fn resolve_groups_compact(
         groups.sort_by_key(|a| std::cmp::Reverse(a.newest.to_be_bytes()));
     }
 
-    if !input.has_stale_rules_ver {
-        groups.truncate(input.req.limit);
-    }
+    groups.truncate(input.req.limit);
 
     let mut needed_sids: BTreeSet<u32> = BTreeSet::new();
     for g in &groups {
         needed_sids.insert(g.root_sid);
-        let members_iter = if input.has_stale_rules_ver {
-            &g.members[..]
-        } else {
-            &g.members[..g.members.len().min(GROUP_HITS)]
-        };
-        for m in members_iter {
+        for m in g.members.iter().take(GROUP_HITS) {
             needed_sids.insert(m.key.sid);
         }
     }
@@ -3478,11 +2882,7 @@ pub fn finalize_search(
     projected: ProjectedHits,
 ) -> CoreResult<SearchResults> {
     match projected {
-        ProjectedHits::Entries {
-            hits,
-            has_more,
-            need_backfill_cursor: _,
-        } => {
+        ProjectedHits::Entries { hits, has_more } => {
             let mut items: Vec<Hit> = hits
                 .into_iter()
                 .map(|e| {
@@ -3578,15 +2978,6 @@ impl<M: crate::traits::Meta> SearchCatalog for MetaSearchCatalog<'_, M> {
             .map_err(downcast_core_err)
     }
 
-    async fn load_session_metas(
-        &self,
-        sids: &BTreeSet<u32>,
-    ) -> CoreResult<HashMap<u32, SessionMeta>> {
-        self.meta
-            .read(|r| Ok(load_session_metas(r, sids)?))
-            .map_err(downcast_core_err)
-    }
-
     async fn current_catalog_rev(&self) -> CoreResult<u64> {
         self.meta
             .read(|r| Ok(catalog::get_u64_setting(r, SETTING_CATALOG_REV)?.unwrap_or(0)))
@@ -3598,25 +2989,25 @@ impl<M: crate::traits::Meta> SearchCatalog for MetaSearchCatalog<'_, M> {
 /// returning `(SearchResults, r2_collect_ms, r2_project_ms)`.
 /// Runs identically on native `pika-server` and split-RPC Cloudflare `EdgeWorker`:
 /// - `catalog_rev` retry from `begin_search` (`RFC-001` §1.2.4)
-/// - `sort=newest` stale-`rules_ver` `.pdc` drop backfill loop bounded by `cfg.max_pdc_fetches`
-/// - Full multi-term BM25, `.ppos` phrases, `group=session`, `cur:` cursors, `.pdc` sibling redaction.
+/// - Full multi-term BM25, `.ppos` phrases, `group=session`, `cur:` cursors.
+/// - Rows of every `rules_ver` are treated alike: [`finalize_search`] scrubs titles and snippets with
+///   the current rules.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_search_with_catalog<C: SearchCatalog, O: Objects, Z: ZstdCodec>(
-    cfg: &EngineConfig,
     catalog: &C,
     objs: &O,
     codec: &Z,
     clock: &dyn Clock,
     params: &SearchRequestParams<'_>,
 ) -> CoreResult<(SearchResults, f64, f64)> {
-    let base_req = parse_search_request(params)?;
-    let parsed_q = base_req
+    let req = parse_search_request(params)?;
+    let parsed_q = req
         .q
         .as_deref()
-        .and_then(|q| crate::tokenizer::parse_search_query(q, base_req.prefix));
+        .and_then(|q| crate::tokenizer::parse_search_query(q, req.prefix));
 
     let Some(q) = parsed_q else {
-        let empty = match base_req.group {
+        let empty = match req.group {
             GroupMode::Entry => SearchResults::Entries(SearchPage {
                 items: Vec::new(),
                 next_cursor: None,
@@ -3634,103 +3025,34 @@ pub async fn run_search_with_catalog<C: SearchCatalog, O: Objects, Z: ZstdCodec>
     let mut r2_project_ms = 0.0f64;
 
     let mut attempts = 0;
-    'retry: loop {
+    loop {
         attempts += 1;
-        let mut req = base_req.clone();
-        let mut acc_entries: Vec<ProjectedEntry> = Vec::new();
-        let mut last_plan: Option<SearchPlan> = None;
-        let mut last_groups: Option<GroupResolution> = None;
-        let mut total_pdc_fetches = 0usize;
-
-        let res = 'backfill: loop {
-            let mut plan = catalog.begin_search(&req, &q).await?;
-            plan.max_pdc_fetches = cfg.max_pdc_fetches.saturating_sub(total_pdc_fetches);
-            let t0 = clock.now_ms();
-            let window = match idx.collect(&plan, &q).await {
-                Ok(w) => {
-                    r2_collect_ms += clock.now_ms().saturating_sub(t0) as f64;
-                    w
-                }
-                Err(e) if should_retry_missing_index_obj(catalog, plan.catalog_rev, attempts, &e).await => {
-                    continue 'retry;
-                }
-                Err(e) => return Err(e),
-            };
-            let resolve_in = ResolveGroupsInput::from_plan_window(&plan, &window);
-            let (groups, mut picks) = match catalog.resolve_groups(&resolve_in).await {
-                Ok(out) => out.materialize(&window)?,
-                Err(CoreError::CatalogRevConflict(_)) if attempts < 4 => continue 'retry,
-                Err(e) => return Err(e),
-            };
-            if let ProjectionPlan::Entries { ref mut limit, .. } = picks {
-                *limit = base_req.limit.saturating_sub(acc_entries.len());
+        let plan = catalog.begin_search(&req, &q).await?;
+        let t0 = clock.now_ms();
+        let window = match idx.collect(&plan, &q).await {
+            Ok(w) => w,
+            Err(e) if should_retry_missing_index_obj(catalog, plan.catalog_rev, attempts, &e).await => {
+                continue;
             }
-            let t1 = clock.now_ms();
-            let (projected, round_fetches) = match idx.project_with_fetches(&plan, &q, &picks).await
-            {
-                Ok(v) => {
-                    r2_project_ms += clock.now_ms().saturating_sub(t1) as f64;
-                    v
-                }
-                Err(e) if should_retry_missing_index_obj(catalog, plan.catalog_rev, attempts, &e).await => {
-                    continue 'retry;
-                }
-                Err(e) => return Err(e),
-            };
-            total_pdc_fetches = total_pdc_fetches.saturating_add(round_fetches);
-            match projected {
-                ProjectedHits::Entries {
-                    mut hits,
-                    has_more,
-                    need_backfill_cursor,
-                } => {
-                    acc_entries.append(&mut hits);
-                    if acc_entries.len() <= base_req.limit
-                        && let Some(next_cur) = need_backfill_cursor
-                    {
-                        if total_pdc_fetches >= cfg.max_pdc_fetches && plan.has_stale_rules_ver {
-                            return Err(CoreError::ServiceUnavailable(
-                                "max_pdc_fetches exceeded during stale rules_ver backfill".into(),
-                            ));
-                        }
-                        req.cursor = Some(next_cur);
-                        last_plan = Some(plan);
-                        last_groups = Some(groups);
-                        continue 'backfill;
-                    }
-                    let mut final_groups = last_groups.unwrap_or(groups);
-                    let missing_sids: BTreeSet<u32> = acc_entries
-                        .iter()
-                        .map(|e| e.sid)
-                        .filter(|s| !final_groups.session_meta.contains_key(s))
-                        .collect();
-                    if !missing_sids.is_empty() {
-                        let extra = catalog.load_session_metas(&missing_sids).await?;
-                        final_groups.session_meta.extend(extra);
-                    }
-                    let final_has_more = has_more || acc_entries.len() > base_req.limit;
-                    acc_entries.truncate(base_req.limit);
-                    let final_plan = last_plan.unwrap_or(plan);
-                    break 'backfill finalize_search(
-                        &final_plan,
-                        &final_groups,
-                        ProjectedHits::Entries {
-                            hits: acc_entries,
-                            has_more: final_has_more,
-                            need_backfill_cursor: None,
-                        },
-                    )?;
-                }
-                ProjectedHits::Sessions { groups: pgroups } => {
-                    break 'backfill finalize_search(
-                        &plan,
-                        &groups,
-                        ProjectedHits::Sessions { groups: pgroups },
-                    )?;
-                }
-            }
+            Err(e) => return Err(e),
         };
-        return Ok((res, r2_collect_ms, r2_project_ms));
+        r2_collect_ms += clock.now_ms().saturating_sub(t0) as f64;
+        let resolve_in = ResolveGroupsInput::from_plan_window(&plan, &window);
+        let (groups, picks) = match catalog.resolve_groups(&resolve_in).await {
+            Ok(out) => out.materialize(&window)?,
+            Err(CoreError::CatalogRevConflict(_)) if attempts < 4 => continue,
+            Err(e) => return Err(e),
+        };
+        let t1 = clock.now_ms();
+        let projected = match idx.project(&plan, &q, &picks).await {
+            Ok(p) => p,
+            Err(e) if should_retry_missing_index_obj(catalog, plan.catalog_rev, attempts, &e).await => {
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        r2_project_ms += clock.now_ms().saturating_sub(t1) as f64;
+        return Ok((finalize_search(&plan, &groups, projected)?, r2_collect_ms, r2_project_ms));
     }
 }
 
@@ -3750,6 +3072,6 @@ pub async fn run_search<M: crate::traits::Meta, O: Objects, Z: ZstdCodec>(
         clock,
         uid,
     };
-    let (res, _, _) = run_search_with_catalog(cfg, &cat, objs, codec, clock, params).await?;
+    let (res, _, _) = run_search_with_catalog(&cat, objs, codec, clock, params).await?;
     Ok(res)
 }

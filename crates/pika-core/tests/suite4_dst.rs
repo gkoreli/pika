@@ -1072,7 +1072,6 @@ fn dst_storage_config() -> EngineConfig {
         flush_hot_bytes: 512,
         fan_in: 2,
         max_split_docs: 64,
-        max_pdc_fetches: 64,
         hot_scan_budget_bytes: 4 * 1024 * 1024,
         hot_scan_budget_ms: 10_000,
         ..EngineConfig::default()

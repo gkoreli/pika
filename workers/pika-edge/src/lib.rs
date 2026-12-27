@@ -270,7 +270,6 @@ impl ui::AssetFetchBackend for WorkerAssetsBackend {
 
 #[cfg(target_arch = "wasm32")]
 mod entrypoints {
-    use std::collections::{BTreeSet, HashMap};
     use std::rc::Rc;
 
     use futures_util::StreamExt;
@@ -329,7 +328,7 @@ mod entrypoints {
     use pika_core::search_index::ReadScope as SearchScope;
     use pika_core::search_index::pipeline::{
         ResolveGroupsInput, ResolveGroupsOutput, SearchCatalog, SearchPlan, SearchRequest,
-        SearchRequestParams, SessionMeta,
+        SearchRequestParams,
     };
     use pika_core::tokenizer::ParsedQuery;
     use pika_core::traits::{Clock, IdGen, IntentSink, IntentUploadSink};
@@ -1762,28 +1761,6 @@ mod entrypoints {
             }
         }
 
-        async fn load_session_metas(
-            &self,
-            sids: &BTreeSet<u32>,
-        ) -> CoreResult<HashMap<u32, SessionMeta>> {
-            match call_do_rpc::<_, SearchResolveRpcResp>(
-                self.stub,
-                self.uid,
-                self.req_id,
-                "/__internal/search-resolve",
-                &SearchResolveRpcReq::LoadSessionMetas { sids: sids.clone() },
-                512 * 1024,
-            )
-            .await
-            .map_err(DoRpcError::into_core_error)?
-            {
-                SearchResolveRpcResp::SessionMetas(m) => Ok(m.into_iter().collect()),
-                _ => Err(CoreError::Internal(anyhow::anyhow!(
-                    "unexpected search-resolve response"
-                ))),
-            }
-        }
-
         async fn current_catalog_rev(&self) -> CoreResult<u64> {
             match call_do_rpc::<_, SearchResolveRpcResp>(
                 self.stub,
@@ -1838,13 +1815,11 @@ mod entrypoints {
 
         let caps = EDGE_CAPS.with(Clone::clone);
         let objs = R2Objects::new(env.bucket("PIKA_OBJECTS")?, caps.r2_fetch.clone());
-        let engine_cfg = EngineConfig::default();
         let clock = WasmClock;
         let codec = StructuredZstdCodec;
         let catalog = EdgeSearchCatalog { stub, uid, req_id };
 
         match worker_execute_search(
-            &engine_cfg,
             &catalog,
             &objs,
             &codec,

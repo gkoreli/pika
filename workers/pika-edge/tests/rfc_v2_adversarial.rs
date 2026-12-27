@@ -644,7 +644,6 @@ async fn adversarial_zero_bulk_io_do_split_rpc_pipeline() {
         uid,
     };
     let (search_val, _, _) = worker_execute_search(
-        &h.engine_cfg,
         &search_cat,
         &h.objs,
         &h.codec,
@@ -1011,7 +1010,6 @@ async fn adversarial_split_rpc_real_object_search_compact_and_preloaded_tail() {
 
     // 4a. Exact .ppos phrase query `"alpha beta"` MUST exclude reversed `"beta alpha"` (mb1)!
     let (phrase_res, _, _) = worker_execute_search(
-        &h.engine_cfg,
         &search_cat,
         &h.objs,
         &h.codec,
@@ -1035,7 +1033,6 @@ async fn adversarial_split_rpc_real_object_search_compact_and_preloaded_tail() {
 
     // 4b. Follow `cur:` pagination cursor to page 2 -> MUST yield ma1 (skipping mb1!) and no cursor
     let (page2, _, _) = worker_execute_search(
-        &h.engine_cfg,
         &search_cat,
         &h.objs,
         &h.codec,
@@ -1059,7 +1056,6 @@ async fn adversarial_split_rpc_real_object_search_compact_and_preloaded_tail() {
 
     // 4c. Multi-term BM25 (`sort=relevance`) ranks higher-TF doc ma1 above mb2
     let (rel_res, _, _) = worker_execute_search(
-        &h.engine_cfg,
         &search_cat,
         &h.objs,
         &h.codec,
@@ -1080,7 +1076,6 @@ async fn adversarial_split_rpc_real_object_search_compact_and_preloaded_tail() {
 
     // 4d. `group=session` with `exclude=sess-b` returns ONLY sess-a
     let (grp_res, _, _) = worker_execute_search(
-        &h.engine_cfg,
         &search_cat,
         &h.objs,
         &h.codec,
@@ -1101,9 +1096,8 @@ async fn adversarial_split_rpc_real_object_search_compact_and_preloaded_tail() {
     assert_eq!(grp_items.len(), 1);
     assert_eq!(grp_items[0]["sessionId"], "sess-a");
 
-    // 5. Stale rules_ver `.pdc` sibling-scope query-time scrubbing over split RPC!
-    // Force stale rules_ver=1 on a split containing an assistant message with a secret + echo
-    // in sibling parts (part 0 defines API key, part 1 echoes a cut/raw piece).
+    // 5. A split of an older rules_ver holds a raw API key: over split RPC, the snippet is scrubbed
+    // by the current rules.
     let secret_tok = "sk-proj-splitRpcStaleRulesVerSecret9876543210";
     let s0 = session_hdr("sess-stale", "2026-06-01T00:02:00Z", "/work/s");
     let s1 = json!({
@@ -1141,7 +1135,6 @@ async fn adversarial_split_rpc_real_object_search_compact_and_preloaded_tail() {
         uid,
     };
     let (stale_res, _, _) = worker_execute_search(
-        &h.engine_cfg,
         &search_cat,
         &h.objs,
         &h.codec,
@@ -1160,7 +1153,7 @@ async fn adversarial_split_rpc_real_object_search_compact_and_preloaded_tail() {
     assert!(stale_json.contains("stale_probe_needle"));
     assert!(
         !stale_json.contains(secret_tok),
-        "stale rules_ver split MUST scrub secret via .pdc sibling-scope at query time: {stale_json}"
+        "the snippet of an old row must be scrubbed: {stale_json}"
     );
 
     // 6. Lazy async `LocalSplitReadPinMeta` inline tail read when `pin.inline_tail` is stripped

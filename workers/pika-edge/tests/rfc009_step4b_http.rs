@@ -32,13 +32,12 @@ use pika_core::read_pin::ReadScope;
 use pika_core::search_index::ReadScope as SearchScope;
 use pika_core::search_index::pipeline::{
     ResolveGroupsInput, ResolveGroupsOutput, SearchCatalog, SearchPlan, SearchRequest,
-    SearchRequestParams, SessionMeta, parse_search_request,
+    SearchRequestParams, parse_search_request,
 };
 use pika_core::tokenizer::ParsedQuery;
 use pika_core::traits::Meta;
 use pika_core::{CoreError, CoreResult, EngineConfig};
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashMap};
 
 // =========================================================================
 // 1. DoRpcError forwarding, allowlisted headers, & typed BusySearch / CatalogRevConflict
@@ -143,9 +142,6 @@ async fn step4b_do_rpc_error_forwarding_and_typed_search_contention() {
             );
             Err(decoded.into_core_error())
         }
-        async fn load_session_metas(&self, _sids: &BTreeSet<u32>) -> CoreResult<HashMap<u32, SessionMeta>> {
-            unreachable!()
-        }
         async fn current_catalog_rev(&self) -> CoreResult<u64> {
             Ok(99)
         }
@@ -164,7 +160,6 @@ async fn step4b_do_rpc_error_forwarding_and_typed_search_contention() {
         ..Default::default()
     };
     let err = worker_execute_search(
-        &EngineConfig::default(),
         &catalog,
         &h.objs,
         &h.codec,

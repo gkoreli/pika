@@ -212,7 +212,7 @@ A credential of at least eight characters found once in a response is also repla
 
 The rules are ported from [magpie](https://github.com/yetone/magpie) (MIT License, Copyright (c) 2026 yetone). They are rule-based: they can miss a secret with no recognisable form, such as a bare password in a sentence, and occasionally redact something harmless. Personal data such as emails and phone numbers, and text inside images, are not redacted; images are served unchanged. Non-image `data:` URLs are scrubbed as text. Review a project before you publish it.
 
-The owner's view under `api/v1/`, the stored lines, entries, and blobs, and what devices upload are unchanged. The one exception is search: its index holds scrubbed text, so search, the owner's included, cannot find a credential by its value, and its snippets and session titles show the markers instead.
+The owner's view under `api/v1/`, the stored lines, entries, and blobs, and what devices upload are unchanged. The one exception is search: its index holds scrubbed text, so search, the owner's included, cannot find a credential by its value (one that only newer rules know can be found in text indexed before them, until `pika reindex`), and its snippets and session titles show the markers instead.
 
 With proxy authentication, leave `/public`, `/public/*`, `/api/public/*`, and `/assets/*` open (including your base path), while keeping `/api/v1/*` and owner pages authenticated. The [deployment examples](../../deploy/) include these rules. With pika's built-in password, no proxy changes are needed.
 
@@ -270,7 +270,7 @@ Nodes let you run headless `AgentSession` SDK workers, inspect `BrowserTab` / `D
 
 - **Memory budgets, archival tier, and full-text search:** the `user` scope and each `project` scope now enforce their own independent 8 KiB / 200-line pinned index limits, so one full project no longer blocks saving user-wide notes. Notes gain a `tier` (`pinned` or `archival`, up to 500 archival notes per scope); archival notes stay out of `<memory>` and its budget while remaining searchable through `GET /api/agent/v1/memory/search` (FTS5 with `pika_cjk` and substring fallback). `GET /api/agent/v1/memory?view=index` fetches only the pinned index and archival counts at session start, and the Memory page shows per-scope budget bars and tier filters. Update the Pi extension alongside the server for tier support and full-text `memory_read({ query })`.
 - The database schema includes secondary indexes, `tier` columns, and `memory_notes_fts` without requiring a full reindex. Older binaries cannot open the upgraded database; keep a [backup](#backup) if you may need to roll back.
-- Redaction rules add `pkn_` node credentials, so existing search documents are rescrubbed in the background on first start while owner reads stay available.
+- Redaction rules add `pkn_` node credentials. Search scrubs the titles and snippets of every answer with the current rules; text indexed earlier is not rewritten, so a query can still match a credential in it until you run `pika reindex`.
 - Search adds relevance sorting and cursor pagination in the web UI, and Workspace adds setup-terminal panes, restart for exited terminals, and Unicode grapheme width alignment with `pika-node`.
 
 ### Upgrading from 0.17

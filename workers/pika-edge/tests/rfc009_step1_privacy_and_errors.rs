@@ -46,7 +46,7 @@ use pika_core::read_pin::{
     redact_and_finish_public_trace, redact_entries_batch, redact_raw_line,
     stream_two_pass_redacted_session,
 };
-use pika_core::redact::{REDACTED, RULES_VERSION, scrub_cut_text, scrub_text};
+use pika_core::redact::{REDACTED, scrub_cut_text, scrub_text};
 use pika_core::search_index::ReadScope as SearchScope;
 use pika_core::search_index::pipeline::{
     GroupMode, GroupResolution, ProjectedEntry, ProjectedGroup, ProjectedHits, SearchRequest,
@@ -56,7 +56,7 @@ use pika_core::search_seam::{DocKey, SearchKind};
 use pika_core::traits::{
     Clock, Meta, MultipartUploadedPart, ObjResult, ObjectListPage, Objects, SqlVal,
 };
-use pika_core::util::{local_project_key, sha256_hex, xxh3_64};
+use pika_core::util::{local_project_key, sha256_hex};
 use pika_core::{CoreError, EngineConfig, ObjectsError};
 use pika_edge::handlers::{
     IngestBatchWire, IngestStreamWire, StagedLineRef, map_ingest_core_error, resolve_staged_batch,
@@ -343,11 +343,10 @@ async fn step1_privacy_unit_sites_fail_closed_on_scope_overflow() {
         dead_docs: BTreeSet::new(),
         active_segments: Vec::new(),
         hot_docs: Vec::new(),
-        hot_siblings: HashMap::new(),
         total_corpus_docs: 1,
         total_corpus_tokens: 10,
         has_stale_rules_ver: false,
-        max_pdc_fetches: 16,
+        max_pdc_fetches: 0,
     };
     let mut session_meta = HashMap::new();
     session_meta.insert(
@@ -383,7 +382,6 @@ async fn step1_privacy_unit_sites_fail_closed_on_scope_overflow() {
         ProjectedHits::Entries {
             hits: vec![entry.clone()],
             has_more: false,
-            need_backfill_cursor: None,
         },
     )
     .unwrap_err();
@@ -412,7 +410,7 @@ async fn step1_privacy_unit_sites_fail_closed_on_scope_overflow() {
 // =========================================================================
 // Test 2: Full HTTP + split_rpc end-to-end privacy overflow across ALL
 //         non-Owner endpoints + worker_stream_session_ndjson(ReadScope::Agent)
-//         + stale-rules .pdc sibling search + finalize_search
+//         + finalize_search
 // =========================================================================
 
 #[tokio::test]
@@ -768,7 +766,6 @@ async fn step1_all_non_owner_http_and_split_rpc_sites_return_503_scope_limit_exc
         ..Default::default()
     };
     let edge_err = worker_execute_search(
-        &h.engine_cfg,
         &split_cat,
         &h.objs,
         &h.codec,
@@ -785,96 +782,6 @@ async fn step1_all_non_owner_http_and_split_rpc_sites_return_503_scope_limit_exc
     );
     let mapped = map_search_core_error(&edge_err);
     assert_eq!((mapped.status, mapped.error), (503, "scope_limit_exceeded"));
-
-    // Restore sess-srch title; now test stale-rules `.pdc` sibling re-redaction (`pipeline.rs:2180`)!
-    h.exec(
-        "UPDATE sessions SET title = 'clean-srch' WHERE id = 'sess-srch'",
-        &[],
-    );
-    let srch_sid: i64 = h
-        .meta
-        .read(|r| {
-            r.query_opt("SELECT sid FROM sessions WHERE id = 'sess-srch'", &[])?
-                .unwrap()
-                .get_i64(0)
-        })
-        .unwrap();
-    // Insert 6 sibling parts for (srch_sid, seq=99) into `search_hot` with current RULES_VERSION,
-    // flush them into a real `.pdc` split segment, then downgrade `index_segments.rules_ver = 1`
-    // so search MUST load all 6 sibling parts from `.pdc` and re-redact in one `PikaScope`!
-    let stale_chunks = overflow_secret_chunks(6, canary);
-    h.meta
-        .tx(|tx| {
-            for (part, body) in stale_chunks.iter().enumerate() {
-                let text = if part == 0 {
-                    format!("needle_stale_pdc_ovf_tok {body}")
-                } else {
-                    body.clone()
-                };
-                let hash = xxh3_64(text.as_bytes()).to_be_bytes().to_vec();
-                tx.execute(
-                    "INSERT INTO search_hot (sid, seq, part, at_ms, kind, entry_id, rules_ver, text_xxh3, text) \
-                     VALUES (?1, 99, ?2, 1700000001000, 2, 'e99', ?3, ?4, ?5)",
-                    &[
-                        SqlVal::Int(srch_sid),
-                        SqlVal::Int(part as i64),
-                        SqlVal::Int(i64::from(RULES_VERSION)),
-                        SqlVal::Blob(hash),
-                        SqlVal::Text(text),
-                    ],
-                )?;
-            }
-            Ok(())
-        })
-        .unwrap();
-    h.queued.clear();
-    h.queued.push((
-        JobMessage::FlushHot {
-            uid: "default".into(),
-            force_all: true,
-            req_id: None,
-        },
-        None,
-    ));
-    h.drain_immediate_jobs().await;
-    h.exec("UPDATE index_segments SET rules_ver = 1", &[]);
-
-    let stale_native = h.get("/api/public/search?q=needle_stale_pdc_ovf_tok").await;
-    assert_scope_limit_503(&stale_native, canary, "stale-rules .pdc sibling native search");
-
-    let stale_edge_params = SearchRequestParams {
-        q: Some("needle_stale_pdc_ovf_tok"),
-        scope: SearchScope::Public,
-        exclude_hidden: true,
-        ..Default::default()
-    };
-    let stale_split_cat = LocalSplitSearchCatalog {
-        engine_cfg: &h.engine_cfg,
-        meta: &h.meta,
-        clock: &h.clock,
-        uid: "default",
-    };
-    let stale_edge_err = worker_execute_search(
-        &h.engine_cfg,
-        &stale_split_cat,
-        &h.objs,
-        &h.codec,
-        &h.clock,
-        &h.sems,
-        ReadScope::Public,
-        &stale_edge_params,
-    )
-    .await
-    .unwrap_err();
-    assert!(
-        matches!(stale_edge_err, CoreError::ScopeLimitExceeded(_)),
-        "stale-rules .pdc sibling edge search: expected ScopeLimitExceeded, got {stale_edge_err:?}"
-    );
-    let mapped_stale = map_search_core_error(&stale_edge_err);
-    assert_eq!(
-        (mapped_stale.status, mapped_stale.error),
-        (503, "scope_limit_exceeded")
-    );
 }
 
 // =========================================================================

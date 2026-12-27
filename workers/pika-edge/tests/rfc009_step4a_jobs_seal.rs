@@ -1,5 +1,5 @@
 //! RFC-009 Step 4A.2 (QueueWorker leases, alarms, `plan_seal`, `search_hot` / `search-plan`,
-//! `FlushHot`, `CompactSplits`, cross-source stale-`rules_ver`) + Step 4A.4 (two-step streaming
+//! `FlushHot`, `CompactSplits`) + Step 4A.4 (two-step streaming
 //! `execute_seal` & `.pdx` caps) mandatory tests.
 
 mod common;
@@ -15,10 +15,10 @@ use pika_backend::maintenance::{SETTING_SEARCH_BUSY_FLUSH, plan_alarm_jobs, rein
 use pika_backend::platform::{DO_MAX_JOB_COMMIT_RPC_BYTES, IsolateCaps, IsolateRole, MemOpClass};
 use pika_backend::split_rpc::{
     CompactTombstonesPageReq, DO_MAX_PLAN_RPC_BYTES, EDGE_QUEUE_LEASE_TTL_MS, JobBeginRpcResp,
-    JobCommitRpcReq, LocalSplitSearchCatalog, ReadTailChunkReq, RegisterIntentsReq,
+    JobCommitRpcReq, ReadTailChunkReq, RegisterIntentsReq,
     SearchPlanRpcOutcome, SearchPlanRpcReq, do_compact_tombstones_page, do_job_begin,
     do_job_commit, do_read_tail_chunk, do_register_intents, do_search_plan_budgeted_with_limit,
-    worker_execute_compact_splits, worker_execute_seal, worker_execute_search,
+    worker_execute_compact_splits, worker_execute_seal,
 };
 use pika_core::catalog::{self, IndexSegmentRow, ObjectIntentRow, SETTING_PRICE_GEN};
 use pika_core::fold::{
@@ -31,7 +31,6 @@ use pika_core::ingest::{
 };
 use pika_core::pdx::decode_pdx;
 use pika_core::pjl_cursor::PjlFrameCursor;
-use pika_core::read_pin::ReadScope;
 use pika_core::redact;
 use pika_core::seal::{
     MAX_SEAL_PLAN_META_BYTES, NoopSealInlineFetcher, SealInlineFetcher, SealOutcome,
@@ -44,7 +43,7 @@ use pika_core::search_index::ops::{
     purge_eligible_tombstones,
 };
 use pika_core::search_index::pipeline::{
-    GroupMode, SearchRequest, SearchRequestParams, SortOrder, begin_search, is_search_busy,
+    GroupMode, SearchRequest, SortOrder, begin_search, is_search_busy,
 };
 use pika_core::search_seam::{DocKey, Retraction, SearchDoc, SearchKind, add_search_docs, retract_search};
 use pika_core::tokenizer::parse_search_query;
@@ -1128,8 +1127,8 @@ async fn step4a2_search_hot_escaped_json_cap_empty_hot_compact_and_flush_indivis
     );
     let sid = h.query_i64("SELECT sid FROM sessions WHERE id = 'sess-hot-cap'", &[]) as u32;
 
-    // (a) 240 × 60 KiB cursor-skipped CURRENT-`rules_ver` rows (~14.4 MiB raw < 16 MiB budget):
-    // `skipped_for_cursor` MUST stay 0 B so `begin_search` succeeds!
+    // (a) 240 × 60 KiB cursor-skipped rows (~14.4 MiB raw < 16 MiB budget): none is charged against
+    // the JSON budget, so `begin_search` succeeds!
     let big_current = "x ".repeat(30 * 1024);
     let mut docs = Vec::with_capacity(240);
     for seq in 1..=240u32 {
@@ -1184,10 +1183,6 @@ async fn step4a2_search_hot_escaped_json_cap_empty_hot_compact_and_flush_indivis
         })
         .unwrap();
     assert!(plan.hot_docs.is_empty());
-    assert!(
-        plan.hot_siblings.is_empty(),
-        "cursor-skipped current-rules_ver rows must NOT populate hot_siblings"
-    );
 
     // (b) Replace with 31 × 60 KiB `\u0001` control-char rows (~1.86 MiB raw << 16 MiB budget,
     //     but 6x JSON-escaped = ~11.1 MiB >> 2 MiB `MAX_SEARCH_PLAN_HOT_JSON_BYTES`!):
@@ -1349,176 +1344,7 @@ async fn step4a2_search_hot_escaped_json_cap_empty_hot_compact_and_flush_indivis
 }
 
 // =========================================================================
-// 5. Cross-Source Split↔Split & Split↔Hot Stale-`rules_ver` Sibling Redaction
-// =========================================================================
-
-#[tokio::test]
-async fn step4a2_cross_source_split_split_and_split_hot_stale_sibling_redaction() {
-    let mut h = WorkerHarness::adv_none();
-    let uid = "default";
-    let (_nid, pkn) = h.create_node("xref-node", true, None).await;
-    let auth = format!("Bearer {pkn}");
-
-    let l0 = session_hdr("sess-xref", "2026-06-01T00:00:00Z", "/work/xr");
-    assert_eq!(
-        h.ingest_batch(
-            &auth,
-            json!({"streams":[{"key":"session:sess-xref","kind":"session","offset":0,"lines":[l0]}]}),
-        )
-        .await
-        .status,
-        200
-    );
-    let sid = h.query_i64("SELECT sid FROM sessions WHERE id = 'sess-xref'", &[]) as u32;
-    let stale_ver = redact::RULES_VERSION.saturating_sub(1);
-
-    // Case 1: Split↔Split!
-    // Entry (at_ms=50_000, sid, seq=5):
-    // - Split A holds part=0 declaring `password=SplitCrossSecretA99`
-    // - Split B holds part=1 echoing `echo_needle SplitCrossSecretA99`
-    let secret_a = "SplitCrossSecretA99";
-    insert_raw_split(
-        &h,
-        uid,
-        "01J000000000000000000000A1",
-        vec![SplitInputDoc {
-            key: DocKey { at_ms: 50_000, sid, seq: 5, part: 0 },
-            kind: SearchKind::Assistant,
-            entry_id: Some("e-ss".into()),
-            rules_ver: stale_ver,
-            text: format!("config password={secret_a}"),
-        }],
-        0,
-    )
-    .await;
-    insert_raw_split(
-        &h,
-        uid,
-        "01J000000000000000000000A2",
-        vec![SplitInputDoc {
-            key: DocKey { at_ms: 50_000, sid, seq: 5, part: 1 },
-            kind: SearchKind::ToolCall,
-            entry_id: Some("e-ss".into()),
-            rules_ver: stale_ver,
-            text: format!("split_echo_needle {secret_a}"),
-        }],
-        0,
-    )
-    .await;
-
-    // Case 2: Split↔Hot (with ZERO stale rows in `hot_docs` when cursor = `(60_000, sid, 6, 1)`)!
-    // Entry (at_ms=60_000, sid, seq=6):
-    // - Split C holds part=0 echoing `hot_echo_needle HotCrossSecretB77`
-    // - search_hot holds part=1 declaring `password=HotCrossSecretB77` (at cursor key!)
-    let secret_b = "HotCrossSecretB77";
-    insert_raw_split(
-        &h,
-        uid,
-        "01J000000000000000000000B1",
-        vec![SplitInputDoc {
-            key: DocKey { at_ms: 60_000, sid, seq: 6, part: 0 },
-            kind: SearchKind::Assistant,
-            entry_id: Some("e-sh".into()),
-            rules_ver: stale_ver,
-            text: format!("hot_echo_needle {secret_b}"),
-        }],
-        0,
-    )
-    .await;
-    h.meta
-        .tx(|tx| {
-            add_search_docs(
-                tx,
-                &[SearchDoc {
-                    key: DocKey { at_ms: 60_000, sid, seq: 6, part: 1 },
-                    rules_ver: stale_ver,
-                    kind: SearchKind::ToolCall,
-                    entry_id: Some("e-sh".into()),
-                    text_xxh3: xxh3_64(format!("env password={secret_b}").as_bytes()),
-                    scrubbed_text: format!("env password={secret_b}"),
-                }],
-            )
-        })
-        .unwrap();
-
-    let search_cat = LocalSplitSearchCatalog {
-        engine_cfg: &h.engine_cfg,
-        meta: &h.meta,
-        clock: &h.clock,
-        uid,
-    };
-
-    // Query Split↔Split without cursor -> secret_a MUST be redacted in part=1 snippet!
-    let (res_ss, _, _) = worker_execute_search(
-        &h.engine_cfg,
-        &search_cat,
-        &h.objs,
-        &h.codec,
-        &h.clock,
-        &h.sems,
-        ReadScope::Owner,
-        &SearchRequestParams {
-            q: Some("split_echo_needle"),
-            sort: Some("newest"),
-            limit: Some(10),
-            scope: SearchScope::Owner,
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    let ss_str = res_ss.to_string();
-    assert!(ss_str.contains("split_echo_needle"));
-    assert!(
-        !ss_str.contains(secret_a),
-        "Split↔Split stale-rules_ver sibling leaked secret: {ss_str}"
-    );
-
-    // Query Split↔Hot WITHOUT cursor AND WITH `cursor = (60_000, sid, 6, 1)` (where `hot_docs`
-    // has ZERO stale rows, exercising removed `L787` guard + strict-`>` cursor pruning!):
-    let cursor_key_str = format!(
-        "cur:{}",
-        pika_core::util::base64url_encode(
-            &DocKey {
-                at_ms: 60_000,
-                sid,
-                seq: 6,
-                part: 1,
-            }
-            .to_be_bytes()
-        )
-    );
-    for cursor_opt in [None, Some(cursor_key_str.as_str())] {
-        let (res_sh, _, _) = worker_execute_search(
-            &h.engine_cfg,
-            &search_cat,
-            &h.objs,
-            &h.codec,
-            &h.clock,
-            &h.sems,
-            ReadScope::Owner,
-            &SearchRequestParams {
-                q: Some("hot_echo_needle"),
-                sort: Some("newest"),
-                limit: Some(10),
-                cursor: cursor_opt,
-                scope: SearchScope::Owner,
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-        let sh_str = res_sh.to_string();
-        assert!(sh_str.contains("hot_echo_needle"));
-        assert!(
-            !sh_str.contains(secret_b),
-            "Split↔Hot stale-rules_ver sibling (cursor={cursor_opt:?}) leaked secret: {sh_str}"
-        );
-    }
-}
-
-// =========================================================================
-// 6. `CompactSplits` `rewrite_needed_ids` Prioritization + Compact
+// 5. `CompactSplits` `rewrite_needed_ids` Prioritization + Compact
 //    `CompactInputSegment` + `10,000` Non-Matching Tombstones Scanned-Row
 //    Pagination + Unfiltered-`gen` Overwrites
 // =========================================================================
