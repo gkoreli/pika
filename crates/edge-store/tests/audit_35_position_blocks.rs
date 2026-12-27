@@ -1,6 +1,6 @@
 //! Size limits of `.ppos` blocks: neither index writer exceeds the written limit, the previous
 //! release reads what they write, and blocks that earlier releases made larger stay readable.
-#![cfg(all(feature = "search", feature = "test-support"))]
+#![cfg(all(feature = "search", feature = "test-support", not(target_arch = "wasm32")))]
 
 use edge_store::io::{NoopUploadIdSink, Objects};
 use edge_store::mem_cap::{CapAlloc, assert_mem_cap_sync};
