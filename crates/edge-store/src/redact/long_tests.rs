@@ -169,6 +169,13 @@ fn named_credentials() -> Vec<Named> {
         named("密码：", &short, "\n"),
         named("密钥为 ", &long, "\n"),
         named("token 是 ", &short, "\n"),
+        named("Authorization: Token ", &long, "\n"),
+        named("Cookie: sid=", &long, "\n"),
+        named("password=", &["$q7#", &long].concat(), "\n"),
+        named("db_pass=", &long, "\n"),
+        named("tool --password ", &long, " -v\n"),
+        named("sshpass -p ", &long, " ssh a\n"),
+        named("curl -u svc:", &long, " https://db.internal/app\n"),
     ];
     for rule in STD_RULES.rules.iter().filter(|r| r.re.captures_len() > 1) {
         assert!(
@@ -725,6 +732,8 @@ fn audit_21_hostile_text_is_read_in_bounded_time() {
     let run = |s: &str| s.repeat(len / s.len() + 1);
     // an opening quote in each of 32 strings, one inside the other
     let quote = |depth: usize| format!("\\{}u0022", "u005c".repeat(depth - 1));
+    // as long as a marker, or more would be written than read
+    let value = "a1b2c3d4".repeat(3);
     let deepest = (1..32).fold("\"".to_owned(), |open, depth| open + &quote(depth));
     let cases = vec![
         ("quotes", run("\"")),
@@ -745,6 +754,11 @@ fn audit_21_hostile_text_is_read_in_bounded_time() {
         ("headers of private keys", run(&format!("{}\n", armor("BEGIN")))),
         ("starts of images", run("data:image/png;base64")),
         ("URLs with passwords", run("s://u:pw1x@h,")),
+        ("cookies on one line", run(&format!("-Hcookie:a={value}; "))),
+        ("quoted cookies", run(&format!("-H'cookie:a={value};' "))),
+        ("one long cookie", format!("cookie: {}", run(&format!("a={value}; ")))),
+        ("commands", run("curl -H \"a: b\" ")),
+        ("commands with a password", run(&format!("curl -u a:{value} "))),
         ("small images", format!("[{}1]", run(r#"{"type":"image","data":"QUJD"},"#))),
     ];
     in_parallel(cases, |(case, text)| {

@@ -6,10 +6,10 @@ use aho_corasick::{AhoCorasick, AhoCorasickBuilder, AhoCorasickKind, MatchKind};
 use regex::Regex;
 
 use super::guards::{
-    SNAKE_NAME, WORDS, ascii_lower, auth_payload, bare_key, basic_value, bearer_value,
-    contextual_identifier, data_url, field_at, field_placeholder_prefix, field_reference,
-    hidden_in_url, image_url_end, key_at, name_marker, names_fold, names_pattern, no_ids,
-    not_a_slug, not_a_variable, secret_field, secret_name, secret_value,
+    SIGNS, SNAKE_NAME, WORDS, ascii_lower, auth_payload, bare_key, basic_value, bearer_value,
+    contextual_identifier, data_url, field_at, field_placeholder_prefix, field_reference, flag_at,
+    header_at, hidden_in_url, image_url_end, key_at, name_marker, named_at, names_fold, names_pattern, no_ids,
+    not_a_slug, not_a_variable, opaque, password_at, secret_field, secret_name, secret_value,
 };
 use super::json::{JsonLeaf, closing_quote, decoded, json_candidates, json_leaves, json_offsets, json_prefix_leaves};
 use super::strings::{JsonString, Strings};
@@ -51,6 +51,8 @@ pub(super) struct Rule {
     ok: Option<fn(&str) -> bool>,
     /// Checks the value at `s[a..b]` by what is around it.
     at: Option<fn(&str, usize, usize) -> bool>,
+    /// Whether the match is the first value of `name=value; name=value` and goes on to the last.
+    pairs: bool,
 }
 
 /// An English name before a Chinese copula.
@@ -98,6 +100,12 @@ fn cjk_named(names: &[&str]) -> Regex {
     .unwrap()
 }
 
+/// What is before the name of a header: a line's start, after the > and < of curl -v too, or a quote, as in curl -H '…'
+/// and in a dict.
+const HEADER: &str = r#"(?im)(?:^[ \t]*(?:[<>][ \t]*)?|["'])"#;
+/// The characters of a command's argument, and those that it ends with: a sign after it is the shell's.
+const ARGUMENT: &str = r#"[^\s"'`\\]{2,}[^\s"'`\\;),|&]"#;
+
 /// The rules in precedence order, with `extra` inserted before the generic JWT, URL, `Authorization` and assignment
 /// rules so [`first_and_longest`] keeps an extra token's `[REDACTED:API_KEY]` where a generic rule overlaps it.
 fn build_rules(extra: Vec<Rule>) -> Vec<Rule> {
@@ -110,6 +118,7 @@ fn build_rules(extra: Vec<Rule>) -> Vec<Rule> {
         bound: b"",
         ok: None,
         at: None,
+        pairs: false,
     };
     let mut rules = vec![
         Rule {
@@ -151,12 +160,13 @@ fn build_rules(extra: Vec<Rule>) -> Vec<Rule> {
             bound: TOKEN_CH,
             ..rule("TOKEN", re(r"(eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})"))
         },
-        // the password of user:password@host, or of :password@host as a Redis URL has it with no user
+        // the password of user:password@host, or of :password@host as a Redis URL has it with no user, up to the last @
+        // before the host
         Rule {
             markers: strings(&["://"]),
             ok: Some(not_a_variable),
             at: Some(hidden_in_url),
-            ..rule("PASSWORD", re(r#"[A-Za-z][A-Za-z0-9+.-]*://[^\t\n\x0C\r :@/?#"'<>]*:([^\t\n\x0C\r @/?#"'<>]{3,})@"#))
+            ..rule("PASSWORD", re(r#"[A-Za-z][A-Za-z0-9+.-]*://[^\t\n\x0C\r :@/?#"'<>]*:([^\t\n\x0C\r /?#"'<>]{3,})@"#))
         },
         // the credential of an Authorization header, as a log, a curl -H or a JSON body writes it (header scrubbing). Docs
         // write a name in its place (Bearer ACCESS_TOKEN, Basic username:password), which the guards turn away.
@@ -170,12 +180,57 @@ fn build_rules(extra: Vec<Rule>) -> Vec<Rule> {
             ok: Some(basic_value),
             ..rule("TOKEN", re(&format!(r"(?i)authori[sz]ation{QUOTE}[ \t]*[:=][ \t]*{QUOTE}basic[ \t]+([A-Za-z0-9_\-.~+/]{{8,}}=*)")))
         },
+        // the same header with any scheme or none
+        Rule {
+            fold: strings(&["authori"]),
+            at: Some(header_at),
+            ..rule("TOKEN", re(&format!("{HEADER}(?:proxy-)?authori[sz]ation{QUOTE}[ \\t]*:[ \\t]*{QUOTE}(?:[a-z][a-z0-9_-]*[ \\t]+)?({SECRET_CH}{{8,}})")))
+        },
+        // the values in a Cookie or a Set-Cookie header
+        Rule {
+            fold: strings(&["cookie"]),
+            pairs: true,
+            ..rule("TOKEN", re(&format!(r#"{HEADER}(?:set-)?cookie{QUOTE}[ \t]*:[ \t]*{QUOTE}[^\s=;,"'`\\]+=([^\r\n"'`\\]+)"#)))
+        },
         // password = …, API_KEY: "…", as .env files and configs have them
         Rule {
             fold: names_fold(),
             ok: Some(secret_value),
             at: Some(field_at),
             ..rule("SECRET", re(&format!(r"(?i)[A-Za-z0-9_.-]*(?:{})[A-Za-z0-9_.-]*{QUOTE}[ \t]*[:=][ \t]*{QUOTE}({SECRET_CH}{{8,}})", names_pattern())))
+        },
+        // the same with a value that starts with a sign: password=$ecret1!
+        Rule {
+            fold: names_fold(),
+            ok: Some(secret_value),
+            at: Some(named_at),
+            ..rule("SECRET", re(&format!(r#"(?i)(?:{}|_key|pass)[A-Za-z0-9_.-]*{QUOTE}[ \t]*[:=][ \t]*{QUOTE}([${{<\[][^\s"'`\\,;&|]{{7,}})"#, names_pattern())))
+        },
+        // a name that only ends like one: SERVICE_X_KEY, DB_PASS, pass; not PASS:, which test runners write
+        Rule {
+            markers: strings(&["_KEY", "_PASS", "pass:", "pass=", "pass\"", "pass'", "pass ="]),
+            ok: Some(secret_value),
+            at: Some(named_at),
+            ..rule("SECRET", re(&format!(r"(?:^|[^A-Za-z0-9_.-])(?:[A-Z0-9_]*_(?:KEY|PASS)|(?:[a-z0-9_]*_)?pass){QUOTE}[ \t]*[:=][ \t]*{QUOTE}({SECRET_CH}{{8,}})")))
+        },
+        // on a command line: --password …, sshpass -p …, curl -u user:…
+        Rule {
+            fold: strings(&["-pass", "-secret", "-token", "-api", "-access", "-priv", "-credential"]),
+            ok: Some(secret_value),
+            at: Some(flag_at),
+            ..rule("SECRET", re(&format!(r#"(?i)(?:^|[\s"'`(])--?(?:[a-z0-9]+-)*(?:{})[ \t]+{QUOTE}([^\s"'`\\-][^\s"'`\\]{{4,}}[^\s"'`\\;),|&])"#, names_pattern())))
+        },
+        Rule {
+            markers: strings(&["sshpass"]),
+            at: Some(password_at),
+            ..rule("PASSWORD", re(&format!(r"sshpass[ \t]+-p[ \t]*{QUOTE}({ARGUMENT})")))
+        },
+        Rule {
+            markers: strings(&["curl"]),
+            at: Some(password_at),
+            ..rule("PASSWORD", re(&format!(
+                r#"curl(?:"[^"]*"|'[^']*'|\\\r?\n|[^\n|;&"'\\])*?\s(?:-[A-Za-z]*u|--user)[ \t=]+{QUOTE}[^\s:"'`\\]*:({ARGUMENT})"#
+            )))
         },
         // a field called key and nothing more, as a providers file has one: "key": "oc_sk_…". Only a long value of
         // letters and digits both, since code calls anything a key: a map's "key": "value", sort_key, keyboard.
@@ -284,6 +339,7 @@ impl RuleSet {
                 bound: TOKEN_CH,
                 ok: None,
                 at: None,
+                pairs: false,
             })
             .collect();
         let mut prefixes = STANDARD_CUT_PREFIXES.to_owned();
@@ -851,6 +907,17 @@ pub(super) fn is_marker(s: &str) -> bool {
 impl Rule {
     /// Adds the value at `s[a..b]`, unless a guard turns it away.
     fn take(&self, s: &str, a: usize, b: usize, found: &mut Vec<Span>) {
+        if self.pairs {
+            let mut at = a;
+            for pair in s[a..b].split(';') {
+                let from = if at == a { Some(0) } else { pair.find('=').map(|i| i + 1) };
+                if let Some(from) = from && let value = pair[from..].trim_end() && opaque(value) {
+                    found.push(Span::new(at + from, at + from + value.len(), self.kind));
+                }
+                at += pair.len() + 1;
+            }
+            return;
+        }
         let bytes = s.as_bytes();
         if b <= a
             || a > 0 && self.bound.contains(&bytes[a - 1])
@@ -1191,7 +1258,7 @@ static CUT_URL: LazyLock<Regex> = LazyLock::new(|| {
 /// A secret's name, then the start of its value.
 static CUT_FIELD: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r"(?i)([A-Za-z0-9_.-]*(?:{})[A-Za-z0-9_.-]*){QUOTE}[ \t]*[:=][ \t]*{QUOTE}({SECRET_CH}+)$",
+        r"(?i)([A-Za-z0-9_.-]*(?:{})[A-Za-z0-9_.-]*|[A-Za-z0-9_]+_(?:key|pass)){QUOTE}[ \t]*[:=][ \t]*{QUOTE}({SECRET_CH}+)$",
         names_pattern()
     ))
     .unwrap()
@@ -1244,13 +1311,13 @@ fn cut_tail(s: &str, set: &RuleSet) -> Option<Span> {
     if let Some(caps) = window.contains("://").then(|| CUT_URL.captures(window)).flatten() {
         // all digits is a port: https://example.org:8443
         let v = caps.get(1).unwrap();
-        if not_a_variable(v.as_str()) && !v.as_str().bytes().all(|c| c.is_ascii_digit()) {
+        if !v.as_str().starts_with(SIGNS) && not_a_variable(v.as_str()) && !v.as_str().bytes().all(|c| c.is_ascii_digit()) {
             return Some(span(&caps, 1, "PASSWORD"));
         }
     }
     if let Some(caps) = name_marker(&lower).then(|| CUT_FIELD.captures(window)).flatten() {
         let v = caps.get(2).unwrap();
-        if secret_name(&caps[1]) && not_a_variable(v.as_str()) && field_at(s, from + v.start(), s.len()) {
+        if secret_name(&caps[1]) && !v.as_str().starts_with(SIGNS) && not_a_variable(v.as_str()) && field_at(s, from + v.start(), s.len()) {
             return Some(span(&caps, 2, "SECRET"));
         }
     }

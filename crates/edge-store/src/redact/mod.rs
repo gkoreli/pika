@@ -16,7 +16,9 @@
 //! The rules, their markers, bounds and guards, and the false positives they leave alone are ported from magpie's
 //! `internal/redact` (`redact.go`, `fieldvalue.go`, `ids.go`, `known.go`, `json.go` and `scrub.go`) at
 //! https://github.com/yetone/magpie, commit `c30d3b7b63e818d3b7d9c3eb6fcdada4c7d8c5e0` (MIT License, Copyright (c) 2026
-//! yetone), extended with `Authorization: Bearer|Basic`, open private keys without an `END` line, product-specific
+//! yetone). Those for header values, command lines, names that end in `_KEY` or `pass`, values that start with a sign and
+//! identifiers named in Chinese, Japanese or Korean follow its commit `5376927f` (`apartvalue.go` and `marked.go` too). They
+//! are extended with `Authorization: Bearer|Basic`, open private keys without an `END` line, product-specific
 //! [`TokenRule`]s via [`RuleSet::with_extra_token_rules`], cut-tail scrubbing ([`scrub_cut_text_with`]), and an `O(N)`
 //! zero-DOM JSON walk driven by [`JsonStreamHook`], which learning, writing and pulling have in common.
 
@@ -50,7 +52,7 @@ use crate::{StoreError, StoreResult};
 
 /// Bumped whenever the rules change what they find, so text scrubbed and stored under older rules (the search
 /// index) is known to need scrubbing again.
-pub const RULES_VERSION: u32 = 18;
+pub const RULES_VERSION: u32 = 19;
 
 /// Fail-closed cap on learned secret-set bytes inside [`Scope::discover`].
 pub const MAX_SCOPE_BYTES: usize = 2 * 1024 * 1024;

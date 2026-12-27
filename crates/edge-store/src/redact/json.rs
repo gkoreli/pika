@@ -9,7 +9,7 @@ use serde_json::{Map, Value};
 
 pub use super::guards::{field_reference, secret_field};
 
-use super::guards::{contextual_identifier, data_url, secret_name};
+use super::guards::{contextual_identifier, data_url, judged_by_value, secret_name};
 use super::rules::{Known, Offsets, RuleSet, find, is_marker, learn_text};
 use super::text::{MAX_TEXT_BYTES, Text, learn_pieces};
 use crate::{StoreError, StoreResult};
@@ -1617,7 +1617,7 @@ pub(super) enum Written {
 
 /// What the rules make of `text`, the value of the field `name`. Without a name nothing but its content counts.
 pub(super) fn scrub_value(text: &mut Text<'_>, name: &str, content_mode: bool, known: &Known) -> Written {
-    let secret = content_mode && if text.is_whole() { secret_field(name, &text.read) } else { secret_name(name) && !name.eq_ignore_ascii_case("key") };
+    let secret = content_mode && if text.is_whole() { secret_field(name, &text.read) } else { secret_name(name) && !judged_by_value(name) };
     if text.is_whole() {
         if data_url(&text.read) || is_marker(&text.read) || content_mode && contextual_identifier(name, &text.read) {
             return Written::Same;

@@ -6,11 +6,12 @@ use regex::Regex;
 
 use super::rules::{REDACTION_MARKERS, Span, floor_char_boundary};
 
+static NAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!("(?i){}|authori[sz]ation|cookie|^key$", names_pattern())).unwrap());
+
 /// Says a field called `name` holds a secret: a token, a key, a password, a credential, a cookie, an authorization;
 /// not a count of tokens (`max_tokens`, `token_count`).
 pub fn secret_name(name: &str) -> bool {
-    static NAME: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(&format!("(?i){}|authori[sz]ation|cookie|^key$", names_pattern())).unwrap());
     // A scrubbed property name may contain a marker and a collision suffix. Its marker's kind is not a
     // secret-field name, but an actual name outside the marker (api_key [REDACTED]) still is. Keep a
     // separator so fragments on either side cannot join into a new secret name on a subsequent scrub.
@@ -21,7 +22,35 @@ pub fn secret_name(name: &str) -> bool {
         }
     }
     let n = ascii_lower(&name);
-    name_marker(&n) && NAME.is_match(&n) && !n.ends_with("tokens") && !n.ends_with("token_count")
+    name_marker(&n) && NAME.is_match(&n) && !n.ends_with("tokens") && !n.ends_with("token_count") || named_by_its_end(&name)
+}
+
+/// What `_KEY` ends the name of when that is for finding something, or for everyone. [`credential_words`] knows more.
+const PLAIN_KEYS: &[&str] = &["public", "publishable", "primary", "foreign", "storage", "pane"];
+
+/// Says only the end of a name tells that it holds a secret: SERVICE_X_KEY in upper case, pass, db_pass.
+fn named_by_its_end(name: &str) -> bool {
+    let key = name.ends_with("_KEY") && !name.bytes().any(|c| c.is_ascii_lowercase());
+    name == "pass" || name.ends_with("_pass") || name.ends_with("_PASS") || key && {
+        let words = name_words(name.as_bytes());
+        credential_words(&words) && !words.iter().any(|w| PLAIN_KEYS.contains(&w.as_str()))
+    }
+}
+
+/// Of a [`secret_name`], whether the value has a say too.
+pub(super) fn judged_by_value(name: &str) -> bool {
+    name.eq_ignore_ascii_case("key") || !NAME.is_match(name)
+}
+
+/// Whether `v` can be the secret of a name that only its end tells. Code has names, versions and paths in a `_KEY`.
+fn value_of_ending(name: &str, v: &str) -> bool {
+    let code = || !secret_value(v) || !field_at(v, 0, v.len()) || reads_as_words(v);
+    v.len() >= 8 && has_letter(v) && !v.contains(char::is_whitespace) && !(name.ends_with("_KEY") && code())
+}
+
+/// [`secret_field`] for the name before the value at `s[a..b]`.
+pub(super) fn named_at(s: &str, a: usize, b: usize) -> bool {
+    field_name_before(s.as_bytes(), a).is_some_and(|(from, to)| secret_field(&s[from..to], &s[a..b])) && field_at(s, a, b)
 }
 
 /// Only image data URLs are opaque. A text/plain data URL can carry readable credentials.
@@ -42,7 +71,8 @@ pub(super) fn image_url_end(s: &str) -> Option<usize> {
 /// A bare key is often a map key. Use the assignment rule's strict predicate in JSON too. `visit_in` keeps
 /// replacement values explicitly, so fields replaced during discovery cannot consume another string's spans.
 pub fn secret_field(key: &str, s: &str) -> bool {
-    secret_name(key) && (!key.eq_ignore_ascii_case("key") || bare_key(s))
+    let judge = || if key.eq_ignore_ascii_case("key") { bare_key(s) } else { value_of_ending(key, s) };
+    secret_name(key) && (!judged_by_value(key) || judge())
 }
 
 /// The field supplies secrecy, but examples and code references are still examples and code. A plain numeric
@@ -61,7 +91,7 @@ pub fn field_reference(s: &str) -> bool {
 /// In a whole field, a single `x` can be a real short credential; only explicit variable syntax or a run of
 /// masking characters is a placeholder. Arbitrary phrases starting with punctuation still need redaction.
 fn field_placeholder(v: &str) -> bool {
-    if v.len() >= 4 && v.bytes().all(|c| b"*xX.".contains(&c)) {
+    if v.len() >= 4 && v.bytes().all(|c| b"*xX.".contains(&c)) || v.starts_with("{{") && v.ends_with("}}") {
         return true;
     }
     let name = v.strip_prefix("${").and_then(|s| s.strip_suffix('}'))
@@ -117,11 +147,13 @@ pub(super) fn bare_key(s: &str) -> bool {
 const SECRET_NAMES: &[(&str, &str)] = &[
     ("password", "pass"),
     ("passwd", "pass"),
+    ("passphrase", "pass"),
     ("secret", "secret"),
     ("token", "token"),
     ("api[_-]?key", "key"),
     ("access[_-]?key", "key"),
     ("private[_-]?key", "key"),
+    ("priv[_-]?key", "key"),
     ("credential", "credential"),
 ];
 
@@ -166,12 +198,34 @@ fn word_byte(c: u8) -> bool {
     c == b'_' || c.is_ascii_alphanumeric()
 }
 
+/// The signs that a variable, a template or a placeholder starts with, and some passwords.
+pub(super) const SIGNS: [char; 6] = ['$', '%', '{', '<', '[', '*'];
+
+/// A whole value that starts with one of [`SIGNS`] and is no password: a sign that no name has makes it one ($ecret1!).
+static STANDS_IN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"^(?s:\$+(?:[({].*|[A-Za-z0-9_]+(?:[^A-Za-z0-9_$#!^~*%].*)?)", // $PASS, ${PASS}, $(cat f), $cfg.pass
+        r"|%(?:[({%].*|[2-7][0-9A-Fa-f].*|[A-Za-z_][A-Za-z0-9_.]*%.*|[-0-9.$]*[a-z](?:[^A-Za-z0-9].*)?)", // %PASS%, %s, %5Bpass%5D
+        r"|[{<\[][^#!@^~]*", // {pass}, <password>, [redacted], {{ template }}
+        r"|\*+[A-Za-z0-9_./-]*)$", // ****ab12, *cfg.pass, *.example.org
+    ))
+    .unwrap()
+});
+
 /// Turns away what stands in for a value: ${PASS}, <password>, ****, xxxx.
 pub(super) fn not_a_variable(v: &str) -> bool {
-    if v.bytes().next().is_none_or(|c| b"$%{<[*".contains(&c)) {
-        return false;
-    }
-    !v.trim_matches(['*', 'x', 'X', '.']).is_empty()
+    !v.trim_matches(['*', 'x', 'X', '.']).is_empty() && !(v.starts_with(SIGNS) && STANDS_IN.is_match(v))
+}
+
+/// Says `v` is two words or more, each of letters with at most digits after them, as names, versions and file names are:
+/// a random value of some length has letters after digits somewhere.
+fn reads_as_words(v: &str) -> bool {
+    let words = || v.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty());
+    words().count() >= 2 && words().all(numbered_word)
+}
+
+fn numbered_word(w: &str) -> bool {
+    w.trim_end_matches(|c: char| c.is_ascii_digit()).bytes().all(|c| c.is_ascii_alphabetic())
 }
 
 /// A key's or a token's value, not a word or a number: letters and digits both, or 16 characters or more that
@@ -516,7 +570,8 @@ pub(super) fn no_ids(s: &str, found: &mut Vec<Span>) {
                 // a short digest after a key's name in a sentence (密钥为 5d41402abc4b2a76) is that key
                 let words = field_words(bytes, l);
                 if words != ["key"] {
-                    return credential_id(&words, &bytes[l..r]);
+                    let named = || flag_words(s, l).is_some() || said_credential(s, l);
+                    return credential_id(&words, &bytes[l..r]) || words.is_empty() && named();
                 }
                 // the word before `key` is not in the rule's match, and the find depends on it
                 key_phrase(bytes, l).is_some()
@@ -639,7 +694,7 @@ fn credential_words(words: &[String]) -> bool {
     !words.iter().any(|w| {
         matches!(
             w.as_str(),
-            "page" | "next" | "cursor" | "continuation" | "csrf" | "xsrf" | "trace" | "request" | "idempotency" | "sync"
+            "page" | "next" | "starting" | "cursor" | "continuation" | "csrf" | "xsrf" | "trace" | "request" | "idempotency" | "sync"
                 | "nonce" | "hash" | "digest" | "checksum" | "sha" | "fingerprint" | "etag"
                 // a key for finding data, not for getting in: cache_key, object_key
                 | "cache" | "commit" | "object" | "blob" | "file" | "content" | "revision" | "rev" | "partition"
@@ -648,13 +703,22 @@ fn credential_words(words: &[String]) -> bool {
     })
 }
 
+/// What a key or a token is for in a Chinese message when it is no credential.
+const LOOKUPS: &[&str] = &["cache", "page", "缓存", "緩存", "快取", "分页", "分頁", "下一页", "下一頁"];
+
+/// Says the id at `s[at]`, which a Chinese, Japanese or Korean text names, is named for a credential.
+fn said_credential(s: &str, at: usize) -> bool {
+    let before = ascii_lower(&s[floor_char_boundary(s, at.saturating_sub(40))..at]);
+    !LOOKUPS.iter().any(|w| before.contains(w)) && (!before.contains("key") || key_phrase(s.as_bytes(), at).is_some())
+}
+
 /// Where the credential's name starts whose second word is the bare key with its value at `s[at]`: api key, access key,
 /// secret key, private key; `None` for a key that is no such word.
 fn key_phrase(s: &[u8], at: usize) -> Option<usize> {
     let from = at.saturating_sub(24);
     let before = s[from..at].to_ascii_lowercase();
     let mut end = before.windows(3).rposition(|w| w == b"key")?;
-    while end > 0 && before[end - 1] == b' ' {
+    while end > 0 && b" _-".contains(&before[end - 1]) {
         end -= 1;
     }
     let before = &before[..end];
@@ -696,4 +760,38 @@ fn name_words(name: &[u8]) -> Vec<String> {
         out.push(w);
     }
     out
+}
+
+// ---- headers and command lines ---------------------------------------------------------------------------------
+
+/// A credential in a header, not a word, a version or a name there.
+pub(super) fn opaque(v: &str) -> bool {
+    v.len() >= 8 && bearer_value(v) && !reads_as_words(v)
+}
+
+pub(super) fn header_at(s: &str, a: usize, b: usize) -> bool {
+    opaque(&s[a..b]) && field_at(s, a, b) && !s[b..].starts_with("::")
+}
+
+/// The words of the flag before the argument at `s[at]`: --db-password is db, password.
+fn flag_words(s: &str, at: usize) -> Option<Vec<String>> {
+    let before = s[..at].trim_end_matches(['"', '\'', '\\']);
+    let flag = before.trim_end_matches([' ', '\t']);
+    let name = flag.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_')).next()?;
+    (flag.len() < before.len() && name.starts_with('-')).then(|| name_words(name.as_bytes()))
+}
+
+/// Whether the argument at `s[a..b]` can be what its flag asks for, not the name of a secret or a file with it.
+pub(super) fn flag_at(s: &str, a: usize, b: usize) -> bool {
+    let v = &s[a..b];
+    let password = |words: &[String]| words.last().is_some_and(|w| w == "password");
+    flag_words(s, a).is_some_and(|words| credential_words(&words) && (password(&words) || !reads_as_words(v)))
+        && field_at(s, a, b) && !field_path(v) && !SNAKE_NAME.is_match(v) && !v.starts_with("id=")
+}
+
+/// Where a command takes nothing but a password: any word, but not the user's name or what documentation has there.
+pub(super) fn password_at(s: &str, a: usize, b: usize) -> bool {
+    let (v, lower) = (&s[a..b], ascii_lower(&s[a..b]));
+    let example = ["pass", "secret", "token", "your"].iter().any(|w| lower.contains(w)) && !has_digit(v);
+    not_a_variable(v) && !example && !s[..a - 1].ends_with(v)
 }
