@@ -5311,6 +5311,409 @@ mod tests {
         }
     }
 
+    /// Where a text can start so that a window ends in the header that is `header` bytes into it, right after it, in what
+    /// comes before the first line of its key, and in that line; and two places far from a window's end.
+    fn starts_about(header: usize) -> [usize; 8] {
+        let past = header + armor("BEGIN").len();
+        let [cut, end, one, three, six, forty] = [header + 9, past, past + 1, past + 3, past + 6, past + 40].map(|at| WINDOW_BYTES - at);
+        [end, three, 1, one, cut, six, 40_000, forty]
+    }
+
+    /// A tool or a person may lay the lines of a key out in any way: without an END line it still goes to the end of its
+    /// string.
+    #[test]
+    fn audit_42_a_key_without_an_end_line_takes_the_rest_of_its_string_however_its_lines_are_laid_out() {
+        let begin = armor("BEGIN");
+        let encrypted = "\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,0A1B2C3D4E5F60718293A4B5C6D7E8F9\n\n";
+        type Layout = fn(usize, &str) -> String;
+        let layouts: [(&str, &str, Layout); 15] = [
+            ("quoted", "", |_, line| format!("> {line}\n")),
+            ("commented", "", |_, line| format!("# {line}\n")),
+            ("commented in code", "", |_, line| format!("  // {line}\n")),
+            ("removed in a diff", "", |_, line| format!("-{line}\n")),
+            ("numbered", "", |n, line| format!("{n}: {line}\n")),
+            ("numbered in a column", "", |n, line| format!("{n:>6}\t{line}\n")),
+            ("found by a search", "", |n, line| format!("certs/key.pem:{n}:{line}\n")),
+            ("continued", "", |_, line| format!("{line}\\\n")),
+            ("in one line", "", |_, line| format!("{line} ")),
+            ("literals with a plus sign", "", |_, line| format!("    \"{line}\\n\" +\n")),
+            ("literals with a comma", "", |_, line| format!("  \"{line}\",\n")),
+            ("literals in single quotes", "", |_, line| format!("'{line}' +\n")),
+            ("after two empty lines", "\n\n", |_, line| format!("{line}\n")),
+            ("after an empty line and those of an encrypted key", encrypted, |_, line| format!("{line}\n")),
+            ("quoted, in short lines", "", |_, line| format!("> {}\n> {}\n", &line[..line.len() / 2], &line[line.len() / 2..])),
+        ];
+        let mut wrong = Vec::new();
+        for (i, (layout, before, laid_out)) in layouts.into_iter().enumerate() {
+            let lines = make_b64_lines(25, 64, 3 + i);
+            let laid: String = lines.lines().enumerate().map(|(n, line)| laid_out(n + 2, line)).collect();
+            // only the lines of a key are cut into shorter ones
+            let first = if layout.ends_with("short lines") { format!("> {begin}\n") } else { laid_out(1, &begin) };
+            let (indent, rest) = first.split_once(&begin).unwrap();
+            for levels in 1..=3 {
+                let object = |note: &str| {
+                    let object = serde_json::json!({ "note": note, "next": "words" }).to_string();
+                    inside_strings(&object, levels - 1)
+                };
+                let whole = object(&format!("see\n{indent}{begin}{rest}{before}{laid}and then\n{}", plain_lines(80_000)));
+                let starts = starts_about(whole.find(&begin).unwrap());
+                for start in starts.into_iter().skip((i + levels) % 4).step_by(4) {
+                    let text = |object: &str| [&plain_lines(start), object, "\n", &plain_lines(200_000)].concat();
+                    let expected = text(&object(&format!("see\n{indent}[REDACTED:PRIVATE_KEY]")));
+                    let at = format!("{layout}, {levels} strings deep, at {start}");
+                    for (path, out) in through_scope(&text(&whole), true, &at) {
+                        let left = lines.lines().filter(|line| out.contains(&line[..line.len() / 2])).count();
+                        if left > 0 {
+                            wrong.push(format!("{path}, {at}: {left} of 25 lines of the key are written"));
+                        } else if out != expected {
+                            wrong.push(format!("{path}, {at}: something else is written"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} outputs are wrong:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    /// How long the string is that such a key is in does not matter: a window may have all of it.
+    #[test]
+    fn audit_42_a_key_without_an_end_line_is_not_written_from_a_string_of_any_length() {
+        let begin = armor("BEGIN");
+        let encrypted = "\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,0A1B2C3D4E5F60718293A4B5C6D7E8F9\n\n";
+        type Layout = fn(usize, &str) -> String;
+        let layouts: [(&str, &str, Layout); 10] = [
+            ("quoted", "", |_, line| format!("> {line}\n")),
+            ("commented", "", |_, line| format!("# {line}\n")),
+            ("removed in a diff", "", |_, line| format!("-{line}\n")),
+            ("numbered", "", |n, line| format!("{n}: {line}\n")),
+            ("continued", "", |_, line| format!("{line}\\\n")),
+            ("in one line", "", |_, line| format!("{line} ")),
+            ("literals with a plus sign", "", |_, line| format!("\"{line}\\n\" +\n")),
+            ("literals with a comma", "", |_, line| format!("  \"{line}\",\n")),
+            ("after two empty lines", "\n\n", |_, line| format!("{line}\n")),
+            ("after an empty line and those of an encrypted key", encrypted, |_, line| format!("{line}\n")),
+        ];
+        let mut wrong = Vec::new();
+        for (i, (layout, before, laid_out)) in layouts.into_iter().enumerate() {
+            let lines = make_b64_lines(25, 64, 3 + i);
+            let laid: String = lines.lines().enumerate().map(|(n, line)| laid_out(n + 2, line)).collect();
+            for levels in 1..=3 {
+                let after = [10, 3_000, 40_000][(i + levels) % 3];
+                let note = format!("see\n{}{before}{laid}and then\n{}", laid_out(1, &begin), plain_lines(after));
+                let object = inside_strings(&note, levels);
+                let start = [1, 40_000, WINDOW_BYTES - object.find(&begin).unwrap() - begin.len()][(i + 2 * levels) % 3];
+                let text = [&plain_lines(start), &object, "\n", &plain_lines(270_000)].concat();
+                let at = format!("{layout}, {after} bytes after it, {levels} strings deep, at {start}");
+                for (path, out) in through_scope(&text, true, &at) {
+                    let left = lines.lines().filter(|line| out.contains(line)).count();
+                    if left > 0 {
+                        wrong.push(format!("{path}, {at}: {left} of 25 lines of the key are written"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} outputs have lines of the key:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    /// Tools and languages have more ways to lay the lines out, and may put two of them together.
+    #[test]
+    fn audit_42_a_key_without_an_end_line_is_not_written_in_other_layouts() {
+        let begin = armor("BEGIN");
+        let info = ["Proc-Type: 4,ENCRYPTED", "DEK-Info: AES-256-CBC,0A1B2C3D4E5F60718293A4B5C6D7E8F9", ""];
+        type Layout = fn(usize, &str) -> String;
+        // what is before the key, whether it is an encrypted one, and its lines
+        let layouts: [(&str, &str, bool, Layout); 10] = [
+            ("an array of literals", "const KEY = [\n", false, |_, line| format!("  \"{line}\",\n")),
+            ("an array of literals in one line", "const KEY = [", false, |_, line| format!("\"{line}\", ")),
+            ("literals after a plus sign", "key = \"\"\n", false, |_, line| format!("  + \"{line}\\n\"\n")),
+            ("literals one after the other", "key = (\n", false, |_, line| format!("  \"{line}\\n\"\n")),
+            ("quoted with other line ends", "", false, |_, line| format!("> {line}\r\n")),
+            ("quoted twice", "", false, |_, line| format!("> > {line}\n")),
+            ("numbered with a bar", "", false, |n, line| format!("{n:>4} | {line}\n")),
+            ("numbered with an arrow", "", false, |n, line| format!("{n:>6}\u{2192}{line}\n")),
+            ("an encrypted key that is quoted", "", true, |_, line| format!("> {line}\n")),
+            ("an encrypted key in a comment", "/*\n", true, |_, line| format!(" * {line}\n")),
+        ];
+        for (i, (layout, before, is_encrypted, laid_out)) in layouts.into_iter().enumerate() {
+            let lines = make_b64_lines(25, 64, 3 + i);
+            let all = std::iter::once(begin.as_str()).chain(info.into_iter().filter(|_| is_encrypted)).chain(lines.lines());
+            let laid: String = all.enumerate().map(|(n, line)| laid_out(n + 1, line)).collect();
+            for levels in 1..=3 {
+                let object = inside_strings(&format!("see\n{before}{laid}and then\n{}", plain_lines(80_000)), levels);
+                let starts = starts_about(object.find(&begin).unwrap());
+                let start = starts[(3 * i + levels) % starts.len()];
+                let text = [&plain_lines(start), &object, "\n", &plain_lines(200_000)].concat();
+                let at = format!("{layout}, {levels} strings deep, at {start}");
+                for (path, out) in through_scope(&text, true, &at) {
+                    assert!(lines.lines().all(|line| !out.contains(&line[..32])), "{path}, {at}: a line of the key is written");
+                    assert!(out.starts_with(&plain_lines(start)) && out.ends_with(&plain_lines(200_000)), "{path}, {at}");
+                }
+            }
+        }
+    }
+
+    /// Such a key goes to the end of its string also when JSON or an image comes after it there, when the record breaks off,
+    /// and when all that it has is one line behind other words.
+    #[test]
+    fn audit_42_a_key_without_an_end_line_is_not_written_whatever_comes_after_it() {
+        let begin = armor("BEGIN");
+        type Layout = fn(usize, &str) -> String;
+        let layouts: [(&str, usize, Layout); 4] = [
+            ("quoted", 25, |_, line| format!("> {line}\n")),
+            ("literals with a plus sign", 25, |_, line| format!("\"{line}\\n\" +\n")),
+            ("numbered", 1, |n, line| format!("{n}: {line}\n")),
+            ("found by a search", 1, |n, line| format!("certs/key.pem:{n}:{line}\n")),
+        ];
+        let mut wrong = Vec::new();
+        for (i, (layout, count, laid_out)) in layouts.into_iter().enumerate() {
+            let lines = make_b64_lines(count, 64, 3 + i);
+            let laid: String = std::iter::once(begin.as_str()).chain(lines.lines()).enumerate().map(|(n, l)| laid_out(n + 1, l)).collect();
+            for (j, next) in ["see {\"a\":\"b\",\"n\":1}", "one of [\"a\",\"b\"]", "data:image/png;base64,QUJD", "words"].into_iter().enumerate() {
+                for levels in 1..=3 {
+                    let after = [10, 3_000, 80_000][(i + j + levels) % 3];
+                    let whole = inside_strings(&format!("see\n{laid}{next} there\n{}", plain_lines(after)), levels);
+                    let start = [1, 40_000, WINDOW_BYTES - whole.find(&begin).unwrap() - begin.len()][(i + j) % 3];
+                    // what breaks off is in a string of the text itself or of another string
+                    for (case, object) in [("whole", &whole[..]), ("broken off", &whole[..whole.len() - 2 * levels - 3])] {
+                        let text = [&plain_lines(start), object, "\n", &plain_lines(270_000)].concat();
+                        let at = format!("{layout}, before {next:?}, {case}, {after} bytes after it, {levels} strings deep, at {start}");
+                        for (path, out) in through_scope(&text, true, &at) {
+                            if lines.lines().any(|line| out.contains(line)) {
+                                wrong.push(format!("{path}, {at}"));
+                            }
+                            // one that breaks off may go on through the next quote sign
+                            let after = case != "whole" || out.ends_with(&plain_lines(270_000));
+                            assert!(out.starts_with(&plain_lines(start)) && after, "{path}, {at}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} outputs have lines of the key:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    /// What is redacted to the end of a string hides no key that starts in it and has its END line after it.
+    #[test]
+    fn audit_42_a_key_that_goes_on_after_the_string_of_another_is_redacted_to_its_end() {
+        let (first, second) = (make_b64_lines(25, 64, 3), make_b64_lines(25, 64, 11));
+        let quoted: String = first.lines().map(|line| format!("> {line}\\n")).collect();
+        let (begin, end) = (armor("BEGIN"), armor("END"));
+        let note = format!("it said \"> {begin}\\n{quoted}data:image/png;base64,QUJD {begin}\"\n{second}{end}\nand so on\n");
+        for levels in 0..=2 {
+            let object = if levels == 0 { note.clone() } else { inside_strings(&note, levels) };
+            for start in [1, 40_000, WINDOW_BYTES - object.find(&begin).unwrap() - 700, 2 * WINDOW_BYTES] {
+                let text = [&plain_lines(start), &object, "\n", &plain_lines(270_000)].concat();
+                let at = format!("{levels} strings deep, at {start}");
+                for (path, out) in through_scope(&text, true, &at) {
+                    let left = first.lines().chain(second.lines()).filter(|line| out.contains(line)).count();
+                    assert_eq!(left, 0, "{path}, {at}: lines of a key are written");
+                    assert!(out.starts_with(&plain_lines(start)) && out.ends_with(&plain_lines(270_000)), "{path}, {at}");
+                }
+            }
+        }
+    }
+
+    /// Whether a window has all of the string makes no difference for a header that is only named either.
+    #[test]
+    fn audit_42_a_named_header_keeps_a_string_of_any_length() {
+        let begin = armor("BEGIN");
+        let hex = |n: usize| "4f9a1c0e7b".chars().cycle().take(n).collect::<String>();
+        let uuid = [&hex(8), &hex(4), &hex(4), &hex(4), &hex(12)].map(String::as_str).join("-");
+        let hashes = format!("pick {}\npick {}\n", hex(40), hex(40));
+        let names = ["CloudConvMetaRpcReq", "CloudConvSealRpcResp", "CloudCronListPage", "CloudDoRpcError"].map(|name| format!("    {name},\n"));
+        for (i, (case, after)) in [
+            ("nothing", String::new()),
+            ("prose", format!(" there.\n{}See commit {} and {uuid}.\n", plain_lines(2_000), hex(40))),
+            ("hashes", format!(" there.\n{hashes}")),
+            ("names", format!(" there.\nuse cloud::{{\n{}}};\n", names.concat())),
+            ("code", format!("\";\nif (!pem.startsWith(START)) {{\n  throw new Error(\"/usr/share/doc/openssl/examples\");\n}}\n{hashes}")),
+            ("JSON", format!(" in {} there.\n", serde_json::json!({ "id": uuid, "tree": hex(64), "files": [{ "blob": hex(40), "n": 1 }] }))),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for levels in 1..=3 {
+                let object = inside_strings(&format!("const START = \"{begin}{after}{}", plain_lines([2, 3_000, 40_000][(i + levels) % 3])), levels);
+                for start in [1, 40_000] {
+                    let text = [&plain_lines(start), &object, "\n", &plain_lines(270_000)].concat();
+                    let at = format!("{case}, {levels} strings deep, at {start}");
+                    assert!(buffered(&text, &Known::new(&STD_RULES)).0 == text, "the buffered path redacts something: {at}");
+                    for (path, out) in through_scope(&text, true, &at) {
+                        assert_same(&out, &text, &format!("{path}, {at}"));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Links, paths and names have the characters of base64, but are none, also when two lines of them start alike.
+    #[test]
+    fn audit_42_a_named_header_keeps_links_paths_and_names_after_it() {
+        let begin = armor("BEGIN");
+        let words = plain_lines(80_000);
+        let mut wrong = Vec::new();
+        for (i, (case, after)) in [
+            (
+                "two links",
+                "See also\n- https://example.com/docs/security/keys/formats/encoding/of/private/keys\n\
+                 - https://example.com/docs/security/keys/formats/encoding/of/public/keys\n",
+            ),
+            (
+                "directories",
+                "It is looked for in\n/usr/local/share/applications/openssl/private\n/usr/local/share/applications/openssl/public\n",
+            ),
+            (
+                "changed files",
+                "These use it:\n M crates/store/src/redact/embedded/reading/keys\n M crates/store/src/redact/embedded/reading/tokens\n",
+            ),
+            (
+                "names in code",
+                "enum Kind {\n    PrivateKeyInfoVersion1,\n    PrivateKeyInfoVersion2,\n    EncryptedPrivateKeyInfo1,\n    \
+                 EncryptedPrivateKeyInfo2,\n}\n",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for levels in 1..=3 {
+                let object = inside_strings(&format!("A key starts with {begin} there.\n{after}{words}"), levels);
+                let starts = starts_about(object.find(&begin).unwrap());
+                for start in [starts[(i + levels) % starts.len()], 40_000] {
+                    let text = [&plain_lines(start), &object, "\n", &plain_lines(200_000)].concat();
+                    let at = format!("{case}, {levels} strings deep, at {start}");
+                    assert!(buffered(&text, &Known::new(&STD_RULES)).0 == text, "the buffered path redacts something: {at}");
+                    for (path, out) in through_scope(&text, true, &at) {
+                        if out != text {
+                            wrong.push(format!("{path}, {at}: {} bytes are gone", text.len().saturating_sub(out.len())));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} outputs are not the text:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    /// Prose, code and JSON have hashes, ids, paths and long names, which are no key's lines.
+    #[test]
+    fn audit_42_a_named_header_keeps_prose_code_and_json_after_it() {
+        let begin = armor("BEGIN");
+        let hex = |n: usize| "4f9a1c0e7b".chars().cycle().take(n).collect::<String>();
+        let uuid = [&hex(8), &hex(4), &hex(4), &hex(4), &hex(12)].map(String::as_str).join("-");
+        let words = plain_lines(2_000);
+        let code = format!(
+            "const START = \"{begin}\";\nif (!pem.startsWith(START)) {{\n  throwPrivateKeyError(\n    describePrivateKeyError(pem),\n  );\n}}\n\
+             // see /usr/share/doc/openssl/examples\n// and /usr/share/doc/libressl/examples\n{}\n",
+            "=".repeat(200)
+        );
+        let json = serde_json::json!({
+            "starts": begin, "id": uuid, "commit": hex(40), "words": words, "tree": hex(64), "files": [{ "blob": hex(40), "n": 1 }],
+        });
+        let mut wrong = Vec::new();
+        for (i, (case, note)) in [
+            ("a hash and an id", format!("A key starts with {begin} there.\n{words}See commit {} and {uuid}.\n", hex(40))),
+            ("a hash and an id on lines", format!("A key starts with\n{begin}\nand so on.\n{words}{}\nis one\n{uuid}\n{words}", hex(64))),
+            ("code", format!("{code}{words}const COMMIT = \"{}\";\n", hex(40))),
+            ("a certificate", format!("Not {begin} but\n{}\n", key(&make_b64_lines(20, 64, 1)).replace("PRIVATE KEY", "CERTIFICATE"))),
+            ("JSON", format!("It is {json} there.\n")),
+            ("JSON on lines", format!("It is\n{}\n", serde_json::to_string_pretty(&json).unwrap())),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for levels in 1..=3 {
+                let object = inside_strings(&[&note, &plain_lines(80_000)].map(String::as_str).concat(), levels);
+                let starts = starts_about(object.find(&begin).unwrap());
+                for start in starts.into_iter().skip((i + levels) % 3).step_by(3) {
+                    let text = [&plain_lines(start), &object, "\n", &plain_lines(200_000)].concat();
+                    let at = format!("{case}, {levels} strings deep, at {start}");
+                    assert!(buffered(&text, &Known::new(&STD_RULES)).0 == text, "the buffered path redacts something: {at}");
+                    let outs = through_scope(&text, true, &at);
+                    wrong.extend(outs.iter().filter(|(_, out)| *out != text).map(|(path, _)| format!("{path}, {at}")));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} outputs are not the text:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    /// A string that turns out to be none is read as far as it goes, but that is no reason to refuse the text: what a key
+    /// that is too long to judge a value by names is redacted there.
+    #[test]
+    fn audit_42_a_long_key_in_a_record_that_breaks_off_is_not_refused() {
+        let long = "wordy ".repeat(900);
+        let other = ["lan", "tern ", "mea", "dow ", "riv", "er"].concat();
+        // the long key has to come first
+        let object = format!("{{\"{long}\":\"{other}\",\"password\":\"{}\",\"note\":\"and so on\"}}", phrase());
+        for levels in 1..=3 {
+            let whole = inside_strings(&object, levels);
+            let from = whole.find("wordy").unwrap();
+            // cut in the last field's value, or in the one that the long key names
+            let ends = ["so on", "tern"].map(|word| whole.find(word).unwrap());
+            for (i, end) in ends.into_iter().enumerate() {
+                // the break is right after the start of the text, in the middle of a window, and next to its end
+                for start in [1, 40_000, WINDOW_BYTES - end - 60, 2 * WINDOW_BYTES - MIN_OVERLAP_BYTES - from + 20] {
+                    let text = |record: &str| [&plain_lines(start), record, "\n", &plain_lines(270_000)].concat();
+                    let at = format!("cut in {}, {levels} strings deep, at {start}", ["the last value", "the value"][i]);
+                    for (path, out) in through_scope(&text(&whole[..end]), true, &at) {
+                        assert!(!out.contains(&phrase()) && !out.contains("lantern") && !out.contains("lan\n"), "{path}, {at}");
+                        assert!(out.starts_with(&plain_lines(start)) && out.ends_with(&plain_lines(270_000)), "{path}, {at}");
+                    }
+                }
+            }
+        }
+        // What a key has inside is replaced with it. By itself it has an object that the text does not, as a quote sign comes
+        // before the key.
+        let inside = format!("see \"{}\n{{\"{long}\":\"{other}\"}}\n{}\n", armor("BEGIN"), armor("END"));
+        let text = |inside: &str| [&plain_lines(3_000), inside, &plain_lines(270_000)].concat();
+        for (path, out) in through_scope(&text(&inside), true, "in a key") {
+            assert_same(&out, &text("see \"[REDACTED:PRIVATE_KEY]\n"), path);
+        }
+    }
+
+    /// All that such a key names is redacted, in whatever it is, and what other keys name too.
+    #[test]
+    fn audit_42_whatever_a_long_key_names_in_a_record_that_breaks_off_is_redacted() {
+        let long = "wordy ".repeat(900);
+        let other = ["lan", "tern ", "mea", "dow ", "riv", "er"].concat();
+        let password = format!("\"password\":\"{}\"", phrase());
+        let inner = serde_json::json!(format!("{{{password}}}"));
+        for (i, (case, fields)) in [
+            ("an array", format!("\"{long}\":[\"{other}\",[\"{other}\"]],{password}")),
+            ("an object", format!("\"{long}\":{{{password}}}")),
+            ("an object in a string", format!("\"{long}\":{inner},{password}")),
+            ("a value after a secret", format!("{password},\"{long}\":\"{other}\"")),
+            ("a secret", format!("\"{long}password\":\"{other}\",{password}")),
+            ("values of two long keys", format!("\"{long}\":\"{other}\",\"a {long}\":\"{other}\",{password}")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for levels in 1..=3 {
+                let whole = inside_strings(&format!("{{{fields},\"note\":\"and so on\"}}"), levels);
+                let record = &whole[..whole.find("so on").unwrap()];
+                // the break is in the window that has the key, here and in the next one
+                let start = [1, 30_000, WINDOW_BYTES][(i + levels) % 3];
+                let text = [&plain_lines(start), record, "\n", &plain_lines(270_000)].concat();
+                let at = format!("{case}, {levels} strings deep, at {start}");
+                for (path, out) in through_scope(&text, i % 2 == 0, &at) {
+                    assert!(!out.contains(&phrase()) && !out.contains("lantern"), "{path}, {at}: a value is written");
+                    assert!(out.starts_with(&plain_lines(start)) && out.ends_with(&plain_lines(270_000)), "{path}, {at}");
+                }
+            }
+        }
+    }
+
+    /// Only the length of a key is no reason to refuse a record that breaks off: the limit of what a scope learns is one.
+    #[test]
+    fn audit_42_a_record_that_breaks_off_does_not_lift_the_limit_of_the_scope() {
+        let value = |n: usize| format!("{n} {}", "lantern meadow ".repeat(250));
+        let count = super::super::MAX_SCOPE_BYTES / value(0).len() + 20;
+        let record: String = (0..count).map(|n| serde_json::json!({ "password": value(n), "n": 1 }).to_string() + "\n").collect();
+        let record = inside_strings(&record, 1);
+        let text = [&plain_lines(1_000), &record[..record.len() - 40], "\n", &plain_lines(9_000)].concat();
+        let learned = super::super::Scope::with_rules(&STD_RULES).discover_text(&text);
+        assert!(matches!(learned, Err(StoreError::ScopeLimitExceeded(_))), "{learned:?}");
+    }
+
     /// A token's rule is in ASCII. A letter that only folds into it ends a token's start, and a long token right after it
     /// is one, whatever the start of a word before it looks like.
     #[test]
@@ -5488,6 +5891,11 @@ mod tests {
         let words = "some words on a line that is no key\n";
         let header = format!("{begin}\n{words}{words}");
         assert_eq!(header.len(), 100);
+        // a string of 4 MiB with a header every so often, and what is at its end
+        let apart = |kib: usize, end: &str| {
+            let unit = format!("It starts with {begin} there.\n{}", plain_lines(kib * 1024));
+            inside_strings(&(unit.repeat(4 * LEN / unit.len()) + end), 1)
+        };
         let start = ["ey", "J"].concat();
         for (case, text, most) in [
             ("headers", fill(&header).repeat(4), 2.2),
@@ -5500,6 +5908,12 @@ mod tests {
             ("a string of headers in a string", inside_strings(&fill(&header), 2), 4.4),
             ("a string of headers with an END line far away", inside_strings(&(fill(&header).repeat(4) + &armor("END")), 1), 5.0),
             ("objects with headers in a string", inside_strings(&fill(&format!("{{\"note\":\"{begin} is one\"}}\n")), 1), 3.3),
+            ("headers 100 KiB apart before an END line", apart(100, &armor("END")), 5.0),
+            ("headers 330 KiB apart before an END line", apart(330, &armor("END")), 5.0),
+            ("headers 400 KiB apart before an END line", apart(400, &armor("END")), 5.0),
+            ("headers 100 KiB apart", apart(100, ""), 5.0),
+            ("headers 330 KiB apart", apart(330, ""), 5.0),
+            ("headers 400 KiB apart", apart(400, ""), 5.0),
             ("keys", fill(&format!("{}\n", key(&make_b64_lines(1_550, 64, 1)))), 4.0),
             ("an END line far away", [&fill(&header), &armor("END"), "\n"].concat(), 2.4),
             ("a text that starts like a token", format!("{} end", token([LEN, 40, 43]).rsplit_once('.').unwrap().0), 4.0),
@@ -5508,6 +5922,33 @@ mod tests {
         ] {
             let work = work(&text);
             assert!(work.iter().all(|&n| n < most), "{case}: {work:?} bytes read for each, not {most}");
+        }
+    }
+
+    /// What is read for each byte does not grow with the text, however deep the headers are and whatever they are in.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn audit_42_reading_ahead_does_not_grow_with_the_text() {
+        const MIB: usize = 1024 * 1024;
+        let begin = armor("BEGIN");
+        let open_key = format!("{begin}\n{}\n", make_b64_lines(25, 64, 3));
+        for (i, kib) in [70, 262, 400, 700].into_iter().enumerate() {
+            let named = format!("It starts with {begin} there.\n{}", plain_lines(kib * 1024));
+            let headers = |len: usize| named.repeat(len / named.len()) + &armor("END");
+            type Shape<'a> = Box<dyn Fn(usize) -> String + 'a>;
+            let shapes: [(&str, Shape); 4] = [
+                ("in a string in a string", Box::new(|len| inside_strings(&headers(len), 2))),
+                ("three strings deep", Box::new(|len| inside_strings(&headers(len), 3))),
+                ("in a secret", Box::new(|len| serde_json::json!({ "password": headers(len) }).to_string())),
+                ("after a key without an END line", Box::new(|len| inside_strings(&(open_key.clone() + &headers(len)), 1))),
+            ];
+            // each distance with two of them
+            for (shape, text) in shapes.into_iter().skip(i % 2).step_by(2) {
+                let (short, long) = (work(&text(2 * MIB)), work(&text(8 * MIB)));
+                for (short, long) in short.into_iter().zip(long) {
+                    assert!(long < 7.0 && long < 1.25 * short, "{kib} KiB apart, {shape}: {short} bytes read for each, then {long}");
+                }
+            }
         }
     }
 

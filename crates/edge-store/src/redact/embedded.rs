@@ -17,7 +17,7 @@ use serde_json::Value;
 
 use super::guards::{contextual_identifier, data_url, field_reference, image_url_end, secret_field, secret_name};
 use super::json::json_leaves;
-use super::keys::{AHEAD_CHUNK_BYTES, EndLine, Fill, KeyWindow, open_headers, stray_end};
+use super::keys::{AHEAD_CHUNK_BYTES, EndLine, Fill, KeyWindow, may_start_key, open_headers, stray_end};
 use super::strings::string_end;
 use super::rules::{
     KEEP_SPAN, Known, MAX_JSON_DEPTH, MAX_JSON_HEIGHT, RuleSet, Span, append_known_echoes, find_plain_spans,
@@ -902,6 +902,12 @@ impl Embedded {
         self.read_with(buf, rules, more, &[])
     }
 
+    /// What is in `text`, a whole one that is redacted already: a key that is too long to judge a value by is no reason to
+    /// refuse it.
+    pub(super) fn read_redacted(text: &str, rules: &RuleSet) -> StoreResult<Reading> {
+        read_text(rules, &[], 0, text, false, &[], true)
+    }
+
     /// [`Embedded::read`], `decided` being where headers of private keys start in the text whose key lines go on after
     /// `buf`, and where those lines end, if there are any.
     pub(super) fn read_with(
@@ -912,13 +918,13 @@ impl Embedded {
         decided: &[(usize, Option<usize>)],
     ) -> StoreResult<Reading> {
         if self.pending.is_empty() {
-            return read_text(rules, &self.levels, 0, buf, more, decided);
+            return read_text(rules, &self.levels, 0, buf, more, decided, false);
         }
         // The text before the window ends in an escape: a value that was redacted to its end broke off there.
         let Fragment { text, places } = self.next_text(buf);
         let dropped = self.pending.len();
         let decided: Vec<_> = decided.iter().map(|&(at, end)| (at + dropped, end.map(|end| end + dropped))).collect();
-        let mut reading = read_text(rules, &self.levels, 0, &text, more, &decided)?;
+        let mut reading = read_text(rules, &self.levels, 0, &text, more, &decided, false)?;
         reading.marks.clear();
         reading.lift(&places);
         reading.from = places.outer(reading.from);
@@ -966,6 +972,8 @@ pub(super) struct Header {
     pub(super) left: usize,
     /// Whether it is that text's own, and in no string inside it.
     pub(super) direct: bool,
+    /// Whether a string that is read by itself or an image comes after it: then no END line does.
+    pub(super) apart: bool,
 }
 
 /// The text, or the content of a string that goes on after the window, when there are such headers in it.
@@ -974,12 +982,13 @@ pub(super) struct KeyText {
     pub(super) depth: usize,
     pub(super) headers: Vec<Header>,
     strings: Strings,
-    /// The search for the END line after the first of them.
+    /// The search for the END line after the first of them that is not apart.
     line: EndLine,
 }
 
 impl KeyText {
-    /// What `text[from..]` has, if anything. `parts` are the contents of the strings in it, and `strings` is how they leave it.
+    /// What `text[from..]` has, if anything, and in a string what is before that too: a key without an END line takes the
+    /// rest of a string. `parts` are the contents of the strings in it, and `strings` is how they leave it.
     fn read(text: &str, from: usize, depth: usize, parts: &[(usize, usize)], strings: Strings) -> Option<Self> {
         // the rules read the text after an image by itself
         let mut start = from;
@@ -990,14 +999,28 @@ impl KeyText {
                 start = from + at + len;
             }
         }
-        let (found, line) = open_headers(&text[start..])?;
-        let headers = found.into_iter().map(|(a, b)| (start + a, start + b)).map(|(a, b)| Header {
+        let header = |(a, b): (usize, usize), apart: bool| Header {
             start: a,
             end: b,
             left: text.len() - b,
-            direct: !parts.iter().any(|&(start, end)| start <= a && a < end),
-        });
-        Some(Self { depth, headers: headers.collect(), strings, line })
+            direct: parts[..parts.partition_point(|&(start, _)| start <= a)].last().is_none_or(|&(_, end)| end <= a),
+            apart,
+        };
+        let before = open_headers(&text[..if depth > 0 { start } else { 0 }]);
+        let mut headers: Vec<_> = before.into_iter().flat_map(|(found, _)| found).map(|h| header(h, true)).collect();
+        let (found, line) = open_headers(&text[start..]).unwrap_or((Vec::new(), EndLine::new()));
+        headers.extend(found.into_iter().map(|(a, b)| header((start + a, start + b), false)));
+        (!headers.is_empty()).then_some(Self { depth, headers, strings, line })
+    }
+
+    /// The place of the first header in `text`, all that there is of a string, that may start a key.
+    fn key_start(&self, text: &str) -> StoreResult<Option<usize>> {
+        for header in &self.headers {
+            if may_start_key(&text[text.len() - header.left..], header.direct, true)? {
+                return Ok(Some(header.start));
+            }
+        }
+        Ok(None)
     }
 
     fn lift(&mut self, places: &Places) {
@@ -1045,7 +1068,7 @@ pub(super) struct Reading {
     pub(super) spans: Vec<Span>,
     /// What starts with the window and may be a credential only without the text before it, in a string that ends in the
     /// window. It was one in another reading, or the window would not start there, so it is redacted, but it hides
-    /// nothing that goes on after it.
+    /// nothing that goes on after it. Nor does a private key without an END line that takes the rest of such a string.
     alone: Vec<Span>,
     pub(super) finds: Vec<Find>,
     encoded: Vec<Decoded>,
@@ -1181,6 +1204,8 @@ fn image_data(text: &str, containers: &[Container], mut id: usize) -> Option<((u
     Some(((start, end), leaves.iter().filter(|leaf| leaf.image).map(|leaf| leaf.start).collect()))
 }
 
+/// Finds what is in `text`, that is `depth` strings deep. A value whose key is too long to judge it by is an error, or is
+/// redacted where the text is `lenient`: one that is read by its keys only in case, and must not be refused for them.
 fn read_text(
     rules: &RuleSet,
     levels: &[Level],
@@ -1188,11 +1213,12 @@ fn read_text(
     text: &str,
     more: bool,
     decided: &[(usize, Option<usize>)],
+    lenient: bool,
 ) -> StoreResult<Reading> {
     let mut out = Reading::default();
     let mut level = levels.first().cloned().unwrap_or_default();
     let prev = level.last;
-    let key_strings = (more && text.contains("PRIVATE KEY")).then(|| {
+    let key_strings = ((more || depth > 0) && text.contains("PRIVATE KEY")).then(|| {
         let mut strings = Strings::new(depth, level.clone());
         (strings.read(text, |at| at), strings)
     });
@@ -1234,7 +1260,14 @@ fn read_text(
         }
         let name = if object == Fate::Dead { &Name::Other } else { &part.name };
         if matches!(name, Name::TooLong) {
-            return Err(limit("a key in embedded JSON is too long"));
+            if !lenient {
+                return Err(limit("a key in embedded JSON is too long"));
+            }
+            let end = part.end.map_or(part.inner.places.end, |end| end - 1);
+            if part.from < end {
+                doubtful.push(Span::new(part.from, end, "").with_context(part.quote.unwrap_or(part.from)));
+            }
+            continue;
         }
         let (key, value) = (name.secret(), &*part.inner.text);
         if let (Some(quote), Some(key), false) = (part.quote, key, closed)
@@ -1251,7 +1284,7 @@ fn read_text(
         let mut child = if closed && !part.escaped && !hits.within(part.from, part.from + value.len()) {
             Reading::default()
         } else {
-            read_text(rules, inside, depth + 1, value, more && !closed, &[])?
+            read_text(rules, inside, depth + 1, value, more && !closed, &[], lenient)?
         };
         // an image that goes on is not waited for: what is read of the rest is no name and no value
         let goes_on = |f: &&Span| f.kind != KEEP_SPAN || !f.reached_eof;
@@ -1333,12 +1366,18 @@ fn read_text(
     }
 
     // A record that breaks off leaves strings that are none. A window that ends before that reads them as strings, and
-    // what is redacted may not depend on where the windows end: they are read as strings as far as they go.
+    // what is redacted may not depend on where the windows end: they are read as strings as far as they go. The text is not
+    // refused for what they would say. A private key without an END line in one goes as far too.
     for (inner, starts_before) in broken {
         let inside = if starts_before { levels.get(1..).unwrap_or_default() } else { &[] };
         let before = inside.first().and_then(|l| l.last);
-        let mut child = read_text(rules, inside, depth + 1, &inner.text, true, &[])?;
+        let mut child = read_text(rules, inside, depth + 1, &inner.text, true, &[], true)?;
         child.lift(&inner.places);
+        for keys in &child.keys {
+            let text = keys.depth.checked_sub(depth + 2).map_or(&*inner.text, |at| child.open[at].text());
+            let key = keys.key_start(text)?.map(|start| Span::new(start, inner.places.end, "PRIVATE_KEY"));
+            out.alone.extend(key);
+        }
         let secret = child.secret.map(|(quote, content)| Span::new(content, inner.places.end, "").with_context(quote));
         let redacted = child.spans.into_iter().chain(secret).filter(|f| f.kind != KEEP_SPAN && f.start < f.end);
         doubtful.extend(redacted.map(|f| Span { reached_eof: false, ..f }));
@@ -1352,7 +1391,12 @@ fn read_text(
         out.plain(rules, text, last..text.len(), more, decided, prev, &mut found);
     }
     out.from = last;
-    out.keys.extend(key_strings.and_then(|(parts, strings)| KeyText::read(text, last, depth, &parts, strings)));
+    let keys = key_strings.and_then(|(parts, strings)| KeyText::read(text, last, depth, &parts, strings));
+    if more {
+        out.keys.extend(keys);
+    } else if let Some(start) = keys.map(|keys| keys.key_start(text)).transpose()?.flatten() {
+        out.alone.push(Span::new(start, text.len(), "PRIVATE_KEY"));
+    }
     if more && containers.iter().any(|c| c.fate == Fate::Open) {
         // The text may end where the open container starts, and then what is found there and goes on into it is none: it
         // may not give way to one of these, since it hides others.
