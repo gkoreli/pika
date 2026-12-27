@@ -50,7 +50,7 @@ use crate::{StoreError, StoreResult};
 
 /// Bumped whenever the rules change what they find, so text scrubbed and stored under older rules (the search
 /// index) is known to need scrubbing again.
-pub const RULES_VERSION: u32 = 16;
+pub const RULES_VERSION: u32 = 18;
 
 /// Fail-closed cap on learned secret-set bytes inside [`Scope::discover`].
 pub const MAX_SCOPE_BYTES: usize = 2 * 1024 * 1024;

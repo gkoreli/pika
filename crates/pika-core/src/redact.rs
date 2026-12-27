@@ -1570,7 +1570,7 @@ mod tests {
 
     #[test]
     fn pko_owner_tokens_full_cut_echo_and_negatives() {
-        const { assert!(RULES_VERSION == 16) };
+        const { assert!(RULES_VERSION == 18) };
 
         let token = format!("pko_{}", "AbCdEf0123_-".repeat(3) + "XyZ9876");
         assert_eq!(token.len(), 47);

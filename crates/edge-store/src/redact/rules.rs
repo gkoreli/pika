@@ -114,7 +114,7 @@ fn build_rules(extra: Vec<Rule>) -> Vec<Rule> {
     let mut rules = vec![
         Rule {
             markers: strings(&["PRIVATE KEY"]),
-            ..rule("PRIVATE_KEY", re(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----[\s\S]+?-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----"))
+            ..rule("PRIVATE_KEY", re(&format!(r"{KEY_BEGIN}[\s\S]+?-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----")))
         },
         Rule {
             markers: strings(&["sk-"]),
@@ -721,7 +721,7 @@ fn learn_plain(s: &str, start: usize, end: usize, hits: &Hits, known: &mut Known
 }
 
 fn learn_rules(text: &str, known: &mut Known, cut: bool) {
-    for f in find_rules(text, known.rules) {
+    for f in values(&find_rules(text, known.rules)) {
         // as in discover_rules
         if !cut || f.end != text.len() { known.learn(&text[f.start..f.end], f.kind); }
     }
@@ -755,7 +755,7 @@ fn discover_rules(s: &str, start: usize, end: usize, known: &mut Known, out: &mu
     let text = &s[start..end];
     let spans = find_rules(text, known.rules);
     // A match ending at a stored cut is not evidence of the credential's complete value.
-    for f in &spans {
+    for f in values(&spans) {
         if !cut || f.end != text.len() { known.learn(&text[f.start..f.end], f.kind); }
     }
     out.spans.extend(spans.into_iter().map(|f| f.offset(start)));
@@ -766,7 +766,7 @@ fn discover_rules(s: &str, start: usize, end: usize, known: &mut Known, out: &mu
     }
 }
 
-/// What the rules find in plain text, where they overlap the first to start and of those the longest.
+/// What the rules find in plain text, sorted, with all that overlap.
 fn find_rules(s: &str, set: &RuleSet) -> Vec<Span> {
     let mut found = Vec::new();
     if s.len() < 3 {
@@ -835,7 +835,8 @@ fn find_rules(s: &str, set: &RuleSet) -> Vec<Span> {
         return found;
     }
     no_ids(s, &mut found);
-    first_and_longest(found)
+    sort_finds(&mut found);
+    found
 }
 
 pub(super) const REDACTION_MARKERS: &[&str] = &[
@@ -863,9 +864,12 @@ impl Rule {
     }
 }
 
-/// The header of a PEM private key, as the PRIVATE_KEY rule has it.
-pub(super) static KEY_HEADER: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----").unwrap());
+/// The header of a PEM private key. In a text that was redacted before RULES_VERSION 18 the marker of a value right before
+/// it may stand for the dashes and BEGIN too.
+const KEY_BEGIN: &str = r"(?:-----BEGIN|\[REDACTED(?::[A-Z_]+)?\]) (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----";
+
+/// [`KEY_BEGIN`], as the PRIVATE_KEY rule has it.
+pub(super) static KEY_HEADER: LazyLock<Regex> = LazyLock::new(|| Regex::new(KEY_BEGIN).unwrap());
 
 /// What the END line of a private key says between its dashes, which may be spelled with escapes.
 pub(super) static KEY_END: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"END (?:[A-Z0-9]+ )*PRIVATE KEY").unwrap());
@@ -1276,18 +1280,40 @@ fn open_key_at_end(s: &str) -> Option<Span> {
 
 
 /// The first to start, and of those the longest, wins where spans overlap; of two the same, the one found first,
-/// so a key in API_KEY=… is an API_KEY, not a SECRET.
+/// so a key in API_KEY=… is an API_KEY, not a SECRET. It goes on to the end of all that overlap it, and is a private key
+/// if one of them is, but for the whole value of a secret's field, which has no kind whatever is in it. What is kept is
+/// no part of that: it wins or loses as a whole.
 pub(super) fn first_and_longest(mut found: Vec<Span>) -> Vec<Span> {
-    found.sort_by(|x, y| x.start.cmp(&y.start).then(y.end.cmp(&x.end)));
-    let mut next = 0;
-    found.retain(|f| {
-        if f.start < next {
+    sort_finds(&mut found);
+    found.dedup_by(|f, first| {
+        if f.start >= first.end {
             return false;
         }
-        next = f.end;
+        if f.kind != KEEP_SPAN && first.kind != KEEP_SPAN {
+            if f.kind == "PRIVATE_KEY" && (!first.kind.is_empty() || f.end > first.end) {
+                first.kind = f.kind;
+            }
+            first.end = first.end.max(f.end);
+        }
         true
     });
     found
+}
+
+fn sort_finds(found: &mut [Span]) {
+    found.sort_by(|x, y| x.start.cmp(&y.start).then(y.end.cmp(&x.end)));
+}
+
+/// Of finds that are sorted and overlap, the values: the first to start is one, and what starts in it is none.
+fn values(found: &[Span]) -> impl Iterator<Item = &Span> {
+    let mut next = 0;
+    found.iter().filter(move |f| {
+        let first = f.start >= next;
+        if first {
+            next = f.end;
+        }
+        first
+    })
 }
 
 // ---- values found in a scope ----------------------------------------------------------------------------------

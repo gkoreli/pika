@@ -29,10 +29,12 @@ pub(super) fn data_url(s: &str) -> bool {
     image_url_end(s) == Some(s.len())
 }
 
-/// A data URL ends at text delimiters. Protect just that span, never the subsequent command or log line.
+/// A data URL ends at text delimiters. Protect just that span, never the subsequent command or log line, nor a PEM header
+/// right after it, whose dashes and BEGIN look like a part of the URL.
 pub(super) fn image_url_end(s: &str) -> Option<usize> {
     if !s.starts_with("data:image/") { return None; }
-    let end = s.find(|c: char| c.is_whitespace() || "\"'<>`\\".contains(c)).unwrap_or(s.len());
+    let mut end = s.find(|c: char| c.is_whitespace() || "\"'<>`\\".contains(c)).unwrap_or(s.len());
+    if s[end..].starts_with(' ') && let Some(image) = s[..end].strip_suffix("-----BEGIN") { end = image.len(); }
     s[..end].contains(',').then_some(end)
 }
 

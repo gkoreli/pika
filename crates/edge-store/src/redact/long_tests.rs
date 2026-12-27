@@ -1201,6 +1201,160 @@ fn audit_46_a_value_named_in_the_tail_of_a_long_text_is_replaced_in_the_texts_of
     }
 }
 
+/// A credential right before the header of a private key takes the start of the header for its own end.
+fn before_a_key() -> Vec<(&'static str, String, String)> {
+    let (value, token) = (mixed().repeat(2), token([24, 32, 20]));
+    vec![
+        ("a field's value", "client_secret=".to_owned(), value.clone()),
+        ("a field's value in quotes", "\"api_key\": \"".to_owned(), value.clone()),
+        ("a JSON Web Token", "see ".to_owned(), token.clone()),
+        ("a bearer value", "Authorization: Bearer ".to_owned(), value.clone()),
+        ("a bearer token", "Authorization: Bearer ".to_owned(), token),
+        ("an API key", "see ".to_owned(), ["s", "k-", &value].concat()),
+        ("a name in Chinese", "密钥为 ".to_owned(), value),
+    ]
+}
+
+#[test]
+fn audit_46_a_private_key_right_after_another_credential_is_hidden_with_it() {
+    let lines = make_b64_lines(25, 64, 5);
+    let open = [&armor("BEGIN"), "\n", lines.trim_end()].concat();
+    in_parallel(before_a_key(), |(case, before, value)| {
+        for (key, ended) in [(key(&lines), true), (open.clone(), false)] {
+            let texts = |secret: &str| {
+                let text = format!("see\n{before}{secret}\nand so on\n");
+                [text.clone(), inside_strings(&text, 1), inside_strings(&text, 2), serde_json::json!({ "list": ["x", { "note": text }] }).to_string()]
+            };
+            let (texts, scrubbed) = (texts(&[value.as_str(), &key].concat()), texts("[REDACTED:PRIVATE_KEY]"));
+            for (i, (text, scrubbed)) in texts.iter().zip(&scrubbed).enumerate() {
+                let at = format!("{case}, ended: {ended}, in text {i}");
+                assert_same(&redacted(text, known(&[]), &at), scrubbed, &at);
+                // and in a long text, with the cut in the one and in the other
+                for cut in [10, text.find(&armor("BEGIN")).unwrap() + 7, text.len() - 60] {
+                    let (text, scrubbed) = (around_cut(text, cut), around_cut(scrubbed, cut));
+                    let out = redacted(&text, known(&[]), &at);
+                    assert!(lines.lines().all(|line| !out.contains(line)) && !out.contains(value), "{at}, cut {cut} bytes in");
+                    if cut > 60 {
+                        assert!(split_note(&out).unwrap().0.contains("[REDACTED:PRIVATE_KEY]"), "{at}, cut {cut} bytes in");
+                    }
+                    assert_shown(&out, &text, &whole(&text, &known(&[])), &at);
+                    assert_same(&whole(&text, &known(&[])), &[&plain_lines(CUT - cut), &scrubbed[CUT - cut..]].concat(), &at);
+                }
+            }
+        }
+    });
+}
+
+/// A text that was redacted before RULES_VERSION 18 may have a marker for a value and the start of a key's header, and the
+/// rest of the header and the key after it. The marker stands for the dashes and BEGIN then.
+#[test]
+fn audit_46_a_key_after_a_marker_that_took_the_start_of_its_header_is_hidden() {
+    let lines = make_b64_lines(25, 64, 5);
+    let edge = |edge: &str, label: &str, rest: &str| ["-----", edge, " ", label, "PRIVATE ", "KEY", rest, "-----"].concat();
+    let mut cases = Vec::new();
+    for (i, marker) in ["[REDACTED:SECRET]", "[REDACTED:TOKEN]", "[REDACTED:API_KEY]", "[REDACTED:PASSWORD]", "[REDACTED]"].into_iter().enumerate() {
+        for (label, rest) in [("", ""), ("RSA ", ""), ("PGP ", " BLOCK")] {
+            let (begin, end) = (edge("BEGIN", label, rest), edge("END", label, rest));
+            let start = begin.strip_prefix("-----BEGIN").unwrap();
+            let armor = if i % 2 == 0 { "" } else { "Proc-Type: 4,ENCRYPTED\nDEK-Info: none\n\n" };
+            cases.push((format!("{marker}{start}\n{armor}{lines}{end}"), "an ended key"));
+            cases.push((format!("{marker}{start}\n{armor}{}", lines.trim_end()), "a key without an end"));
+        }
+    }
+    in_parallel(cases, |(stored, case)| {
+        let texts = |key: &str| {
+            let text = format!("see\nclient_secret={key}\nand so on\n");
+            [text.clone(), inside_strings(&text, 1), inside_strings(&text, 2)]
+        };
+        for (text, scrubbed) in texts(stored).iter().zip(texts("[REDACTED:PRIVATE_KEY]")) {
+            let at = format!("{case} after {:.22}", stored);
+            assert_same(&redacted(text, known(&[]), &at), &scrubbed, &at);
+            for cut in [10, 60, text.len() - 60] {
+                let out = redacted(&around_cut(text, cut), known(&[]), &at);
+                assert!(lines.lines().all(|line| !out.contains(line)), "{at}, cut {cut} bytes in: a line is shown");
+            }
+            // and stored cut, at the first line or later
+            for end in [text.find(&lines[..64]).unwrap() + 9, text.len() - 200] {
+                let out = super::scrub_cut_text_with(&STD_RULES, &text[..end]);
+                assert!(!out.contains(&lines[..9]), "{at}, stored cut after {end} bytes: some of the key is shown");
+            }
+        }
+        let mut learned = Known::new(&STD_RULES);
+        learn_text(stored, &mut learned);
+        assert!(learned.entries().is_empty(), "{case}");
+    });
+    // what only looks like it stays
+    let kind = ["PRIVATE", "KEY"].join(" ");
+    for text in [
+        format!("client_secret=[REDACTED:SECRET] {kind}----- is what is left of it\n{}", plain_lines(300)),
+        format!("[REDACTED:SECRET] {kind}\n{lines}"),
+        format!("[REDACTED:SECRET]\n{kind}-----\n{lines}"),
+        format!("[REDACTED:SECRET] and {kind}-----\n{lines}"),
+    ] {
+        assert_same(&redacted(&text, known(&[]), "no header"), &text, "no header");
+    }
+}
+
+/// An image's URL goes on to the next blank, which is in a key's header if that comes right after it.
+#[test]
+fn audit_46_a_key_right_after_an_image_is_hidden() {
+    let lines = make_b64_lines(25, 64, 5);
+    let cases = [key(&lines), [&armor("BEGIN"), "\n", lines.trim_end()].concat(), key(&lines).replace("PRIVATE KEY", "RSA PRIVATE KEY")];
+    in_parallel(cases.into(), |key| {
+        for image in ["data:image/png;base64,QUJD".to_owned(), "data:image/svg+xml,a--b-".to_owned(), format!("data:image/png;base64,{}", "q7Rt".repeat(20_000))] {
+            for (before, after) in [("see ", "\nthere\n"), ("", ""), ("![i](", "\n)\n"), ("client_secret=", "\n")] {
+                for levels in 0..=2 {
+                    let text = |key: &str| inside_strings(&[before, &image, key, after].concat(), levels);
+                    let at = format!("{:.30} after {before:?}, {levels} strings deep", image);
+                    let (text, scrubbed) = (text(key), text("[REDACTED:PRIVATE_KEY]"));
+                    if text.len() <= 20_000 || before == "see " {
+                        assert_same(&redacted(&text, known(&[]), &at), &scrubbed, &at);
+                        let out = redacted(&around_cut(&text, text.len() - 300), known(&[]), &at);
+                        assert!(lines.lines().all(|line| !out.contains(line)), "{at}: a line is shown");
+                    }
+                }
+            }
+        }
+    });
+    // a certificate, and an image that only ends like that
+    for text in [format!("see data:image/png;base64,QUJD-----BEGIN CERTIFICATE-----\n{lines}"), "data:image/png;base64,QUJD-----BEGIN".to_owned(), "data:image/png,-----BEGIN and more".to_owned()] {
+        assert_same(&redacted(&text, known(&[]), "no key"), &text, "no key");
+    }
+}
+
+#[test]
+fn audit_46_overlapping_finds_have_one_marker_over_all_of_them() {
+    let known = known(&["plain words and more", "and more of it, too", "more of it"]);
+    let marker = "[REDACTED:SECRET]";
+    let url = format!("https://svc:{}", mixed());
+    for (text, expected) in [
+        // known values, one that starts in another and goes on after it, and one inside
+        ("see plain words and more of it, too: ok".to_owned(), format!("see {marker}: ok")),
+        ("see plain words and more, or more of it".to_owned(), format!("see {marker}, or {marker}")),
+        // a known value and a find of the rules
+        (format!("client_secret={} and more of it, too", mixed()), format!("client_secret={marker} {marker}")),
+        // of two that start together the longer names the kind, as before
+        (["api_key=s", "k-", &mixed().repeat(2), "/x"].concat(), format!("api_key={marker}")),
+        ([&url, "@db.internal"].concat(), "https://svc:[REDACTED:PASSWORD]@db.internal".to_owned()),
+        // what is kept is kept, and what starts in it is no credential
+        ("see data:image/png;base64,QUJD/plain and more".to_owned(), "see data:image/png;base64,QUJD/plain and more".to_owned()),
+        (format!("[REDACTED:TOKEN]{} end", mixed()), format!("[REDACTED:TOKEN]{} end", mixed())),
+    ] {
+        assert_same(&whole(&text, &known), &expected, &text);
+    }
+    let spans = |all: &[(usize, usize, &'static str)]| all.iter().map(|&(a, b, kind)| super::rules::Span::new(a, b, kind)).collect::<Vec<_>>();
+    let merged = |all: &[(usize, usize, &'static str)]| super::rules::first_and_longest(spans(all)).iter().map(|f| (f.start, f.end, f.kind)).collect::<Vec<_>>();
+    // a chain of finds, in any order; adjacent ones do not overlap
+    assert_eq!(merged(&[(8, 20, "TOKEN"), (0, 10, "SECRET"), (18, 30, "API_KEY"), (30, 40, "TOKEN")]), [(0, 30, "SECRET"), (30, 40, "TOKEN")]);
+    assert_eq!(merged(&[(0, 10, ""), (5, 30, "PRIVATE_KEY"), (12, 20, "SECRET")]), [(0, 30, "PRIVATE_KEY")]);
+    assert_eq!(merged(&[(0, 40, "SECRET"), (5, 30, "PRIVATE_KEY")]), [(0, 40, "PRIVATE_KEY")]);
+    // the whole value of a secret's field says no kind, unless a key goes on after it
+    assert_eq!(merged(&[(0, 40, ""), (5, 30, "PRIVATE_KEY")]), [(0, 40, "")]);
+    // kept ones win or lose as a whole
+    assert_eq!(merged(&[(0, 10, "KEEP"), (5, 30, "SECRET"), (30, 35, "TOKEN")]), [(0, 10, "KEEP"), (30, 35, "TOKEN")]);
+    assert_eq!(merged(&[(0, 10, "SECRET"), (5, 30, "KEEP"), (12, 20, "TOKEN")]), [(0, 10, "SECRET"), (12, 20, "TOKEN")]);
+}
+
 /// A product may look for what has no marker and goes on over a line's end: no way to read a text may skip it.
 #[test]
 fn audit_46_a_rule_without_a_marker_that_goes_over_a_line_end_is_asked_everywhere() {
