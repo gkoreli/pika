@@ -17,7 +17,7 @@ use serde_json::Value;
 
 use super::guards::{contextual_identifier, data_url, field_reference, image_url_end, secret_field, secret_name};
 use super::json::json_leaves;
-use super::keys::{AHEAD_CHUNK_BYTES, EndLine, Fill, KEY_REACH_BYTES, KeyWindow, open_headers, stray_end};
+use super::keys::{AHEAD_CHUNK_BYTES, EndLine, Fill, KeyWindow, open_headers, stray_end};
 use super::strings::string_end;
 use super::rules::{
     KEEP_SPAN, Known, MAX_JSON_DEPTH, MAX_JSON_HEIGHT, RuleSet, Span, append_known_echoes, find_plain_spans,
@@ -394,6 +394,9 @@ struct Scan<'t> {
     /// The places of the level's frames in `containers`.
     ids: Vec<usize>,
     parts: Vec<Part<'t>>,
+    /// What was read of strings before the place where they turn out to be none, when there are escapes in it, and whether
+    /// they start before the text.
+    broken: Vec<(Fragment<'t>, bool)>,
     /// How much of the text was read: all, but for an unfinished escape at its end.
     used: usize,
     /// Where the last quoted token ends that ends in the text, whether it is a JSON string or not.
@@ -429,6 +432,7 @@ impl Level {
                 .collect(),
             ids: (0..self.frames.len()).collect(),
             parts: Vec::new(),
+            broken: Vec::new(),
             used: text.len(),
             closed: None,
             marks: Vec::new(),
@@ -585,6 +589,9 @@ impl Level {
             }
         }
         if stop == Stop::Bad {
+            if open.valid && !open.skip && keep != Keep::Open && inner.text.len() != at - from {
+                scan.broken.push((std::mem::take(&mut inner), quote.is_none()));
+            }
             open.valid = false;
             self.kill(scan);
             let closed;
@@ -927,8 +934,8 @@ pub(super) struct Find {
     /// Where the match starts, as [`Span::context`] has it.
     pub(super) context: usize,
     pub(super) end: usize,
-    value: String,
-    kind: &'static str,
+    pub(super) value: String,
+    pub(super) kind: &'static str,
     /// The key, when it is a field's whole value.
     key: Option<Arc<str>>,
 }
@@ -956,7 +963,7 @@ pub(super) struct Header {
     pub(super) start: usize,
     pub(super) end: usize,
     /// How much of the text it was found in the window has after it.
-    left: usize,
+    pub(super) left: usize,
     /// Whether it is that text's own, and in no string inside it.
     pub(super) direct: bool,
 }
@@ -1191,7 +1198,7 @@ fn read_text(
     });
     let strings = matches!(level.token, Token::String(_)) || text.contains('"');
     let keep = if depth == 0 && more { Keep::Marked } else { Keep::All };
-    let Scan { containers, parts, marks, .. } =
+    let Scan { containers, parts, mut broken, marks, .. } =
         if depth < MAX_JSON_DEPTH && strings { level.scan(text, keep) } else { Scan::default() };
     out.marks = marks;
     let fate = |id: Option<usize>| match id.map(|id| containers[id].fate) {
@@ -1215,7 +1222,11 @@ fn read_text(
     for part in parts {
         let closed = part.end.is_some();
         if !closed && !more {
-            break; // it never ends, so it is no string
+            // it never ends, so it is no string
+            if part.escaped {
+                broken.push((part.inner, part.quote.is_none()));
+            }
+            break;
         }
         let (parent, object) = (fate(part.parent), fate(part.object));
         if closed && parent == Fate::Dead && !part.nested && !part.escaped {
@@ -1321,6 +1332,22 @@ fn read_text(
         }
     }
 
+    // A record that breaks off leaves strings that are none. A window that ends before that reads them as strings, and
+    // what is redacted may not depend on where the windows end: they are read as strings as far as they go.
+    for (inner, starts_before) in broken {
+        let inside = if starts_before { levels.get(1..).unwrap_or_default() } else { &[] };
+        let before = inside.first().and_then(|l| l.last);
+        let mut child = read_text(rules, inside, depth + 1, &inner.text, true, &[])?;
+        child.lift(&inner.places);
+        let secret = child.secret.map(|(quote, content)| Span::new(content, inner.places.end, "").with_context(quote));
+        let redacted = child.spans.into_iter().chain(secret).filter(|f| f.kind != KEEP_SPAN && f.start < f.end);
+        doubtful.extend(redacted.map(|f| Span { reached_eof: false, ..f }));
+        out.finds.append(&mut child.finds);
+        out.encoded.push(Decoded { inner: inner.into_owned(), before });
+        out.encoded.append(&mut child.encoded);
+        out.encoded.extend(child.open.into_iter().map(|open| open.decoded));
+    }
+
     if hits.within(last, text.len()) {
         out.plain(rules, text, last..text.len(), more, decided, prev, &mut found);
     }
@@ -1345,7 +1372,7 @@ fn read_text(
 
 /// `certain`, sorted and disjoint, with all that `doubtful` redacts redacted as well: where two overlap, one marker
 /// stands for both.
-fn join(certain: Vec<Span>, mut doubtful: Vec<Span>) -> Vec<Span> {
+pub(super) fn join(certain: Vec<Span>, mut doubtful: Vec<Span>) -> Vec<Span> {
     if doubtful.is_empty() {
         return certain;
     }
@@ -1590,6 +1617,8 @@ pub(super) struct EndSearch<S> {
     found: Option<((usize, bool), usize)>,
     /// Where the last one ends that was passed over because of such a line.
     passed: Option<usize>,
+    /// Where one ends in the source that comes later in the same text, as a search before this one found.
+    pub(super) later: Option<usize>,
 }
 
 impl<S> EndSearch<S> {
@@ -1606,6 +1635,7 @@ impl<S> EndSearch<S> {
             window: (text.line.read, read),
             found: None,
             passed: None,
+            later: None,
         }
     }
 
@@ -1624,13 +1654,14 @@ impl<S> EndSearch<S> {
 
     /// How much of the source comes before the end of the END line that belongs to `header`, a header in the window that
     /// ends where `read` has been read, and whether a string starts or ends between the two, or what may be an image.
-    /// `None` when the text ends first, the line is over [`KEY_REACH_BYTES`] away, or an image is between them, or a string
-    /// that is read by itself.
+    /// `None` when the text ends first, the line is over `reach` bytes away, or an image is between them, or a string that is
+    /// read by itself.
     pub(super) fn end(
         &mut self,
         header: Header,
         read: usize,
         from: usize,
+        reach: isize,
         fill: &mut Fill<'_, S>,
     ) -> StoreResult<Option<(usize, bool)>> {
         let (start, end) = (from + header.start, from + header.end);
@@ -1638,7 +1669,7 @@ impl<S> EndSearch<S> {
         let exact = self.is_exact(read);
         // the header may end before `line` starts
         let after = (self.window.0 + (read - self.window.1)) as isize - header.left as isize;
-        let too_far = |at: usize| at as isize - after > KEY_REACH_BYTES as isize;
+        let too_far = |at: usize| at as isize - after > reach;
         let passed = |search: &Self| Ok(search.passed.filter(|&through| through > end).map(|through| (through, true)));
         loop {
             // one that starts right after the header is not it: something has to be between the two

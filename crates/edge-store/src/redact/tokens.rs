@@ -249,6 +249,11 @@ fn take_values<S: Clone>(
             let probe = [&stage.like, more].concat();
             let value_end = rule.re.captures(&probe).and_then(|caps| caps.get(1)).map(|v| v.end());
             if let Some(len) = value_end.and_then(|end| end.checked_sub(stage.like.len())) {
+                // a rule that takes letters in any case takes some that are none of the run's bytes, and goes on after them
+                if len > 0 && len == more.len() {
+                    after.skip(len);
+                    continue;
+                }
                 after.skip(len);
                 end = end.max(after.place());
                 if value < start && first.is_none_or(|first| value < first) {

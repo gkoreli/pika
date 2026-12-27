@@ -2,22 +2,25 @@
 //!
 //! The whole text shows where a key ends: at its END line, or without one after its base64 lines. A window that has a
 //! header without an END line reads on after its own end until it knows too. Of what is read only its place counts: it
-//! is not kept, and what is found is skipped through its end when it is in no window as a whole.
+//! is not kept, and the scrubbers skip what is found through its end when it is in no window as a whole. Discovery reads
+//! on in it: a header may only name a key, and then a value that comes after it may come again after the END line.
 
 use std::cmp::Reverse;
+use std::collections::VecDeque;
 use std::sync::LazyLock;
 
 use regex::Regex;
 
-use super::embedded::{Embedded, EndSearch, Header, KeyText, Reading};
+use super::embedded::{Embedded, EndSearch, Find, Header, KeyText, Reading};
 use super::rules::{
-    KEEP_SPAN, KEY_HEADER, MAX_ARMOR_HEADER_BYTES, MAX_ARMOR_HEADER_LINES, RuleSet, Span, blanks_end, is_partial_line_break_at_eof,
-    is_partial_pgp_crc, is_pgp_crc, key_base64_tail, key_lines_end, line_break,
+    KEEP_SPAN, KEY_HEADER, Known, MAX_ARMOR_HEADER_BYTES, MAX_ARMOR_HEADER_LINES, RuleSet, Span, blanks_end,
+    is_partial_line_break_at_eof, is_partial_pgp_crc, is_pgp_crc, key_base64_tail, key_lines_end, line_break,
 };
+use super::window::floor_char_boundary;
 use crate::StoreResult;
 
 /// How far after a header its END line may be, in the text or the string that the header is in.
-pub(super) const KEY_REACH_BYTES: usize = 256 * 1024;
+const KEY_REACH_BYTES: isize = 256 * 1024;
 /// What is read ahead at once, or at first.
 pub(super) const AHEAD_CHUNK_BYTES: usize = 4 * 1024;
 /// How much of a line tells whether it is one of an armor header.
@@ -382,13 +385,345 @@ fn key_lines_ahead(text: &str, more: impl FnMut(&mut String) -> StoreResult<bool
     }
 }
 
+/// Whether a header that `rest` comes after may start a key without an END line, `rest` being what a window has of its
+/// text. It does when the rules take the lines there for a key's, when only more of the text tells, and in two readings
+/// that the rules do not have here: a string that is read by itself may end the text before it, and line breaks may be
+/// escaped more than once. Else the header only names a key.
+fn may_have_lines(mut rest: &str) -> StoreResult<bool> {
+    const PART_BYTES: usize = 256;
+    let taken = |text: &str| {
+        let (end, open) = key_lines_end(text.as_bytes(), 0);
+        end.is_some() || open
+    };
+    if taken(rest) {
+        return Ok(true);
+    }
+    // more than what comes before the first line of a key
+    let start = &rest[..floor_char_boundary(rest, 2 * ARMOR_LOOK_BYTES)];
+    if start.contains("\\\\") {
+        let mut once = start.to_owned();
+        let mut last = '\0';
+        once.retain(|c| std::mem::replace(&mut last, c) != '\\' || c != '\\');
+        if taken(&once) {
+            return Ok(true);
+        }
+    }
+    let more = |out: &mut String| {
+        let part = floor_char_boundary(rest, PART_BYTES);
+        out.push_str(&rest[..part]);
+        rest = &rest[part..];
+        Ok(part > 0)
+    };
+    Ok(key_lines_ahead("", more)?.is_some())
+}
+
+// ---- the body of a key ------------------------------------------------------------------------------------------
+
+/// How many characters of base64 one after the other are no word: the first line of a key has as many.
+const PIECE_CHARS: usize = 16;
+/// How many a line has at the least to show how the lines of a key are laid out.
+const WIDE_CHARS: usize = 40;
+
+/// Characters that base64 has too, one after the other, as far as they were read.
+#[derive(Default)]
+struct Chars {
+    start: usize,
+    len: usize,
+    first: [u8; 5],
+    /// Of all but its digits.
+    hash: u64,
+    letters: bool,
+    /// Whether there is a `=` in it, and whether something comes after that.
+    padded: bool,
+    mixed: bool,
+    /// Whether it comes right after the dashes that an edge starts with.
+    dashed: bool,
+}
+
+/// Base64 that is long enough to be a line of a key.
+#[derive(Clone, Copy)]
+struct Piece {
+    start: usize,
+    end: usize,
+    wide: bool,
+    /// What the line has before it, when there are words in that.
+    layout: Option<u64>,
+    /// Whether another piece or an edge comes before it with no word between them.
+    near: bool,
+    /// Whether it was found to be a part of a body.
+    found: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Escape {
+    None,
+    /// After any number of backslashes, and where the first of them is.
+    Slash(usize),
+    /// After `\u` and as many digits.
+    Hex(usize, u8, u32),
+}
+
+/// Where a text with a private key in it has the base64 of the key's body, whether the lines are as they were, quoted,
+/// commented, numbered, or all in one. It has more of it or an edge next to it and no word in between, or its line
+/// starts with the same words as the one before or after it. Line breaks may be spelled with escapes: at any depth of
+/// strings they are where the text has them. The text is read once, and what comes before the window is forgotten.
+struct Body {
+    /// How much of the source was read.
+    read: usize,
+    escape: Escape,
+    run: Chars,
+    dashes: usize,
+    /// Whether this is in an edge: a header or an END line.
+    edge: bool,
+    /// What the line has so far, but for digits: they count the lines.
+    line: u64,
+    /// Whether there is a word in the line, or something else, and a word after the last piece or edge in it.
+    used: bool,
+    word: bool,
+    /// Whether no word came after the last piece or edge.
+    near: bool,
+    last: Option<Piece>,
+    /// The piece that the last line with something in it ended with.
+    row: Option<Piece>,
+    /// The pieces of a body, sorted and disjoint.
+    found: VecDeque<(usize, usize)>,
+}
+
+impl Body {
+    /// Starts with a line at `at` in the source.
+    fn new(at: usize) -> Self {
+        Self {
+            read: at,
+            escape: Escape::None,
+            run: Chars::default(),
+            dashes: 0,
+            edge: false,
+            line: 0,
+            used: false,
+            word: false,
+            near: false,
+            last: None,
+            row: None,
+            found: VecDeque::new(),
+        }
+    }
+
+    /// Reads on through `buf`, a window that ends where `read` has been read of the source.
+    fn read(&mut self, buf: &str, read: usize) {
+        let from = read - buf.len();
+        if self.read < from {
+            *self = Self::new(from);
+        }
+        while self.found.front().is_some_and(|&(_, end)| end <= from) {
+            self.found.pop_front();
+        }
+        let start = self.read;
+        for (at, c) in buf[start - from..].char_indices() {
+            self.push(c, start + at);
+        }
+        self.read = read;
+    }
+
+    fn push(&mut self, c: char, at: usize) {
+        match std::mem::replace(&mut self.escape, Escape::None) {
+            Escape::None if c == '\\' => self.escape = Escape::Slash(at),
+            Escape::None => self.put(c, at),
+            Escape::Slash(from) => match c {
+                '\\' => self.escape = Escape::Slash(from),
+                'n' | 'r' => self.put('\n', from),
+                't' | 'b' | 'f' => self.put('\t', from),
+                'u' => self.escape = Escape::Hex(from, 0, 0),
+                _ => self.put(c, from),
+            },
+            Escape::Hex(from, digits, code) => match c.to_digit(16) {
+                Some(digit) if digits == 3 => self.put(char::from_u32(code << 4 | digit).unwrap_or(' '), from),
+                Some(digit) => self.escape = Escape::Hex(from, digits + 1, code << 4 | digit),
+                None => self.put(c, at),
+            },
+        }
+    }
+
+    fn put(&mut self, c: char, at: usize) {
+        if c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=') {
+            let dashes = std::mem::take(&mut self.dashes);
+            let run = &mut self.run;
+            if run.len == 0 {
+                (run.start, run.dashed) = (at, dashes >= 5);
+            }
+            if let Some(first) = run.first.get_mut(run.len) {
+                *first = c as u8;
+            }
+            run.len += 1;
+            if !c.is_ascii_digit() {
+                run.hash = mix(run.hash, c.into());
+            }
+            run.letters |= c.is_ascii_alphabetic();
+            run.mixed |= run.padded && c != '=';
+            run.padded |= c == '=';
+            return;
+        }
+        self.end_run(at);
+        self.dashes = if c == '-' { self.dashes + 1 } else { 0 };
+        match c {
+            '\n' | '\r' => self.end_line(),
+            _ if self.edge => self.edge = self.dashes < 5,
+            ' ' | '\t' => {}
+            _ => {
+                self.line = mix(self.line, c.into());
+                if c.is_alphabetic() {
+                    self.end_word();
+                }
+            }
+        }
+    }
+
+    fn end_run(&mut self, end: usize) {
+        let Chars { start, len, first, hash, letters, padded, mixed, dashed } = std::mem::take(&mut self.run);
+        if len == 0 || self.edge {
+            return;
+        }
+        let before = self.line;
+        self.line = mix(self.line, hash);
+        if dashed && [&b"BEGIN"[..], b"END"].contains(&&first[..len.min(first.len())]) {
+            self.end_piece();
+            (self.edge, self.used, self.word, self.near, self.last) = (true, true, false, true, None);
+        } else if letters && len >= PIECE_CHARS && !mixed {
+            self.end_piece();
+            let layout = self.word.then_some(before);
+            let piece = Piece { start, end, wide: len >= WIDE_CHARS, layout, near: self.near, found: false };
+            (self.used, self.word, self.near, self.last) = (true, false, true, Some(piece));
+        } else if letters && !(padded && !mixed && self.near && self.last.is_some()) {
+            // numbers, the lines of a table and the last characters of a key are no words
+            self.end_word();
+        }
+    }
+
+    /// A word comes next: a piece right before it in the line is none of a body.
+    fn end_word(&mut self) {
+        (self.used, self.word, self.near) = (true, true, false);
+    }
+
+    /// Another piece or an edge comes next. The last is a part of a body with it when no word is before either.
+    fn end_piece(&mut self) {
+        if self.near && self.last.is_some_and(|last| last.layout.is_none()) {
+            self.last = self.last.map(|last| self.add(last));
+        }
+    }
+
+    fn end_line(&mut self) {
+        // what the line ends with
+        let last = self.last.filter(|_| self.used && !self.word);
+        if let Some(mut last) = last {
+            if let (Some(row), Some(_)) = (self.row, last.layout)
+                && row.layout == last.layout
+            {
+                if last.wide {
+                    self.add(row);
+                }
+                if row.wide {
+                    last = self.add(last);
+                }
+            } else if last.near && last.layout.is_none() {
+                last = self.add(last);
+            }
+            self.last = Some(last);
+        }
+        if self.used {
+            self.row = last;
+        }
+        (self.edge, self.line, self.used, self.word) = (false, 0, false, false);
+    }
+
+    fn add(&mut self, piece: Piece) -> Piece {
+        if !piece.found {
+            let at = self.found.partition_point(|&(start, _)| start < piece.start);
+            self.found.insert(at, (piece.start, piece.end));
+        }
+        Piece { found: true, ..piece }
+    }
+
+    /// Whether all of `start..end` in the source is in one piece of a key's body.
+    fn holds(&self, start: usize, end: usize) -> bool {
+        let at = self.found.partition_point(|&(_, end)| end <= start);
+        // the text after the last piece has not been read, and may have more of the body
+        let last = self.last.filter(|last| last.near && last.layout.is_none() && !self.word).map(|last| (last.start, last.end));
+        self.found.get(at).copied().into_iter().chain(last).any(|(from, to)| from <= start && end <= to)
+    }
+}
+
+fn mix(hash: u64, more: u64) -> u64 {
+    (hash ^ more).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(23)
+}
+
+/// What a header and an END line have between them that goes on after the window with the header. It is replaced as a
+/// whole, but where the header only names a key it may be any text, and a value in it may come again elsewhere.
+pub(super) struct KeyRange {
+    /// Where the header starts and the END line ends in the source.
+    from: usize,
+    pub(super) through: usize,
+    /// Whether they are the edges of one key for sure: else a string between them may be read by itself, with a key in it.
+    pub(super) sure: bool,
+    body: Body,
+}
+
+impl KeyRange {
+    /// The range of `long`, whose end is known, in a window that starts at `from` in the source.
+    pub(super) fn new(long: &Long, from: usize) -> Self {
+        let from = from + long.start;
+        Self { from, through: long.through, sure: long.sure > 0, body: Body::new(from) }
+    }
+
+    /// Reads on through `buf`, a window that ends where `read` has been read of the source.
+    pub(super) fn read(&mut self, buf: &str, read: usize) {
+        self.body.read(buf, read);
+    }
+
+    /// Whether `find`, in the window `buf` that starts at `from` in the source, is the key or a piece of it.
+    pub(super) fn holds(&self, find: &Find, buf: &str, from: usize) -> bool {
+        self.from <= from + find.context
+            && from + find.end <= self.through
+            && (self.sure && find.kind == "PRIVATE_KEY" || is_piece(find, buf, &self.body, from))
+    }
+}
+
+/// Whether `find` is a part of `body` in `text`, which starts at `from` there. With a name or anything else that is no
+/// base64 it is a value of its own.
+fn is_piece(find: &Find, text: &str, body: &Body, from: usize) -> bool {
+    let base64 = |c: &u8| c.is_ascii_alphanumeric() || b"+/".contains(c);
+    text.as_bytes()[find.context..find.end].iter().all(base64) && body.holds(from + find.context, from + find.end)
+}
+
+/// Learns what is in `key`, which goes from a header through an END line, but for the pieces of its body. The buffered
+/// path has all of a key and does not look into it. Of a longer text a window may start inside the key, and what comes
+/// after it must not depend on where the windows are.
+pub(super) fn learn_inside(key: &str, known: &mut Known) -> StoreResult<()> {
+    let Some(header) = KEY_HEADER.find(key).filter(|header| header.start() == 0) else { return Ok(()) };
+    // at least one character is between the two
+    let from = header.end() + key[header.end()..].chars().next().map_or(0, char::len_utf8);
+    let mut line = EndLine::new();
+    if line.feed(&key.as_bytes()[from..]).is_none() {
+        return Ok(()); // all that the rules took are the lines of a key
+    }
+    let inside = &key[header.end()..from + line.found_at().0];
+    let finds = Embedded::new().read(inside, known.rules, false)?.finds;
+    if finds.iter().all(|find| find.kind == "PRIVATE_KEY") {
+        return Ok(());
+    }
+    let mut body = Body::new(0);
+    body.read(key, key.len());
+    for find in finds.iter().filter(|find| find.kind != "PRIVATE_KEY" && !is_piece(find, inside, &body, header.end())) {
+        find.learn(known);
+    }
+    Ok(())
+}
+
 // ---- keys that go on after a window -----------------------------------------------------------------------------
 
 /// What a key in a string takes with it when its END line is not there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Rest {
     None,
-    /// The rest of the string that is this deep in the text.
+    /// The rest of the string that is this deep in the text, when the header in it does not only name a key.
     Of(usize),
     /// The rest of a secret field's value.
     OfSecret,
@@ -504,7 +839,18 @@ impl<S: Clone> Keys<S> {
                         agree &= !closed && (found.through == 0 || found.through == through);
                         found.through = found.through.max(through);
                     }
-                    None if header.direct && text.depth > 0 => found.rest = Rest::Of(text.depth),
+                    None if header.direct && text.depth > 0 => {
+                        // Whether its string is one is known at its end, so each reading counts.
+                        let mut starts = false;
+                        for (header, text) in same {
+                            let around = text.depth.checked_sub(1).map_or(w.buf, |outer| reading.open[outer].text());
+                            starts = starts || may_have_lines(&around[around.len() - header.left..])?;
+                        }
+                        if starts || self.ends_later(text.depth, header, w.read, from, fill)? {
+                            found.rest = Rest::Of(text.depth);
+                        }
+                        agree = false;
+                    }
                     None if header.direct && key_lines_end(w.buf.as_bytes(), header.end).1 => {
                         let mut ahead = src.clone();
                         let lines = key_lines_ahead(&w.buf[header.end..], |out| fill(&mut ahead, out, AHEAD_CHUNK_BYTES))?;
@@ -582,15 +928,32 @@ impl<S: Clone> Keys<S> {
             }
         };
         let search = &mut self.searches[at];
+        let mut later = None;
         if search.covers(read) {
-            let end = search.end(header, read, from, fill)?;
+            let end = search.end(header, read, from, KEY_REACH_BYTES, fill)?;
             // The exact distance is known only in a search that starts here. It counts for a header that a string has itself,
             // when there is an END line at all.
             if end.is_none() || !header.direct || search.is_exact(read) {
                 return Ok(end);
             }
+            later = end.map(|(through, _)| through);
         }
         *search = start();
-        search.end(header, read, from, fill)
+        search.later = later;
+        search.end(header, read, from, KEY_REACH_BYTES, fill)
+    }
+
+    /// Whether an END line comes after `header` in its string at all, once [`Keys::end`] has found none within reach.
+    fn ends_later(
+        &mut self,
+        depth: usize,
+        header: Header,
+        read: usize,
+        from: usize,
+        fill: &mut Fill<'_, S>,
+    ) -> StoreResult<bool> {
+        let search = self.searches.iter_mut().find(|search| search.depth == depth).expect("the line was looked for");
+        // The search went as far already, or it goes on: a string is read ahead once.
+        Ok(search.later.is_some_and(|at| at > read) || search.end(header, read, from, isize::MAX, fill)?.is_some())
     }
 }

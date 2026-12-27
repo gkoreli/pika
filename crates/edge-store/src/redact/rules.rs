@@ -103,6 +103,12 @@ impl Stage<String> {
         Self { value: true, ..Self::new(text, like, run) }
     }
 
+    /// [`Stage::value`] of a rule that takes its letters as they are. In any case U+017F and U+212A are letters too, and
+    /// a match that goes on through one hides the credential after it.
+    fn exact_value(text: &str, like: &str, run: fn(u8) -> bool) -> Self {
+        Self { text: format!("{text}$"), ..Self::value(text, like, run) }
+    }
+
     fn compiled(self) -> Stage {
         let Self { text, like, run, value } = self;
         Stage { text: Regex::new(&text).unwrap(), like, run, value }
@@ -141,14 +147,14 @@ pub(super) fn token_byte(c: u8) -> bool {
 /// The stages of a JSON Web Token, which is all value: its first part, the dot and the start of the second, the second,
 /// and the start of the third, as long as it is too short for the rule.
 fn token_stages() -> Vec<Stage<String>> {
-    let (start, more) = ("(?-i:eyJ)", "[A-Za-z0-9_-]");
+    let (start, more) = ("eyJ", "[A-Za-z0-9_-]");
     let part = format!("{start}{more}{{8,}}");
-    let second = format!("(?-i:e(?:y(?:J{more}{{0,7}})?)?)?");
+    let second = format!("(?:e(?:y(?:J{more}{{0,7}})?)?)?");
     vec![
-        Stage::value(&format!("({start}{more}*)"), "eyJaaaaaaaa", token_byte),
-        Stage::value(&format!(r"({part}\.({second}))"), "eyJaaaaaaaa.", |_| false),
-        Stage::value(&format!(r"({part}\.{part})"), "eyJaaaaaaaa.eyJaaaaaaaa", token_byte),
-        Stage::value(&format!(r"({part}\.{part}\.({more}{{0,7}}))"), "eyJaaaaaaaa.eyJaaaaaaaa.", |_| false),
+        Stage::exact_value(&format!("({start}{more}*)"), "eyJaaaaaaaa", token_byte),
+        Stage::exact_value(&format!(r"({part}\.({second}))"), "eyJaaaaaaaa.", |_| false),
+        Stage::exact_value(&format!(r"({part}\.{part})"), "eyJaaaaaaaa.eyJaaaaaaaa", token_byte),
+        Stage::exact_value(&format!(r"({part}\.{part}\.({more}{{0,7}}))"), "eyJaaaaaaaa.eyJaaaaaaaa.", |_| false),
     ]
 }
 
@@ -937,7 +943,10 @@ pub(super) fn find_plain_spans_with(
         let inside = decided.iter().filter(|(at, _)| (seg_start..seg_end).contains(at));
         let decided: Vec<_> = inside.map(|&(at, end)| (at - seg_start, end.map(|end| end - seg_start))).collect();
         let prev = prev.filter(|_| seg_start == 0);
-        spans.extend(find_rules(text, set, &decided, prev).into_iter().map(|f| f.offset(seg_start)));
+        // an image ends the text before it, whatever comes after `s`
+        let reached_eof = |f: &Span| f.reached_eof && seg_end == s.len();
+        let found = find_rules(text, set, &decided, prev).into_iter();
+        spans.extend(found.map(|f| Span { reached_eof: reached_eof(&f), ..f.offset(seg_start) }));
         for (i, _) in text.match_indices("[REDACTED") {
             if let Some(marker) = REDACTION_MARKERS.iter().find(|m| text[i..].starts_with(**m)) {
                 spans.push(Span::new(seg_start + i, seg_start + i + marker.len(), KEEP_SPAN));
