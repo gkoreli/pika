@@ -502,7 +502,7 @@ fn ident_words(v: &str) -> Vec<&str> {
 /// Drops from `found` what is in an id of `s`, but for credentials named for one.
 pub(super) fn no_ids(s: &str, found: &mut Vec<Span>) {
     let bytes = s.as_bytes();
-    found.retain_mut(|f| {
+    found.retain(|f| {
         let Some((l, r)) = id_around(bytes, f.start, f.end) else { return true };
         if f.start > l || f.end < r {
             return false; // a piece of an id
@@ -515,9 +515,7 @@ pub(super) fn no_ids(s: &str, found: &mut Vec<Span>) {
                     return credential_id(&words, &bytes[l..r]);
                 }
                 // the word before `key` is not in the rule's match, and the find depends on it
-                let Some(phrase) = key_phrase(bytes, l) else { return false };
-                f.context = f.context.min(phrase);
-                true
+                key_phrase(bytes, l).is_some()
             }
             _ => true,
         }

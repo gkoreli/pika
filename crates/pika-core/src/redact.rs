@@ -2018,13 +2018,11 @@ mod tests {
         let mut scope = PikaScope::new();
         scope.discover(r#"{"password":"!s3cr3t!"}"#).unwrap();
 
-        let reps = (32 * 1024 * 1024) / echo.len();
-        let mut big_text = String::with_capacity(reps * echo.len());
-        for _ in 0..reps {
-            big_text.push_str(echo);
-        }
+        // in strings that are each short enough to be read whole
+        let text = echo.repeat(256 * 1024 / echo.len());
+        let texts = vec![format!(r#"{{"type":"text","text":"{text}"}}"#); 128].join(",");
         let line = format!(
-            r#"{{"type":"message","message":{{"role":"assistant","content":[{{"type":"toolCall","id":"tc-mem-1","name":"bash","arguments":{{"x":1}}}},{{"type":"text","text":"{big_text}"}}]}}}}"#
+            r#"{{"type":"message","message":{{"role":"assistant","content":[{{"type":"toolCall","id":"tc-mem-1","name":"bash","arguments":{{"x":1}}}},{texts}]}}}}"#
         );
 
         let mut cursor = scope.new_json_scrub_cursor(&line, &hook, true).unwrap();

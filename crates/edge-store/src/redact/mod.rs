@@ -8,23 +8,25 @@
 //! A credential found once in a response is replaced wherever else it occurs among that response's texts, before the
 //! place it was found as well as after: [`Scope`] runs the rules over every string first, then replaces.
 //!
+//! Every string is read whole, but only up to 256 KiB. Of a longer one the head is read, and redacted in the same way as a
+//! text that was stored cut; the first 192 KiB of it are written, then a note says how many bytes are missing ([`text`]).
+//! Values that are named in the rest are learned all the same. What is not scrubbed is complete at any size: all that
+//! the owner reads, and image data.
+//!
 //! The rules, their markers, bounds and guards, and the false positives they leave alone are ported from magpie's
 //! `internal/redact` (`redact.go`, `fieldvalue.go`, `ids.go`, `known.go`, `json.go` and `scrub.go`) at
 //! https://github.com/yetone/magpie, commit `c30d3b7b63e818d3b7d9c3eb6fcdada4c7d8c5e0` (MIT License, Copyright (c) 2026
 //! yetone), extended with `Authorization: Bearer|Basic`, open private keys without an `END` line, product-specific
 //! [`TokenRule`]s via [`RuleSet::with_extra_token_rules`], cut-tail scrubbing ([`scrub_cut_text_with`]), and an `O(N)`
-//! zero-DOM streaming JSON scanner driven by [`JsonStreamHook`].
+//! zero-DOM JSON walk driven by [`JsonStreamHook`], which learning, writing and pulling have in common.
 
 pub mod cursor;
-mod embedded;
 pub mod guards;
 pub mod json;
-mod keys;
-mod prefix;
+mod replace;
 pub mod rules;
 mod strings;
-mod tokens;
-mod window;
+mod text;
 
 use std::borrow::Cow;
 use std::io::Write;
@@ -38,13 +40,12 @@ pub use json::{
     decode_json_string_chunk, is_secret_field_value, json_string_decoded_len,
 };
 pub use rules::{CutGuard, RuleSet, TokenRule};
+pub use text::MAX_TEXT_BYTES;
 
-use json::{
-    Treat, stream_discover_json_line_with_hook, stream_scrub_json_line_with_hook, visit,
-};
-use rules::{
-    Discovery, Known, apply, discover, discover_text_windowed, find, scrub_large_plain_text_into,
-};
+use cursor::write_line;
+use json::{Treat, learn_line, learn_plain, visit};
+use rules::{Discovery, Known};
+use text::Text;
 use crate::{StoreError, StoreResult};
 
 /// Bumped whenever the rules change what they find, so text scrubbed and stored under older rules (the search
@@ -58,9 +59,6 @@ pub const MAX_SCOPE_BYTES: usize = 2 * 1024 * 1024;
 /// Streaming scanners operate on all line sizes in `<= 4 MiB` flat RAM without DOM parsing.
 pub const MAX_DOM_JSON_BYTES: usize = 2 * 1024 * 1024;
 
-pub(super) const STREAM_STRING_WINDOW_BYTES: usize = 64 * 1024;
-pub(super) const STREAM_SMALL_STRING_BYTES: usize = 256 * 1024;
-
 /// What the whole string value of a field named for a secret becomes.
 pub const REDACTED: &str = "[REDACTED]";
 
@@ -71,14 +69,21 @@ pub const MIN_KNOWN: usize = 8;
 /// Fails closed: a text whose own learned values overflow [`MAX_SCOPE_BYTES`] becomes [`REDACTED`] whole.
 fn scrub_text_inner<'s>(rules: &'static RuleSet, s: &'s str, cut: bool) -> Cow<'s, str> {
     let mut known = Known::new(rules);
-    let spans = discover(s, &mut known, 0, cut, false);
+    let found = learn_and_find(s, cut, &mut known);
     if known.check_limit().is_err() {
         return Cow::Borrowed(REDACTED);
     }
-    match apply(s, &spans, &known) {
-        Some(out) => Cow::Owned(out),
-        None => Cow::Borrowed(s),
+    Text::new(s).redacted(&found, &known).map_or(Cow::Borrowed(s), Cow::Owned)
+}
+
+/// Finds what is replaced in `s`, and learns from all of it, also where it is too long to be shown. That the learned
+/// values have become too many is asked of `known` afterwards.
+fn learn_and_find(s: &str, cut: bool, known: &mut Known) -> Discovery {
+    let text = Text::new(s).stored_cut(cut);
+    if !text.is_whole() {
+        let _ = learn_plain(s, known);
     }
+    text.discover(known)
 }
 
 /// Scrubs one text on its own with `rules`: borrowed back unchanged, with nothing allocated, when nothing is found.
@@ -126,7 +131,7 @@ impl<'a> Scope<'a> {
 
     /// A text of the response: a title, a snippet, a command, a log line.
     pub fn text(&mut self, s: &'a mut String) {
-        let spans = find(s, &mut self.known);
+        let spans = learn_and_find(s, false, &mut self.known);
         self.spans.push(spans);
         self.targets.push(Target::Text(s));
     }
@@ -142,7 +147,7 @@ impl<'a> Scope<'a> {
     /// Like [`Scope::cut_text`], but takes an explicit `cut` flag (for byte-capped texts such as
     /// `.pdc` search documents where truncation is detected via `text.len() + 3 >= cap`).
     pub fn maybe_cut_text(&mut self, s: &'a mut String, cut: bool) {
-        let spans = discover(s, &mut self.known, 0, cut, false);
+        let spans = learn_and_find(s, cut, &mut self.known);
         self.spans.push(spans);
         self.targets.push(Target::Text(s));
     }
@@ -164,13 +169,13 @@ impl<'a> Scope<'a> {
     fn read(&mut self, value: &mut Value, content: bool) {
         visit(value, content, false, &mut |key, s, treat| match treat {
             Treat::Text => {
-                let spans = find(s, &mut self.known);
+                let spans = learn_and_find(s, false, &mut self.known);
                 self.spans.push(spans);
             }
             Treat::Secret => {
                 // Discover credentials before applying reference heuristics: a vendor token can also look
                 // like a snake-case identifier. Keep only references with no recognized credential in them.
-                let found = find(s, &mut self.known);
+                let found = learn_and_find(s, false, &mut self.known);
                 if field_reference(s) && !found.redacts() {
                     return;
                 }
@@ -198,14 +203,14 @@ impl<'a> Scope<'a> {
             match target {
                 Target::Text(s) => {
                     let found = spans.next().unwrap_or_default();
-                    if let Some(out) = apply(s, &found, &known) {
+                    if let Some(out) = Text::new(s).redacted(&found, &known) {
                         *s = out;
                     }
                 }
                 Target::Json(value, content) => visit(value, content, true, &mut |_, s, treat| {
                     if treat == Treat::Text {
                         let found = spans.next().unwrap_or_default();
-                        if let Some(out) = apply(s, &found, &known) {
+                        if let Some(out) = Text::new(s).redacted(&found, &known) {
                             *s = out;
                         }
                     }
@@ -228,10 +233,9 @@ impl<'a> Scope<'a> {
     }
 
     /// Streaming Pass-1 discovery over plain text with fail-closed [`MAX_SCOPE_BYTES`] enforcement.
-    /// Processes strings `> 256 KiB` in `64 KiB` overlapping windows so peak scanner RAM stays flat.
+    /// Reads a text that is too long to be read whole in overlapping pieces.
     pub fn discover_text(&mut self, s: &str) -> StoreResult<()> {
-        discover_text_windowed(s, &mut self.known)?;
-        self.known.check_limit()
+        learn_plain(s, &mut self.known)
     }
 
     /// Unified zero-DOM streaming Pass-1 discovery over one raw JSONL line using [`NoopHook`].
@@ -248,42 +252,21 @@ impl<'a> Scope<'a> {
         line: &str,
         hook: &H,
     ) -> StoreResult<()> {
-        stream_discover_json_line_with_hook(line, hook, &mut self.known)?;
-        self.known.check_limit()
+        learn_line(line, hook, &mut self.known)
     }
 
-    /// Pass-2 application of rules + learned secrets to a single plain text string. Fails closed when the scope's
-    /// learned set overflowed or a large text cannot be scrubbed: the caller must not fall back to `s`.
+    /// Pass-2 application of rules + learned secrets to a single plain text string. Of one that is too long to be read
+    /// whole, the head and how much is missing. Fails closed when the scope's learned set overflowed: the caller must
+    /// not fall back to `s`.
     pub fn apply_text<'b>(&self, s: &'b str) -> StoreResult<Cow<'b, str>> {
-        self.known.check_limit()?;
-        if s.len() <= STREAM_SMALL_STRING_BYTES {
-            let mut scratch = self.known.scratch();
-            let found = find(s, &mut scratch);
-            Ok(match apply(s, &found, &self.known) {
-                Some(out) => Cow::Owned(out),
-                None => Cow::Borrowed(s),
-            })
-        } else {
-            let mut out = Vec::new();
-            scrub_large_plain_text_into(s, &self.known, &mut out)?;
-            let res = String::from_utf8(out).map_err(|e| StoreError::Io(e.into()))?;
-            Ok(if res == s { Cow::Borrowed(s) } else { Cow::Owned(res) })
-        }
+        self.apply_maybe_cut_text(s, false)
     }
 
     /// Pass-2 counterpart of [`Scope::maybe_cut_text`]: the rules and the scope's learned values applied to `s`, and
     /// when `cut`, the start of a credential the cut may have left at its end too.
     pub fn apply_maybe_cut_text<'b>(&self, s: &'b str, cut: bool) -> StoreResult<Cow<'b, str>> {
-        if !cut {
-            return self.apply_text(s);
-        }
         self.known.check_limit()?;
-        let mut scratch = self.known.scratch();
-        let found = discover(s, &mut scratch, 0, true, false);
-        Ok(match apply(s, &found, &self.known) {
-            Some(out) => Cow::Owned(out),
-            None => Cow::Borrowed(s),
-        })
+        Ok(Text::new(s).stored_cut(cut).scrubbed(&self.known).map_or(Cow::Borrowed(s), Cow::Owned))
     }
 
     /// Pass-2 application of rules + learned secrets to an in-memory parsed JSON value.
@@ -293,10 +276,10 @@ impl<'a> Scope<'a> {
         let mut per_str = Vec::new();
         visit(value, true, false, &mut |key, s, treat| match treat {
             Treat::Text => {
-                per_str.push(find(s, &mut scratch));
+                per_str.push(Text::new(s).discover(&mut scratch));
             }
             Treat::Secret => {
-                let found = find(s, &mut scratch);
+                let found = Text::new(s).discover(&mut scratch);
                 if field_reference(s) && !found.redacts() {
                     return;
                 }
@@ -311,7 +294,7 @@ impl<'a> Scope<'a> {
         visit(value, true, true, &mut |_, s, treat| {
             if treat == Treat::Text {
                 let found = iter.next().unwrap_or_default();
-                if let Some(out) = apply(s, &found, &self.known) {
+                if let Some(out) = Text::new(s).redacted(&found, &self.known) {
                     *s = out;
                 }
             }
@@ -329,7 +312,7 @@ impl<'a> Scope<'a> {
         out: &mut W,
     ) -> StoreResult<()> {
         self.known.check_limit()?;
-        stream_scrub_json_line_with_hook(line, hook, Some(&self.known), out)
+        write_line(line, hook, Some(&self.known), out)
     }
 
     /// Pass-2 convenience redaction with a pure [`JsonStreamHook`] returning an owned `String`.
@@ -338,21 +321,14 @@ impl<'a> Scope<'a> {
         line: &str,
         hook: &H,
     ) -> StoreResult<String> {
-        let mut buf = Vec::with_capacity(line.len().min(STREAM_SMALL_STRING_BYTES));
+        let mut buf = Vec::with_capacity(line.len().min(MAX_TEXT_BYTES));
         self.scrub_line_streaming_with_hook(line, hook, &mut buf)?;
         String::from_utf8(buf).map_err(|e| StoreError::Io(e.into()))
     }
 
-    /// Prefix redactor in bounded RAM with zero mid-secret pre-cut: checks `known.check_limit()?`
-    /// upfront and strips `strip_marker` once at byte 0 if present. What is left is read up to `256 KiB` as
-    /// [`Scope::apply_text`] reads it, with the same result, but the rules stop where nothing that comes later
-    /// can change the characters that are asked for, and above that by the `64 KiB`
-    /// overlapping-window redactor (dynamic `4..=32 KiB` overlap, embedded JSON carried from window to
-    /// window, private keys read ahead for their `END` line up to `256 KiB` after the header, JSON Web
-    /// Tokens of any length, `keep_data_url_skip`, `> 32 KiB` byte-sliced verification). A key without
-    /// an `END` line ends with its base64 lines, or inside a JSON string with that string. Either way
-    /// `one_line` drops blanks at both ends and turns control chars into spaces, and the result ends
-    /// after `max_chars` redacted UTF-8 scalar values, where the windows stop reading too.
+    /// The first `max_chars` characters of what [`Scope::apply_text`] makes of `full` without the `strip_marker` that it
+    /// may start with. The rules read only what starts in them, but the JSON around that is read to its end.
+    /// `one_line` drops blanks at both ends and turns control chars into spaces.
     pub fn scrub_text_windowed_prefix(
         &self,
         full: &str,
@@ -360,7 +336,9 @@ impl<'a> Scope<'a> {
         strip_marker: Option<&str>,
         one_line: bool,
     ) -> StoreResult<String> {
-        window::scrub_text_windowed_prefix_inner(full, &self.known, max_chars, strip_marker, one_line)
+        self.known.check_limit()?;
+        let text = strip_marker.and_then(|marker| full.strip_prefix(marker)).unwrap_or(full);
+        Ok(Text::new(text).prefix(&self.known, max_chars, one_line))
     }
 
     /// Creates a pull-based [`PlainTextJsonEscapeCursor`] (quoted JSON string `"..."`).
@@ -395,13 +373,18 @@ pub fn apply_json_hook_only_streaming<H: JsonStreamHook, W: Write>(
     hook: &H,
     out: &mut W,
 ) -> StoreResult<()> {
-    stream_scrub_json_line_with_hook(line, hook, None, out)
+    write_line(line, hook, None, out)
 }
+
+#[cfg(test)]
+mod long_tests;
 
 #[cfg(test)]
 mod tests {
     use std::sync::LazyLock;
 
+    use super::long_tests::assert_shown;
+    use super::text::LOOK_AHEAD_BYTES;
     use super::*;
 
     static STD_RULES: LazyLock<RuleSet> = LazyLock::new(RuleSet::standard);
@@ -445,8 +428,8 @@ mod tests {
             lines.truncate(n - 1);
             lines + "\n"
         };
-        let middle = STREAM_STRING_WINDOW_BYTES - 4 * 1024 - 2 * plain.len() + 50;
-        let (first, second) = if len > 2 * STREAM_STRING_WINDOW_BYTES {
+        let middle = LOOK_AHEAD_BYTES - 4 * 1024 - 2 * plain.len() + 50;
+        let (first, second) = if len > 2 * LOOK_AHEAD_BYTES {
             (lines(middle), lines(len - middle - 3 * plain.len()))
         } else {
             (lines(1_000), lines(len - 1_000 - 3 * plain.len()))
@@ -454,13 +437,13 @@ mod tests {
         let text = |fields: &str| [fields, &first, fields, &second, fields].concat();
         let (plain, scrubbed) = (text(&plain), text(&scrubbed));
         assert_eq!(plain.len(), len);
-        assert!(scrub_text_with(&STD_RULES, &plain) == scrubbed);
+        assert_shown(&scrub_text_with(&STD_RULES, &plain), &plain, &scrubbed, "whole");
         (plain, scrubbed)
     }
 
     #[test]
     fn audit_21_every_scope_entry_point_redacts_fields_on_both_sides_of_256_kib() {
-        const LIMIT: usize = STREAM_SMALL_STRING_BYTES;
+        const LIMIT: usize = MAX_TEXT_BYTES;
         for len in [LIMIT - 1, LIMIT, LIMIT + 1, LIMIT + 70_000] {
             let (text, scrubbed) = text_with_fields(len);
             let mut scope = Scope::with_rules(&STD_RULES);
@@ -471,23 +454,26 @@ mod tests {
 
             // Nothing is learned here, so that no echo stands in for a field.
             let scope = Scope::with_rules(&STD_RULES);
-            assert!(scope.apply_text(&text).unwrap() == scrubbed, "apply_text of {len} bytes");
+            let shown = scope.apply_text(&text).unwrap().into_owned();
+            assert_shown(&shown, &text, &scrubbed, &format!("apply_text of {len} bytes"));
             let prefix = scope.scrub_text_windowed_prefix(&text, usize::MAX, None, false).unwrap();
-            assert!(prefix == scrubbed, "scrub_text_windowed_prefix of {len} bytes");
+            assert!(prefix == shown, "scrub_text_windowed_prefix of {len} bytes");
             let mut cursor = scope.new_plain_text_escape_cursor(true).unwrap();
             let mut pulled = Vec::new();
             while let Some(chunk) = cursor.next_chunk(&text, &scope, 10_007).unwrap() {
                 pulled.extend_from_slice(&chunk);
             }
-            assert!(pulled == serde_json::to_vec(&scrubbed).unwrap(), "PlainTextJsonEscapeCursor of {len} bytes");
+            assert!(pulled == serde_json::to_vec(&shown).unwrap(), "PlainTextJsonEscapeCursor of {len} bytes");
 
             // The text as a string value in a JSON line, and as a line that is no JSON.
             let line = |text: &str| serde_json::json!({ "content": [{ "text": text }] }).to_string();
-            for (line, expected) in [(line(&text), line(&scrubbed)), (format!("{text}{{"), format!("{scrubbed}{{"))] {
+            let broken = format!("{text}{{");
+            let shown_broken = scope.apply_text(&broken).unwrap().into_owned();
+            assert_shown(&shown_broken, &broken, &format!("{scrubbed}{{"), &format!("a line of {len} bytes that is no JSON"));
+            for (line, expected) in [(line(&text), line(&shown)), (broken, serde_json::to_string(&shown_broken).unwrap())] {
                 let mut learning = Scope::with_rules(&STD_RULES);
                 learning.discover(&line).unwrap();
                 assert_eq!(learning.known.entries().len(), 2, "discover of {len} bytes");
-                let expected = if expected.ends_with('}') { expected } else { serde_json::to_string(&expected).unwrap() };
                 assert!(scope.scrub_line_with_hook(&line, &NoopHook).unwrap() == expected, "scrub of {len} bytes");
                 let mut cursor = scope.new_json_scrub_cursor(&line, &NoopHook, true).unwrap();
                 let mut pulled = Vec::new();
@@ -503,8 +489,9 @@ mod tests {
     fn audit_21_prefixes_of_every_length_are_cut_from_the_scrubbed_text() {
         let marker = "<!-- rewritten -->\n";
         let scope = Scope::with_rules(&STD_RULES);
-        for len in [4 * 1024 - 1, 4 * 1024 + 1, STREAM_SMALL_STRING_BYTES - 1, STREAM_SMALL_STRING_BYTES + 1] {
-            let (text, scrubbed) = text_with_fields(len);
+        for len in [4 * 1024 - 1, 4 * 1024 + 1, MAX_TEXT_BYTES - 1, MAX_TEXT_BYTES + 1] {
+            let (text, _) = text_with_fields(len);
+            let scrubbed = scope.apply_text(&text).unwrap().into_owned();
             let first = scrubbed.find(REDACTED).unwrap();
             // before the first field's marker, inside it, right after it, inside the last one and past the end
             let last = scrubbed.rfind(REDACTED).unwrap();
@@ -512,7 +499,7 @@ mod tests {
                 for one_line in [false, true] {
                     let line: String = scrubbed.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
                     let whole = if one_line { line.trim() } else { &scrubbed };
-                    let cut = &whole[..max_chars.min(whole.len())];
+                    let cut = &whole[..rules::floor_char_boundary(whole, max_chars)];
                     let expected = if one_line { cut.trim_end() } else { cut };
                     for (strip, full) in [(None, text.clone()), (Some(marker), format!("{marker}{text}"))] {
                         let got = scope.scrub_text_windowed_prefix(&full, max_chars, strip, one_line).unwrap();
@@ -521,8 +508,9 @@ mod tests {
                 }
             }
             // a marker that is not stripped, or not there, is text
-            let kept = scope.scrub_text_windowed_prefix(&format!("{marker}{text}"), usize::MAX, None, false).unwrap();
-            assert!(kept == format!("{marker}{scrubbed}"), "{len} bytes with the marker");
+            let marked = format!("{marker}{text}");
+            let kept = scope.scrub_text_windowed_prefix(&marked, usize::MAX, None, false).unwrap();
+            assert!(kept.starts_with(marker) && kept == scope.apply_text(&marked).unwrap(), "{len} bytes with the marker");
             let without = scope.scrub_text_windowed_prefix(&text, 40, Some(marker), false).unwrap();
             assert_eq!(without, scrubbed[..40]);
         }
@@ -542,9 +530,11 @@ mod tests {
             [&start, &"é中 🦀\n".repeat(len / 11), " \u{3000}\n\t"].concat()
         };
         let scope = Scope::with_rules(&STD_RULES);
-        for len in [3_000, 9_000, STREAM_SMALL_STRING_BYTES + 9_000] {
-            let (plain, scrubbed) = (text(&phrase, &word, len), text(REDACTED, REDACTED, len));
-            assert_eq!(plain.len() > STREAM_SMALL_STRING_BYTES, len > STREAM_SMALL_STRING_BYTES);
+        for len in [3_000, 9_000, MAX_TEXT_BYTES + 9_000] {
+            let (plain, whole) = (text(&phrase, &word, len), text(REDACTED, REDACTED, len));
+            assert_eq!(plain.len() > MAX_TEXT_BYTES, len > MAX_TEXT_BYTES);
+            let scrubbed = scope.apply_text(&plain).unwrap().into_owned();
+            assert_shown(&scrubbed, &plain, &whole, "apply_text");
             let line: String = scrubbed.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
             for (one_line, whole) in [(false, scrubbed.as_str()), (true, line.trim())] {
                 for max_chars in (0..150).chain([len / 11, usize::MAX]) {
@@ -573,20 +563,21 @@ mod tests {
         let [_, phrase, _] = hidden();
         let scope = Scope::with_rules(&STD_RULES);
         for (len, whole) in [
-            (STREAM_SMALL_STRING_BYTES - marker.len(), true),
-            (STREAM_SMALL_STRING_BYTES, true),
-            (STREAM_SMALL_STRING_BYTES + 1, false),
+            (MAX_TEXT_BYTES - marker.len(), true),
+            (MAX_TEXT_BYTES, true),
+            (MAX_TEXT_BYTES + 1, false),
         ] {
             let mut text = format!("{{\"password\":\"{phrase}\",\"about\":\"");
             text.push_str(&"plain words ".repeat(len / 12 + 1));
             text.truncate(len - 3);
             text.push_str("\",}");
             assert_eq!(text.len(), len);
-            assert!(scrub_text_with(&STD_RULES, &text) == text);
             for (strip, full) in [(None, text.clone()), (Some(marker), format!("{marker}{text}"))] {
                 let got = scope.scrub_text_windowed_prefix(&full, usize::MAX, strip, false).unwrap();
                 assert_eq!(got == text, whole, "{len} bytes, {strip:?}");
-                assert!(whole || got == text.replacen(&phrase, REDACTED, 1), "{len} bytes, {strip:?}");
+                if !whole {
+                    assert_shown(&got, &text, &text.replacen(&phrase, REDACTED, 1), &format!("{len} bytes, {strip:?}"));
+                }
             }
         }
     }
@@ -612,15 +603,13 @@ mod tests {
             let object = serde_json::json!({ "note": format!("{key}\nthen {token} there"), "n": 1 });
             format!("{lines}{key}\nthen {token} there\n{object}\n{lines}")
         };
-        let (plain, scrubbed) = (text(&key, &token), text(KEY, TOKEN));
-        assert!(plain.len() > STREAM_SMALL_STRING_BYTES);
-        assert!(scrub_text_with(&STD_RULES, &plain) == scrubbed);
+        let plain = text(&key, &token);
+        assert!(plain.len() > MAX_TEXT_BYTES);
 
         let scope = Scope::with_rules(&STD_RULES);
-        let mut learning = Scope::with_rules(&STD_RULES);
-        learning.discover_text(&plain).unwrap();
-        assert!(learning.known.entries().is_empty(), "nothing of a key or a token over a window long is learned");
-        assert!(scope.apply_text(&plain).unwrap() == scrubbed, "apply_text");
+        let scrubbed = scope.apply_text(&plain).unwrap().into_owned();
+        assert_shown(&scrubbed, &plain, &text(KEY, TOKEN), "apply_text");
+        assert!(scrub_text_with(&STD_RULES, &plain) == scrubbed);
         let mut cursor = scope.new_plain_text_escape_cursor(true).unwrap();
         let mut pulled = Vec::new();
         while let Some(chunk) = cursor.next_chunk(&plain, &scope, 10_007).unwrap() {
@@ -630,8 +619,6 @@ mod tests {
 
         let line = |text: &str| serde_json::json!({ "content": [{ "text": text }] }).to_string();
         let (line, expected) = (line(&plain), line(&scrubbed));
-        learning.discover(&line).unwrap();
-        assert!(learning.known.entries().is_empty());
         assert!(scope.scrub_line_with_hook(&line, &NoopHook).unwrap() == expected, "scrub_line_with_hook");
         let mut cursor = scope.new_json_scrub_cursor(&line, &NoopHook, true).unwrap();
         let mut pulled = Vec::new();
@@ -641,9 +628,9 @@ mod tests {
         assert!(pulled == expected.as_bytes(), "JsonScrubCursor");
 
         // a prefix that ends before, in, right after and past each kind of marker
-        for place in [scrubbed.find(KEY).unwrap(), scrubbed.find(TOKEN).unwrap(), scrubbed.rfind(KEY).unwrap()] {
+        for place in [scrubbed.find(KEY).unwrap(), scrubbed.find(TOKEN).unwrap()] {
             let len = scrubbed[place..].find(']').unwrap() + 1;
-            for max_chars in [place - 1, place, place + 1, place + len - 1, place + len, place + len + 1, place + 200] {
+            for max_chars in [place - 1, place, place + 1, place + len - 1, place + len, place + len + 1] {
                 for (strip, full) in [(None, plain.clone()), (Some(marker), format!("{marker}{plain}"))] {
                     let got = scope.scrub_text_windowed_prefix(&full, max_chars, strip, false).unwrap();
                     assert!(got == scrubbed[..max_chars], "{max_chars} chars, {strip:?}");
@@ -679,15 +666,15 @@ mod tests {
     #[test]
     fn audit_42_every_scope_entry_point_hides_the_password_after_a_long_token() {
         let secret = ["a7", "b2c"].concat();
-        let lines = "some plain words\n".repeat(12_000);
+        let lines = "some plain words\n".repeat(9_000);
         let mut wrong = Vec::new();
-        // the token fits into a window of 64 KiB, but not with all that is around it
+        // the token starts in what is shown of the text, and the password comes after that
         for len in [63_000, 65_521] {
             let (_, token) = key_and_token(1, len / 8 * 8 - 120);
             let token = [&token, "a".repeat(len - token.len()).as_str()].concat();
             assert_eq!(token.len(), len);
             let text = format!("{lines}https://{token}:{secret}@db.internal/app there\n{lines}");
-            assert!(text.len() > STREAM_SMALL_STRING_BYTES && !scrub_text_with(&STD_RULES, &text).contains(&secret));
+            assert!(text.len() > MAX_TEXT_BYTES);
             for (name, result) in through_every_entry_point(&text) {
                 match result {
                     Ok(out) if out.contains(&secret) => wrong.push(format!("{name} writes the password after {len} bytes")),
@@ -702,23 +689,23 @@ mod tests {
     #[test]
     fn audit_42_every_scope_entry_point_takes_a_key_without_an_end_line_in_a_string() {
         const KEY: &str = "[REDACTED:PRIVATE_KEY]";
-        // longer than a window, so that the string's end is in another
+        // more lines than are read after what is shown, so that the string's end is not known
         let (key, _) = key_and_token(1_600, 40);
         let open = &key[..key.rfind("-----END").unwrap()];
-        let lines = "some plain words\n".repeat(12_000);
-        let mut wrong = Vec::new();
+        let lines = "some plain words\n".repeat(10_000);
         for (case, more) in [("nothing", String::new()), ("a long value", format!("client_secret={}", "q7RtZk29".repeat(9_000)))] {
             let text = |note: &str| format!("{lines}{}\n{lines}", serde_json::json!({ "note": note, "n": 1 }));
-            let (plain, expected) = (text(&format!("{open}{more}")), text(KEY));
-            assert!(plain.len() > STREAM_SMALL_STRING_BYTES);
+            let plain = text(&format!("{open}{more}"));
+            assert!(plain.len() > MAX_TEXT_BYTES);
+            let body = open.lines().nth(1).unwrap();
             for (name, result) in through_every_entry_point(&plain) {
-                match result {
-                    Ok(out) => assert!(name == "discover_text" || out == expected, "{name}, {case} after the key"),
-                    Err(e) => wrong.push(format!("{name} refuses a key with {case} after it: {e}")),
+                let out = result.unwrap();
+                assert!(!out.contains(body), "{name} writes lines of a key with {case} after it");
+                if name != "discover_text" {
+                    assert!(out.starts_with(&format!("{lines}{{\"note\":\"{KEY}")), "{name}, {case} after the key");
                 }
             }
         }
-        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     #[test]

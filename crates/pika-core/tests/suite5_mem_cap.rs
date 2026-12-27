@@ -654,11 +654,13 @@ fn single_32mib_jsonl_line_extract_and_redact_under_4mib_scanner_overhead() {
 
     // Construct a ~31.5 MiB single JSONL line (just under PJL_MAX_LINE_BYTES = 32 MiB) OUTSIDE
     // the scanner cap measurement so we strictly measure scanner/extractor/redactor overhead!
+    // Its text is in blocks that are each short enough to be read whole, so that all of it is written.
     let mut big_line = String::with_capacity(PJL_MAX_LINE_BYTES);
     big_line.push_str(r#"{"type":"message","id":"big-1","timestamp":"2026-02-01T12:00:00.000Z","message":{"role":"assistant","model":"claude-sonnet-4","provider":"anthropic","content":[{"type":"text","text":"start "#);
     big_line.push_str(secret);
     big_line.push_str(r#" line\nquoted \"text\" "#);
     let chunk = "searchable alpha beta gamma delta epsilon 0123456789 ".repeat(200);
+    let chunk = format!(r#"{}"}},{{"type":"text","text":""#, chunk.repeat(20));
     while big_line.len() < 15 * 1024 * 1024 {
         big_line.push_str(&chunk);
     }

@@ -1,7 +1,5 @@
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::io::Write;
 use std::sync::{LazyLock, OnceLock};
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, AhoCorasickKind, MatchKind};
@@ -13,10 +11,9 @@ use super::guards::{
     hidden_in_url, image_url_end, key_at, name_marker, names_fold, names_pattern, no_ids,
     not_a_slug, not_a_variable, secret_field, secret_name, secret_value,
 };
-use super::json::{JsonLeaf, json_candidates, json_leaves, json_offsets, json_prefix_leaves};
-use super::strings::Strings;
-use super::window::{PlainSource, Sink, VerifyBudget, discover_stream, scrub_stream};
-use super::{MAX_SCOPE_BYTES, MIN_KNOWN, REDACTED, STREAM_SMALL_STRING_BYTES};
+use super::json::{JsonLeaf, closing_quote, decoded, json_candidates, json_leaves, json_offsets, json_prefix_leaves};
+use super::strings::{JsonString, Strings};
+use super::{MAX_SCOPE_BYTES, MIN_KNOWN, REDACTED};
 use crate::util::xxh3_64;
 use crate::{StoreError, StoreResult};
 use serde_json::Value;
@@ -25,40 +22,19 @@ use serde_json::Value;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Span {
-    /// Where the text that makes `start..end` a credential starts: the whole match, from the field's name, the scheme or
-    /// the URL before the value; `start` when nothing before it counts. A window may not be cut after `context` and
-    /// before `end`. For a value found by its JSON key this is its opening quote: the key may be in an earlier window,
-    /// since what is carried from one to the next remembers it.
-    pub(super) context: usize,
     pub(super) start: usize,
     pub(super) end: usize,
     pub(super) kind: &'static str,
-    pub(super) reached_eof: bool,
 }
 
 impl Span {
     pub(super) const fn new(start: usize, end: usize, kind: &'static str) -> Self {
-        Self { context: start, start, end, kind, reached_eof: false }
-    }
-
-    pub(super) const fn with_context(self, context: usize) -> Self {
-        Self { context, ..self }
-    }
-
-    /// Whether what comes after its text, which is `len` bytes long, may still be a part of it. A private key's END line
-    /// ends it, and the other finds of one tell by themselves.
-    pub(super) fn is_open(&self, len: usize) -> bool {
-        self.reached_eof || self.end == len && self.kind != "PRIVATE_KEY"
-    }
-
-    /// What stands for a credential in the redacted text.
-    pub(super) fn marker(&self) -> Cow<'static, str> {
-        if self.kind.is_empty() { REDACTED.into() } else { format!("[REDACTED:{}]", self.kind).into() }
+        Self { start, end, kind }
     }
 
     /// The span in the text that the one it was found in starts at `by` of.
     pub(super) const fn offset(self, by: usize) -> Self {
-        Self { context: self.context + by, start: self.start + by, end: self.end + by, ..self }
+        Self { start: self.start + by, end: self.end + by, ..self }
     }
 }
 
@@ -75,159 +51,11 @@ pub(super) struct Rule {
     ok: Option<fn(&str) -> bool>,
     /// Checks the value at `s[a..b]` by what is around it.
     at: Option<fn(&str, usize, usize) -> bool>,
-    /// Where a match can go on past any window; none for a pattern without a group, whose value is all of the match.
-    open: fn() -> Vec<Stage<String>>,
-}
-
-/// A part of a rule's match that repeats without a limit: the rest of a name, the blanks around a separator, a URL's
-/// user, the value. A text cut there holds the start of a match that no pattern takes yet. A rule has the pattern of
-/// `text` as it is written, and [`Stage::compiled`] makes it one that can be asked.
-pub(super) struct Stage<T = Regex> {
-    /// The match so far, to the end of the text. Group 1 is the value so far in a stage that is the `value`; in
-    /// another, what is after the repeated part: a quote, or a word too short to matter by itself. A value that has
-    /// such a part has it in group 2.
-    pub(super) text: T,
-    /// A short text that leaves the match where `text` does, and so goes on as any text in this stage does.
-    pub(super) like: String,
-    /// The bytes that repeat: any number of them leaves the match in this stage.
-    pub(super) run: fn(u8) -> bool,
-    pub(super) value: bool,
-}
-
-impl Stage<String> {
-    fn new(text: &str, like: &str, run: fn(u8) -> bool) -> Self {
-        Self { text: format!("(?i){text}$"), like: like.to_owned(), run, value: false }
-    }
-
-    fn value(text: &str, like: &str, run: fn(u8) -> bool) -> Self {
-        Self { value: true, ..Self::new(text, like, run) }
-    }
-
-    /// [`Stage::value`] of a rule that takes its letters as they are. In any case U+017F and U+212A are letters too, and
-    /// a match that goes on through one hides the credential after it.
-    fn exact_value(text: &str, like: &str, run: fn(u8) -> bool) -> Self {
-        Self { text: format!("{text}$"), ..Self::value(text, like, run) }
-    }
-
-    fn compiled(self) -> Stage {
-        let Self { text, like, run, value } = self;
-        Stage { text: Regex::new(&text).unwrap(), like, run, value }
-    }
-}
-
-impl Stage {
-    /// Where the value so far starts in `text`, in a stage that has it, and what is after the repeated part.
-    pub(super) fn open<'t>(&self, caps: &regex::Captures<'t>) -> (Option<usize>, &'t str) {
-        let last = caps.get(1).expect("a stage has a group");
-        match self.value {
-            true => (Some(last.start()), caps.get(2).map_or("", |rest| rest.as_str())),
-            false => (None, last.as_str()),
-        }
-    }
-}
-
-fn blank(c: u8) -> bool {
-    b" \t".contains(&c)
-}
-
-pub(super) fn name_byte(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || b"_.-".contains(&c)
-}
-
-/// The bytes of [`SECRET_CH`].
-pub(super) fn secret_byte(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || b"_-./+=~!@#%^&*".contains(&c)
-}
-
-/// The bytes of [`TOKEN_CH`].
-pub(super) fn token_byte(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || b"_-".contains(&c)
-}
-
-/// The stages of a JSON Web Token, which is all value: its first part, the dot and the start of the second, the second,
-/// and the start of the third, as long as it is too short for the rule.
-fn token_stages() -> Vec<Stage<String>> {
-    let (start, more) = ("eyJ", "[A-Za-z0-9_-]");
-    let part = format!("{start}{more}{{8,}}");
-    let second = format!("(?:e(?:y(?:J{more}{{0,7}})?)?)?");
-    vec![
-        Stage::exact_value(&format!("({start}{more}*)"), "eyJaaaaaaaa", token_byte),
-        Stage::exact_value(&format!(r"({part}\.({second}))"), "eyJaaaaaaaa.", |_| false),
-        Stage::exact_value(&format!(r"({part}\.{part})"), "eyJaaaaaaaa.eyJaaaaaaaa", token_byte),
-        Stage::exact_value(&format!(r"({part}\.{part}\.({more}{{0,7}}))"), "eyJaaaaaaaa.eyJaaaaaaaa.", |_| false),
-    ]
-}
-
-fn url_stages() -> Vec<Stage<String>> {
-    let user = r#"[A-Z][A-Z0-9+.-]*://[^\t\n\x0C\r :@/?#"'<>]*"#;
-    vec![
-        // one letter is scheme enough, so only the last counts
-        Stage::new(r"[A-Z][0-9+.-]*((?::/?)?)", "a", |c| c.is_ascii_digit() || b"+.-".contains(&c)),
-        Stage::new(&format!("{user}()"), "a://", |c| !b"\t\n\x0C\r :@/?#\"'<>".contains(&c)),
-        Stage::value(&format!(r#"{user}:([^\t\n\x0C\r @/?#"'<>]*)"#), "a://:aaa", |c| {
-            !b"\t\n\x0C\r @/?#\"'<>".contains(&c)
-        }),
-    ]
-}
-
-fn authorization_stages(scheme: &str) -> Vec<Stage<String>> {
-    let name = format!("authori[sz]ation{QUOTE}[ \\t]*");
-    let sent = format!("{name}[:=][ \\t]*{QUOTE}{scheme}[ \\t]+");
-    vec![
-        Stage::new(&format!("{name}()"), "authorization ", blank),
-        Stage::new(&format!(r#"{name}[:=][ \t]*(\\?["']?[a-z]{{0,6}})"#), "authorization:", blank),
-        Stage::new(&format!("{sent}()"), &format!("authorization:{scheme} "), blank),
-        Stage::value(&format!(r"{sent}([A-Z0-9_\-.~+/]+=*)"), &format!("authorization:{scheme} aaaaaaaa"), |c| {
-            c.is_ascii_alphanumeric() || b"_-.~+/=".contains(&c)
-        }),
-    ]
-}
-
-/// The stages after a field's `name`, one text of which is `like`, up to a value of `least` characters.
-fn field_stages(name: &str, like: &str, least: usize) -> Vec<Stage<String>> {
-    let set = format!("{name}{QUOTE}[ \\t]*[:=][ \\t]*");
-    vec![
-        Stage::new(&format!(r#"{name}(?:\\?["']|[ \t])[ \t]*()"#), &format!("{like} "), blank),
-        Stage::new(&format!(r#"{set}(\\?["']?)"#), &format!("{like}="), blank),
-        Stage::value(&format!("{set}{QUOTE}({SECRET_CH}+)"), &format!("{like}={}", "a".repeat(least)), secret_byte),
-    ]
-}
-
-fn secret_field_stages() -> Vec<Stage<String>> {
-    let name = format!("[A-Z0-9_.-]*(?:{})[A-Z0-9_.-]*", names_pattern());
-    let mut stages = field_stages(&name, "token", 8);
-    stages.push(Stage::new(&format!(r"{name}(\\?)"), "token", name_byte));
-    stages
-}
-
-fn key_field_stages() -> Vec<Stage<String>> {
-    field_stages(&format!("(?:^|[^A-Z0-9_.-]){QUOTE}key"), "key", 16)
-}
-
-/// The stages of [`cjk_named`]. Its value has an end, so it is no stage of its own.
-fn cjk_stages(names: &[&str]) -> Vec<Stage<String>> {
-    let name = format!(r"(?:{})[ \t]*", names.join("|"));
-    let value = format!(r#"((?:\\?["'“「]?)?{SECRET_CH}{{0,64}})"#);
-    vec![
-        Stage::new(&format!("{name}{value}"), &format!("{} ", names[0]), blank),
-        Stage::new(&format!(r"{name}[为為是][ \t]*{value}"), &format!("{}为", names[0]), blank),
-        Stage::new(&format!(r"{name}(?:[为為是][ \t]*)?[:：=はは는][ \t]*{value}"), &format!("{}:", names[0]), blank),
-    ]
 }
 
 /// An English name before a Chinese copula.
 fn copula_name() -> String {
     format!(r"(?:{}|pwd|api[ ]key|access[ ]key|secret[ ]key|key|(?-u:\b)pin(?:[ ]?code)?)", names_pattern())
-}
-
-fn copula_stages() -> Vec<Stage<String>> {
-    let name = copula_name();
-    let is = format!(r"{name}{QUOTE}[ \t]*(?:[为為是][ \t]*[:：]?|：)[ \t]*");
-    vec![
-        Stage::new(&format!(r#"{name}(?:\\?["']|[ \t])[ \t]*()"#), "key ", blank),
-        Stage::new(&format!(r#"{is}((?:\\?["'“「]?)?)"#), "key为", blank),
-        Stage::value(&format!(r#"{is}(?:\\?["'“「])?({SECRET_CH}+)"#), "key为aaaa", secret_byte),
-    ]
 }
 
 const ALNUM: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -282,7 +110,6 @@ fn build_rules(extra: Vec<Rule>) -> Vec<Rule> {
         bound: b"",
         ok: None,
         at: None,
-        open: Vec::new,
     };
     let mut rules = vec![
         Rule {
@@ -322,7 +149,6 @@ fn build_rules(extra: Vec<Rule>) -> Vec<Rule> {
         Rule {
             markers: strings(&["eyJ"]),
             bound: TOKEN_CH,
-            open: token_stages,
             ..rule("TOKEN", re(r"(eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})"))
         },
         // the password of user:password@host, or of :password@host as a Redis URL has it with no user
@@ -330,7 +156,6 @@ fn build_rules(extra: Vec<Rule>) -> Vec<Rule> {
             markers: strings(&["://"]),
             ok: Some(not_a_variable),
             at: Some(hidden_in_url),
-            open: url_stages,
             ..rule("PASSWORD", re(r#"[A-Za-z][A-Za-z0-9+.-]*://[^\t\n\x0C\r :@/?#"'<>]*:([^\t\n\x0C\r @/?#"'<>]{3,})@"#))
         },
         // the credential of an Authorization header, as a log, a curl -H or a JSON body writes it (header scrubbing). Docs
@@ -338,13 +163,11 @@ fn build_rules(extra: Vec<Rule>) -> Vec<Rule> {
         Rule {
             fold: strings(&["authori"]),
             ok: Some(bearer_value),
-            open: || authorization_stages("bearer"),
             ..rule("TOKEN", re(&format!(r"(?i)authori[sz]ation{QUOTE}[ \t]*[:=][ \t]*{QUOTE}bearer[ \t]+([A-Za-z0-9_\-.~+/]{{8,}}=*)")))
         },
         Rule {
             fold: strings(&["authori"]),
             ok: Some(basic_value),
-            open: || authorization_stages("basic"),
             ..rule("TOKEN", re(&format!(r"(?i)authori[sz]ation{QUOTE}[ \t]*[:=][ \t]*{QUOTE}basic[ \t]+([A-Za-z0-9_\-.~+/]{{8,}}=*)")))
         },
         // password = …, API_KEY: "…", as .env files and configs have them
@@ -352,7 +175,6 @@ fn build_rules(extra: Vec<Rule>) -> Vec<Rule> {
             fold: names_fold(),
             ok: Some(secret_value),
             at: Some(field_at),
-            open: secret_field_stages,
             ..rule("SECRET", re(&format!(r"(?i)[A-Za-z0-9_.-]*(?:{})[A-Za-z0-9_.-]*{QUOTE}[ \t]*[:=][ \t]*{QUOTE}({SECRET_CH}{{8,}})", names_pattern())))
         },
         // a field called key and nothing more, as a providers file has one: "key": "oc_sk_…". Only a long value of
@@ -361,7 +183,6 @@ fn build_rules(extra: Vec<Rule>) -> Vec<Rule> {
             fold: strings(&["key"]),
             ok: Some(secret_value),
             at: Some(field_at),
-            open: key_field_stages,
             ..rule("SECRET", re(&format!(r"(?i)(?:^|[^A-Za-z0-9_.-]){QUOTE}key{QUOTE}[ \t]*[:=][ \t]*{QUOTE}({SECRET_CH}{{16,}})")))
         },
         // a password after its name in Chinese, Japanese or Korean, as people write one into a message. Nothing in
@@ -369,21 +190,18 @@ fn build_rules(extra: Vec<Rule>) -> Vec<Rule> {
         Rule {
             fold: lower_all(CJK_PASSWORD_NAMES),
             ok: Some(not_a_variable),
-            open: || cjk_stages(CJK_PASSWORD_NAMES),
             ..rule("PASSWORD", cjk_named(CJK_PASSWORD_NAMES))
         },
         // a key, a secret or a token after its name the same way: 密钥为 …, 令牌是 …
         Rule {
             fold: lower_all(CJK_KEY_NAMES),
             at: Some(key_at),
-            open: || cjk_stages(CJK_KEY_NAMES),
             ..rule("SECRET", cjk_named(CJK_KEY_NAMES))
         },
         // an English name for one before 为, 為, 是 or ：, as a Chinese message has it: apikey 为 …, token 是 …
         Rule {
             fold: strings(CJK_COPULAS),
             at: Some(key_at),
-            open: copula_stages,
             ..rule(
                 "SECRET",
                 re(&format!(
@@ -403,21 +221,6 @@ pub struct TokenRule {
     pub kind: &'static str,
     pub pattern: &'static str,
     pub markers: &'static [&'static str],
-}
-
-impl TokenRule {
-    /// Whether each match has one of the markers in it, and none has a line's end. The spelling of the pattern has to show
-    /// it: it starts with a marker, and there is nothing in it that may stand for a line's end.
-    fn stays_in_line(&self) -> bool {
-        let after = |marker: &&str| self.pattern.strip_prefix(regex::escape(marker).as_str());
-        let marked = self.markers.iter().filter(|m| m.len() > 1).filter_map(after).any(|rest| !rest.starts_with(['*', '?', '{']));
-        let pattern = self.pattern.replace("(?:", "(");
-        let mut escapes = pattern.split('\\').skip(1);
-        marked
-            && !pattern.contains(|c: char| c.is_control() || c == '|')
-            && !["(?", "[^", "[:"].iter().any(|part| pattern.contains(part))
-            && escapes.all(|rest| rest.starts_with(|c: char| c.is_ascii_punctuation() || "dwb".contains(c)))
-    }
 }
 
 /// Says whether the start of a token a cut left at a text's end (`all`: marker and value; `value`: after the marker)
@@ -455,32 +258,6 @@ pub struct RuleSet {
     /// A token's marker, as the rules have them, and its first characters through the text's end.
     cut_token: Regex,
     cut_guard: Option<CutGuard>,
-    /// Whether no rule but the one for private keys finds anything that goes on after the end of a line, or that the text
-    /// after that line decides.
-    pub(super) in_lines: bool,
-    /// Built for the first text that is read in windows.
-    open: OnceLock<OpenStages>,
-}
-
-struct OpenStages {
-    /// Each rule's [`Stage`]s, after its index in [`RuleSet::rules`].
-    stages: Vec<(usize, Stage)>,
-    /// Any of the stages, and more: one search that tells when none of them has to be asked.
-    any: Regex,
-}
-
-/// What `pattern` matches and more: with no bounds to its counted repetitions, each of which is compiled as that many
-/// copies of what it repeats.
-fn without_counts(pattern: &str) -> String {
-    let mut parts = pattern.split('{');
-    let mut out = parts.next().unwrap_or_default().to_owned();
-    for part in parts {
-        let (count, rest) = part.split_once('}').expect("a stage has no brace but a count's");
-        assert!(count.bytes().all(|c| c.is_ascii_digit() || c == b','), "a stage has no brace but a count's");
-        out.push('*');
-        out.push_str(rest);
-    }
-    out
 }
 
 impl RuleSet {
@@ -507,7 +284,6 @@ impl RuleSet {
                 bound: TOKEN_CH,
                 ok: None,
                 at: None,
-                open: Vec::new,
             })
             .collect();
         let mut prefixes = STANDARD_CUT_PREFIXES.to_owned();
@@ -611,40 +387,20 @@ impl RuleSet {
             any_ac,
             cut_token,
             cut_guard,
-            in_lines: extra_rules.iter().all(TokenRule::stays_in_line),
-            open: OnceLock::new(),
         }
     }
 
-    fn open(&self) -> &OpenStages {
-        self.open.get_or_init(|| {
-            let rules = self.rules.iter().enumerate();
-            let stages: Vec<(usize, Stage<String>)> =
-                rules.flat_map(|(i, rule)| (rule.open)().into_iter().map(move |stage| (i, stage))).collect();
-            let any: Vec<String> =
-                stages.iter().map(|(_, stage)| format!("(?:{})", without_counts(&stage.text))).collect();
-            // It takes the most memory to compile, so that comes before there is anything of the stages to keep.
-            let any = Regex::new(&any.join("|")).unwrap();
-            OpenStages { any, stages: stages.into_iter().map(|(i, stage)| (i, stage.compiled())).collect() }
-        })
-    }
-
-    /// Every stage of every rule, each after the index of its rule.
-    pub(super) fn open_stages(&self) -> &[(usize, Stage)] {
-        &self.open().stages
-    }
-
-    /// Where the first match starts that `s`'s end leaves at any of the stages, or a place before it. When there is none,
-    /// no stage has one.
-    pub(super) fn first_open(&self, s: &str) -> Option<usize> {
-        self.open().any.find(s).map(|m| m.start())
+    /// Whether something is looked for that no marker announces. All that skips a text, or a part of one, because it has
+    /// no marker asks this first.
+    fn has_unmarked(&self) -> bool {
+        !self.unfiltered_rules.is_empty()
     }
 
     /// Where there may be something to find in `s`; anywhere if it is not read in `parts`, since each rule looks for its
     /// markers itself.
     pub(super) fn hits(&self, s: &str, parts: bool) -> Hits {
         let mut places: Vec<(usize, usize)> = Vec::new();
-        let all = !parts || !self.unfiltered_rules.is_empty();
+        let all = !parts || self.has_unmarked();
         if !all {
             for m in self.any_ac.find_overlapping_iter(s) {
                 // the matches are sorted by their ends, and a part of the text with this one in it has the last one too
@@ -658,7 +414,7 @@ impl RuleSet {
 
     #[inline]
     fn may_match_any_rule(&self, s: &str) -> bool {
-        if !self.unfiltered_rules.is_empty() {
+        if self.has_unmarked() {
             return true;
         }
         self.exact_ac.as_ref().is_some_and(|ac| ac.is_match(s))
@@ -691,6 +447,8 @@ impl Hits {
 pub(super) struct Discovery {
     pub(super) spans: Vec<Span>,
     pub(super) encoded: Vec<Encoded>,
+    /// Where nothing was looked for from, if not all of the text was read.
+    unread: Option<usize>,
 }
 
 impl Discovery {
@@ -701,7 +459,31 @@ impl Discovery {
 
 pub(super) struct Encoded {
     pub(super) text: String,
-    pub(super) offsets: Vec<usize>,
+    pub(super) offsets: Offsets,
+}
+
+/// Where each byte of a JSON string's content is in the text around it, and where the content ends.
+pub(super) enum Offsets {
+    /// Without escapes the content is there as it is, from here on.
+    Same(usize),
+    Each(Vec<u32>),
+}
+
+impl Offsets {
+    pub(super) fn at(&self, i: usize) -> usize {
+        match self {
+            Self::Same(start) => start + i,
+            Self::Each(all) => all[i] as usize,
+        }
+    }
+
+    /// The first byte of the content that is at `outer` or after it.
+    fn inner(&self, outer: usize) -> usize {
+        match self {
+            Self::Same(start) => outer.saturating_sub(*start),
+            Self::Each(all) => all.partition_point(|&at| (at as usize) < outer),
+        }
+    }
 }
 
 /// A retained span protects an image or an explicit reference from both rules and learned values.
@@ -712,21 +494,48 @@ pub(super) const MAX_JSON_DEPTH: usize = 32;
 /// The highest container that is parsed, in containers inside containers.
 pub(super) const MAX_JSON_HEIGHT: usize = 32;
 
+/// How a text ends.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum End {
+    /// With its last byte.
+    Whole,
+    /// It was stored cut: more came after it.
+    Cut,
+    /// It is the head of a longer text, in the rest of which there may be the END line of a private key.
+    Head { key_ends: bool },
+}
+
 /// Finds JSON source with one forward scan and bounded candidate parsing, including inside non-JSON syntax.
 /// Serialized strings can contain another JSON document; the depth bound keeps even hostile nesting linear.
 pub(super) fn find(s: &str, known: &mut Known) -> Discovery {
-    discover(s, known, 0, false, false)
+    discover(s, known, 0, End::Whole, false, usize::MAX)
 }
 
-pub(super) fn discover(s: &str, known: &mut Known, depth: usize, cut: bool, fragment: bool) -> Discovery {
-    let mut out = Discovery::default();
+/// What starts before `until` is found as it is in all of `s`: strings of JSON and the text between them are read by
+/// themselves, so one that starts later says nothing about those before it.
+pub(super) fn discover(s: &str, known: &mut Known, depth: usize, end: End, fragment: bool, until: usize) -> Discovery {
+    let mut out = Discovery { unread: (until < s.len()).then_some(until), ..Discovery::default() };
+    let cut = end != End::Whole;
     if data_url(s) {
         out.spans.push(Span::new(0, s.len(), KEEP_SPAN));
         return out;
     }
     let mut leaves = Vec::new();
     let mut quoted = Vec::new();
-    if depth < MAX_JSON_DEPTH && s.contains('"') {
+    let json = depth < MAX_JSON_DEPTH && s.contains('"');
+    let mut strings = Strings::new(s);
+    if json && !cut && strings.run(s.len()) {
+        // what is parsed below, found in one pass over the text
+        for string in strings.found() {
+            if strings.is_leaf(string) {
+                leaves.push(strings.leaf(string));
+                // the text before the first one after `until` is read, so that one is needed
+                if string.start >= until { break; }
+            } else if string.escaped && string.start < until {
+                quoted.push(strings.leaf(string));
+            }
+        }
+    } else if json {
         let mut consumed = 0;
         for (at, end, height) in json_candidates(s) {
             if at < consumed || height > MAX_JSON_HEIGHT { continue; }
@@ -757,13 +566,16 @@ pub(super) fn discover(s: &str, known: &mut Known, depth: usize, cut: bool, frag
     }
     let mut last = 0;
     for leaf in leaves {
-        discover_plain(s, last, leaf.start, known, &mut out, false);
+        if last < until { discover_plain(s, last, leaf.start, known, &mut out, false); }
         last = leaf.end;
-        discover_leaf(s, leaf, known, depth, cut, &mut out);
+        if leaf.start < until { discover_leaf(s, leaf, known, depth, end, until, &mut out); }
     }
-    discover_plain(s, last, s.len(), known, &mut out, fragment);
-    for leaf in quoted {
+    if last < until { discover_plain(s, last, s.len(), known, &mut out, fragment); }
+    for leaf in quoted.into_iter().filter(|leaf| leaf.start < until) {
         discover_quoted(s, leaf, known, depth, &mut out);
+    }
+    if let End::Head { key_ends } = end {
+        head_keys(s, known.rules, key_ends, &mut out.spans);
     }
     out.spans = first_and_longest(out.spans);
     // A leaf reaching EOF already handled its decoded tail (including image/reference protection).
@@ -771,17 +583,24 @@ pub(super) fn discover(s: &str, known: &mut Known, depth: usize, cut: bool, frag
 }
 
 /// Reads a string of JSON in `s` by itself, as the value of its key.
-pub(super) fn discover_leaf(s: &str, leaf: JsonLeaf, known: &mut Known, depth: usize, cut: bool, out: &mut Discovery) {
+pub(super) fn discover_leaf(s: &str, leaf: JsonLeaf, known: &mut Known, depth: usize, end: End, until: usize, out: &mut Discovery) {
     let raw = &s[leaf.start..leaf.end];
     let mut offsets = json_offsets(raw, &leaf.text, leaf.start);
     let content_end = leaf.end - usize::from(leaf.complete);
-    if !leaf.complete { *offsets.last_mut().unwrap() = content_end; }
+    if !leaf.complete && let Offsets::Each(all) = &mut offsets { *all.last_mut().unwrap() = content_end as u32; }
     let secret = secret_field(&leaf.key, &leaf.text);
     if leaf.image || data_url(&leaf.text) || is_marker(&leaf.text) || contextual_identifier(&leaf.key, &leaf.text) {
         out.spans.push(Span::new(leaf.start + 1, content_end, KEEP_SPAN));
         return;
     }
-    let child = discover(&leaf.text, known, depth + 1, !leaf.complete || cut && leaf.text.contains(['{', '[']), !leaf.complete);
+    let end = match end {
+        end if !leaf.complete => end,
+        End::Cut if leaf.text.contains(['{', '[']) => End::Cut,
+        _ => End::Whole,
+    };
+    // whether there is anything in it decides about the value of a field that is named for a secret
+    let until = if secret_name(&leaf.key) { usize::MAX } else { offsets.inner(until) };
+    let child = discover(&leaf.text, known, depth + 1, end, !leaf.complete, until);
     let reference = field_reference(&leaf.text) || !leaf.complete && field_placeholder_prefix(&leaf.text);
     if secret_name(&leaf.key) && reference && !child.redacts() {
         out.spans.push(Span::new(leaf.start + 1, content_end, KEEP_SPAN));
@@ -793,42 +612,64 @@ pub(super) fn discover_leaf(s: &str, leaf: JsonLeaf, known: &mut Known, depth: u
             out.spans.push(Span::new(leaf.start + 1, content_end, if leaf.complete { "" } else { "SECRET" }));
         }
     } else {
-        append_remapped_child(out, child, &offsets);
-        out.encoded.push(Encoded { text: leaf.text, offsets });
+        append_remapped_child(out, child, leaf.text, offsets);
     }
 }
 
 /// Reads a quoted word of `s`, which was read with the text around it already, for what its escapes hide there.
 pub(super) fn discover_quoted(s: &str, leaf: JsonLeaf, known: &mut Known, depth: usize, out: &mut Discovery) {
-    let offsets = json_offsets(&s[leaf.start..leaf.end], &leaf.text, leaf.start);
     // Unescaped strings were already scanned with their original context above.
     if s[leaf.start..leaf.end].contains('\\') {
-        let child = discover(&leaf.text, known, depth + 1, false, false);
-        append_remapped_child(out, child, &offsets);
+        let offsets = json_offsets(&s[leaf.start..leaf.end], &leaf.text, leaf.start);
+        let child = discover(&leaf.text, known, depth + 1, End::Whole, false, usize::MAX);
+        append_remapped_child(out, child, leaf.text, offsets);
     }
-    out.encoded.push(Encoded { text: leaf.text, offsets });
 }
 
 /// Learns from `s` what [`find`] does, in the same order, and says no more of it: without spans there are no places to
 /// map from the strings inside strings back to `s`, and no decoded text to keep.
 pub(super) fn learn_text(s: &str, known: &mut Known) {
-    learn(s, known, 0);
+    learn(s, known, 0, Part::default());
 }
 
-fn learn(s: &str, known: &mut Known, depth: usize) {
+/// Of which text a part is read.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Part {
+    /// In how many strings, one inside the other, the part starts, or nothing where the text starts too.
+    pub(super) within: Option<usize>,
+    pub(super) goes_on: bool,
+}
+
+/// [`learn_text`] for a part of a text: what may be JSON as far as it is there is read as JSON.
+pub(super) fn learn_part(s: &str, part: Part, known: &mut Known) {
+    learn(s, known, 0, part);
+}
+
+fn learn(s: &str, known: &mut Known, depth: usize, part: Part) {
     if data_url(s) {
         return;
     }
-    let mut strings = Strings::new(s);
+    let (mut from, mut last) = (0, 0);
+    if let Some(around @ 1..) = part.within {
+        // a string goes on here, up to its quote
+        let quote = closing_quote(s, 0);
+        from = quote.map_or(s.len(), |quote| quote + 1);
+        let text = decoded(&s[..quote.unwrap_or(from)]);
+        // with a bracket in it none of it is read with the text around it, as in Strings::is_leaf
+        last = if text.contains(['{', '[']) { from } else { 0 };
+        learn(&text, known, depth + 1, Part { within: Some(around - 1), goes_on: part.goes_on && quote.is_none() });
+    }
+    let mut strings = if part.within.is_none() { Strings::new(s) } else { Strings::within(s, from) };
     if depth < MAX_JSON_DEPTH && s.contains('"') && !strings.run(s.len()) {
-        discover(s, known, depth, false, false);
+        discover(s, known, depth, End::Whole, false, usize::MAX);
         return;
     }
+    if part.goes_on { strings.end_open(); }
     let hits = known.rules.hits(s, strings.found().iter().any(|string| strings.is_leaf(string)));
-    let mut last = 0;
+    let inside = |string: &JsonString| Part { within: None, goes_on: string.end > s.len() };
     for string in strings.found().iter().filter(|string| strings.is_leaf(string)) {
-        learn_plain(s, last, string.start, &hits, known);
-        last = string.end;
+        learn_plain(s, last, string.start, &hits, known, false);
+        last = string.end.min(s.len());
         let key = strings.key(string);
         let secret = secret_name(&key);
         // without escapes there is no JSON in it, and the text shows what it says
@@ -839,30 +680,31 @@ fn learn(s: &str, known: &mut Known, depth: usize) {
         if strings.is_image(string) || data_url(&text) || is_marker(&text) {
             continue;
         }
-        if !secret {
-            learn(&text, known, depth + 1);
+        // of a value that goes on no more is known than of any other string
+        if !secret || inside(string).goes_on {
+            learn(&text, known, depth + 1, inside(string));
             continue;
         }
         if contextual_identifier(&key, &text) {
             continue;
         }
         if !field_reference(&text) {
-            learn(&text, known, depth + 1);
-        } else if !discover(&text, known, depth + 1, false, false).redacts() {
+            learn(&text, known, depth + 1, Part::default());
+        } else if !discover(&text, known, depth + 1, End::Whole, false, usize::MAX).redacts() {
             continue;
         }
         if secret_field(&key, &text) {
             known.learn_field(&key, &text);
         }
     }
-    learn_plain(s, last, s.len(), &hits, known);
+    learn_plain(s, last, s.len(), &hits, known, part.goes_on);
     for string in strings.found().iter().filter(|string| string.escaped && !strings.is_leaf(string)) {
-        learn(&strings.text(string), known, depth + 1);
+        learn(&strings.text(string), known, depth + 1, inside(string));
     }
 }
 
 /// [`discover_plain`] for [`learn`].
-fn learn_plain(s: &str, start: usize, end: usize, hits: &Hits, known: &mut Known) {
+fn learn_plain(s: &str, start: usize, end: usize, hits: &Hits, known: &mut Known, cut: bool) {
     if !hits.within(start, end) {
         return;
     }
@@ -871,26 +713,28 @@ fn learn_plain(s: &str, start: usize, end: usize, hits: &Hits, known: &mut Known
         let at = start + at;
         if at < last { continue; }
         if let Some(len) = image_url_end(&s[at..end]) {
-            learn_rules(&s[last..at], known);
+            learn_rules(&s[last..at], known, false);
             last = at + len;
         }
     }
-    learn_rules(&s[last..end], known);
+    learn_rules(&s[last..end], known, cut);
 }
 
-fn learn_rules(text: &str, known: &mut Known) {
-    for f in find_rules(text, known.rules, &[], None) {
-        known.learn(&text[f.start..f.end], f.kind);
+fn learn_rules(text: &str, known: &mut Known, cut: bool) {
+    for f in find_rules(text, known.rules) {
+        // as in discover_rules
+        if !cut || f.end != text.len() { known.learn(&text[f.start..f.end], f.kind); }
     }
 }
 
-fn append_remapped_child(out: &mut Discovery, child: Discovery, offsets: &[usize]) {
-    out.spans.extend(child.spans.into_iter().map(|f| {
-        Span::new(offsets[f.start], offsets[f.end], f.kind).with_context(offsets[f.context])
+/// Adds what was found in the content `text` of a string, and the content if its escapes may hide a known value.
+fn append_remapped_child(out: &mut Discovery, child: Discovery, text: String, offsets: Offsets) {
+    out.spans.extend(child.spans.into_iter().map(|f| Span::new(offsets.at(f.start), offsets.at(f.end), f.kind)));
+    out.encoded.extend(child.encoded.into_iter().map(|mut e| {
+        if let Offsets::Each(all) = &mut e.offsets { all.iter_mut().for_each(|i| *i = offsets.at(*i as usize) as u32); }
+        e
     }));
-    out.encoded.extend(child.encoded.into_iter().map(|e| Encoded {
-        text: e.text, offsets: e.offsets.into_iter().map(|i| offsets[i]).collect(),
-    }));
+    if let Offsets::Each(_) = offsets { out.encoded.push(Encoded { text, offsets }); }
 }
 
 pub(super) fn discover_plain(s: &str, start: usize, end: usize, known: &mut Known, out: &mut Discovery, cut: bool) {
@@ -909,7 +753,7 @@ pub(super) fn discover_plain(s: &str, start: usize, end: usize, known: &mut Know
 
 fn discover_rules(s: &str, start: usize, end: usize, known: &mut Known, out: &mut Discovery, cut: bool) {
     let text = &s[start..end];
-    let spans = find_rules(text, known.rules, &[], None);
+    let spans = find_rules(text, known.rules);
     // A match ending at a stored cut is not evidence of the credential's complete value.
     for f in &spans {
         if !cut || f.end != text.len() { known.learn(&text[f.start..f.end], f.kind); }
@@ -922,61 +766,8 @@ fn discover_rules(s: &str, start: usize, end: usize, known: &mut Known, out: &mu
     }
 }
 
-/// Finds all plain-text rule spans, image `KEEP_SPAN`s, and redaction-marker `KEEP_SPAN`s
-/// in `s` without mutating any [`Known`] table, sorted and resolved via [`first_and_longest`].
-pub(super) fn find_plain_spans(s: &str, set: &RuleSet) -> Vec<Span> {
-    find_plain_spans_with(s, set, &[], None)
-}
-
-/// [`find_plain_spans`] in a text that goes on, `decided` being what the rest of it says about [`open_keys`]. After
-/// a byte `prev` a match may start earlier or be none, so one that starts with the text is left out.
-pub(super) fn find_plain_spans_with(
-    s: &str,
-    set: &RuleSet,
-    decided: &[(usize, Option<usize>)],
-    prev: Option<u8>,
-) -> Vec<Span> {
-    let mut spans = Vec::new();
-    let mut last = 0usize;
-    let push_segment = |seg_start: usize, seg_end: usize, spans: &mut Vec<Span>| {
-        let text = &s[seg_start..seg_end];
-        let inside = decided.iter().filter(|(at, _)| (seg_start..seg_end).contains(at));
-        let decided: Vec<_> = inside.map(|&(at, end)| (at - seg_start, end.map(|end| end - seg_start))).collect();
-        let prev = prev.filter(|_| seg_start == 0);
-        // an image ends the text before it, whatever comes after `s`
-        let reached_eof = |f: &Span| f.reached_eof && seg_end == s.len();
-        let found = find_rules(text, set, &decided, prev).into_iter();
-        spans.extend(found.map(|f| Span { reached_eof: reached_eof(&f), ..f.offset(seg_start) }));
-        for (i, _) in text.match_indices("[REDACTED") {
-            if let Some(marker) = REDACTION_MARKERS.iter().find(|m| text[i..].starts_with(**m)) {
-                spans.push(Span::new(seg_start + i, seg_start + i + marker.len(), KEEP_SPAN));
-            }
-        }
-    };
-    for (at, _) in s.match_indices("data:image/") {
-        if at < last {
-            continue;
-        }
-        if let Some(len) = image_url_end(&s[at..]) {
-            push_segment(last, at, &mut spans);
-            last = at + len;
-            spans.push(Span::new(at, last, KEEP_SPAN));
-        }
-    }
-    push_segment(last, s.len(), &mut spans);
-    first_and_longest(spans)
-}
-
-#[cfg(test)]
-thread_local! {
-    /// How many bytes the rules have searched.
-    pub(super) static SEARCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 /// What the rules find in plain text, where they overlap the first to start and of those the longest.
-fn find_rules(s: &str, set: &RuleSet, decided: &[(usize, Option<usize>)], prev: Option<u8>) -> Vec<Span> {
-    #[cfg(test)]
-    SEARCHED.set(SEARCHED.get() + s.len());
+fn find_rules(s: &str, set: &RuleSet) -> Vec<Span> {
     let mut found = Vec::new();
     if s.len() < 3 {
         return found;
@@ -1003,7 +794,7 @@ fn find_rules(s: &str, set: &RuleSet, decided: &[(usize, Option<usize>)], prev: 
         & (!set.fold_required_mask | fold_hit)
         & set.valid_rules_mask;
     let has_private_key = (exact_hit & PRIVATE_KEY_BIT) != 0;
-    if candidates == 0 && set.unfiltered_rules.is_empty() && !has_private_key {
+    if candidates == 0 && !set.has_unmarked() && !has_private_key {
         return found;
     }
     let run_rule = |rule: &Rule, found: &mut Vec<Span>| {
@@ -1011,11 +802,11 @@ fn find_rules(s: &str, set: &RuleSet, decided: &[(usize, Option<usize>)], prev: 
             for caps in rule.re.captures_iter(s) {
                 let all = caps.get(0).unwrap();
                 let m = caps.get(1).unwrap_or(all);
-                rule.take(s, prev, all.start(), m.start(), m.end(), found);
+                rule.take(s, m.start(), m.end(), found);
             }
         } else {
             for m in rule.re.find_iter(s) {
-                rule.take(s, prev, m.start(), m.start(), m.end(), found);
+                rule.take(s, m.start(), m.end(), found);
             }
         }
     };
@@ -1038,27 +829,13 @@ fn find_rules(s: &str, set: &RuleSet, decided: &[(usize, Option<usize>)], prev: 
         run_rule(rule, &mut found);
     }
     if has_private_key {
-        open_keys(s, decided, &mut found);
+        open_keys(s, &mut found);
     }
     if found.is_empty() {
         return found;
     }
     no_ids(s, &mut found);
-    if has_private_key {
-        names_after_keys(s, &mut found);
-    }
     first_and_longest(found)
-}
-
-/// A name right after a private key has the END line's last letters in its match, but names the value without them too.
-fn names_after_keys(s: &str, found: &mut [Span]) {
-    let ends = |f: &&Span| f.kind == "PRIVATE_KEY" && s.as_bytes().get(f.end).is_some_and(u8::is_ascii_alphanumeric);
-    let keys: Vec<(usize, usize)> = found.iter().filter(ends).map(|f| (f.start, f.end)).collect();
-    for f in found {
-        if let Some(&(_, end)) = keys.iter().find(|&&(start, end)| start <= f.context && f.context < end && end < f.start) {
-            f.context = end;
-        }
-    }
 }
 
 pub(super) const REDACTION_MARKERS: &[&str] = &[
@@ -1071,20 +848,18 @@ pub(super) fn is_marker(s: &str) -> bool {
 }
 
 impl Rule {
-    /// Adds the value at `s[a..b]`, of a match that starts at `context`, unless a guard turns it away. `prev` is a byte
-    /// before `s` that leaves a match at its start out, but for a private key, whose header starts anywhere.
-    fn take(&self, s: &str, prev: Option<u8>, context: usize, a: usize, b: usize, found: &mut Vec<Span>) {
+    /// Adds the value at `s[a..b]`, unless a guard turns it away.
+    fn take(&self, s: &str, a: usize, b: usize, found: &mut Vec<Span>) {
         let bytes = s.as_bytes();
         if b <= a
             || a > 0 && self.bound.contains(&bytes[a - 1])
-            || context == 0 && prev.is_some() && self.kind != "PRIVATE_KEY"
             || b < bytes.len() && self.bound.contains(&bytes[b])
             || self.ok.is_some_and(|ok| !ok(&s[a..b]))
             || self.at.is_some_and(|at| !at(s, a, b))
         {
             return;
         }
-        found.push(Span::new(a, b, self.kind).with_context(context));
+        found.push(Span::new(a, b, self.kind));
     }
 }
 
@@ -1092,10 +867,22 @@ impl Rule {
 pub(super) static KEY_HEADER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----").unwrap());
 
-/// Where a header starts that `text` ends in, after its first word.
-pub(super) fn cut_header(text: &str) -> Option<usize> {
-    static CUT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"-----BEGIN(?: [A-Z0-9 ]{0,128}-{0,4})?$").unwrap());
-    CUT.find(text).map(|m| m.start())
+/// What the END line of a private key says between its dashes, which may be spelled with escapes.
+pub(super) static KEY_END: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"END (?:[A-Z0-9]+ )*PRIVATE KEY").unwrap());
+
+/// Finds the private keys in the head `s` of a text, from each header to its END line or, if that comes later, to the end.
+/// JSON that goes on after the head may turn out to be none, so its strings do not count here.
+fn head_keys(s: &str, set: &RuleSet, key_ends: bool, found: &mut Vec<Span>) {
+    let Some(whole) = set.rules.iter().find(|rule| rule.kind == "PRIVATE_KEY") else { return };
+    let mut at = 0;
+    while let Some(header) = KEY_HEADER.find_at(s, at) {
+        at = match whole.re.find_at(s, header.start()) {
+            Some(key) => key.end(),
+            None if key_ends => s.len(),
+            None => return,
+        };
+        found.push(Span::new(header.start(), at, "PRIVATE_KEY"));
+    }
 }
 
 pub(super) const MAX_ARMOR_HEADER_LINES: usize = 16;
@@ -1104,16 +891,10 @@ pub(super) const MAX_ARMOR_HEADER_BYTES: usize = 2048;
 /// Finds the private keys whose END line is missing, cut off or never pasted: the header and the base64 lines after
 /// it, through the last of them, so what follows the key is kept. A header with no key lines after it only names
 /// one. A key with its END line is the PRIVATE_KEY rule's, whose longer find wins.
-///
-/// Where the lines go on after `s`, `decided` has the header's start and where they end in `s` after all, if they do.
-fn open_keys(s: &str, decided: &[(usize, Option<usize>)], found: &mut Vec<Span>) {
+fn open_keys(s: &str, found: &mut Vec<Span>) {
     for header in KEY_HEADER.find_iter(s) {
-        let (end, reached_eof) = match decided.iter().find(|(at, _)| *at == header.start()) {
-            Some(&(_, end)) => (end, false),
-            None => key_lines_end(s.as_bytes(), header.end()),
-        };
-        if let Some(end) = end {
-            found.push(Span { reached_eof, ..Span::new(header.start(), end, "PRIVATE_KEY") });
+        if let (Some(end), _) = key_lines_end(s.as_bytes(), header.end()) {
+            found.push(Span::new(header.start(), end, "PRIVATE_KEY"));
         }
     }
 }
@@ -1434,7 +1215,6 @@ fn cut_tail(s: &str, set: &RuleSet) -> Option<Span> {
     let bytes = s.as_bytes();
     let span = |caps: &regex::Captures<'_>, group: usize, kind| {
         Span::new(from + caps.get(group).unwrap().start(), s.len(), kind)
-            .with_context(from + caps.get(0).unwrap().start())
     };
     let lower = ascii_lower(window);
     let token_marker = set.rules.iter().filter(|r| matches!(r.kind, "API_KEY" | "TOKEN"))
@@ -1543,7 +1323,6 @@ pub(super) struct Known {
     by_hash: HashMap<u64, HashBucket>,
     echo_matcher: OnceLock<Option<KnownEchoMatcher>>,
     pub(super) total_bytes: usize,
-    pub(super) max_entry_len: usize,
     limit_exceeded: bool,
 }
 
@@ -1555,7 +1334,6 @@ impl Known {
             by_hash: HashMap::new(),
             echo_matcher: OnceLock::new(),
             total_bytes: 0,
-            max_entry_len: 0,
             limit_exceeded: false,
         }
     }
@@ -1565,10 +1343,7 @@ impl Known {
         Self::new(self.rules)
     }
 
-    pub(super) fn max_entry_len(&self) -> usize {
-        self.max_entry_len
-    }
-
+    #[cfg(test)]
     pub(super) fn entries(&self) -> &[(String, &'static str)] {
         &self.entries
     }
@@ -1620,45 +1395,6 @@ impl Known {
             .is_some_and(|m| m.ac.is_match(s.as_bytes()))
     }
 
-    /// Where the first value starts in `text` that is known through the text's end and longer than what is left of it.
-    /// One that `text` has less of than the matcher's prefix is not looked for. `prev` is the byte before `text`;
-    /// `spend` is told how many bytes were compared.
-    pub(super) fn open_echo(
-        &self,
-        text: &str,
-        prev: Option<u8>,
-        spend: impl Fn(usize) -> StoreResult<()>,
-    ) -> StoreResult<Option<usize>> {
-        let Some(matcher) = self.echo_matcher() else { return Ok(None) };
-        let b = text.as_bytes();
-        let mut first: Option<usize> = None;
-        for m in matcher.ac.find_overlapping_iter(b) {
-            let (start, rest) = (m.start(), &b[m.start()..]);
-            let before = if start > 0 { Some(b[start - 1]) } else { prev };
-            if first.is_some_and(|f| f <= start)
-                || before.is_some_and(|c| c.is_ascii_alphanumeric()) && rest[0].is_ascii_alphanumeric()
-            {
-                continue;
-            }
-            let entries = match &matcher.pat_entries[m.pattern().as_usize()] {
-                HashBucket::One(entry) => std::slice::from_ref(entry),
-                HashBucket::Many(entries) => entries,
-            };
-            for &entry in entries {
-                let v = self.entries[entry].0.as_bytes();
-                if v.len() > rest.len() {
-                    let same = v.iter().zip(rest).take_while(|(x, y)| x == y).count();
-                    spend(same)?;
-                    if same == rest.len() {
-                        first = Some(start);
-                        break;
-                    }
-                }
-            }
-        }
-        Ok(first)
-    }
-
     pub(super) fn learn(&mut self, v: &str, kind: &'static str) {
         if v.chars().count() < MIN_KNOWN || v.contains("[REDACTED") {
             return;
@@ -1680,9 +1416,6 @@ impl Known {
             return;
         }
         self.total_bytes = projected;
-        if v.len() > self.max_entry_len {
-            self.max_entry_len = v.len();
-        }
         let new_idx = self.entries.len();
         self.entries.push((v.to_owned(), kind));
         match self.by_hash.entry(h) {
@@ -1724,45 +1457,14 @@ pub(super) fn is_protected(rule_spans: &[Span], a: usize, b: usize) -> bool {
         .any(|f| f.kind == KEEP_SPAN)
 }
 
-pub(super) fn append_known_echoes(
+/// Finds the known values in `text`, whose bytes have the places in the whole text that `place` says. One that goes on
+/// after a text that is `cut` is found by what is there of it.
+fn append_known_echoes(
     text: &str,
     rule_spans: &[Span],
     known: &Known,
-    place: Option<&dyn Fn(usize) -> usize>,
-    last_committed_byte: Option<u8>,
-    max_entry_len: Option<usize>,
-    found: &mut Vec<Span>,
-) {
-    let within = Echoes { until: text.len(), last_committed_byte, max_entry_len };
-    append_echoes(text, rule_spans, known, place, within, found);
-}
-
-/// [`append_known_echoes`] for the values that start before `until` in a text that is all there.
-pub(super) fn append_known_echoes_until(
-    text: &str,
-    until: usize,
-    rule_spans: &[Span],
-    known: &Known,
-    place: Option<&dyn Fn(usize) -> usize>,
-    found: &mut Vec<Span>,
-) {
-    let within = Echoes { until, last_committed_byte: None, max_entry_len: None };
-    append_echoes(text, rule_spans, known, place, within, found);
-}
-
-/// Which known values are looked for in a text.
-struct Echoes {
-    until: usize,
-    last_committed_byte: Option<u8>,
-    max_entry_len: Option<usize>,
-}
-
-fn append_echoes(
-    text: &str,
-    rule_spans: &[Span],
-    known: &Known,
-    place: Option<&dyn Fn(usize) -> usize>,
-    Echoes { until, last_committed_byte: prev, max_entry_len }: Echoes,
+    place: &dyn Fn(usize) -> usize,
+    cut: bool,
     found: &mut Vec<Span>,
 ) {
     let Some(matcher) = known.echo_matcher() else {
@@ -1770,29 +1472,22 @@ fn append_echoes(
     };
     let text_bytes = text.as_bytes();
     // the matcher tells by the start of a value
-    let searched = &text_bytes[..until.saturating_add(KNOWN_AC_PREFIX_BYTES).min(text.len())];
-    for m in matcher.ac.find_overlapping_iter(searched) {
+    for m in matcher.ac.find_overlapping_iter(text_bytes) {
         let start = m.start();
-        if start >= until {
-            continue;
-        }
         let mut emit_if_match = |entry_idx: usize| {
             let (v, kind) = &known.entries[entry_idx];
-            if max_entry_len.is_some_and(|cap| v.len() > cap) {
-                return;
-            }
-            let end = start + v.len();
+            let end = if cut { (start + v.len()).min(text_bytes.len()) } else { start + v.len() };
             if end > text_bytes.len() {
                 return;
             }
-            if v.len() > KNOWN_AC_PREFIX_BYTES
+            if end - start > KNOWN_AC_PREFIX_BYTES
                 && text_bytes[start + KNOWN_AC_PREFIX_BYTES..end]
-                    != v.as_bytes()[KNOWN_AC_PREFIX_BYTES..]
+                    != v.as_bytes()[KNOWN_AC_PREFIX_BYTES..end - start]
             {
                 return;
             }
-            let (a, b) = place.map_or((start, end), |place| (place(start), place(end)));
-            if stands_alone(text_bytes, start, end, prev) && !is_protected(rule_spans, a, b) {
+            let (a, b) = (place(start), place(end));
+            if stands_alone(text_bytes, start, end) && !is_protected(rule_spans, a, b) {
                 found.push(Span::new(a, b, kind));
             }
         };
@@ -1807,17 +1502,19 @@ fn append_echoes(
     }
 }
 
-fn render_redacted_spans(s: &str, end: usize, spans: &[Span]) -> String {
-    let mut out = String::with_capacity(end);
+/// `s` up to `until` with `spans` replaced, and up to where that stands for `s`: a credential that starts before `until`
+/// is replaced to its end.
+pub(super) fn render_redacted_spans(s: &str, until: usize, spans: &[Span]) -> (String, usize) {
+    let until = floor_char_boundary(s, until);
+    // with room for the note after the head of a text
+    let mut out = String::with_capacity(until + 64);
     let mut last = 0;
-    for f in spans {
-        if f.start >= end {
+    for f in spans.iter().filter(|f| f.kind != KEEP_SPAN) {
+        if f.start >= until {
             break;
         }
         out.push_str(&s[last..f.start]);
-        if f.kind == KEEP_SPAN {
-            out.push_str(&s[f.start..f.end]);
-        } else if f.kind.is_empty() {
+        if f.kind.is_empty() {
             out.push_str(REDACTED);
         } else {
             out.push_str("[REDACTED:");
@@ -1826,45 +1523,147 @@ fn render_redacted_spans(s: &str, end: usize, spans: &[Span]) -> String {
         }
         last = f.end;
     }
-    out.push_str(&s[last..end]);
-    out
+    if last < until {
+        out.push_str(&s[last..until]);
+        last = until;
+    }
+    (out, last)
 }
 
-/// `s` with the rules' finds and every known value in it replaced; `None` when nothing is.
-pub(super) fn apply(s: &str, rules: &Discovery, known: &Known) -> Option<String> {
+/// The last place in `s` up to `at` where a character starts, or its end.
+pub(super) fn floor_char_boundary(s: &str, mut at: usize) -> usize {
+    at = at.min(s.len());
+    while !s.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
+/// The rules' finds and the known values in `s`, sorted and disjoint, and up to where they are sure: in what was not read
+/// may be an image or a reference that keeps a known value which starts before it. `s` is only the head of a text if it
+/// is `cut`.
+pub(super) fn all_spans(s: &str, rules: &Discovery, known: &Known, cut: bool) -> (Vec<Span>, usize) {
     let mut found = rules.spans.clone();
-    append_known_echoes(s, &rules.spans, known, None, None, None, &mut found);
+    append_known_echoes(s, &rules.spans, known, &|at| at, cut, &mut found);
     for encoded in &rules.encoded {
-        let place = |at: usize| encoded.offsets[at];
-        append_known_echoes(&encoded.text, &rules.spans, known, Some(&place), None, None, &mut found);
+        let cut = cut && encoded.offsets.at(encoded.text.len()) == s.len();
+        append_known_echoes(&encoded.text, &rules.spans, known, &|at| encoded.offsets.at(at), cut, &mut found);
     }
-    if !found.iter().any(|f| f.kind != KEEP_SPAN) {
-        return None;
-    }
-    Some(render_redacted_spans(s, s.len(), &first_and_longest(found)))
+    let sure = rules.unread.map_or(s.len(), |unread| {
+        let echoes = found[rules.spans.len()..].iter();
+        echoes.filter(|f| f.end > unread).map(|f| f.start).fold(unread, usize::min)
+    });
+    (first_and_longest(found), sure)
 }
 
 /// Says `s[a..b]`, a known value, is the value itself and not a piece of a longer word: no letter or digit against
-/// either end that is a letter or digit. When `a == 0`, checks `last_committed_byte` so window drains do not
-/// falsely split a word like `x|secret1234`.
-pub(super) fn stands_alone(s: &[u8], a: usize, b: usize, last_committed_byte: Option<u8>) -> bool {
+/// either end that is a letter or digit.
+pub(super) fn stands_alone(s: &[u8], a: usize, b: usize) -> bool {
     let alnum = |c: u8| c.is_ascii_alphanumeric();
-    let left_byte = if a > 0 { Some(s[a - 1]) } else { last_committed_byte };
-    let left_blocked = left_byte.is_some_and(|lb| alnum(lb) && alnum(s[a]));
+    let left_blocked = a > 0 && alnum(s[a - 1]) && alnum(s[a]);
     let right_blocked = b < s.len() && alnum(s[b]) && alnum(s[b - 1]);
     !left_blocked && !right_blocked
 }
 
+#[cfg(test)]
+mod tests {
+    use super::super::text::Text;
+    use super::*;
 
-pub(super) fn discover_text_windowed(s: &str, known: &mut Known) -> StoreResult<()> {
-    if s.len() <= STREAM_SMALL_STRING_BYTES {
-        learn_text(s, known);
-        return known.check_limit();
+    static STD_RULES: LazyLock<RuleSet> = LazyLock::new(RuleSet::standard);
+
+    #[test]
+    fn known_may_change() {
+        let mut known = Known::new(&STD_RULES);
+        assert!(!known.may_change("plain boring text 12345"));
+        assert!(known.may_change("contains \"quote\""));
+        assert!(known.may_change("my sk-abc"));
+        assert!(known.may_change("PASSWORD=foo"));
+        assert!(known.may_change("-----BEGIN PRIVATE KEY-----"));
+
+        known.learn_field("api_secret", "super_custom_echo_val");
+        assert!(known.may_change("look at super_custom_echo_val here"));
+        assert!(!known.may_change("totally unrelated benign line"));
     }
-    discover_stream(PlainSource::new(s), known)
-}
 
-pub(super) fn scrub_large_plain_text_into(s: &str, known: &Known, out: &mut impl Write) -> StoreResult<()> {
-    let budget = VerifyBudget::new(s.len().saturating_mul(4).saturating_add(65_536));
-    scrub_stream(PlainSource::new(s), known, Sink::Raw, &budget, out)
+    #[test]
+    fn aho_corasick_rules_and_known_echoes_equivalence_and_scaling() {
+        // 1. Mixed-case fold markers, exact markers, CJK markers, PEM blocks, and KEEP_SPAN images.
+        let mut scope = crate::redact::Scope::with_rules(&STD_RULES);
+        let mut mixed = String::from(
+            "AuThOrIzAtIoN: bEaReR AbCdEfGh12345678\n\
+             密码：MySecretPwd99\n\
+             img=data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=\n\
+             key=sk-ant-api03-abcdef1234567890ABCDEF1234567890\n",
+        );
+        scope.text(&mut mixed);
+        scope.finish().unwrap();
+        assert!(mixed.contains("[REDACTED:TOKEN]"));
+        assert!(mixed.contains("[REDACTED:PASSWORD]"));
+        assert!(mixed.contains("[REDACTED:API_KEY]"));
+        assert!(mixed.contains("data:image/png;base64,iVBORw0KGgo"));
+        assert!(!mixed.contains("AbCdEfGh12345678"));
+        assert!(!mixed.contains("MySecretPwd99"));
+        assert!(!mixed.contains("sk-ant-api03-abcdef1234567890ABCDEF1234567890"));
+
+        // 2. Shared >64-byte prefix bucket verification, overlapping echo precedence, and stands_alone.
+        let shared_64 = "P".repeat(64);
+        let secret_a = format!("{shared_64}_suffix_alpha_9999");
+        let secret_b = format!("{shared_64}_suffix_bravo_8888");
+        let decoy = format!("{shared_64}_not_a_secret_0000");
+        let short_ov = "tok_overlap_1234";
+        let long_ov = "tok_overlap_1234_extended";
+
+        let mut known = Known::new(&STD_RULES);
+        known.learn(&secret_a, "SECRET");
+        known.learn(&secret_a, "API_KEY"); // duplicate O(1) dedup preserves first kind
+        known.learn(&secret_b, "TOKEN");
+        known.learn(short_ov, "SECRET");
+        known.learn(long_ov, "API_KEY");
+        assert_eq!(known.entries().len(), 4);
+
+        let echo_text = format!(
+            "first={secret_a} second={secret_b} decoy={decoy} \
+             embedded=x{short_ov}y standalone={short_ov} longer={long_ov}"
+        );
+        let mut found = Vec::new();
+        append_known_echoes(&echo_text, &[], &known, &|at| at, false, &mut found);
+        let merged = first_and_longest(found);
+        assert_eq!(merged.len(), 4);
+        assert_eq!((&echo_text[merged[0].start..merged[0].end], merged[0].kind), (secret_a.as_str(), "SECRET"));
+        assert_eq!((&echo_text[merged[1].start..merged[1].end], merged[1].kind), (secret_b.as_str(), "TOKEN"));
+        assert_eq!((&echo_text[merged[2].start..merged[2].end], merged[2].kind), (short_ov, "SECRET"));
+        assert_eq!((&echo_text[merged[3].start..merged[3].end], merged[3].kind), (long_ov, "API_KEY"));
+
+        // 3. Scaling: 400 learned secrets across a 128 KiB document via Pass-2 Aho-Corasick.
+        let mut big_known = Known::new(&STD_RULES);
+        let secrets: Vec<String> = (0..400)
+            .map(|i| format!("echo_secret_val_{i:04}_xyz987"))
+            .collect();
+        for s in &secrets {
+            big_known.learn(s, "SECRET");
+        }
+        let filler = "ordinary log line without credentials or markers 0123456789\n";
+        let mut doc = String::with_capacity(131_072);
+        let mut inserted = 0usize;
+        while doc.len() < 128 * 1024 {
+            doc.push_str(filler);
+            if inserted < secrets.len() && doc.len() / 320 > inserted {
+                doc.push_str(" seen=");
+                doc.push_str(&secrets[inserted]);
+                doc.push('\n');
+                inserted += 1;
+            }
+        }
+        let t0 = std::time::Instant::now();
+        let scrubbed = Text::new(&doc).scrubbed(&big_known).unwrap();
+        let elapsed = t0.elapsed();
+        for s in &secrets[..inserted] {
+            assert!(!scrubbed.contains(s.as_str()), "echo {s} leaked");
+        }
+        assert!(
+            elapsed.as_secs_f64() < 5.0,
+            "Aho-Corasick 400-secret x 128 KiB scrub unexpectedly slow: {elapsed:?}"
+        );
+    }
 }

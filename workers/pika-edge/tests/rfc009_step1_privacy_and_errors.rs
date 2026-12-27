@@ -73,8 +73,7 @@ use serde_json::{Value, json};
 
 /// Builds a compact string (`~2.4 MiB`) whose unique learned secrets overflow `MAX_SCOPE_BYTES`
 /// (`2 MiB`), followed by a post-overflow echoed secret `canary` in plain text.
-/// Each token is `~512 B` (< `STREAM_STRING_OVERLAP_BYTES`), so streaming 64 KiB windows never
-/// lose tokens across window boundaries.
+/// Each token is `~512 B`, much less than the pieces overlap by that a long text is learned from.
 fn overflow_secret_text(canary: &str) -> String {
     let pad = "Aa0Bb1Cc2Dd3Ee4F".repeat(31); // 496 B -> ~505 B/token
     let mut s = String::with_capacity(4_800 * 512 + 256);

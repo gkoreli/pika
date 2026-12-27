@@ -3,21 +3,15 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
 
 use serde_json::{Map, Value};
 
 pub use super::guards::{field_reference, secret_field};
 
 use super::guards::{contextual_identifier, data_url, secret_name};
-use super::rules::{
-    Known, RuleSet, apply, discover_text_windowed, find, is_marker, learn_text,
-};
-use super::window::{
-    DecodedSource, JsonInnerSource, PlainSource, Sink, VerifyBudget, discover_stream,
-    scrub_stream, write_json_escaped,
-};
-use super::{STREAM_SMALL_STRING_BYTES, STREAM_STRING_WINDOW_BYTES};
+use super::rules::{Known, Offsets, RuleSet, find, is_marker, learn_text};
+use super::text::{MAX_TEXT_BYTES, Text, learn_pieces};
 use crate::{StoreError, StoreResult};
 
 // ---- In-memory Value helpers (for Scope::content / Scope::strings / Scope::apply_value) ----------------------
@@ -207,15 +201,7 @@ pub(super) fn json_candidates(s: &str) -> Vec<(usize, usize, usize)> {
 pub fn json_end(s: &str, start: usize) -> usize {
     let b = s.as_bytes();
     if b[start] == b'"' {
-        let mut i = start + 1;
-        while i < b.len() {
-            match b[i] {
-                b'\\' => i = (i + 2).min(b.len()),
-                b'"' => return i + 1,
-                _ => i += 1,
-            }
-        }
-        return b.len();
+        return closing_quote(s, start + 1).map_or(b.len(), |quote| quote + 1);
     }
     let mut nesting = 1;
     let mut i = start + 1;
@@ -237,6 +223,17 @@ pub fn json_end(s: &str, start: usize) -> usize {
         i += 1;
     }
     b.len()
+}
+
+/// Where the quoted token ends whose content goes on at `at`, before its closing quote.
+pub(super) fn closing_quote(s: &str, mut at: usize) -> Option<usize> {
+    loop {
+        match s.as_bytes().get(at)? {
+            b'\\' => at += 2,
+            b'"' => return Some(at),
+            _ => at += 1,
+        }
+    }
 }
 
 pub fn json_blanks(s: &str, at: &mut usize) {
@@ -495,8 +492,11 @@ fn json_string_prefix(raw: &str) -> Result<String, ()> {
 }
 
 /// Maps decoded UTF-8 boundaries back to the exact JSON spelling, including surrogate pairs and escaped quotes.
-pub(super) fn json_offsets(raw: &str, decoded: &str, base: usize) -> Vec<usize> {
-    let mut offsets = vec![base + 1; decoded.len() + 1];
+pub(super) fn json_offsets(raw: &str, decoded: &str, base: usize) -> Offsets {
+    if !raw.contains('\\') {
+        return Offsets::Same(base + 1);
+    }
+    let mut offsets = vec![base as u32 + 1; decoded.len() + 1];
     let mut source = 1;
     for (at, c) in decoded.char_indices() {
         let width = if raw.as_bytes()[source] == b'\\' {
@@ -508,11 +508,11 @@ pub(super) fn json_offsets(raw: &str, decoded: &str, base: usize) -> Vec<usize> 
         } else {
             c.len_utf8()
         };
-        offsets[at..at + c.len_utf8()].fill(base + source);
+        offsets[at..at + c.len_utf8()].fill((base + source) as u32);
         source += width;
-        offsets[at + c.len_utf8()] = base + source;
+        offsets[at + c.len_utf8()] = (base + source) as u32;
     }
-    offsets
+    Offsets::Each(offsets)
 }
 
 // ---- Streaming JSON String Codec ----------------------------------------------------------------------------
@@ -606,8 +606,9 @@ pub fn decode_json_string_chunk(
                 *pos = end;
                 continue;
             }
-            if let Ok(rest) = std::str::from_utf8(&raw_inner[start..len.min(start + 4)])
-                && let Some(ch) = rest.chars().next()
+            // the four bytes may end in the next character
+            let rest = raw_inner[start..len.min(start + 4)].utf8_chunks().next();
+            if let Some(ch) = rest.and_then(|rest| rest.valid().chars().next())
             {
                 out.push(ch);
                 *pos = start + ch.len_utf8();
@@ -649,6 +650,12 @@ pub fn decode_json_string_chunk(
     }
 }
 
+pub(super) fn decoded(raw: &str) -> String {
+    let mut text = String::with_capacity(raw.len());
+    decode_json_string_chunk(raw.as_bytes(), &mut 0, &mut text, usize::MAX);
+    text
+}
+
 /// Counts the exact decoded UTF-8 byte length of a JSON string (inside quotes) in `O(1)` RAM.
 pub fn json_string_decoded_len(raw_inner: &[u8]) -> usize {
     let (mut pos, len, mut total) = (0usize, raw_inner.len(), 0usize);
@@ -677,7 +684,7 @@ pub fn json_string_decoded_len(raw_inner: &[u8]) -> usize {
 }
 
 /// Maximum decoded byte total across all keys of a single JSON object eligible for collision-free
-/// key renaming (`plan_object_key_renames`). Objects exceeding this cap fail closed with
+/// key renaming ([`renamed_names`]). Objects exceeding this cap fail closed with
 /// `ScopeLimitExceeded` before byte 0 is emitted.
 pub const MAX_KEY_RENAME_BYTES: usize = 2 * 1024 * 1024;
 
@@ -685,7 +692,6 @@ const MAX_STACK: usize = 1024;
 const MAX_IMAGE_OBJS: usize = 65_536;
 const MAX_COLLISION_OBJS: usize = 65_536;
 const SMALL_KEY_LIMIT: usize = 4096;
-pub(super) const SMALL_NEEDLE_LIMIT: usize = STREAM_STRING_WINDOW_BYTES / 2;
 
 static STANDARD_RULES: LazyLock<RuleSet> = LazyLock::new(RuleSet::standard);
 
@@ -718,6 +724,37 @@ pub fn write_json_quoted(s: &str, out: &mut impl Write) -> StoreResult<()> {
     write_bytes(out, b"\"")?;
     write_json_escaped(s, out)?;
     write_bytes(out, b"\"")
+}
+
+pub(super) fn write_json_escaped(s: &str, out: &mut impl Write) -> StoreResult<()> {
+    let bytes = s.as_bytes();
+    let mut last = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc: Option<&[u8]> = match b {
+            b'"' => Some(b"\\\""),
+            b'\\' => Some(b"\\\\"),
+            0x08 => Some(b"\\b"),
+            0x0C => Some(b"\\f"),
+            b'\n' => Some(b"\\n"),
+            b'\r' => Some(b"\\r"),
+            b'\t' => Some(b"\\t"),
+            0x00..=0x1F => None,
+            _ => continue,
+        };
+        if i > last {
+            write_bytes(out, &bytes[last..i])?;
+        }
+        if let Some(e) = esc {
+            write_bytes(out, e)?;
+        } else {
+            write_bytes(out, format!("\\u{b:04x}").as_bytes())?;
+        }
+        last = i + 1;
+    }
+    if last < bytes.len() {
+        write_bytes(out, &bytes[last..])?;
+    }
+    Ok(())
 }
 
 /// Exact serialized JSON byte length of `s` as a quoted string (`"..."`), matching
@@ -760,8 +797,7 @@ pub enum ArrayElementAction<S> {
     Recurse(S),
 }
 
-/// Pure, zero-`Write`, pull-compatible state-machine hook wired into BOTH Pass 1
-/// (`stream_discover_json_line_with_hook`) and Pass 2 (`stream_scrub_json_line_with_hook`).
+/// Pure, zero-`Write`, pull-compatible state-machine hook wired into BOTH Pass 1 and Pass 2 through [`Walk`].
 pub trait JsonStreamHook {
     type ObjState: Default;
 
@@ -1296,1805 +1332,414 @@ pub(super) fn decode_key_prefix<'a>(
     (buf.as_str(), kp < k_raw.len())
 }
 
-// ---- Two-Stage O(1)-RAM Streaming `replace_sub` Sources -----------------------------------------------------
+// ---- One walk over a line, for learning, for the plan of its names, and for writing it ------------------------
 
-/// Pushes as much of `src` into `out` as fits within `remain` bytes (aligned to a UTF-8 char
-/// boundary, pushing at least one char when `out` is still empty for the current `fill`), and
-/// appends any overflow into `overflow`.
-pub(super) fn push_capped_utf8(src: &str, out: &mut String, remain: usize, overflow: &mut String) {
-    if src.is_empty() {
-        return;
-    }
-    if src.len() <= remain {
-        out.push_str(src);
-        return;
-    }
-    let mut cut = remain;
-    while cut > 0 && !src.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    if cut > 0 {
-        out.push_str(&src[..cut]);
-    }
-    overflow.push_str(&src[cut..]);
+/// A string that is a value of a line, by its place there with its quotes.
+#[derive(Clone, Copy)]
+pub(super) struct StringValue {
+    pub(super) start: usize,
+    pub(super) end: usize,
+    /// The name of the field it is the value of, through any lists.
+    pub(super) name: Option<(usize, usize)>,
+    pub(super) is_image: bool,
+    pub(super) content_mode: bool,
+    pub(super) replace_sub: Option<(usize, usize, &'static str)>,
 }
 
-/// Stage-1 `DecodedSource` replacing `needle` (`0 < needle.len() <= 32 KiB`) with `repl` across
-/// a JSON-escaped string `raw_inner` in `O(1)` RAM (`<= 64 KiB` input window, UTF-8 char-boundary
-/// safe, strictly `>= ~32 KiB` forward progress per refill, zero double-replacement, bounded output).
-#[derive(Clone)]
-struct SmallReplaceSource<'s> {
-    raw_inner: &'s [u8],
-    raw_pos: usize,
-    needle: Arc<str>,
-    repl: &'static str,
-    in_buf: String,
-    pending_out: String,
-    pending_pos: usize,
-}
-
-impl<'s> SmallReplaceSource<'s> {
-    fn new(raw_inner: &'s [u8], needle: String, repl: &'static str) -> Self {
-        debug_assert!(!needle.is_empty() && needle.len() <= SMALL_NEEDLE_LIMIT);
-        Self {
-            raw_inner,
-            raw_pos: 0,
-            needle: Arc::from(needle),
-            repl,
-            in_buf: String::with_capacity(STREAM_STRING_WINDOW_BYTES + 256),
-            pending_out: String::new(),
-            pending_pos: 0,
-        }
-    }
-
-    fn drain_pending(&mut self, out: &mut String, start_len: usize, max: usize) {
-        if self.pending_pos >= self.pending_out.len() {
-            return;
-        }
-        let avail = max.saturating_sub(out.len().saturating_sub(start_len));
-        if avail == 0 && out.len() > start_len {
-            return;
-        }
-        let rest = &self.pending_out[self.pending_pos..];
-        let mut take = avail.min(rest.len());
-        while take > 0 && !rest.is_char_boundary(take) {
-            take -= 1;
-        }
-        if take == 0
-            && out.len() == start_len
-            && let Some(ch) = rest.chars().next()
-        {
-            take = ch.len_utf8();
-        }
-        if take > 0 {
-            out.push_str(&rest[..take]);
-            self.pending_pos += take;
-            if self.pending_pos >= self.pending_out.len() {
-                self.pending_out.clear();
-                self.pending_pos = 0;
-            }
+impl StringValue {
+    /// The name of its field, or nothing for one that is too long to say anything.
+    pub(super) fn field<'a>(&self, line: &'a str, buffer: &'a mut String) -> &'a str {
+        match decode_key_prefix(line, self.name, buffer) {
+            (name, false) => name,
+            _ => "",
         }
     }
 }
 
-impl DecodedSource for SmallReplaceSource<'_> {
-    fn fill(&mut self, out: &mut String, max: usize) -> StoreResult<bool> {
-        let start_len = out.len();
-        self.drain_pending(out, start_len, max);
-        while out.len().saturating_sub(start_len) < max {
-            if self.pending_pos < self.pending_out.len() {
-                self.drain_pending(out, start_len, max);
-                if out.len().saturating_sub(start_len) >= max {
-                    break;
-                }
-            }
-            if self.raw_pos < self.raw_inner.len() && self.in_buf.len() < STREAM_STRING_WINDOW_BYTES
-            {
-                decode_json_string_chunk(
-                    self.raw_inner,
-                    &mut self.raw_pos,
-                    &mut self.in_buf,
-                    STREAM_STRING_WINDOW_BYTES,
-                );
-            }
-            let at_eof = self.raw_pos >= self.raw_inner.len();
-            if self.in_buf.is_empty() {
-                break;
-            }
-            let limit = if at_eof {
-                self.in_buf.len()
-            } else {
-                let mut split = self.in_buf.len().saturating_sub(self.needle.len() - 1);
-                while split > 0 && !self.in_buf.is_char_boundary(split) {
-                    split -= 1;
-                }
-                split
-            };
-
-            let mut cursor = 0usize;
-            while out.len().saturating_sub(start_len) < max {
-                if !at_eof && cursor >= limit {
-                    break;
-                }
-                if cursor >= self.in_buf.len() {
-                    break;
-                }
-                match self.in_buf[cursor..].find(&*self.needle) {
-                    Some(rel) => {
-                        let m = cursor + rel;
-                        if m < limit || at_eof {
-                            let rem = max.saturating_sub(out.len().saturating_sub(start_len));
-                            push_capped_utf8(
-                                &self.in_buf[cursor..m],
-                                out,
-                                rem,
-                                &mut self.pending_out,
-                            );
-                            let rem = max.saturating_sub(out.len().saturating_sub(start_len));
-                            push_capped_utf8(self.repl, out, rem, &mut self.pending_out);
-                            cursor = m + self.needle.len();
-                        } else {
-                            let rem = max.saturating_sub(out.len().saturating_sub(start_len));
-                            push_capped_utf8(
-                                &self.in_buf[cursor..limit],
-                                out,
-                                rem,
-                                &mut self.pending_out,
-                            );
-                            cursor = limit;
-                            break;
-                        }
-                    }
-                    None => {
-                        let rem = max.saturating_sub(out.len().saturating_sub(start_len));
-                        push_capped_utf8(
-                            &self.in_buf[cursor..limit],
-                            out,
-                            rem,
-                            &mut self.pending_out,
-                        );
-                        cursor = limit;
-                        break;
-                    }
-                }
-            }
-            if cursor > 0 {
-                self.in_buf.drain(..cursor);
-            } else if at_eof {
-                break;
-            }
-        }
-        Ok(out.len() > start_len)
-    }
+pub(super) enum FieldValue {
+    Omitted,
+    Literal(Cow<'static, [u8]>),
+    /// The next event is about it.
+    Next,
 }
 
-// 128-bit double polynomial rolling hash (two 61-bit primes) for `decoded_needle_len > 32 KiB`.
-pub(super) const ROLL_MOD1: u64 = 2_305_843_009_213_693_951; // 2^61 - 1 (prime)
-pub(super) const ROLL_MOD2: u64 = 2_305_843_009_213_693_921; // 2^61 - 31 (prime)
-pub(super) const ROLL_BASE1: u64 = 1_315_423_911;
-pub(super) const ROLL_BASE2: u64 = 2_654_435_761;
-pub(super) const ROLL_CURSOR_CHUNK: usize = 4096;
-
-#[inline]
-pub(super) fn roll_pow_mod(mut base: u64, mut exp: usize, modu: u64) -> u64 {
-    let mut acc = 1u128;
-    let m = u128::from(modu);
-    let mut b = u128::from(base) % m;
-    while exp > 0 {
-        if (exp & 1) == 1 {
-            acc = (acc * b) % m;
-        }
-        b = (b * b) % m;
-        exp >>= 1;
-    }
-    base = acc as u64;
-    base
+/// What comes next in a line. Commas are said where they are due after what the hook leaves out.
+pub(super) enum Event {
+    Object { start: usize, content_mode: bool, prefix: Cow<'static, [u8]> },
+    ObjectEnd { end: usize, comma: bool, tail: Cow<'static, [u8]> },
+    Field { start: usize, end: usize, index: usize, comma: bool, content_mode: bool, value: FieldValue },
+    Array,
+    ArrayEnd,
+    Comma,
+    String(StringValue),
+    /// A number, `true`, `false` or `null`.
+    Scalar { start: usize, end: usize },
 }
 
-#[inline(always)]
-pub(super) fn roll_step(h: u64, out_b: u8, in_b: u8, pow_l_minus_1: u64, base: u64, modu: u64) -> u64 {
-    let m = u128::from(modu);
-    let rem = ((u128::from(out_b) + 1) * u128::from(pow_l_minus_1)) % m;
-    let cur = u128::from(h);
-    let sub = if cur >= rem { cur - rem } else { cur + m - rem };
-    ((sub * u128::from(base) + (u128::from(in_b) + 1)) % m) as u64
-}
-
-#[inline(always)]
-pub(super) fn utf8_char_width(lead: u8) -> u8 {
-    if lead < 0x80 {
-        1
-    } else if lead < 0xE0 {
-        2
-    } else if lead < 0xF0 {
-        3
-    } else {
-        4
-    }
-}
-
-/// `4 KiB` streaming JSON-unescape byte cursor, `O(1)` RAM and cheap to `Clone`.
-#[derive(Clone)]
-struct JsonDecodedByteCursor<'s> {
-    raw_inner: &'s [u8],
-    raw_pos: usize,
-    buf: String,
-    buf_pos: usize,
-}
-
-impl<'s> JsonDecodedByteCursor<'s> {
-    fn new(raw_inner: &'s [u8]) -> Self {
-        Self {
-            raw_inner,
-            raw_pos: 0,
-            buf: String::new(),
-            buf_pos: 0,
-        }
-    }
-
-    #[inline(always)]
-    fn next_byte(&mut self) -> Option<u8> {
-        if self.buf_pos >= self.buf.len() {
-            if self.raw_pos >= self.raw_inner.len() {
-                return None;
-            }
-            self.buf.clear();
-            self.buf_pos = 0;
-            decode_json_string_chunk(
-                self.raw_inner,
-                &mut self.raw_pos,
-                &mut self.buf,
-                ROLL_CURSOR_CHUNK,
-            );
-            if self.buf.is_empty() {
-                return None;
-            }
-        }
-        let b = self.buf.as_bytes()[self.buf_pos];
-        self.buf_pos += 1;
-        Some(b)
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum RollingMode {
-    InitWindow,
-    Ready,
-    DrainTail,
-    Done,
-}
-
-/// Stage-1 `DecodedSource` replacing a large `needle` (`decoded_needle_len > 32 KiB`) with `repl`
-/// in `O(1)` RAM (`<= 80 KiB`) via two `4 KiB` streaming JSON-unescape cursors (`lead`/`lag`) and
-/// a 128-bit double polynomial rolling hash with exact verification capped by the shared per-line
-/// [`VerifyBudget`].
-#[derive(Clone)]
-struct RollingReplaceSource<'s, 'b> {
-    needle_raw: &'s [u8],
-    needle_len: usize,
-    needle_h1: u64,
-    needle_h2: u64,
-    pow1: u64,
-    pow2: u64,
-    repl: &'static str,
-    budget: &'b VerifyBudget,
-    lead: JsonDecodedByteCursor<'s>,
-    lag: JsonDecodedByteCursor<'s>,
-    w1: u64,
-    w2: u64,
-    mode: RollingMode,
-    utf8_partial: [u8; 4],
-    utf8_len: u8,
-    pending_repl_pos: Option<usize>,
-}
-
-impl<'s, 'b> RollingReplaceSource<'s, 'b> {
-    fn new(
-        raw_inner: &'s [u8],
-        needle_raw: &'s [u8],
-        repl: &'static str,
-        budget: &'b VerifyBudget,
-    ) -> Self {
-        let mut nc = JsonDecodedByteCursor::new(needle_raw);
-        let (mut h1, mut h2, mut len) = (0u64, 0u64, 0usize);
-        let m1 = u128::from(ROLL_MOD1);
-        let m2 = u128::from(ROLL_MOD2);
-        while let Some(b) = nc.next_byte() {
-            h1 = ((u128::from(h1) * u128::from(ROLL_BASE1) + (u128::from(b) + 1)) % m1) as u64;
-            h2 = ((u128::from(h2) * u128::from(ROLL_BASE2) + (u128::from(b) + 1)) % m2) as u64;
-            len += 1;
-        }
-        debug_assert!(len > SMALL_NEEDLE_LIMIT);
-        let pow1 = roll_pow_mod(ROLL_BASE1, len - 1, ROLL_MOD1);
-        let pow2 = roll_pow_mod(ROLL_BASE2, len - 1, ROLL_MOD2);
-        let lag = JsonDecodedByteCursor::new(raw_inner);
-        let lead = lag.clone();
-        Self {
-            needle_raw,
-            needle_len: len,
-            needle_h1: h1,
-            needle_h2: h2,
-            pow1,
-            pow2,
-            repl,
-            budget,
-            lead,
-            lag,
-            w1: 0,
-            w2: 0,
-            mode: RollingMode::InitWindow,
-            utf8_partial: [0; 4],
-            utf8_len: 0,
-            pending_repl_pos: None,
-        }
-    }
-
-    #[inline(always)]
-    fn push_lag_byte(&mut self, b: u8, out: &mut String) {
-        if self.utf8_len == 0 && b < 0x80 {
-            out.push(b as char);
-            return;
-        }
-        let idx = usize::from(self.utf8_len);
-        self.utf8_partial[idx] = b;
-        self.utf8_len += 1;
-        let need = utf8_char_width(self.utf8_partial[0]);
-        if self.utf8_len >= need {
-            let slice = &self.utf8_partial[..usize::from(self.utf8_len)];
-            match std::str::from_utf8(slice) {
-                Ok(s) => out.push_str(s),
-                Err(_) => out.push('\u{FFFD}'),
-            }
-            self.utf8_len = 0;
-        }
-    }
-
-    fn verify_match(&self) -> StoreResult<bool> {
-        let mut hay = self.lag.clone();
-        let mut ndl = JsonDecodedByteCursor::new(self.needle_raw);
-        let mut remaining = self.needle_len;
-        while remaining > 0 {
-            let chunk = remaining.min(64);
-            self.budget.spend(chunk)?;
-            for _ in 0..chunk {
-                if hay.next_byte() != ndl.next_byte() {
-                    return Ok(false);
-                }
-            }
-            remaining -= chunk;
-        }
-        Ok(true)
-    }
-
-    fn emit_repl(&mut self, out: &mut String, start_len: usize, max: usize) {
-        let rpos = self.pending_repl_pos.unwrap_or(0);
-        if rpos >= self.repl.len() {
-            self.pending_repl_pos = None;
-            return;
-        }
-        let rest = &self.repl[rpos..];
-        let avail = max.saturating_sub(out.len().saturating_sub(start_len));
-        if rest.len() <= avail {
-            out.push_str(rest);
-            self.pending_repl_pos = None;
-            return;
-        }
-        let mut take = avail;
-        while take > 0 && !rest.is_char_boundary(take) {
-            take -= 1;
-        }
-        if take == 0
-            && out.len() == start_len
-            && let Some(ch) = rest.chars().next()
-        {
-            take = ch.len_utf8();
-        }
-        out.push_str(&rest[..take]);
-        let next = rpos + take;
-        self.pending_repl_pos = (next < self.repl.len()).then_some(next);
-    }
-}
-
-impl DecodedSource for RollingReplaceSource<'_, '_> {
-    fn fill(&mut self, out: &mut String, max: usize) -> StoreResult<bool> {
-        let start_len = out.len();
-        if self.pending_repl_pos.is_some() {
-            self.emit_repl(out, start_len, max);
-            if self.pending_repl_pos.is_some() || out.len().saturating_sub(start_len) >= max {
-                return Ok(out.len() > start_len);
-            }
-        }
-
-        while out.len().saturating_sub(start_len) < max || self.utf8_len > 0 {
-            match self.mode {
-                RollingMode::Done => break,
-                RollingMode::DrainTail => {
-                    // Drain `lag` incrementally up to `max`, never buffering an entire multi-MiB tail.
-                    while out.len().saturating_sub(start_len) < max || self.utf8_len > 0 {
-                        if self.utf8_len == 0 && self.lag.buf_pos < self.lag.buf.len() {
-                            let rest = &self.lag.buf[self.lag.buf_pos..];
-                            let avail = max.saturating_sub(out.len().saturating_sub(start_len));
-                            if avail == 0 {
-                                break;
-                            }
-                            let mut take = avail.min(rest.len());
-                            while take > 0 && !rest.is_char_boundary(take) {
-                                take -= 1;
-                            }
-                            if take == 0
-                                && let Some(ch) = rest.chars().next()
-                            {
-                                take = ch.len_utf8();
-                            }
-                            out.push_str(&rest[..take]);
-                            self.lag.buf_pos += take;
-                            continue;
-                        }
-                        match self.lag.next_byte() {
-                            Some(b) => self.push_lag_byte(b, out),
-                            None => {
-                                self.mode = RollingMode::Done;
-                                break;
-                            }
-                        }
-                    }
-                    break;
-                }
-                RollingMode::InitWindow => {
-                    self.lead = self.lag.clone();
-                    let (mut h1, mut h2) = (0u64, 0u64);
-                    let m1 = u128::from(ROLL_MOD1);
-                    let m2 = u128::from(ROLL_MOD2);
-                    let mut filled = 0usize;
-                    while filled < self.needle_len {
-                        match self.lead.next_byte() {
-                            Some(b) => {
-                                h1 = ((u128::from(h1) * u128::from(ROLL_BASE1)
-                                    + (u128::from(b) + 1))
-                                    % m1) as u64;
-                                h2 = ((u128::from(h2) * u128::from(ROLL_BASE2)
-                                    + (u128::from(b) + 1))
-                                    % m2) as u64;
-                                filled += 1;
-                            }
-                            None => {
-                                self.mode = RollingMode::DrainTail;
-                                break;
-                            }
-                        }
-                    }
-                    if self.mode == RollingMode::InitWindow {
-                        self.w1 = h1;
-                        self.w2 = h2;
-                        self.mode = RollingMode::Ready;
-                    }
-                }
-                RollingMode::Ready => {
-                    if self.w1 == self.needle_h1 && self.w2 == self.needle_h2 && self.verify_match()?
-                    {
-                        debug_assert_eq!(self.utf8_len, 0);
-                        self.lag = self.lead.clone();
-                        self.mode = RollingMode::InitWindow;
-                        self.pending_repl_pos = Some(0);
-                        self.emit_repl(out, start_len, max);
-                        if self.pending_repl_pos.is_some() {
-                            break;
-                        }
-                        continue;
-                    }
-                    let Some(out_b) = self.lag.next_byte() else {
-                        self.mode = RollingMode::Done;
-                        break;
-                    };
-                    self.push_lag_byte(out_b, out);
-                    match self.lead.next_byte() {
-                        Some(in_b) => {
-                            self.w1 = roll_step(
-                                self.w1,
-                                out_b,
-                                in_b,
-                                self.pow1,
-                                ROLL_BASE1,
-                                ROLL_MOD1,
-                            );
-                            self.w2 = roll_step(
-                                self.w2,
-                                out_b,
-                                in_b,
-                                self.pow2,
-                                ROLL_BASE2,
-                                ROLL_MOD2,
-                            );
-                        }
-                        None => {
-                            self.mode = RollingMode::DrainTail;
-                        }
-                    }
-                }
-            }
-        }
-        Ok(out.len() > start_len)
-    }
-}
-
-// ---- Unified Iterative Pass-1 Discovery (MAX_STACK = 1024, JsonStreamHook) ----------------------------------
-
-struct PendingDiscoverValue<S> {
-    key_span: Option<(usize, usize)>,
+struct Pending<S> {
+    name: Option<(usize, usize)>,
     is_image: bool,
     content_mode: bool,
+    replace_sub: Option<(usize, usize, &'static str)>,
     state: S,
 }
 
-enum DiscoverFrame<S> {
-    Object {
-        state: S,
-        is_image: bool,
-        content_mode: bool,
-    },
-    Array {
-        state: S,
-        key_span: Option<(usize, usize)>,
-        is_image: bool,
-        content_mode: bool,
-    },
+struct Container<S> {
+    is_object: bool,
+    first: bool,
+    fields: usize,
+    value: Pending<S>,
 }
 
-fn discover_object_key(s: &str, k_start: usize, k_end: usize, known: &mut Known, key_buf: &mut String) -> StoreResult<()> {
-    let k_raw = &s.as_bytes()[k_start + 1..k_end.saturating_sub(1)];
-    if !k_raw.contains(&b'\\') && k_raw.len() <= SMALL_KEY_LIMIT {
-        learn_text(&s[k_start + 1..k_end.saturating_sub(1)], known);
-        return known.check_limit();
-    }
-    key_buf.clear();
-    let mut kp = 0usize;
-    decode_json_string_chunk(k_raw, &mut kp, key_buf, SMALL_KEY_LIMIT);
-    if kp >= k_raw.len() {
-        learn_text(key_buf, known);
-        known.check_limit()
-    } else {
-        discover_stream(JsonInnerSource::new(k_raw), known)
-    }
+/// Goes through a valid JSON line and asks the hook about each field and each element. It has only places of the line, so
+/// that a cursor can own it.
+pub(super) struct Walk<S> {
+    pos: usize,
+    image_objs: Vec<usize>,
+    stack: Vec<Container<S>>,
+    next: Option<Pending<S>>,
 }
 
-pub(super) fn stream_discover_json_line_with_hook<H: JsonStreamHook>(
-    line: &str,
-    hook: &H,
-    known: &mut Known,
-) -> StoreResult<()> {
-    let Some(image_objs) = validate_and_collect_image_objs(line) else {
-        return discover_text_windowed(line, known);
-    };
+impl<S: Default> Walk<S> {
+    /// `image_objs` are those of [`validate_and_collect_image_objs`], which has to have taken the line.
+    pub(super) fn new<H: JsonStreamHook<ObjState = S>>(line: &str, hook: &H, image_objs: Vec<usize>) -> Self {
+        let mut pos = 0;
+        json_blanks(line, &mut pos);
+        let is_object = line.as_bytes().get(pos) == Some(&b'{');
+        let state = if is_object { hook.root_state(line, pos) } else { S::default() };
+        let next = Pending { name: None, is_image: false, content_mode: hook.root_content_mode(), replace_sub: None, state };
+        Self { pos, image_objs, stack: Vec::new(), next: Some(next) }
+    }
 
-    let bytes = line.as_bytes();
-    let mut pos = 0usize;
-    json_blanks(line, &mut pos);
-    let root_cm = hook.root_content_mode();
-    let root_state = if bytes.get(pos) == Some(&b'{') {
-        hook.root_state(line, pos)
-    } else {
-        H::ObjState::default()
-    };
-
-    let mut stack: Vec<DiscoverFrame<H::ObjState>> = Vec::new();
-    let mut scratch = String::with_capacity(STREAM_STRING_WINDOW_BYTES + 256);
-    let mut key_buf = String::new();
-    let mut cur_val: Option<PendingDiscoverValue<H::ObjState>> = Some(PendingDiscoverValue {
-        key_span: None,
-        is_image: false,
-        content_mode: root_cm,
-        state: root_state,
-    });
-
-    loop {
-        if let Some(PendingDiscoverValue {
-            key_span,
-            is_image,
-            content_mode,
-            state,
-        }) = cur_val.take()
-        {
-            json_blanks(line, &mut pos);
-            let Some(&first) = bytes.get(pos) else {
-                break;
-            };
-            match first {
+    pub(super) fn next<H: JsonStreamHook<ObjState = S>>(&mut self, line: &str, hook: &H) -> Option<Event> {
+        let bytes = line.as_bytes();
+        if let Some(value) = self.next.take() {
+            json_blanks(line, &mut self.pos);
+            let start = self.pos;
+            return Some(match bytes.get(start)? {
                 b'"' => {
-                    let start = pos;
-                    let end = json_end(line, start);
-                    pos = end;
-                    let (key_str, key_truncated) = decode_key_prefix(line, key_span, &mut key_buf);
-                    if is_image && !key_truncated && key_str == "data" {
-                        continue;
-                    }
-                    let raw_inner = &bytes[start + 1..end.saturating_sub(1)];
-                    if raw_inner.starts_with(b"data:image/")
-                        && data_url(&line[start + 1..end.saturating_sub(1)])
-                    {
-                        continue;
-                    }
-                    if raw_inner.len() <= STREAM_SMALL_STRING_BYTES {
-                        scratch.clear();
-                        let mut p = 0usize;
-                        decode_json_string_chunk(raw_inner, &mut p, &mut scratch, usize::MAX);
-                        if data_url(&scratch)
-                            || is_marker(&scratch)
-                            || (content_mode && !key_truncated && contextual_identifier(key_str, &scratch))
-                        {
-                            continue;
-                        }
-                        if content_mode && !key_truncated && secret_field(key_str, &scratch) {
-                            let kept = if field_reference(&scratch) {
-                                !find(&scratch, known).redacts()
-                            } else {
-                                learn_text(&scratch, known);
-                                false
-                            };
-                            if !kept {
-                                known.learn_field(key_str, &scratch);
-                            }
-                        } else {
-                            learn_text(&scratch, known);
-                        }
-                        known.check_limit()?;
-                    } else {
-                        discover_stream(JsonInnerSource::new(raw_inner), known)?;
-                    }
+                    self.pos = json_end(line, start);
+                    let Pending { name, is_image, content_mode, replace_sub, .. } = value;
+                    Event::String(StringValue { start, end: self.pos, name, is_image, content_mode, replace_sub })
                 }
                 b'{' => {
-                    let obj_start = pos;
-                    let is_img = image_objs.binary_search(&obj_start).is_ok();
-                    pos += 1;
-                    stack.push(DiscoverFrame::Object {
-                        state,
-                        is_image: is_img,
-                        content_mode,
-                    });
+                    self.pos += 1;
+                    let prefix = hook.on_object_start(&value.state).unwrap_or_default();
+                    let content_mode = value.content_mode;
+                    let value = Pending { is_image: self.image_objs.binary_search(&start).is_ok(), ..value };
+                    self.stack.push(Container { is_object: true, first: prefix.is_empty(), fields: 0, value });
+                    Event::Object { start, content_mode, prefix }
                 }
                 b'[' => {
-                    pos += 1;
-                    stack.push(DiscoverFrame::Array {
-                        state,
-                        key_span,
-                        is_image,
-                        content_mode,
-                    });
+                    self.pos += 1;
+                    self.stack.push(Container { is_object: false, first: true, fields: 0, value });
+                    Event::Array
                 }
                 _ => {
-                    while bytes.get(pos).is_some_and(|c| !b",]} \t\r\n".contains(c)) {
-                        pos += 1;
-                    }
+                    skip_json_value(line, &mut self.pos);
+                    Event::Scalar { start, end: self.pos }
                 }
-            }
-            continue;
+            });
         }
+        loop {
+            let container = self.stack.last_mut()?;
+            json_blanks(line, &mut self.pos);
+            let start = self.pos;
+            match (bytes.get(start)?, container.is_object) {
+                (b',', _) => self.pos += 1,
+                (b'}', true) => {
+                    self.pos += 1;
+                    let tail = hook.on_object_end(&container.value.state, container.first).unwrap_or_default();
+                    let comma = !container.first && !tail.is_empty() && !tail.starts_with(b",");
+                    self.stack.pop();
+                    return Some(Event::ObjectEnd { end: self.pos, comma, tail });
+                }
+                (b']', false) => {
+                    self.pos += 1;
+                    self.stack.pop();
+                    return Some(Event::ArrayEnd);
+                }
+                (_, true) => {
+                    let end = json_end(line, start);
+                    self.pos = end;
+                    json_blanks(line, &mut self.pos);
+                    self.pos += 1; // colon
+                    json_blanks(line, &mut self.pos);
+                    let mut buffer = String::new();
+                    let (name, _) = decode_key_prefix(line, Some((start, end)), &mut buffer);
+                    let (index, content_mode) = (container.fields, container.value.content_mode);
+                    container.fields += 1;
+                    let is_image = container.value.is_image;
+                    let value = match hook.on_field(&mut container.value.state, name, line, self.pos) {
+                        FieldAction::OmitField => FieldValue::Omitted,
+                        FieldAction::ReplaceLiteral(literal) => FieldValue::Literal(literal),
+                        FieldAction::Recurse { replace_sub, content_mode, child_state: state } => {
+                            self.next = Some(Pending { name: Some((start, end)), is_image, content_mode, replace_sub, state });
+                            FieldValue::Next
+                        }
+                    };
+                    if self.next.is_none() {
+                        skip_json_value(line, &mut self.pos);
+                    }
+                    let comma = !container.first;
+                    container.first &= matches!(value, FieldValue::Omitted);
+                    return Some(Event::Field { start, end, index, comma, content_mode, value });
+                }
+                (_, false) => match hook.on_array_element(&container.value.state, line, start) {
+                    ArrayElementAction::Skip => skip_json_value(line, &mut self.pos),
+                    ArrayElementAction::Recurse(state) => {
+                        let Pending { name, is_image, content_mode, replace_sub, .. } = container.value;
+                        self.next = Some(Pending { name, is_image, content_mode, replace_sub, state });
+                        if !std::mem::take(&mut container.first) {
+                            return Some(Event::Comma);
+                        }
+                        return self.next(line, hook);
+                    }
+                },
+            }
+        }
+    }
+}
 
-        match stack.last_mut() {
-            None => break,
-            Some(DiscoverFrame::Object {
-                state,
-                is_image,
-                content_mode,
-            }) => {
-                json_blanks(line, &mut pos);
-                match bytes.get(pos) {
-                    Some(&b'}') => {
-                        pos += 1;
-                        stack.pop();
-                    }
-                    Some(&b',') => {
-                        pos += 1;
-                    }
-                    Some(&b'"') => {
-                        let k_start = pos;
-                        let k_end = json_end(line, k_start);
-                        pos = k_end;
-                        json_blanks(line, &mut pos);
-                        if bytes.get(pos) == Some(&b':') {
-                            pos += 1;
-                        } else {
-                            stack.pop();
-                            continue;
-                        }
-                        json_blanks(line, &mut pos);
-                        let val_start = pos;
-                        let (key_str, _) = decode_key_prefix(line, Some((k_start, k_end)), &mut key_buf);
-                        let action = hook.on_field(state, key_str, line, val_start);
-                        let obj_cm = *content_mode;
-                        let obj_img = *is_image;
-                        match action {
-                            FieldAction::OmitField => {
-                                skip_json_value(line, &mut pos);
-                            }
-                            FieldAction::ReplaceLiteral(_) => {
-                                if obj_cm {
-                                    discover_object_key(line, k_start, k_end, known, &mut key_buf)?;
-                                }
-                                skip_json_value(line, &mut pos);
-                            }
-                            FieldAction::Recurse {
-                                replace_sub: _,
-                                content_mode: child_cm,
-                                child_state,
-                            } => {
-                                if obj_cm {
-                                    discover_object_key(line, k_start, k_end, known, &mut key_buf)?;
-                                }
-                                cur_val = Some(PendingDiscoverValue {
-                                    key_span: Some((k_start, k_end)),
-                                    is_image: obj_img,
-                                    content_mode: child_cm,
-                                    state: child_state,
-                                });
-                            }
-                        }
-                    }
-                    _ => {
-                        stack.pop();
-                    }
-                }
+/// Appends more of the string `raw`, which is read from `pos` on, until `out` has about `len` bytes. `false` at its end.
+pub(super) fn fill_from_json(raw: &str, pos: &mut usize, out: &mut String, len: usize) -> bool {
+    let before = out.len();
+    decode_json_string_chunk(raw.as_bytes(), pos, out, len);
+    out.len() > before
+}
+
+/// Whether a string over [`MAX_TEXT_BYTES`] is the URL of an image with escapes in it.
+pub(super) fn escaped_data_url(raw: &str) -> bool {
+    let (mut pos, mut piece, mut start) = (0, String::new(), true);
+    let mut comma = false;
+    while fill_from_json(raw, &mut pos, &mut piece, 16 * 1024) {
+        // each piece by itself is the start of such a URL, or could go on after one
+        if start && !piece.starts_with("data:image/") || piece.contains(|c: char| c.is_whitespace() || "\"'<>`\\".contains(c)) {
+            return false;
+        }
+        comma |= piece.contains(',');
+        start = false;
+        piece.clear();
+    }
+    comma
+}
+
+// ---- Pass 1 ---------------------------------------------------------------------------------------------------
+
+pub(super) fn learn_line<H: JsonStreamHook>(line: &str, hook: &H, known: &mut Known) -> StoreResult<()> {
+    let Some(image_objs) = validate_and_collect_image_objs(line) else {
+        return learn_plain(line, known);
+    };
+    let mut walk = Walk::new(line, hook, image_objs);
+    let (mut buffer, mut name) = (String::new(), String::new());
+    while let Some(event) = walk.next(line, hook) {
+        match event {
+            Event::Field { start, end, content_mode: true, value, .. } if !matches!(value, FieldValue::Omitted) => {
+                learn_string(&line[start + 1..end - 1], &mut buffer, known)?;
             }
-            Some(DiscoverFrame::Array {
-                state,
-                key_span,
-                is_image,
-                content_mode,
-            }) => {
-                json_blanks(line, &mut pos);
-                match bytes.get(pos) {
-                    Some(&b']') => {
-                        pos += 1;
-                        stack.pop();
-                    }
-                    Some(&b',') => {
-                        pos += 1;
-                    }
-                    None => {
-                        stack.pop();
-                    }
-                    _ => {
-                        let elem_start = pos;
-                        match hook.on_array_element(state, line, elem_start) {
-                            ArrayElementAction::Skip => {
-                                skip_json_value(line, &mut pos);
-                            }
-                            ArrayElementAction::Recurse(elem_state) => {
-                                cur_val = Some(PendingDiscoverValue {
-                                    key_span: *key_span,
-                                    is_image: *is_image,
-                                    content_mode: *content_mode,
-                                    state: elem_state,
-                                });
-                            }
-                        }
-                    }
-                }
-            }
+            Event::String(value) => learn_value(line, value, &mut buffer, &mut name, known)?,
+            _ => {}
         }
     }
     Ok(())
 }
 
-// ---- Pass-2 Pre-Scan (`scan_redacted_key_objects`) + Bounded Key Renaming -----------------------------------
-
-pub(super) struct KeyScanPlan {
-    pub(super) any_redacted_key_in_line: bool,
-    pub(super) collision_objs: Vec<usize>,
+/// Learns from a text of any length.
+pub(super) fn learn_plain(s: &str, known: &mut Known) -> StoreResult<()> {
+    if s.len() <= MAX_TEXT_BYTES {
+        learn_text(s, known);
+        return known.check_limit();
+    }
+    if data_url(s) {
+        return Ok(());
+    }
+    let mut pos = 0;
+    learn_pieces(&mut String::with_capacity(MAX_TEXT_BYTES + 8), known, |out, len| {
+        let end = super::rules::floor_char_boundary(s, pos + (len + 3).saturating_sub(out.len()));
+        out.push_str(&s[pos..end]);
+        std::mem::replace(&mut pos, end) < end
+    })
 }
 
-/// `O(1)`-RAM sink comparing scrubbed output bytes against the original decoded `JsonInnerSource`
-/// to detect whether a `> 4 KiB` JSON object key changes under redaction.
-struct DiffWriter<'s> {
-    orig: JsonInnerSource<'s>,
-    orig_buf: String,
-    orig_pos: usize,
-    changed: bool,
+/// [`learn_plain`] for the content of a JSON string.
+fn learn_string(raw: &str, buffer: &mut String, known: &mut Known) -> StoreResult<()> {
+    if !raw.contains('\\') {
+        return learn_plain(raw, known);
+    }
+    buffer.clear();
+    buffer.reserve_exact(raw.len().min(MAX_TEXT_BYTES + 8));
+    let mut pos = 0;
+    learn_pieces(buffer, known, |out, len| fill_from_json(raw, &mut pos, out, len))
 }
 
-impl<'s> DiffWriter<'s> {
-    fn new(raw_inner: &'s [u8]) -> Self {
-        Self {
-            orig: JsonInnerSource::new(raw_inner),
-            orig_buf: String::with_capacity(4096),
-            orig_pos: 0,
-            changed: false,
-        }
+fn learn_value(line: &str, value: StringValue, buffer: &mut String, name: &mut String, known: &mut Known) -> StoreResult<()> {
+    let raw = &line[value.start + 1..value.end - 1];
+    let name = value.field(line, name);
+    if value.is_image && name == "data" || data_url(raw) {
+        return Ok(());
     }
-
-    fn finish_check(&mut self) -> StoreResult<bool> {
-        if self.changed {
-            return Ok(true);
-        }
-        if self.orig_pos < self.orig_buf.len() {
-            return Ok(true);
-        }
-        self.orig_buf.clear();
-        self.orig_pos = 0;
-        if self.orig.fill(&mut self.orig_buf, 64)? {
-            self.changed = true;
-        }
-        Ok(self.changed)
+    if raw.len() > MAX_TEXT_BYTES {
+        return if escaped_data_url(raw) { Ok(()) } else { learn_string(raw, buffer, known) };
     }
-}
-
-impl Write for DiffWriter<'_> {
-    fn write(&mut self, mut buf: &[u8]) -> std::io::Result<usize> {
-        let total = buf.len();
-        if self.changed {
-            return Ok(total);
-        }
-        while !buf.is_empty() {
-            if self.orig_pos >= self.orig_buf.len() {
-                self.orig_buf.clear();
-                self.orig_pos = 0;
-                match self.orig.fill(&mut self.orig_buf, 4096) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        self.changed = true;
-                        return Ok(total);
-                    }
-                    Err(_) => {
-                        self.changed = true;
-                        return Ok(total);
-                    }
-                }
-            }
-            let avail = &self.orig_buf.as_bytes()[self.orig_pos..];
-            let n = avail.len().min(buf.len());
-            if avail[..n] != buf[..n] {
-                self.changed = true;
-                return Ok(total);
-            }
-            self.orig_pos += n;
-            buf = &buf[n..];
-        }
-        Ok(total)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-#[inline]
-fn key_redacts_small(key: &str, known: &Known, dummy: &mut Known) -> bool {
-    if key.len() < 3 || !known.may_change(key) {
-        return false;
-    }
-    let k_found = find(key, dummy);
-    apply(key, &k_found, known).is_some()
-}
-
-fn check_key_redacts_and_len(
-    s: &str,
-    k_start: usize,
-    k_end: usize,
-    known: &Known,
-    dummy: &mut Known,
-    kbuf: &mut String,
-    budget: &VerifyBudget,
-) -> StoreResult<(bool, usize)> {
-    let k_raw = &s.as_bytes()[k_start + 1..k_end.saturating_sub(1)];
-    if !k_raw.contains(&b'\\') {
-        let decoded_len = k_raw.len();
-        if decoded_len <= SMALL_KEY_LIMIT {
-            let key_str = &s[k_start + 1..k_end.saturating_sub(1)];
-            return Ok((key_redacts_small(key_str, known, dummy), decoded_len));
-        }
-        let mut diff = DiffWriter::new(k_raw);
-        scrub_stream(JsonInnerSource::new(k_raw), known, Sink::Raw, budget, &mut diff)?;
-        return Ok((diff.finish_check()?, decoded_len));
-    }
-    kbuf.clear();
-    let mut kp = 0usize;
-    decode_json_string_chunk(k_raw, &mut kp, kbuf, SMALL_KEY_LIMIT);
-    if kp >= k_raw.len() {
-        let decoded_len = kbuf.len();
-        Ok((key_redacts_small(kbuf, known, dummy), decoded_len))
+    let text = if raw.contains('\\') {
+        buffer.clear();
+        decode_json_string_chunk(raw.as_bytes(), &mut 0, buffer, usize::MAX);
+        buffer.as_str()
     } else {
-        let decoded_len = json_string_decoded_len(k_raw);
-        let mut diff = DiffWriter::new(k_raw);
-        scrub_stream(JsonInnerSource::new(k_raw), known, Sink::Raw, budget, &mut diff)?;
-        Ok((diff.finish_check()?, decoded_len))
+        raw
+    };
+    if data_url(text) || is_marker(text) || value.content_mode && contextual_identifier(name, text) {
+        return Ok(());
     }
+    if value.content_mode && secret_field(name, text) {
+        let kept = field_reference(text) && !find(text, known).redacts();
+        if !field_reference(text) {
+            learn_text(text, known);
+        }
+        if !kept {
+            known.learn_field(name, text);
+        }
+    } else {
+        learn_text(text, known);
+    }
+    known.check_limit()
 }
 
-enum KeyScanFrame<S> {
-    Object {
-        obj_start: usize,
-        key_count: usize,
-        has_redacted_key: bool,
-        decoded_key_bytes: usize,
-        content_mode: bool,
-        state: S,
-    },
-    Array {
-        content_mode: bool,
-        state: S,
-    },
+// ---- Pass 2 ---------------------------------------------------------------------------------------------------
+
+/// What a string of a line becomes.
+pub(super) enum Written {
+    /// What it is.
+    Same,
+    Redacted,
+    Text(String),
+}
+
+/// What the rules make of `text`, the value of the field `name`. Without a name nothing but its content counts.
+pub(super) fn scrub_value(text: &mut Text<'_>, name: &str, content_mode: bool, known: &Known) -> Written {
+    let secret = content_mode && if text.is_whole() { secret_field(name, &text.read) } else { secret_name(name) && !name.eq_ignore_ascii_case("key") };
+    if text.is_whole() {
+        if data_url(&text.read) || is_marker(&text.read) || content_mode && contextual_identifier(name, &text.read) {
+            return Written::Same;
+        }
+        if secret && field_reference(&text.read) && !text.discover(&mut known.scratch()).redacts() {
+            return Written::Same;
+        }
+    }
+    if secret {
+        return Written::Redacted;
+    }
+    text.scrubbed(known).map_or(Written::Same, Written::Text)
+}
+
+/// The name of a field with what is found in it replaced; `None` when that changes nothing.
+pub(super) fn scrub_name(raw: &str, known: &Known) -> Option<String> {
+    let mut text = json_text(raw, String::new());
+    if text.is_whole() && (text.read.len() < 3 || !known.may_change(&text.read)) {
+        return None;
+    }
+    text.scrubbed(known)
+}
+
+/// What is read of the string `raw`.
+pub(super) fn json_text(raw: &str, mut buffer: String) -> Text<'_> {
+    if !raw.contains('\\') {
+        return Text::new(raw);
+    }
+    buffer.clear();
+    buffer.reserve_exact(raw.len().min(MAX_TEXT_BYTES + 8));
+    let mut pos = 0;
+    Text::from_pieces(buffer, |out, len| fill_from_json(raw, &mut pos, out, len))
+}
+
+/// Which names of a line are written in another way.
+#[derive(Default)]
+pub(super) struct Names {
+    pub(super) any_redacted: bool,
+    /// The objects with more than one field and such a name, in the order of the line.
+    pub(super) collision_objs: Vec<usize>,
 }
 
 /// Single-pass iterative `O(N)` key pre-scan executed BEFORE Pass 2 emits byte 0.
 /// Enforces `MAX_KEY_RENAME_BYTES (2 MiB)`, `MAX_COLLISION_OBJS (65_536)`, and
 /// `planned_rename_scan <= 8 * s.len() + 1 MiB` up front so bombs fail closed before byte 0.
-pub(super) fn scan_redacted_key_objects<H: JsonStreamHook>(
-    s: &str,
-    hook: &H,
-    known: &Known,
-    budget: &VerifyBudget,
-) -> StoreResult<KeyScanPlan> {
-    let bytes = s.as_bytes();
-    let mut pos = 0usize;
-    json_blanks(s, &mut pos);
-    let root_cm = hook.root_content_mode();
-    let root_state = if bytes.get(pos) == Some(&b'{') {
-        hook.root_state(s, pos)
-    } else {
-        H::ObjState::default()
-    };
-
-    let max_planned_rename_scan = s.len().saturating_mul(8).saturating_add(1_048_576);
-    let mut planned_rename_scan = 0usize;
-    let mut any_redacted_key_in_line = false;
-    let mut collision_objs: Vec<usize> = Vec::new();
-    let mut stack: Vec<KeyScanFrame<H::ObjState>> = Vec::new();
-    let mut kbuf = String::new();
-    let mut check_buf = String::new();
-    let mut dummy = known.scratch();
-    let mut cur_val: Option<(bool, H::ObjState)> = Some((root_cm, root_state));
-
-    loop {
-        if let Some((content_mode, state)) = cur_val.take() {
-            json_blanks(s, &mut pos);
-            match bytes.get(pos) {
-                Some(&b'{') => {
-                    let obj_start = pos;
-                    pos += 1;
-                    stack.push(KeyScanFrame::Object {
-                        obj_start,
-                        key_count: 0,
-                        has_redacted_key: false,
-                        decoded_key_bytes: 0,
-                        content_mode,
-                        state,
-                    });
-                }
-                Some(&b'[') => {
-                    pos += 1;
-                    stack.push(KeyScanFrame::Array { content_mode, state });
-                }
-                Some(&b'"') => {
-                    pos = json_end(s, pos);
-                }
-                Some(_) => {
-                    while bytes.get(pos).is_some_and(|c| !b",]} \t\r\n".contains(c)) {
-                        pos += 1;
-                    }
-                }
-                None => break,
-            }
-            continue;
-        }
-
-        match stack.last_mut() {
-            None => break,
-            Some(KeyScanFrame::Object {
-                obj_start,
-                key_count,
-                has_redacted_key,
-                decoded_key_bytes,
-                content_mode,
-                state,
-            }) => {
-                json_blanks(s, &mut pos);
-                match bytes.get(pos) {
-                    Some(&b'}') => {
-                        pos += 1;
-                        let obj_end = pos;
-                        let (os, kc, hrk, dkb, cm) = (
-                            *obj_start,
-                            *key_count,
-                            *has_redacted_key,
-                            *decoded_key_bytes,
-                            *content_mode,
-                        );
-                        stack.pop();
-                        if cm && hrk {
-                            any_redacted_key_in_line = true;
-                            if kc >= 2 {
-                                if dkb > MAX_KEY_RENAME_BYTES {
-                                    return Err(StoreError::ScopeLimitExceeded(format!(
-                                        "redacted JSON object keys ({dkb} B) exceeded MAX_KEY_RENAME_BYTES ({MAX_KEY_RENAME_BYTES} B)"
-                                    )));
-                                }
-                                if collision_objs.len() >= MAX_COLLISION_OBJS {
-                                    return Err(StoreError::ScopeLimitExceeded(format!(
-                                        "redacted JSON collision objects exceeded cap ({MAX_COLLISION_OBJS})"
-                                    )));
-                                }
-                                planned_rename_scan =
-                                    planned_rename_scan.saturating_add(obj_end - os);
-                                if planned_rename_scan > max_planned_rename_scan {
-                                    return Err(StoreError::ScopeLimitExceeded(format!(
-                                        "planned key-rename scan ({planned_rename_scan} B) exceeded cap ({max_planned_rename_scan} B)"
-                                    )));
-                                }
-                                collision_objs.push(os);
-                            }
-                        }
-                    }
-                    Some(&b',') => {
-                        pos += 1;
-                    }
-                    Some(&b'"') => {
-                        let k_start = pos;
-                        let k_end = json_end(s, k_start);
-                        pos = k_end;
-                        json_blanks(s, &mut pos);
-                        if bytes.get(pos) == Some(&b':') {
-                            pos += 1;
-                        } else {
-                            stack.pop();
-                            continue;
-                        }
-                        json_blanks(s, &mut pos);
-                        let val_start = pos;
-                        let (key_str, _) = decode_key_prefix(s, Some((k_start, k_end)), &mut kbuf);
-                        let action = hook.on_field(state, key_str, s, val_start);
-                        let obj_cm = *content_mode;
-                        if obj_cm {
-                            *key_count = key_count.saturating_add(1);
-                            match &action {
-                                FieldAction::OmitField => {
-                                    let k_raw = &bytes[k_start + 1..k_end.saturating_sub(1)];
-                                    let dlen = if !k_raw.contains(&b'\\') {
-                                        k_raw.len()
-                                    } else {
-                                        json_string_decoded_len(k_raw)
-                                    };
-                                    *decoded_key_bytes = decoded_key_bytes.saturating_add(dlen);
-                                }
-                                FieldAction::ReplaceLiteral(_) | FieldAction::Recurse { .. } => {
-                                    let (redacts, dlen) = check_key_redacts_and_len(
-                                        s,
-                                        k_start,
-                                        k_end,
-                                        known,
-                                        &mut dummy,
-                                        &mut check_buf,
-                                        budget,
-                                    )?;
-                                    *decoded_key_bytes = decoded_key_bytes.saturating_add(dlen);
-                                    if redacts {
-                                        *has_redacted_key = true;
-                                    }
-                                }
-                            }
-                        }
-                        match action {
-                            FieldAction::OmitField | FieldAction::ReplaceLiteral(_) => {
-                                skip_json_value(s, &mut pos);
-                            }
-                            FieldAction::Recurse {
-                                replace_sub: _,
-                                content_mode: child_cm,
-                                child_state,
-                            } => {
-                                cur_val = Some((child_cm, child_state));
-                            }
-                        }
-                    }
-                    _ => {
-                        stack.pop();
-                    }
-                }
-            }
-            Some(KeyScanFrame::Array {
-                content_mode,
-                state,
-            }) => {
-                json_blanks(s, &mut pos);
-                match bytes.get(pos) {
-                    Some(&b']') => {
-                        pos += 1;
-                        stack.pop();
-                    }
-                    Some(&b',') => {
-                        pos += 1;
-                    }
-                    None => {
-                        stack.pop();
-                    }
-                    _ => {
-                        let elem_start = pos;
-                        match hook.on_array_element(state, s, elem_start) {
-                            ArrayElementAction::Skip => {
-                                skip_json_value(s, &mut pos);
-                            }
-                            ArrayElementAction::Recurse(elem_state) => {
-                                cur_val = Some((*content_mode, elem_state));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    collision_objs.sort_unstable();
-    Ok(KeyScanPlan {
-        any_redacted_key_in_line,
-        collision_objs,
-    })
-}
-
-/// Computes exact `renamed_map` `#2`/`#3` collision-deduplicated names for an object in
-/// `collision_objs`. Defensively enforces `MAX_KEY_RENAME_BYTES (2 MiB)` and handles `> 4 KiB`
-/// keys without truncation.
-pub(super) fn plan_object_key_renames(
-    s: &str,
-    obj_start: usize,
-    known: &Known,
-    budget: &VerifyBudget,
-) -> StoreResult<Vec<String>> {
-    let mut raw_keys: Vec<(bool, String)> = Vec::new();
-    let mut total_key_bytes = 0usize;
-    let bytes = s.as_bytes();
-    let mut i = obj_start + 1;
-    let mut kbuf = String::new();
-    let mut dummy = known.scratch();
-    loop {
-        json_blanks(s, &mut i);
-        match bytes.get(i) {
-            Some(&b'}') | None => break,
-            Some(&b'"') => {
-                let k_end = json_end(s, i);
-                let k_raw = &bytes[i + 1..k_end.saturating_sub(1)];
-                kbuf.clear();
-                let mut kp = 0usize;
-                decode_json_string_chunk(k_raw, &mut kp, &mut kbuf, SMALL_KEY_LIMIT);
-                if kp >= k_raw.len() {
-                    total_key_bytes = total_key_bytes.saturating_add(kbuf.len());
-                    if total_key_bytes > MAX_KEY_RENAME_BYTES {
-                        return Err(StoreError::ScopeLimitExceeded(format!(
-                            "object key rename exceeded MAX_KEY_RENAME_BYTES ({MAX_KEY_RENAME_BYTES} B)"
-                        )));
-                    }
-                    let k_found = find(&kbuf, &mut dummy);
-                    if let Some(redacted) = apply(&kbuf, &k_found, known) {
-                        raw_keys.push((true, redacted));
-                    } else {
-                        raw_keys.push((false, kbuf.clone()));
-                    }
-                } else {
-                    let decoded_len = json_string_decoded_len(k_raw);
-                    total_key_bytes = total_key_bytes.saturating_add(decoded_len);
-                    if total_key_bytes > MAX_KEY_RENAME_BYTES {
-                        return Err(StoreError::ScopeLimitExceeded(format!(
-                            "object key rename exceeded MAX_KEY_RENAME_BYTES ({MAX_KEY_RENAME_BYTES} B)"
-                        )));
-                    }
-                    let mut orig = String::with_capacity(decoded_len);
-                    let mut p = 0usize;
-                    decode_json_string_chunk(k_raw, &mut p, &mut orig, usize::MAX);
-                    let mut scrubbed_bytes = Vec::with_capacity(decoded_len);
-                    scrub_stream(
-                        JsonInnerSource::new(k_raw),
-                        known,
-                        Sink::Raw,
-                        budget,
-                        &mut scrubbed_bytes,
-                    )?;
-                    let scrubbed = String::from_utf8(scrubbed_bytes)
-                        .map_err(|e| StoreError::Io(e.into()))?;
-                    let changed = scrubbed != orig;
-                    raw_keys.push((changed, scrubbed));
-                }
-                i = k_end;
-                json_blanks(s, &mut i);
-                if bytes.get(i) != Some(&b':') {
-                    break;
-                }
-                i += 1;
-                skip_json_value(s, &mut i);
-                json_blanks(s, &mut i);
-                if bytes.get(i) == Some(&b',') {
-                    i += 1;
-                }
-            }
-            _ => break,
-        }
-    }
-    Ok(resolve_renamed_keys(
-        raw_keys.iter().map(|(c, n)| (*c, n.as_str())),
-    ))
-}
-
-// ---- Unified Iterative Pass-2 Streaming Redactor (`MAX_STACK = 1024`, `JsonStreamHook`, `hook_only`) --------
-
-fn stream_normalized_json_string(
-    raw_token: &[u8],
-    raw_inner: &[u8],
-    scratch: &mut String,
-    out: &mut impl Write,
-) -> StoreResult<()> {
-    if !has_lone_surrogate(raw_inner) {
-        return write_bytes(out, raw_token);
-    }
-    write_bytes(out, b"\"")?;
-    let mut p = 0usize;
-    while p < raw_inner.len() {
-        scratch.clear();
-        decode_json_string_chunk(raw_inner, &mut p, scratch, STREAM_STRING_WINDOW_BYTES);
-        write_json_escaped(scratch, out)?;
-    }
-    write_bytes(out, b"\"")
-}
-
-fn stream_source_hook_only<S: DecodedSource>(
-    mut src: S,
-    scratch: &mut String,
-    out: &mut impl Write,
-) -> StoreResult<()> {
-    write_bytes(out, b"\"")?;
-    loop {
-        scratch.clear();
-        if !src.fill(scratch, STREAM_STRING_WINDOW_BYTES)? {
-            break;
-        }
-        write_json_escaped(scratch, out)?;
-    }
-    write_bytes(out, b"\"")
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_object_key(
-    s: &str,
-    k_start: usize,
-    k_end: usize,
-    renamed_keys: Option<&[String]>,
-    key_idx: usize,
-    any_redacted_key_in_line: bool,
-    content_mode: bool,
-    known: Option<&Known>,
-    budget: &VerifyBudget,
-    key_buf: &mut String,
-    scratch: &mut String,
-    out: &mut impl Write,
-) -> StoreResult<()> {
-    if let Some(names) = renamed_keys {
-        return write_json_quoted(&names[key_idx], out);
-    }
-    let bytes = s.as_bytes();
-    let raw_token = &bytes[k_start..k_end];
-    let k_raw = &bytes[k_start + 1..k_end.saturating_sub(1)];
-    let Some(known) = known.filter(|_| any_redacted_key_in_line && content_mode) else {
-        return stream_normalized_json_string(raw_token, k_raw, scratch, out);
-    };
-
-    // Inline key scrubbing (covers single-key objects & any non-collision object when line has a redacted key).
-    let (key_str, key_truncated) = decode_key_prefix(s, Some((k_start, k_end)), key_buf);
-    if !key_truncated {
-        if key_str.len() >= 3 && known.may_change(key_str) {
-            let mut dummy = known.scratch();
-            let k_found = find(key_str, &mut dummy);
-            if let Some(redacted) = apply(key_str, &k_found, known) {
-                return write_json_quoted(&redacted, out);
-            }
-        }
-        if has_lone_surrogate(k_raw) {
-            write_json_quoted(key_str, out)
-        } else {
-            write_bytes(out, raw_token)
-        }
-    } else {
-        write_bytes(out, b"\"")?;
-        scrub_stream(JsonInnerSource::new(k_raw), known, Sink::JsonEscaped, budget, out)?;
-        write_bytes(out, b"\"")
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_json_string_value(
-    s: &str,
-    start: usize,
-    end: usize,
-    key_span: Option<(usize, usize)>,
-    is_image: bool,
-    content_mode: bool,
-    replace_sub: Option<(usize, usize, &'static str)>,
-    known: Option<&Known>,
-    budget: &VerifyBudget,
-    key_buf: &mut String,
-    scratch: &mut String,
-    out: &mut impl Write,
-) -> StoreResult<()> {
-    let bytes = s.as_bytes();
-    let raw_token = &bytes[start..end];
-    let raw_inner = &bytes[start + 1..end.saturating_sub(1)];
-    let (key_str, key_truncated) = decode_key_prefix(s, key_span, key_buf);
-
-    // Resolve `replace_sub` needle length cleanly (0-byte needle is a no-op).
-    let active_replace = replace_sub.and_then(|(svs, sve, repl)| {
-        if bytes.get(svs) != Some(&b'"') || sve <= svs + 2 {
-            return None;
-        }
-        let needle_raw = &bytes[svs + 1..sve - 1];
-        let needle_len = if !needle_raw.contains(&b'\\') {
-            needle_raw.len()
-        } else {
-            json_string_decoded_len(needle_raw)
-        };
-        (needle_len > 0).then_some((needle_raw, needle_len, repl))
-    });
-
-    if active_replace.is_none()
-        && ((is_image && !key_truncated && key_str == "data")
-            || (raw_inner.starts_with(b"data:image/")
-                && data_url(&s[start + 1..end.saturating_sub(1)])))
-    {
-        return stream_normalized_json_string(raw_token, raw_inner, scratch, out);
-    }
-
-    // Hook-only mode (`scrub_secrets == false`): run only `replace_sub` + lone-surrogate normalization.
-    let Some(known) = known else {
-        let Some((needle_raw, needle_len, repl)) = active_replace else {
-            return stream_normalized_json_string(raw_token, raw_inner, scratch, out);
-        };
-        if raw_inner.len() <= STREAM_SMALL_STRING_BYTES && needle_len <= SMALL_NEEDLE_LIMIT {
-            scratch.clear();
-            let mut p = 0usize;
-            decode_json_string_chunk(raw_inner, &mut p, scratch, usize::MAX);
-            let mut needle_buf = String::with_capacity(needle_len);
-            let mut np = 0usize;
-            decode_json_string_chunk(needle_raw, &mut np, &mut needle_buf, usize::MAX);
-            if scratch.contains(&needle_buf) {
-                let replaced = scratch.replace(&needle_buf, repl);
-                return write_json_quoted(&replaced, out);
-            }
-            return if has_lone_surrogate(raw_inner) {
-                write_json_quoted(scratch, out)
-            } else {
-                write_bytes(out, raw_token)
-            };
-        }
-        return if needle_len <= SMALL_NEEDLE_LIMIT {
-            let mut needle_buf = String::with_capacity(needle_len);
-            let mut np = 0usize;
-            decode_json_string_chunk(needle_raw, &mut np, &mut needle_buf, usize::MAX);
-            stream_source_hook_only(SmallReplaceSource::new(raw_inner, needle_buf, repl), scratch, out)
-        } else {
-            stream_source_hook_only(
-                RollingReplaceSource::new(raw_inner, needle_raw, repl, budget),
-                scratch,
-                out,
-            )
-        };
-    };
-
-    // Single-buffer small-string path (preserving `<= 256 KiB` behavior when needle `<= 32 KiB`).
-    if raw_inner.len() <= STREAM_SMALL_STRING_BYTES
-        && active_replace.is_none_or(|(_, nlen, _)| nlen <= SMALL_NEEDLE_LIMIT)
-    {
-        scratch.clear();
-        let mut p = 0usize;
-        decode_json_string_chunk(raw_inner, &mut p, scratch, usize::MAX);
-        let mut section_replaced = false;
-        if let Some((needle_raw, needle_len, repl)) = active_replace {
-            let mut needle_buf = String::with_capacity(needle_len);
-            let mut np = 0usize;
-            decode_json_string_chunk(needle_raw, &mut np, &mut needle_buf, usize::MAX);
-            if scratch.contains(&needle_buf) {
-                *scratch = scratch.replace(&needle_buf, repl);
-                section_replaced = true;
-            }
-        }
-        if data_url(scratch)
-            || is_marker(scratch)
-            || (content_mode && !key_truncated && contextual_identifier(key_str, scratch))
-        {
-            return if section_replaced || has_lone_surrogate(raw_inner) {
-                write_json_quoted(scratch, out)
-            } else {
-                write_bytes(out, raw_token)
-            };
-        }
-        let mut dummy = known.scratch();
-        let found = find(scratch, &mut dummy);
-        if content_mode && !key_truncated && secret_field(key_str, scratch) {
-            if field_reference(scratch) && !found.redacts() {
-                return if section_replaced || has_lone_surrogate(raw_inner) {
-                    write_json_quoted(scratch, out)
-                } else {
-                    write_bytes(out, raw_token)
-                };
-            }
-            return write_bytes(out, b"\"[REDACTED]\"");
-        }
-        return if let Some(replaced) = apply(scratch, &found, known) {
-            write_json_quoted(&replaced, out)
-        } else if section_replaced || has_lone_surrogate(raw_inner) {
-            write_json_quoted(scratch, out)
-        } else {
-            write_bytes(out, raw_token)
-        };
-    }
-
-    // Streaming path (`raw_inner > 256 KiB` OR `decoded_needle_len > 32 KiB`).
-    if content_mode
-        && !key_truncated
-        && raw_inner.len() > STREAM_SMALL_STRING_BYTES
-        && secret_name(key_str)
-        && !key_str.eq_ignore_ascii_case("key")
-    {
-        return write_bytes(out, b"\"[REDACTED]\"");
-    }
-
-    write_bytes(out, b"\"")?;
-    match active_replace {
-        None => {
-            scrub_stream(JsonInnerSource::new(raw_inner), known, Sink::JsonEscaped, budget, out)?;
-        }
-        Some((needle_raw, needle_len, repl)) if needle_len <= SMALL_NEEDLE_LIMIT => {
-            let mut needle_buf = String::with_capacity(needle_len);
-            let mut np = 0usize;
-            decode_json_string_chunk(needle_raw, &mut np, &mut needle_buf, usize::MAX);
-            scrub_stream(
-                SmallReplaceSource::new(raw_inner, needle_buf, repl),
-                known,
-                Sink::JsonEscaped,
-                budget,
-                out,
-            )?;
-        }
-        Some((needle_raw, _, repl)) => {
-            scrub_stream(
-                RollingReplaceSource::new(raw_inner, needle_raw, repl, budget),
-                known,
-                Sink::JsonEscaped,
-                budget,
-                out,
-            )?;
-        }
-    }
-    write_bytes(out, b"\"")
-}
-
-enum ScrubFrame<S> {
-    Object {
-        state: S,
-        is_image: bool,
+pub(super) fn scan_names<H: JsonStreamHook>(line: &str, hook: &H, known: &Known) -> StoreResult<Names> {
+    struct Object {
+        start: usize,
         content_mode: bool,
-        first_field: bool,
-        key_idx: usize,
-        renamed_keys: Option<Vec<String>>,
-    },
-    Array {
-        state: S,
-        key_span: Option<(usize, usize)>,
-        is_image: bool,
-        content_mode: bool,
-        replace_sub: Option<(usize, usize, &'static str)>,
-        first_elem: bool,
-    },
-}
-
-struct PendingScrubValue<S> {
-    key_span: Option<(usize, usize)>,
-    is_image: bool,
-    content_mode: bool,
-    replace_sub: Option<(usize, usize, &'static str)>,
-    state: S,
-}
-
-/// Unified zero-DOM Pass-2 streaming JSON redactor (`MAX_STACK = 1024`, strictly `O(N)`).
-/// Pass `known = Some(known)` for full secret redaction + hook, or `known = None` for `hook_only`
-/// mode (runs ONLY `hook` + lone-surrogate normalization with zero secret scrubbing).
-pub(super) fn stream_scrub_json_line_with_hook<H: JsonStreamHook>(
-    line: &str,
-    hook: &H,
-    known: Option<&Known>,
-    out: &mut impl Write,
-) -> StoreResult<()> {
-    let budget = VerifyBudget::new(line.len().saturating_mul(4).saturating_add(65_536));
-    let Some(image_objs) = validate_and_collect_image_objs(line) else {
-        if let Some(replacement) = hook.on_invalid_json(line) {
-            return write_bytes(out, &replacement);
-        }
-        // Invalid JSON fallback: stream directly into `out` without a 32-64 MiB intermediate buffer.
-        let Some(known) = known else {
-            return write_json_quoted(line, out);
-        };
-        if line.len() <= STREAM_SMALL_STRING_BYTES {
-            let mut dummy = known.scratch();
-            let found = find(line, &mut dummy);
-            return match apply(line, &found, known) {
-                Some(scrubbed) => write_json_quoted(&scrubbed, out),
-                None => write_json_quoted(line, out),
-            };
-        }
-        write_bytes(out, b"\"")?;
-        scrub_stream(PlainSource::new(line), known, Sink::JsonEscaped, &budget, out)?;
-        return write_bytes(out, b"\"");
-    };
-
-    let bytes = line.as_bytes();
-    let mut pos = 0usize;
-    json_blanks(line, &mut pos);
-    if bytes.get(pos) != Some(&b'{')
-        && let Some(replacement) = hook.on_non_object_root(line)
-    {
-        return write_bytes(out, &replacement);
+        fields: usize,
+        bytes: usize,
+        redacted: bool,
     }
-
-    // Pre-scan keys BEFORE emitting byte 0 so bomb/overflow lines fail closed cleanly.
-    let key_plan = match known {
-        Some(k) => scan_redacted_key_objects(line, hook, k, &budget)?,
-        None => KeyScanPlan {
-            any_redacted_key_in_line: false,
-            collision_objs: Vec::new(),
-        },
+    let too_much = |what: &str, n: usize, cap: usize| {
+        Err(StoreError::ScopeLimitExceeded(format!("redacted JSON {what} ({n}) exceeded cap ({cap})")))
     };
+    let most_scan = line.len().saturating_mul(8).saturating_add(1_048_576);
+    let mut planned_scan = 0usize;
+    let mut names = Names::default();
+    let mut objects: Vec<Object> = Vec::new();
+    let mut walk = Walk::new(line, hook, Vec::new());
+    while let Some(event) = walk.next(line, hook) {
+        match event {
+            Event::Object { start, content_mode, .. } => {
+                objects.push(Object { start, content_mode, fields: 0, bytes: 0, redacted: false });
+            }
+            Event::Field { start, end, value, .. } => {
+                let object = objects.last_mut().expect("a field is in an object");
+                if object.content_mode {
+                    let raw = &line[start + 1..end - 1];
+                    object.fields += 1;
+                    object.bytes = object.bytes.saturating_add(json_string_decoded_len(raw.as_bytes()));
+                    object.redacted |= !matches!(value, FieldValue::Omitted) && scrub_name(raw, known).is_some();
+                }
+            }
+            Event::ObjectEnd { end, .. } => {
+                let object = objects.pop().expect("an object that ends has started");
+                names.any_redacted |= object.redacted;
+                if !object.redacted || object.fields < 2 {
+                    continue;
+                }
+                if object.bytes > MAX_KEY_RENAME_BYTES {
+                    return too_much("names of an object", object.bytes, MAX_KEY_RENAME_BYTES);
+                }
+                if names.collision_objs.len() >= MAX_COLLISION_OBJS {
+                    return too_much("objects", names.collision_objs.len(), MAX_COLLISION_OBJS);
+                }
+                planned_scan = planned_scan.saturating_add(end - object.start);
+                if planned_scan > most_scan {
+                    return too_much("names to read again", planned_scan, most_scan);
+                }
+                names.collision_objs.push(object.start);
+            }
+            _ => {}
+        }
+    }
+    names.collision_objs.sort_unstable();
+    Ok(names)
+}
 
-    let root_cm = hook.root_content_mode();
-    let root_state = if bytes.get(pos) == Some(&b'{') {
-        hook.root_state(line, pos)
-    } else {
-        H::ObjState::default()
-    };
-
-    let mut stack: Vec<ScrubFrame<H::ObjState>> = Vec::new();
-    let mut scratch = String::with_capacity(STREAM_STRING_WINDOW_BYTES + 256);
-    let mut key_buf = String::new();
-    let mut cur_val = Some(PendingScrubValue {
-        key_span: None,
-        is_image: false,
-        content_mode: root_cm,
-        replace_sub: None,
-        state: root_state,
-    });
-
+/// The names of all fields of the object at `obj_start`, without two that became the same.
+pub(super) fn renamed_names(line: &str, obj_start: usize, known: &Known) -> Vec<String> {
+    let mut names: Vec<(bool, String)> = Vec::new();
+    let mut at = obj_start + 1;
     loop {
-        if let Some(pending) = cur_val.take() {
-            json_blanks(line, &mut pos);
-            let Some(&first) = bytes.get(pos) else {
-                break;
-            };
-            match first {
-                b'"' => {
-                    let start = pos;
-                    let end = json_end(line, start);
-                    pos = end;
-                    emit_json_string_value(
-                        line,
-                        start,
-                        end,
-                        pending.key_span,
-                        pending.is_image,
-                        pending.content_mode,
-                        pending.replace_sub,
-                        known,
-                        &budget,
-                        &mut key_buf,
-                        &mut scratch,
-                        out,
-                    )?;
-                }
-                b'{' => {
-                    let obj_start = pos;
-                    let is_img = image_objs.binary_search(&obj_start).is_ok();
-                    let renamed_keys = match known {
-                        Some(k)
-                            if pending.content_mode
-                                && key_plan.collision_objs.binary_search(&obj_start).is_ok() =>
-                        {
-                            Some(plan_object_key_renames(line, obj_start, k, &budget)?)
-                        }
-                        _ => None,
-                    };
-                    pos += 1;
-                    write_bytes(out, b"{")?;
-                    let mut first_field = true;
-                    if let Some(prefix) = hook.on_object_start(&pending.state)
-                        && !prefix.is_empty()
-                    {
-                        write_bytes(out, &prefix)?;
-                        first_field = false;
-                    }
-                    stack.push(ScrubFrame::Object {
-                        state: pending.state,
-                        is_image: is_img,
-                        content_mode: pending.content_mode,
-                        first_field,
-                        key_idx: 0,
-                        renamed_keys,
-                    });
-                }
-                b'[' => {
-                    pos += 1;
-                    write_bytes(out, b"[")?;
-                    stack.push(ScrubFrame::Array {
-                        state: pending.state,
-                        key_span: pending.key_span,
-                        is_image: pending.is_image,
-                        content_mode: pending.content_mode,
-                        replace_sub: pending.replace_sub,
-                        first_elem: true,
-                    });
-                }
-                _ => {
-                    let start = pos;
-                    while bytes.get(pos).is_some_and(|c| !b",]} \t\r\n".contains(c)) {
-                        pos += 1;
-                    }
-                    write_bytes(out, &bytes[start..pos])?;
-                }
-            }
-            continue;
+        while line.as_bytes()[at] == b',' || line.as_bytes()[at].is_ascii_whitespace() {
+            at += 1;
         }
-
-        match stack.last_mut() {
-            None => break,
-            Some(ScrubFrame::Object {
-                state,
-                is_image,
-                content_mode,
-                first_field,
-                key_idx,
-                renamed_keys,
-            }) => {
-                json_blanks(line, &mut pos);
-                match bytes.get(pos) {
-                    Some(&b'}') => {
-                        pos += 1;
-                        if let Some(tail) = hook.on_object_end(state, *first_field)
-                            && !tail.is_empty()
-                        {
-                            if !*first_field && !tail.starts_with(b",") {
-                                write_bytes(out, b",")?;
-                            }
-                            write_bytes(out, &tail)?;
-                        }
-                        write_bytes(out, b"}")?;
-                        stack.pop();
-                    }
-                    Some(&b',') => {
-                        pos += 1;
-                    }
-                    Some(&b'"') => {
-                        let k_start = pos;
-                        let k_end = json_end(line, k_start);
-                        pos = k_end;
-                        json_blanks(line, &mut pos);
-                        if bytes.get(pos) == Some(&b':') {
-                            pos += 1;
-                        } else {
-                            write_bytes(out, b"}")?;
-                            stack.pop();
-                            continue;
-                        }
-                        json_blanks(line, &mut pos);
-                        let val_start = pos;
-                        let (key_str, _) = decode_key_prefix(line, Some((k_start, k_end)), &mut key_buf);
-                        let action = hook.on_field(state, key_str, line, val_start);
-                        let cur_key_idx = *key_idx;
-                        *key_idx += 1;
-
-                        match action {
-                            FieldAction::OmitField => {
-                                skip_json_value(line, &mut pos);
-                            }
-                            FieldAction::ReplaceLiteral(lit) => {
-                                if !*first_field {
-                                    write_bytes(out, b",")?;
-                                }
-                                *first_field = false;
-                                emit_object_key(
-                                    line,
-                                    k_start,
-                                    k_end,
-                                    renamed_keys.as_deref(),
-                                    cur_key_idx,
-                                    key_plan.any_redacted_key_in_line,
-                                    *content_mode,
-                                    known,
-                                    &budget,
-                                    &mut key_buf,
-                                    &mut scratch,
-                                    out,
-                                )?;
-                                write_bytes(out, b":")?;
-                                skip_json_value(line, &mut pos);
-                                write_bytes(out, &lit)?;
-                            }
-                            FieldAction::Recurse {
-                                replace_sub,
-                                content_mode: child_cm,
-                                child_state,
-                            } => {
-                                if !*first_field {
-                                    write_bytes(out, b",")?;
-                                }
-                                *first_field = false;
-                                emit_object_key(
-                                    line,
-                                    k_start,
-                                    k_end,
-                                    renamed_keys.as_deref(),
-                                    cur_key_idx,
-                                    key_plan.any_redacted_key_in_line,
-                                    *content_mode,
-                                    known,
-                                    &budget,
-                                    &mut key_buf,
-                                    &mut scratch,
-                                    out,
-                                )?;
-                                write_bytes(out, b":")?;
-                                cur_val = Some(PendingScrubValue {
-                                    key_span: Some((k_start, k_end)),
-                                    is_image: *is_image,
-                                    content_mode: child_cm,
-                                    replace_sub,
-                                    state: child_state,
-                                });
-                            }
-                        }
-                    }
-                    _ => {
-                        write_bytes(out, b"}")?;
-                        stack.pop();
-                    }
-                }
-            }
-            Some(ScrubFrame::Array {
-                state,
-                key_span,
-                is_image,
-                content_mode,
-                replace_sub,
-                first_elem,
-            }) => {
-                json_blanks(line, &mut pos);
-                match bytes.get(pos) {
-                    Some(&b']') => {
-                        pos += 1;
-                        write_bytes(out, b"]")?;
-                        stack.pop();
-                    }
-                    Some(&b',') => {
-                        pos += 1;
-                    }
-                    None => {
-                        write_bytes(out, b"]")?;
-                        stack.pop();
-                    }
-                    _ => {
-                        let elem_start = pos;
-                        match hook.on_array_element(state, line, elem_start) {
-                            ArrayElementAction::Skip => {
-                                skip_json_value(line, &mut pos);
-                            }
-                            ArrayElementAction::Recurse(elem_state) => {
-                                if !*first_elem {
-                                    write_bytes(out, b",")?;
-                                }
-                                *first_elem = false;
-                                cur_val = Some(PendingScrubValue {
-                                    key_span: *key_span,
-                                    is_image: *is_image,
-                                    content_mode: *content_mode,
-                                    replace_sub: *replace_sub,
-                                    state: elem_state,
-                                });
-                            }
-                        }
-                    }
-                }
-            }
+        if line.as_bytes()[at] != b'"' {
+            return resolve_renamed_keys(names.iter().map(|(changed, name)| (*changed, name.as_str())));
         }
+        let end = json_end(line, at);
+        let raw = &line[at + 1..end - 1];
+        names.push(match scrub_name(raw, known) {
+            Some(name) => (true, name),
+            None => (false, json_text(raw, String::new()).read.into_owned()),
+        });
+        at = end;
+        json_blanks(line, &mut at);
+        at += 1; // colon
+        skip_json_value(line, &mut at);
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -3331,7 +1976,7 @@ mod tests {
     }
 
     #[test]
-    fn replace_sub_zero_small_utf8_100kib_300kib_and_budget_bomb() {
+    fn replace_sub_zero_small_utf8_100kib_and_300kib() {
         let repl = "[section omitted]";
         let secret = "sk-proj-REPLSUBSECRET0123456789ABCDEF";
 
@@ -3340,16 +1985,18 @@ mod tests {
         let big_plain = format!("{} {secret}", "z".repeat(270 * 1024));
         let out0 = run_replace_sub("", &big_plain, repl);
         assert!(!out0.contains(secret));
-        assert!(out0.contains("[REDACTED:API_KEY]"));
+        assert!(out0.ends_with(" more bytes not shown]"));
 
         // 2. 6 B needle ("section", substring of repl "[section omitted]") — zero double-replacement
         //    and multi-byte UTF-8 "ab中cd" straddling the 64 KiB boundary — zero panic!
         let mut utf8_hay = "x".repeat(65_530);
         utf8_hay.push_str("ab中cd");
         utf8_hay.push_str("section");
-        utf8_hay.push_str(&"y".repeat(210 * 1024));
+        utf8_hay.push_str(&"y".repeat(100 * 1024));
         utf8_hay.push_str("section");
         utf8_hay.push_str(secret);
+        utf8_hay.push(' ');
+        utf8_hay.push_str(&"y".repeat(110 * 1024));
         let out6 = run_replace_sub("section", &utf8_hay, repl);
         assert_eq!(out6.matches(repl).count(), 2);
         assert!(out6.contains("ab中cd"));
@@ -3385,27 +2032,7 @@ mod tests {
         assert_eq!(out_300k.matches(repl).count(), 1);
         assert!(!out_300k.contains("BIG_SEC_"));
         assert!(!out_300k.contains(secret));
-        assert!(out_300k.ends_with(&tail_300k));
-
-        // 5. Rolling-hash verification budget bomb fails closed BEFORE emitting candidate match bytes
-        let needle_40k = "A".repeat(40 * 1024);
-        let hay_80k = "A".repeat(80 * 1024);
-        let tiny_budget = VerifyBudget::new(1024); // < 40 KiB forces budget exhaustion during verify_match
-        let mut src = RollingReplaceSource::new(
-            hay_80k.as_bytes(),
-            needle_40k.as_bytes(),
-            repl,
-            &tiny_budget,
-        );
-        let mut out_chunk = String::new();
-        let err = src
-            .fill(&mut out_chunk, STREAM_STRING_WINDOW_BYTES)
-            .expect_err("expected ScopeLimitExceeded when verification budget exhausted");
-        assert!(matches!(err, StoreError::ScopeLimitExceeded(_)));
-        assert!(
-            out_chunk.is_empty(),
-            "must fail closed before emitting any candidate match byte"
-        );
+        assert!(out_300k.starts_with("pre_[section omitted]_post [REDACTED:API_KEY] ZZZ") && out_300k.ends_with(&tail_300k));
     }
 
     struct StringsModeHook;
@@ -3564,16 +2191,16 @@ mod tests {
     }
 
     #[test]
-    fn invalid_json_over_256kib_streams_escaped_and_redacted() {
+    fn invalid_json_over_256kib_shows_its_head_escaped_and_redacted() {
         let secret = "sk-proj-INVALIDJSON0123456789ABCDEF";
-        let line = format!("not json \"quoted\"\n{} {secret}", "a".repeat(270 * 1024));
+        let line = format!("not json \"quoted\"\n{secret} {} {secret}", "a".repeat(270 * 1024));
         let mut scope = std_scope();
         scope.discover(&line).unwrap();
         let out = scope.scrub_line_with_hook(&line, &NoopHook).unwrap();
         let v: Value = serde_json::from_str(&out).unwrap();
         let s = v.as_str().unwrap();
-        assert!(s.starts_with("not json \"quoted\"\n"));
+        assert!(s.starts_with("not json \"quoted\"\n[REDACTED:API_KEY] aaa"));
         assert!(!s.contains(secret));
-        assert!(s.contains("[REDACTED:API_KEY]"));
+        assert!(s.ends_with(" more bytes not shown]"));
     }
 }

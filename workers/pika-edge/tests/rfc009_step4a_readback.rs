@@ -2367,7 +2367,9 @@ async fn step4a5_raw_hook_only_key_order_safe_image_and_compressible_32mib_expor
     let sid_32m = "sess-export-32mib-comp";
     let skey_32m = format!("session:{sid_32m}");
     // Stage a 31 MiB highly compressible line (`"A".repeat(31 MiB)` -> zstd compresses to ~3 KiB!)
-    let big_line = user_msg("u32m", "2026-06-01T00:00:01Z", "A".repeat(31 * 1024 * 1024));
+    // in blocks that are each short enough to be read whole, so that the public gets all of it too
+    let block = json!({ "type": "text", "text": "A".repeat(250 * 1024) });
+    let big_line = user_msg("u32m", "2026-06-01T00:00:01Z", vec![block; 127]);
     let l0 = session_hdr(sid_32m, "2026-06-01T00:00:00Z", "/w/raw-img-exp");
     // Ingest line 0, then stage & commit line 1 via stage-line + batch!
     assert_eq!(

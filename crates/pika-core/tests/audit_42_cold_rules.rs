@@ -93,8 +93,9 @@ fn audit_42_first_use_of_the_rules_fits_its_memory() {
         scope.discover(&line).unwrap();
         let mut out = LeakCheck { values: &values, seen: Vec::with_capacity(32 * 1024), written: 0, markers: 0 };
         scope.scrub_line_streaming(&line, &BTreeSet::new(), &mut out).unwrap();
-        assert!(out.written > 30 * 1024 * 1024);
-        assert_eq!(out.markers, 3, "at the start, in the middle and at the end");
+        // the text is one string, of which the head is shown
+        assert!((192 * 1024..200 * 1024).contains(&out.written), "{} bytes are written", out.written);
+        assert_eq!(out.markers, 1, "at the start");
     };
     assert_mem_cap_sync(COLD_CAP, run);
     // the line itself takes little of that

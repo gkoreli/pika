@@ -10,10 +10,10 @@ use pika_core::read_pin::{
 };
 use pika_core::redact::json::{
     decode_json_string_chunk, decode_small_json_string, for_each_obj_field,
-    is_secret_field_value_with, json_blanks, json_end, write_json_quoted,
+    is_secret_field_value_with, json_blanks, json_end, json_string_decoded_len, write_json_quoted,
 };
 use pika_core::redact::{
-    ArrayElementAction, FieldAction, JsonScrubCursor, JsonStreamHook, NoopHook,
+    ArrayElementAction, FieldAction, JsonScrubCursor, JsonStreamHook, MAX_TEXT_BYTES, NoopHook,
     OwnedPikaOmitMemoryHook, PIKA_RULES, PikaObjState, PikaOmitMemoryHook, PikaScope, REDACTED,
     omit_private_preview_bounded,
 };
@@ -851,8 +851,10 @@ fn stream_rewrite_large_valid_json(
                 }
                 write_json_quoted(cut, out).map_err(|_| ReadError::new(500, "internal_error"))?;
             } else {
-                // Stream-scrub standalone JSON string in `<= 64 KiB` windows, cutting ONLY AFTER redaction!
-                if write_scrubbed_json_string_capped(slice, sc, MAX_TEXT_FIELD_CHARS, out)? {
+                // Cut ONLY AFTER redaction! Of a text over `MAX_TEXT_BYTES` that is only the head, which may have
+                // fewer characters than are allowed.
+                let head_only = json_string_decoded_len(inner.as_bytes()) > MAX_TEXT_BYTES;
+                if write_scrubbed_json_string_capped(slice, sc, MAX_TEXT_FIELD_CHARS, out)? || head_only {
                     *truncated = true;
                 }
             }
