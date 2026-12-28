@@ -1,0 +1,27 @@
+\documentclass{article}
+\usepackage{graphicx}
+\usepackage[hidelinks]{hyperref}
+\title{A small paper}
+\author{Pika}
+\date{}
+\begin{document}
+\maketitle
+
+\section{Start}\label{start}
+The first paragraph has some words that fill more than one line of the page, so that
+it is broken into several lines, and its source also has
+more than one line.
+
+% A comment that prints nothing.
+See \url{https://example.org/a} and Section~\ref{method}, on another page. An inline formula is $a^2 + b^2 = c^2$ here.
+
+\[ \int_0^1 x\,dx = \frac12 \]
+
+\input{parts/method}
+
+\begin{figure}[b]
+  \centering
+  \includegraphics[width=2cm]{dot.png}
+  \caption{A picture.}
+\end{figure}
+\end{document}

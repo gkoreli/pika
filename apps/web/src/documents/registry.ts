@@ -32,6 +32,7 @@ export type ModeLoaders = Partial<Record<KnownDocumentType, ModeLoader>>;
 export const MODE_LOADERS: ModeLoaders = {
 	text: late(() => import("./modes/text")),
 	typst: late(() => import("./modes/typst")),
+	latex: late(() => import("./modes/latex")),
 	table: late(() => import("./modes/table")),
 };
 
