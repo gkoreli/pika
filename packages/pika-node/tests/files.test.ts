@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, realpathSync, renameSync, statSync, symlinkSync, writeFileSync, rmSync, existsSync } from "node:fs";
+import { lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, statSync, symlinkSync, writeFileSync, rmSync, existsSync, utimesSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import type { Peer } from "../src/daemon.ts";
@@ -32,7 +32,7 @@ describe("files", () => {
     it("reads text and binary, and refuses large files", async () => {
         const text = join(root, "a.txt");
         writeFileSync(text, "héllo\n");
-        expect(await files.read(text)).toEqual({ encoding: "utf8", data: "héllo\n", stat: expect.objectContaining({ size: 7, hash: sha("héllo\n") }) });
+        expect(await files.read(text)).toEqual({ encoding: "utf8", data: "héllo\n", stat: expect.objectContaining({ size: 7, hash: sha("héllo\n") }), ...(realpathSync(text) === text ? {} : { realPath: realpathSync(text) }) });
         const binary = join(root, "b.bin");
         writeFileSync(binary, Buffer.from([0, 1, 255]));
         expect(await files.read(binary)).toMatchObject({ encoding: "base64", data: toBase64Url(new Uint8Array([0, 1, 255])) });
@@ -54,6 +54,126 @@ describe("files", () => {
         await files.write(path, Buffer.from("two"), { mtimeMs: created.mtimeMs, size: created.size });
         expect(readFileSync(path, "utf8")).toBe("two");
         expect(statSync(path).mode & 0o777).toBe(0o755);
+    });
+
+    it("accepts one of two writes made at once from the same content", async () => {
+        const path = join(root, "race.txt");
+        for (let round = 0; round < 50; round++) {
+            writeFileSync(path, "base");
+            const texts = ["one", "two", "three"];
+            const results = await Promise.all(texts.map(text => code(files.write(path, Buffer.from(text), { hash: sha("base") }))));
+            expect([...results].sort()).toEqual(["conflict", "conflict", "ok"]);
+            expect(readFileSync(path, "utf8")).toBe(texts[results.indexOf("ok")]);
+        }
+        // A refused write does not hold up the next one.
+        expect(await code(files.write(path, Buffer.from("next"), { hash: sha(readFileSync(path)) }))).toBe("ok");
+        rmSync(path);
+        expect((await Promise.all(["one", "two"].map(text => code(files.write(path, Buffer.from(text), { absent: true }))))).sort()).toEqual(["conflict", "ok"]);
+    });
+
+    it("does not write over what a program wrote while the new content was prepared", async () => {
+        // Node runs one step after another: whatever `write` awaits, the outside write below can come between.
+        let kept = 0;
+        for (let turn = 0; turn < 60; turn++) {
+            const path = join(root, "outside.txt");
+            writeFileSync(path, "base");
+            const saving = code(files.write(path, Buffer.from("mine"), { hash: sha("base") }));
+            for (let wait = 0; wait < turn; wait++) await new Promise(resolve => setImmediate(resolve));
+            const early = readFileSync(path, "utf8") === "base";
+            if (early) writeFileSync(path, "outside");
+            const result = await saving;
+            expect(readFileSync(path, "utf8")).toBe(early ? "outside" : "mine");
+            expect(result).toBe(early ? "conflict" : "ok");
+            if (early) kept++;
+        }
+        expect(kept).toBeGreaterThan(1);
+        expect(readdirSync(root).filter(name => name.endsWith(".tmp"))).toEqual([]);
+    });
+
+    it("tells in both times whether a file was replaced, also by the same text with its old time", async () => {
+        const path = join(root, "times.md");
+        writeFileSync(path, "text");
+        const { stat: first } = await files.read(path);
+        expect(first).toMatchObject({ mtimeMs: Math.floor(statSync(path).mtimeMs), ctimeMs: Math.floor(statSync(path).ctimeMs) });
+        await new Promise(resolve => setTimeout(resolve, 20));
+        const written = await files.write(path, Buffer.from("other"), { hash: sha("text") });
+        expect((await files.read(path)).stat).toEqual(written);
+        writeFileSync(path, "text");
+        utimesSync(path, new Date(first.mtimeMs), new Date(first.mtimeMs));
+        const { stat: back } = await files.read(path);
+        expect(back).toMatchObject({ mtimeMs: first.mtimeMs, hash: first.hash });
+        expect(back.ctimeMs).toBeGreaterThan(first.ctimeMs!);
+    });
+
+    it("names the commit of a checkout without a branch", async () => {
+        const repo = join(root, "detached");
+        mkdirSync(repo);
+        git(repo, "init", "-q");
+        writeFileSync(join(repo, "a.md"), "a");
+        git(repo, "add", "a.md");
+        git(repo, "commit", "-qm", "a");
+        expect(await files.gitStatus(repo)).toMatchObject({ branch: "main" });
+        expect(await files.gitStatus(repo)).not.toHaveProperty("head");
+        git(repo, "checkout", "-q", "--detach");
+        const status = await files.gitStatus(repo);
+        expect(status).not.toHaveProperty("branch");
+        expect(status.head).toMatch(/^[0-9a-f]{40}$/);
+    });
+
+    it("names the real file behind a link, so that two paths of one file are known as one", async () => {
+        writeFileSync(join(root, "real.md"), "text");
+        symlinkSync("real.md", join(root, "named.md"));
+        const { realPath } = await files.read(join(root, "named.md"));
+        expect(realPath).toBe(realpathSync(join(root, "real.md")));
+        expect(await files.read(realPath!)).not.toHaveProperty("realPath");
+    });
+
+    it("writes through a symbolic link and keeps the link", async () => {
+        const dir = join(root, "links");
+        mkdirSync(join(dir, "sub"), { recursive: true });
+        writeFileSync(join(dir, "sub", "AGENTS.md"), "one", { mode: 0o640 });
+        symlinkSync("sub/AGENTS.md", join(dir, "CLAUDE.md"));
+        symlinkSync("CLAUDE.md", join(dir, "twice.md"));
+        for (const [name, before, after] of [["CLAUDE.md", "one", "two"], ["twice.md", "two", "three"]] as const) {
+            await files.write(join(dir, name), Buffer.from(after), { hash: sha(before) });
+            expect(readFileSync(join(dir, "sub", "AGENTS.md"), "utf8")).toBe(after);
+        }
+        expect(readlinkSync(join(dir, "CLAUDE.md"))).toBe("sub/AGENTS.md");
+        expect(readlinkSync(join(dir, "twice.md"))).toBe("CLAUDE.md");
+        expect(statSync(join(dir, "sub", "AGENTS.md")).mode & 0o777).toBe(0o640);
+
+        // The link and the file it names are one file: only one of two writes at once is accepted.
+        const both = ["CLAUDE.md", "sub/AGENTS.md"].map(name => code(files.write(join(dir, name), Buffer.from(name), { hash: sha("three") })));
+        expect((await Promise.all(both)).sort()).toEqual(["conflict", "ok"]);
+
+        // A link to a file that does not exist yet creates that file.
+        symlinkSync("sub/new.md", join(dir, "dangling.md"));
+        await files.write(join(dir, "dangling.md"), Buffer.from("new"), { absent: true });
+        expect(lstatSync(join(dir, "dangling.md")).isSymbolicLink()).toBe(true);
+        expect(readFileSync(join(dir, "sub", "new.md"), "utf8")).toBe("new");
+
+        symlinkSync("loop-b", join(dir, "loop-a"));
+        symlinkSync("loop-a", join(dir, "loop-b"));
+        expect(await code(files.write(join(dir, "loop-a"), Buffer.from("x"), { absent: true }))).not.toBe("ok");
+        expect(await code(files.write(join(dir, "missing", "x.md"), Buffer.from("x"), { absent: true }))).toBe("not_found");
+    });
+
+    it("does not write through a link into the node's own directory, also when the target is missing", async () => {
+        const nodeHome = join(home.home, "protected");
+        const dir = join(root, "outside");
+        mkdirSync(nodeHome);
+        mkdirSync(dir);
+        writeFileSync(join(nodeHome, "config.json"), "{}");
+        const guarded = new Files({ uploads: join(nodeHome, "uploads"), nodeHome, userHome: home.home, log: () => {} });
+        symlinkSync(join(nodeHome, "config.json"), join(dir, "present"));
+        symlinkSync(join(nodeHome, "identity.json"), join(dir, "absent"));
+        symlinkSync("absent", join(dir, "chain"));
+        expect(await code(guarded.write(join(dir, "present"), Buffer.from("x"), { hash: sha("{}") }))).toBe("permission_denied");
+        expect(await code(guarded.write(join(dir, "absent"), Buffer.from("x"), { absent: true }))).toBe("permission_denied");
+        expect(await code(guarded.write(join(dir, "chain"), Buffer.from("x"), { absent: true }))).toBe("permission_denied");
+        expect(readFileSync(join(nodeHome, "config.json"), "utf8")).toBe("{}");
+        expect(existsSync(join(nodeHome, "identity.json"))).toBe(false);
+        guarded.shutdown();
     });
 
     it("uploads in order, numbers name clashes, and verifies the hash", async () => {
@@ -158,9 +278,9 @@ describe("files", () => {
         const list = (root: string, limit?: number) => files.request(peer, { type: "fs.list", id: "l", root, ...(limit ? { limit } : {}) });
 
         // Tracked and untracked, never ignored; relative to the root asked for, also below the top level.
-        expect(await list(repo)).toEqual({ source: "git", truncated: false, paths: [".gitignore", "src/a.ts", "src/deep/b ç.ts"] });
-        expect(await list(join(repo, "src"))).toEqual({ source: "git", truncated: false, paths: ["a.ts", "deep/b ç.ts"] });
-        expect(await list(repo, 2)).toEqual({ source: "git", truncated: true, paths: [".gitignore", "src/a.ts"] });
+        expect(await list(repo)).toEqual({ source: "git", truncated: false, paths: [".gitignore", "src/a.ts", "src/deep/b ç.ts"], realRoot: realpathSync(repo) });
+        expect(await list(join(repo, "src"))).toEqual({ source: "git", truncated: false, paths: ["a.ts", "deep/b ç.ts"], realRoot: realpathSync(join(repo, "src")) });
+        expect(await list(repo, 2)).toEqual({ source: "git", truncated: true, paths: [".gitignore", "src/a.ts"], realRoot: realpathSync(repo) });
 
         // Outside a work tree: a walk, breadth first, without .git and node_modules.
         const plain = join(home.home, "walked");
@@ -171,8 +291,8 @@ describe("files", () => {
         writeFileSync(join(plain, "sub", "node_modules", "skip.js"), "s");
         writeFileSync(join(plain, ".git", "HEAD"), "h");
         symlinkSync(join(plain, "sub"), join(plain, "loop"));
-        expect(await list(plain)).toEqual({ source: "walk", truncated: false, paths: ["loop", "z.txt", "sub/y.txt"] });
-        expect(await list(plain, 1)).toEqual({ source: "walk", truncated: true, paths: ["loop"] });
+        expect(await list(plain)).toEqual({ source: "walk", truncated: false, paths: ["loop", "z.txt", "sub/y.txt"], realRoot: realpathSync(plain) });
+        expect(await list(plain, 1)).toEqual({ source: "walk", truncated: true, paths: ["loop"], realRoot: realpathSync(plain) });
 
         expect(await code(list(join(plain, "z.txt")))).toBe("not_a_directory");
         expect(await code(list(join(plain, "missing")))).toBe("not_found");
@@ -280,7 +400,7 @@ describe("files", () => {
             expect(status.top).toBe(realpathSync(repo));
             expect(status.branch).toBe("main");
             expect(status.entries.map(entry => entry.path)).toEqual(["target.txt", "untracked.txt"]);
-            expect(await files.list(repo, 100)).toEqual({ source: "git", truncated: false, paths: ["target.txt", "untracked.txt"] });
+            expect(await files.list(repo, 100)).toEqual({ source: "git", truncated: false, paths: ["target.txt", "untracked.txt"], realRoot: realpathSync(repo) });
             expect(await code(files.gitStatus(nonRepo))).toBe("not_found");
         } finally {
             if (previousGitDir === undefined) delete process.env.GIT_DIR;

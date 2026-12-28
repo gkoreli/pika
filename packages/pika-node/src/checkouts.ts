@@ -145,7 +145,7 @@ export const inside = (path: string, dir: string): boolean => path === dir || pa
 const INTERNAL_HERDER_WORKTREE_RE = /(?:^|\/)\.git\/herder\/worktrees(?:\/|$)/;
 
 /**
- * Whether a git worktree is an ephemeral internal orchestration slot (Herder pooled `ro-*`/`rw-*` or
+ * Whether a git worktree is a Review copy or an ephemeral internal orchestration slot (Herder pooled `ro-*`/`rw-*` or
  * isolated subagent worker worktree under `<git-common-dir>/herder/worktrees/` or branch `pika/worker/*`).
  * Never matches the main worktree or user-created worktrees.
  */
@@ -157,6 +157,8 @@ export function isInternalOrchestrationWorktree(
     if (worktree.branch?.startsWith("pika/worker/")) return true;
     if (commonDir && inside(worktree.path, join(commonDir, "herder", "worktrees"))) return true;
     const normalizedPath = worktree.path.replace(/\\/g, "/");
+    if (/\/pika\/review\/[a-f0-9-]{36}\/tree$/.test(normalizedPath)
+        && (commonDir ? inside(worktree.path, join(commonDir, "pika", "review")) : normalizedPath.includes("/.git/pika/review/"))) return true;
     return INTERNAL_HERDER_WORKTREE_RE.test(normalizedPath);
 }
 

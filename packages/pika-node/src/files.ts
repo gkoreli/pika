@@ -4,9 +4,9 @@
  */
 import { spawn } from "node:child_process";
 import { createHash, randomBytes, type Hash } from "node:crypto";
-import { existsSync, watch as watchPath, type FSWatcher } from "node:fs";
-import { chmod, lstat, mkdir, open, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
-import { basename, dirname, extname, join, relative, sep } from "node:path";
+import { constants, existsSync, renameSync, statSync, watch as watchPath, type BigIntStats, type FSWatcher } from "node:fs";
+import { chmod, lstat, mkdir, open, readdir, readFile, readlink, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
 import { execGit, gitEnv } from "./checkouts.ts";
 import type { Peer } from "./daemon.ts";
 import { asNodeError, NodeError } from "./errors.ts";
@@ -14,7 +14,7 @@ import type { FffHost } from "./fff-host.ts";
 import { replaceInFiles, searchFiles } from "./search.ts";
 import { assertAllowedNodePath, type PathPolicyOptions } from "./store.ts";
 import {
-    fromBase64Url, LIMITS, producerJsonBudgetForFrame, timing, toBase64Url, utf8Length,
+    fromBase64Url, LATEX_LIMITS, LIMITS, producerJsonBudgetForFrame, timing, toBase64Url, utf8Length,
     type DirEntry, type Encoding, type Expected, type GitStatus, type GitStatusEntry, type Request, type Stat,
 } from "@pika/protocol/protocol";
 
@@ -66,6 +66,39 @@ async function statOf(path: string, withHash: boolean): Promise<Stat | undefined
     return result;
 }
 
+/** `ctime` changes with every write, also when a program sets the other times back. */
+const sameFile = (a: BigIntStats | undefined, b: BigIntStats | undefined): boolean =>
+    a === undefined || b === undefined ? a === b : a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+
+/** A file that changes during every one of so many looks is not saved over. */
+const MAX_LOOKS = 20;
+const MAX_LINKS = 40;
+
+/**
+ * The real path a write to `path` lands on, through symbolic links, also when the file does not exist yet: then its
+ * directory is resolved, and a link whose target is missing is followed to that target.
+ */
+export async function writeTarget(path: string): Promise<string> {
+    let cursor = path;
+    for (let links = 0; links <= MAX_LINKS; links++) {
+        try { return await realpath(cursor); }
+        catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+        const place = join(await realpath(dirname(cursor)), basename(cursor));
+        let target: string;
+        try { target = await readlink(place); }
+        catch (error) {
+            const code = (error as NodeJS.ErrnoException).code;
+            // Not there, or created as an ordinary file since `realpath` looked.
+            if (code === "ENOENT" || code === "EINVAL") return place;
+            throw error;
+        }
+        cursor = resolve(dirname(place), target);
+    }
+    throw new NodeError("invalid", `${path} is a chain of more than ${MAX_LINKS} symbolic links`);
+}
+
 function decode(encoding: Encoding, data: string): Buffer {
     if (encoding === "utf8") return Buffer.from(data, "utf8");
     const bytes = fromBase64Url(data);
@@ -108,6 +141,24 @@ async function gitTopLevel(dir: string, subject = dir): Promise<string> {
 const LIST_DEFAULT = 20_000;
 /** Directories a walk never enters: git's own, and dependency trees no one opens by name. */
 const WALK_SKIP = new Set([".git", "node_modules"]);
+/** Strict resource allowlist for `fs.readBytes(..., webPage: true)`: CSS, JS, data (JSON/CSV/TXT/SVG), pictures, fonts, media. */
+const WEB_PAGE_EXT =
+    /\.(?:css|m?js|cjs|json|csv|txt|png|jpe?g|gif|webp|avif|ico|svg|bmp|woff2?|ttf|otf|eot|mp3|mp4|webm|ogg|oga|ogv|wav|m4a|m4v|flac|aac|vtt)$/i;
+
+function checkWebPageRel(baseDir: string, targetPath: string, labelPath: string, labelRoot: string): string {
+    const rel = relative(baseDir, targetPath).split(sep).join("/");
+    if (!rel || rel === ".." || rel.startsWith("../") || rel.startsWith("/")) {
+        throw new NodeError("outside_roots", `${labelPath} is not inside ${labelRoot}`);
+    }
+    const segments = rel.split("/");
+    if (segments.some((seg) => seg.startsWith(".") || seg === "node_modules")) {
+        throw new NodeError("permission_denied", `${labelPath} is not allowed in a web page preview`);
+    }
+    if (!WEB_PAGE_EXT.test(rel)) {
+        throw new NodeError("permission_denied", `${labelPath} is not an allowed web page resource`);
+    }
+    return rel;
+}
 /** A walk stops after reading this many directories, or after this long, and answers `truncated`. */
 const WALK_DIRS = 10_000;
 const WALK_MS = 5_000;
@@ -134,6 +185,7 @@ const READDIR_LSTAT_CONCURRENCY = 32;
 
 interface GitStatusParseState {
     branch?: string;
+    oid?: string;
     entries: GitStatusEntry[];
     bytes: number;
     truncated: boolean;
@@ -168,7 +220,7 @@ function feedGitStatusRecord(state: GitStatusParseState, record: string, cap: nu
                 state.bytes += utf8Length(JSON.stringify(nextBranch)) + 10;
             }
             state.branch = nextBranch;
-        }
+        } else if (record.startsWith("# branch.oid ")) state.oid = record.slice("# branch.oid ".length);
         return true;
     } else if (record.startsWith("? ")) {
         entry = { path: record.slice(2), x: "?", y: "?" };
@@ -330,6 +382,8 @@ export class Files {
     #disposed = false;
     #uploads = new Map<string, Upload>();
     #searches = new Map<Peer, Set<AbortController>>();
+    /** The last write queued for each real path. */
+    #writes = new Map<string, Promise<unknown>>();
 
     constructor(options: FilesOptions) { this.#options = options; }
 
@@ -355,6 +409,7 @@ export class Files {
         switch (request.type) {
             case "fs.readDir": return this.readDir(request.path, budget);
             case "fs.read": return this.read(request.path, budget);
+            case "fs.readBytes": return this.readBytes(request.path, request.offset, request.length, request.root, budget, request.webPage);
             case "fs.write": return { stat: await this.write(request.path, decode(request.encoding, request.data), request.expected, request.mode) };
             case "fs.watch": return { watch: await this.watch(peer, request.path) };
             case "fs.gitShow": return this.gitShow(request.path, request.ref, budget);
@@ -441,7 +496,7 @@ export class Files {
         return { entries, truncated };
     }
 
-    async read(path: string, maxJsonBytes?: number): Promise<{ encoding: Encoding; data: string; stat: Stat }> {
+    async read(path: string, maxJsonBytes?: number): Promise<{ encoding: Encoding; data: string; stat: Stat; realPath?: string }> {
         this.#assertAllowed(path);
         const info = await stat(path);
         if (info.isDirectory()) throw new NodeError("is_a_directory", `${path} is a directory`);
@@ -450,39 +505,176 @@ export class Files {
         if (content.length > LIMITS.maxReadBytes) throw new NodeError("too_large", `${path} is over ${LIMITS.maxReadBytes} bytes`);
         const budget = maxJsonBytes ?? this.#budget();
         const encoded = encodeContent(content, path, budget);
-        const result = { ...encoded, stat: { size: content.length, mtimeMs: Math.floor(info.mtimeMs), hash: sha256(content) } };
+        const realPath = await realpath(path).catch(() => path);
+        const result = {
+            ...encoded,
+            stat: { size: content.length, mtimeMs: Math.floor(info.mtimeMs), ctimeMs: Math.floor(info.ctimeMs), hash: sha256(content) },
+            ...(realPath !== path ? { realPath } : {}),
+        };
         const replyBytes = utf8Length(JSON.stringify({ type: "reply", id: MAX_REPLY_ID_PLACEHOLDER, result }));
         if (replyBytes > budget) throw new NodeError("too_large", `${path} does not fit one frame`);
         return result;
     }
 
-    async write(path: string, content: Buffer, expected: Expected, mode?: number): Promise<Stat> {
-        this.#assertAllowed(path);
-        const current = await statOf(path, "hash" in expected);
-        const matches = "absent" in expected ? current === undefined
-            : current !== undefined && ("hash" in expected ? current.hash === expected.hash : current.mtimeMs === expected.mtimeMs && current.size === expected.size);
-        if (!matches) {
-            const full = current && !current.hash ? await statOf(path, true) : current;
-            throw new NodeError("conflict", current ? `${path} changed` : `${path} does not exist`, full);
+    /**
+     * Ranged binary read (up to 384 KiB per chunk, files up to 20 MiB), optionally confined strictly inside `root`
+     * (and when `webPage === true`, enforced against the web-page extension/dotfile/git-list allowlist).
+     * Opens canonical `realPath` with `O_NOFOLLOW | O_NONBLOCK` so symlinks cannot escape `root` or `pathPolicy`
+     * and FIFOs/devices never block the daemon.
+     */
+    async readBytes(
+        path: string,
+        offset: number,
+        length?: number,
+        root?: string,
+        maxJsonBytes?: number,
+        webPage?: boolean,
+    ): Promise<{ data: string; offset: number; size: number; eof: boolean; stat: Stat }> {
+        if (webPage && root === undefined) {
+            throw new NodeError("invalid", "webPage requires root");
         }
-        const keepMode = current ? (await stat(path)).mode & 0o7777 : mode ?? 0o644;
-        const temporary = join(dirname(path), `.${basename(path)}.pika-${randomBytes(6).toString("hex")}.tmp`);
+        this.#assertAllowed(path);
+        let realRoot: string | undefined;
+        let rawRel: string | undefined;
+        if (root !== undefined) {
+            this.#assertAllowed(root);
+            realRoot = await realpath(root);
+            this.#assertAllowed(realRoot);
+            const rootInfo = await stat(realRoot);
+            if (!rootInfo.isDirectory()) throw new NodeError("not_a_directory", `${root} is not a directory`);
+            if (webPage) {
+                rawRel = checkWebPageRel(resolve(root), resolve(path), path, root);
+            }
+        }
+        const realPath = await realpath(path);
+        this.#assertAllowed(realPath);
+        if (realRoot !== undefined) {
+            if (webPage) {
+                const realRel = checkWebPageRel(realRoot, realPath, path, root!);
+                const checkPaths = rawRel && rawRel !== realRel ? [rawRel, realRel] : [realRel];
+                const gitListed = await execGit(
+                    ["--literal-pathspecs", "-C", realRoot, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ...checkPaths],
+                    { timeout: 5_000 },
+                );
+                if (gitListed.code === 0) {
+                    const entries = new Set(gitListed.stdout.toString("utf8").split("\0").filter(Boolean));
+                    if (!entries.has(realRel) || (rawRel && rawRel !== realRel && !entries.has(rawRel))) {
+                        throw new NodeError("permission_denied", `${path} is not in git's file list for ${root}`);
+                    }
+                } else if (gitListed.code !== 128 && gitListed.errorCode !== "ENOENT") {
+                    throw new NodeError("permission_denied", `${path} could not be verified against git's file list for ${root}`);
+                }
+            } else {
+                const prefix = realRoot.endsWith(sep) ? realRoot : realRoot + sep;
+                if (realPath === realRoot || !realPath.startsWith(prefix)) {
+                    throw new NodeError("outside_roots", `${path} is not inside ${root}`);
+                }
+            }
+        }
+        let handle;
         try {
-            await writeFile(temporary, content, { mode: keepMode, flag: "wx" });
-            await chmod(temporary, keepMode);
-            await rename(temporary, path);
+            handle = await open(realPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
         } catch (error) {
-            await rm(temporary, { force: true });
+            const code = (error as NodeJS.ErrnoException).code;
+            if (code === "ELOOP") throw new NodeError("outside_roots", `${path} changed to a symbolic link`);
+            if (code === "EISDIR") throw new NodeError("io", `${path} is not a regular file`);
             throw error;
         }
-        const info = await stat(path);
-        const result: Stat = { size: info.size, mtimeMs: Math.floor(info.mtimeMs), hash: sha256(content) };
+        try {
+            const info = await handle.stat();
+            if (!info.isFile()) throw new NodeError("io", `${path} is not a regular file`);
+            if (info.size > LATEX_LIMITS.fileBytes) {
+                throw new NodeError("too_large", `${path} is over ${LATEX_LIMITS.fileBytes} bytes`);
+            }
+            const fileStat: Stat = {
+                size: info.size,
+                mtimeMs: Math.floor(info.mtimeMs),
+                ctimeMs: Math.floor(info.ctimeMs),
+            };
+            if (offset >= info.size) {
+                return { data: "", offset, size: info.size, eof: true, stat: fileStat };
+            }
+            const budget = maxJsonBytes ?? this.#budget();
+            const budgetRawCap = Math.max(1, Math.floor((Math.max(0, budget - 512) * 3) / 4));
+            const maxChunk = Math.min(length ?? LATEX_LIMITS.chunkBytes, LATEX_LIMITS.chunkBytes, budgetRawCap);
+            const toRead = Math.min(maxChunk, info.size - offset);
+            const buf = Buffer.allocUnsafe(toRead);
+            let totalRead = 0;
+            while (totalRead < toRead) {
+                const { bytesRead } = await handle.read(buf, totalRead, toRead - totalRead, offset + totalRead);
+                if (bytesRead === 0) break;
+                totalRead += bytesRead;
+            }
+            const data = toBase64Url(buf.subarray(0, totalRead));
+            const eof = totalRead === 0 || offset + totalRead >= info.size;
+            return { data, offset, size: info.size, eof, stat: fileStat };
+        } finally {
+            await handle.close();
+        }
+    }
+
+    /**
+     * Writes `path` if it is still as `expected`. Writes of one real path run one after another: the check and the
+     * rename are separate steps, so two at once would both pass the check and the later would drop the earlier.
+     * A symbolic link stays a link: its target is written, if the path policy allows that place too.
+     */
+    async write(path: string, content: Buffer, expected: Expected, mode?: number): Promise<Stat> {
+        this.#assertAllowed(path);
+        const real = await writeTarget(path);
+        this.#assertAllowed(real);
+        const stat = await this.#inTurn(real, () => this.#write(real, content, expected, mode));
         try {
             this.#options.onFileWritten?.(path);
         } catch (error) {
             this.#options.log(`onFileWritten hook failed for ${path}: ${asNodeError(error).message}`);
         }
-        return result;
+        return stat;
+    }
+
+    async #inTurn<T>(real: string, run: () => Promise<T>): Promise<T> {
+        const turn = (this.#writes.get(real) ?? Promise.resolve()).then(run, run);
+        this.#writes.set(real, turn);
+        try { return await turn; }
+        finally { if (this.#writes.get(real) === turn) this.#writes.delete(real); }
+    }
+
+    /**
+     * The new content is complete beside the file before the last look at it, and between that look and the rename
+     * this process does nothing else. A program that writes in those microseconds is still overwritten: no system call
+     * replaces a file only if it is unchanged.
+     */
+    async #write(path: string, content: Buffer, expected: Expected, mode?: number): Promise<Stat> {
+        // First without a trace in the directory, where most refusals end.
+        const first = await this.#unchanged(path, expected);
+        const keepMode = first ? Number(first.mode) & 0o7777 : mode ?? 0o644;
+        const temporary = join(dirname(path), `.${basename(path)}.pika-${randomBytes(6).toString("hex")}.tmp`);
+        try {
+            await writeFile(temporary, content, { mode: keepMode, flag: "wx" });
+            await chmod(temporary, keepMode);
+            for (let looks = 1; ; looks++) {
+                const seen = await this.#unchanged(path, expected);
+                if (sameFile(seen, statSync(path, { bigint: true, throwIfNoEntry: false }))) break;
+                if (looks === MAX_LOOKS) throw new NodeError("conflict", `${path} keeps changing`, await statOf(path, true));
+            }
+            renameSync(temporary, path);
+        } catch (error) {
+            await rm(temporary, { force: true });
+            throw error;
+        }
+        const info = await stat(path);
+        return { size: info.size, mtimeMs: Math.floor(info.mtimeMs), ctimeMs: Math.floor(info.ctimeMs), hash: sha256(content) };
+    }
+
+    /** What the file is, when it is as `expected`: undefined for one that is absent. Refuses the write otherwise. */
+    async #unchanged(path: string, expected: Expected): Promise<BigIntStats | undefined> {
+        // The stat comes first, so that a change while the content is read shows in the next one.
+        const seen = statSync(path, { bigint: true, throwIfNoEntry: false });
+        const current = await statOf(path, "hash" in expected);
+        const matches = "absent" in expected ? current === undefined
+            : current !== undefined && ("hash" in expected ? current.hash === expected.hash : current.mtimeMs === expected.mtimeMs && current.size === expected.size);
+        if (matches) return seen;
+        const full = current && !current.hash ? await statOf(path, true) : current;
+        throw new NodeError("conflict", current ? `${path} changed` : `${path} does not exist`, full);
     }
 
     // -----------------------------------------------------------------------------------------------------------
@@ -664,7 +856,7 @@ export class Files {
             throw new NodeError("io", `git status in ${top} failed: ${result.stderr.trim() || result.error?.message || (result.code === null ? "git did not run or timed out" : `git exited with ${result.code}`)}`);
         }
         if (!result.stoppedEarly && state.pendingRename) throw badGitStatusRecord(state.pendingRename.rawRecord);
-        return { top, ...(state.branch ? { branch: state.branch } : {}), entries: state.entries, truncated: state.truncated };
+        return { top, ...(state.branch ? { branch: state.branch } : state.oid ? { head: state.oid } : {}), entries: state.entries, truncated: state.truncated };
     }
 
     // -----------------------------------------------------------------------------------------------------------
@@ -675,14 +867,16 @@ export class Files {
      * ignored files) when `root` is in a work tree, else a breadth-first walk that skips `.git` and `node_modules`.
      * Cut at `limit` paths or serialized JSON budget (`<= min(maxListBytes, 700 KiB)`), whichever comes first.
      */
-    async list(root: string, limit: number, maxJsonBytes?: number): Promise<{ paths: string[]; truncated: boolean; source: "git" | "walk" }> {
+    async list(root: string, limit: number, maxJsonBytes?: number): Promise<{ paths: string[]; truncated: boolean; source: "git" | "walk"; realRoot: string }> {
         this.#assertAllowed(root);
-        const info = await stat(root);
+        const realRoot = await realpath(root);
+        this.#assertAllowed(realRoot);
+        const info = await stat(realRoot);
         if (!info.isDirectory()) throw new NodeError("not_a_directory", `${root} is not a directory`);
         const cap = Math.min(limit, LIMITS.maxListEntries);
         const budget = maxJsonBytes ?? this.#budget();
         const envelopeBytes = utf8Length(
-            JSON.stringify({ type: "reply", id: MAX_REPLY_ID_PLACEHOLDER, result: { paths: [], truncated: true, source: "walk" } }),
+            JSON.stringify({ type: "reply", id: MAX_REPLY_ID_PLACEHOLDER, result: { paths: [], truncated: true, source: "walk", realRoot } }),
         );
         const listBudget = Math.min(LIMITS.maxListBytes, Math.max(0, budget - envelopeBytes));
         const paths: string[] = [];
@@ -698,7 +892,7 @@ export class Files {
         const collected = new Set<string>();
         let streamTruncated = false;
         const listed = await streamGitNul(
-            ["-C", root, "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            ["-C", realRoot, "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
             {
                 timeoutMs: 10_000,
                 maxBytes: MAX_STREAM_GIT_LIST_BYTES,
@@ -720,27 +914,27 @@ export class Files {
             for (const path of sorted) {
                 if (!add(path)) { truncated = true; break; }
             }
-            return { paths, truncated, source: "git" };
+            return { paths, truncated, source: "git", realRoot };
         }
         const started = Date.now();
         const queue = [""];
         let queueHead = 0;
         let dirs = 0;
         while (queueHead < queue.length) {
-            if (dirs++ >= WALK_DIRS || Date.now() - started > WALK_MS) return { paths, truncated: true, source: "walk" };
+            if (dirs++ >= WALK_DIRS || Date.now() - started > WALK_MS) return { paths, truncated: true, source: "walk", realRoot };
             const dir = queue[queueHead++]!;
             let entries;
-            try { entries = await readdir(dir ? join(root, dir) : root, { withFileTypes: true }); }
+            try { entries = await readdir(dir ? join(realRoot, dir) : realRoot, { withFileTypes: true }); }
             catch { continue; }
             entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
             for (const entry of entries) {
                 const path = dir ? `${dir}/${entry.name}` : entry.name;
                 // Symlinked directories are listed, not followed, so a link loop cannot hold the walk.
                 if (entry.isDirectory()) { if (!WALK_SKIP.has(entry.name)) queue.push(path); }
-                else if ((entry.isFile() || entry.isSymbolicLink()) && !add(path)) return { paths, truncated: true, source: "walk" };
+                else if ((entry.isFile() || entry.isSymbolicLink()) && !add(path)) return { paths, truncated: true, source: "walk", realRoot };
             }
         }
-        return { paths, truncated: false, source: "walk" };
+        return { paths, truncated: false, source: "walk", realRoot };
     }
 
     // -----------------------------------------------------------------------------------------------------------
