@@ -324,18 +324,6 @@ variable "conv_max_db_bytes" {
   }
 }
 
-variable "conv_version" {
-  description = "Optional explicit PIKA_CONV_VERSION build identifier rendered into workers/pika-conv/wrangler.toml (e.g. 0.4.1-abc1234). When empty, scripts/deploy-edge.sh derives <package.json version>-<short git SHA> and injects it via --var PIKA_CONV_VERSION:...."
-  type        = string
-  default     = ""
-  nullable    = false
-
-  validation {
-    condition     = trimspace(var.conv_version) == "" ? true : can(regex("^[A-Za-z0-9._+-]{1,64}$", trimspace(var.conv_version)))
-    error_message = "conv_version must be empty or 1-64 characters matching [A-Za-z0-9._+-]."
-  }
-}
-
 variable "cloud_queue_name" {
   description = "Dedicated Cloudflare Queue name bound as PIKA_CLOUD_JOBS for CloudMaintenance repairs and DO purges (separate from PIKA_JOBS)."
   type        = string
@@ -417,5 +405,48 @@ variable "pika_cloud_conv_insecure" {
   validation {
     condition     = !var.pika_cloud_conv_insecure || (var.enable_cloud_conv && (var.pika_cloud_conv_enabled || var.pika_cloud_conv_drain_mode))
     error_message = "pika_cloud_conv_insecure = true requires enable_cloud_conv = true and either pika_cloud_conv_enabled = true or pika_cloud_conv_drain_mode = true."
+  }
+}
+
+variable "enable_documents" {
+  description = "Provision the private documents R2 bucket, render workers/pika-docs/wrangler.toml, and attach the PIKA_DOCS Service Binding to pika-edge (with PIKA_DOCS_ENABLED) and, when enable_cloud_conv is true, to pika-conv. Set PIKA_DOCS_SECRET on these Workers via Wrangler secret."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "docs_worker_name" {
+  description = "Cloudflare documents Worker script name (workers/pika-docs) referenced in the PIKA_DOCS Service Bindings when enable_documents is true."
+  type        = string
+  default     = "pika-docs"
+  nullable    = false
+
+  validation {
+    condition     = can(regex("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$", var.docs_worker_name))
+    error_message = "docs_worker_name must be 1-63 lowercase letters, digits, or hyphens and cannot start or end with a hyphen."
+  }
+}
+
+variable "docs_compatibility_date" {
+  description = "Cloudflare Workers runtime compatibility_date written to workers/pika-docs/wrangler.toml."
+  type        = string
+  default     = "2026-10-01"
+  nullable    = false
+
+  validation {
+    condition     = can(regex("^[0-9]{4}-[0-9]{2}-[0-9]{2}$", var.docs_compatibility_date))
+    error_message = "docs_compatibility_date must be formatted as YYYY-MM-DD."
+  }
+}
+
+variable "documents_bucket_name" {
+  description = "Private Cloudflare R2 bucket name for images and other files of documents, bound as DOCUMENT_ASSETS when enable_documents is true."
+  type        = string
+  default     = "pika-documents"
+  nullable    = false
+
+  validation {
+    condition     = can(regex("^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$", var.documents_bucket_name))
+    error_message = "documents_bucket_name must be 3-63 lowercase letters, digits, or hyphens and start/end with an alphanumeric character."
   }
 }

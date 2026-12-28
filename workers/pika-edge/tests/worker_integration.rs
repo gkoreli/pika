@@ -1532,7 +1532,21 @@ async fn group12_spec_contract_parity_regressions() {
 
     let n_patch = h.patch_json(&format!("/api/v1/nodes/{dev_id}"), cookie_origin_hdrs(&cookie), json!({"name": "Work MBP Updated", "readAccess": false})).await;
     assert_eq!(n_patch.status, 200);
-    assert_eq!(json_body(&n_patch), json!({ "id": dev_id, "name": "Work MBP Updated", "readAccess": false }));
+    assert_eq!(json_body(&n_patch), json!({ "id": dev_id, "name": "Work MBP Updated", "readAccess": false, "documentAccess": false }));
+    // Documents are a permission of their own: granting one leaves the other alone.
+    assert_eq!(n_items[0]["documentAccess"], json!(false));
+    for (body, read, documents) in [
+        (json!({"readAccess": true}), true, false),
+        (json!({"documentAccess": true}), true, true),
+        (json!({"readAccess": false}), false, true),
+        (json!({"documentAccess": false}), false, false),
+    ] {
+        let patched = h.patch_json(&format!("/api/v1/nodes/{dev_id}"), cookie_origin_hdrs(&cookie), body).await;
+        let got = json_body(&patched);
+        assert_eq!((&got["readAccess"], &got["documentAccess"]), (&json!(read), &json!(documents)));
+        let listed = json_body(&h.get_cookie("/api/v1/nodes", &cookie).await);
+        assert_eq!(listed["items"][0]["documentAccess"], json!(documents));
+    }
 
     // 5. Ingest session, PATCH /sessions/:id, Relay v2, rooms/members/boards/messages
     assert_eq!(h.ingest_simple(&dev_auth, "sess-p12", "/tmp/proj-parity", "2026-01-01T00:00:00Z", "parity check", None).await.status, 200);
@@ -2093,4 +2107,52 @@ async fn group14_tier5_iteration7_gaps_remediation() {
         assert!(after_reval.from_objects && !after_reval.needs_refresh);
         assert!(l1.get_fresh(clock.now_ms(), ttl_secs).is_some());
     }
+}
+
+#[tokio::test]
+async fn node_document_grant_survives_join_retry_and_ticket_cleanup() {
+    use pika_backend::auth::{JOIN_IDEMPOTENCY_MS, JOIN_TICKET_TTL_MS};
+    use pika_backend::split_rpc::{AuthNodeReq, do_auth_node};
+
+    let mut h = WorkerHarness::adv_none();
+    let minted = h
+        .post_json("/api/v1/nodes/join-tickets", vec![], json!({"name": "box"}))
+        .await;
+    assert_eq!(minted.status, 201);
+    let ticket = json_body(&minted)["ticket"].as_str().unwrap().to_owned();
+    let (key, _, signature) = sign_node_join(&[9; 32], &[13; 32], &ticket);
+    let payload = json!({"ticket": ticket, "nodePublicKey": key, "name": "box", "signature": signature});
+    let joined = h.post_json("/api/node/join", vec![], payload.clone()).await;
+    assert_eq!(joined.status, 200);
+    let data = json_body(&joined);
+    let auth = AuthNodeReq {
+        authorization: Some(format!("Bearer {}", data["credential"].as_str().unwrap())),
+        require_read_access: false,
+    };
+    let path = format!("/api/v1/nodes/{}", data["nodeId"].as_str().unwrap());
+    assert!(!do_auth_node(&h.meta, &auth).unwrap().document_access);
+    let grant = h.patch_json(&path, vec![], json!({"documentAccess": true})).await;
+    assert_eq!(grant.status, 200);
+
+    let now = h.clock.now_ms();
+    h.clock.set(now + JOIN_IDEMPOTENCY_MS);
+    let retry = h.post_json("/api/node/join", vec![], payload).await;
+    assert_eq!(retry.status, 200);
+    assert_eq!(json_body(&retry)["nodeId"], data["nodeId"]);
+    assert!(do_auth_node(&h.meta, &auth).unwrap().document_access);
+    for elapsed in [JOIN_IDEMPOTENCY_MS + 1, JOIN_TICKET_TTL_MS] {
+        h.clock.set(now + elapsed);
+        h.run_alarm("default").await;
+        assert_eq!(
+            h.query_i64("SELECT COUNT(claimed_response_json) FROM join_tickets", &[]),
+            0
+        );
+        let node = do_auth_node(&h.meta, &auth).unwrap();
+        assert!(node.document_access);
+        assert!(!node.read_access);
+    }
+    assert_eq!(h.query_i64("SELECT COUNT(*) FROM join_tickets", &[]), 0);
+    let revoke = h.patch_json(&path, vec![], json!({"documentAccess": false})).await;
+    assert_eq!(revoke.status, 200);
+    assert!(!do_auth_node(&h.meta, &auth).unwrap().document_access);
 }

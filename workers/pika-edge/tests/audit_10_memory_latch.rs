@@ -10,11 +10,11 @@ use pika_backend::api_error::ApiError;
 use pika_backend::auth::{AuthMode, WorkerConfig};
 use pika_backend::split_rpc::{
     CloudConvAccessRpcReq, CloudConvActivateRpcReq, CloudConvCreateRpcReq, CloudConvCreateRpcResp,
-    CloudConvDeleteRpcReq, CloudConvPatchRpcReq, CloudConvPatchRpcResp, CloudConvSealBeginRpcReq,
-    CloudConvSealRpcReq, CloudMemoryCreateRpcReq, CloudMemoryCreateRpcResp, CloudMemoryReadRpcReq,
-    CloudToolsPatch, do_cloud_conv_activate, do_cloud_conv_create, do_cloud_conv_delete,
-    do_cloud_conv_get, do_cloud_conv_memory_create, do_cloud_conv_memory_read, do_cloud_conv_patch,
-    do_cloud_conv_seal, do_cloud_conv_seal_begin,
+    CloudConvDeleteRpcReq, CloudConvPatchRpcReq, CloudConvPatchRpcResp, CloudConvSealRpcReq,
+    CloudMemoryCreateRpcReq, CloudMemoryCreateRpcResp, CloudMemoryReadRpcReq, CloudToolsPatch,
+    do_cloud_conv_activate, do_cloud_conv_create, do_cloud_conv_delete, do_cloud_conv_get,
+    do_cloud_conv_memory_create, do_cloud_conv_memory_read, do_cloud_conv_patch,
+    do_cloud_conv_seal,
 };
 use pika_backend::vault::{PutMagpieCloudSettingsRequest, put_magpie_cloud_settings};
 use pika_core::DEFAULT_UID;
@@ -440,19 +440,6 @@ fn audit_10_other_refusals_keep_their_errors_and_change_nothing() {
         assert_eq!(mode(&h, &tainted), CloudDataAccessMode::ExternalTools);
 
         let (sealing, _) = create_active(&h, tools);
-        do_cloud_conv_seal_begin(
-            &h.meta,
-            &h.clock,
-            &CloudConvSealBeginRpcReq {
-                id: sealing.clone(),
-            },
-        )
-        .into_result()
-        .unwrap();
-        for err in both(&sealing) {
-            assert_error(&err, 409, "conversation_seal_pending", "");
-        }
-
         do_cloud_conv_seal(
             &h.meta,
             &h.clock,

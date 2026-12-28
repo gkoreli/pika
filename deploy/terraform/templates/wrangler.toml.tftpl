@@ -54,7 +54,11 @@ binding = "PIKA_CONV"
 service = ${jsonencode(conv_worker_name)}
 
 [triggers]
-crons = ["*/15 * * * *"]%{ endif }
+crons = ["*/15 * * * *"]%{ endif }%{ if enable_documents }
+
+[[services]]
+binding = "PIKA_DOCS"
+service = ${jsonencode(docs_worker_name)}%{ endif }
 
 [limits]
 cpu_ms = ${worker_cpu_ms}
@@ -74,13 +78,13 @@ PIKA_CLOUD_CONV_ACCEPT_NEW = ${jsonencode(pika_cloud_conv_accept_new ? "true" : 
 PIKA_CLOUD_CONV_PAUSE_EXEC = ${jsonencode(pika_cloud_conv_pause_exec ? "true" : "false")}
 PIKA_CLOUD_CONV_DRAIN_MODE = ${jsonencode(pika_cloud_conv_drain_mode ? "true" : "false")}
 PIKA_CLOUD_CONV_INSECURE = ${jsonencode(pika_cloud_conv_insecure ? "true" : "false")}%{ if cloudflare_turn_key_id != "" }
-PIKA_TURN_KEY_ID = ${jsonencode(cloudflare_turn_key_id)}%{ endif }
+PIKA_TURN_KEY_ID = ${jsonencode(cloudflare_turn_key_id)}%{ endif }%{ if enable_documents }
+PIKA_DOCS_ENABLED = "true"%{ endif }
 # Set runtime secrets via `wrangler secret put` (never in Terraform state or git):
 # - PIKA_AUTH_PASSWORD_HASH      (recommended: pbkdf2_sha256$<iters>$<salt_b64url>$<hash_b64url> or sha256$<hex>)
 # - PIKA_AUTH_PASSWORD           (fallback plaintext password if PIKA_AUTH_PASSWORD_HASH is unset)
 # - PIKA_TURN_API_TOKEN          (Cloudflare Realtime TURN API token for POST /api/v1/rtc/ice-servers, RFC-005 §3.2)
 # - PIKA_TAIL_INGEST_SECRET      (shared secret authenticating workers/pika-tail -> /__internal/tail-ingest, RFC-006 §3.1.3)
 # - PIKA_VAULT_KEY               (32-byte hex/base64 master key for AES-256-GCM synced Magpie settings vault)
-# - PIKA_CLOUD_CONV_SECRET       (PRIMARY shared HMAC secret for workers/pika-edge <-> workers/pika-conv, RFC-010 §4.2.6)
-# - PIKA_CLOUD_CONV_SECRET_NEXT  (optional dual-secret rotation key for scripts/rotate-cloud-conv-secret.sh)
-# - PIKA_CLOUD_CONV_SEND_KEY     ("primary" | "next", active outbound HMAC key selector)
+# - PIKA_CLOUD_CONV_SECRET       (shared HMAC secret for workers/pika-edge <-> workers/pika-conv, RFC-010 §4.2.6)%{ if enable_documents }
+# - PIKA_DOCS_SECRET             (shared with workers/pika-docs, and workers/pika-conv when Cloud Conversations are on)%{ endif }

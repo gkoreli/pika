@@ -18,6 +18,7 @@ import {
 } from "@earendil-works/pi-durable";
 import { estimateActiveContextBytes } from "./admission.ts";
 import { buildEdgeInternalUrl, signCloudConvHeaders, utf8ByteLength } from "./auth.ts";
+import { createDocumentTools, DOCUMENT_TOOL_NAMES } from "./documents.ts";
 import {
 	ControlPlaneConfigUnavailableError,
 	type ServiceBindingBudget,
@@ -116,6 +117,8 @@ export interface CloudToolHost {
 	getToolsConfig: () => CloudConversationTools;
 	getPinnedLanguage: () => string | null;
 	getServiceBindingBudget: () => ServiceBindingBudget;
+	/** Bytes of the active context and of the messages that wait to enter it, as the next message is checked. */
+	getProjectedContextBytes: () => Promise<number>;
 	resolveMagpieCloud: () => Promise<{ baseUrl: string; apiKey: string } | null>;
 	resolveRemoteMcpServers: () => Promise<CloudRemoteMcpConfig[]>;
 	onBudgetYield?: (wakeAtMs: number) => Promise<void>;
@@ -659,6 +662,7 @@ export function createPikaCloudExtension(host: CloudToolHost): Extension {
 			createMagpieWebSearchTool(host),
 			createRemoteMcpListToolsTool(host),
 			createRemoteMcpTool(host),
+			...createDocumentTools(host, parkToolForBudgetYield),
 		],
 		tasks: [BudgetYieldTask],
 		sections: [
@@ -745,10 +749,15 @@ export function createPikaCloudExtension(host: CloudToolHost): Extension {
 export function computeEnabledCloudToolNames(
 	tools: CloudConversationTools,
 	dataAccessMode: CloudDataAccessMode,
+	documentsAvailable = false,
 ): string[] {
 	const names: string[] = [];
 	if (tools.memory && dataAccessMode !== "external_tools") {
 		names.push("memory_read", "memory_save");
+	}
+	// Documents are as private as memory: never in a conversation that already talked to outside tools.
+	if (documentsAvailable && dataAccessMode !== "external_tools") {
+		names.push(...DOCUMENT_TOOL_NAMES);
 	}
 	if (tools.web && dataAccessMode !== "private_memory") {
 		names.push("mcp__magpie_web_search__web_search");

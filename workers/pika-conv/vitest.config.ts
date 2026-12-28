@@ -12,7 +12,6 @@ export default defineConfig({
 					PIKA_BASE_PATH: "",
 					PIKA_CONV_MAX_DB_BYTES: "805306368",
 					PIKA_CLOUD_CONV_SECRET: "test-primary-secret-0123456789abcdef",
-					PIKA_CLOUD_CONV_SEND_KEY: "primary",
 				},
 				workers: [
 					{

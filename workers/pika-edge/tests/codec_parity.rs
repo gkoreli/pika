@@ -537,29 +537,17 @@ async fn pjl_cursor_32mib_frame_and_corrupt_checksum_maps_to_storage_inconsisten
 }
 
 #[tokio::test]
-async fn streaming_pdx_encode_and_large_legacy_section_decoders_with_structured_codec() {
+async fn streaming_pdx_encode_roundtrip_and_oversized_legacy_section_refusal() {
     use pika_core::object_writer::{BufferedObjectWriter, SlabPool};
     use pika_core::pdx::{
-        MAX_PDX_SECTION_STREAM_THRESHOLD, PdxSpokesmanRewrite, PdxToolCall, PdxTurn,
-        RewriteDecodeAction, ToolArgsMode, TurnDecodeAction, encode_pdx_streaming,
-        read_pdx_spokesman_rewrites_streaming, read_pdx_tool_calls_streaming,
-        read_pdx_turns_streaming, should_stream_pdx_section,
+        LEGACY_PDX_TOO_LARGE_MSG, MAX_PDX_SECTION_RAW_BYTES, PdxToolCall, PdxTurn, SectionTag,
+        decode_pdx, encode_pdx_streaming, read_pdx_section,
     };
     use pika_core::{CoreError, CoreResult};
 
     let structured = StructuredZstdCodec;
     let objs = MemoryTestObjects::default();
     let pool = SlabPool::new(2);
-
-    // Construct legacy-style > 2 MiB raw ToolCalls, Turns, and SpokesmanRewrites sections.
-    let huge_nums_args = format!(
-        "{{\"nums\":[{}],\"command\":\"cargo test --all\"}}",
-        "0,".repeat(1_200_000) + "0"
-    );
-    assert!(huge_nums_args.len() > MAX_PDX_SECTION_STREAM_THRESHOLD);
-
-    let huge_prompt = "P".repeat(MAX_PDX_SECTION_STREAM_THRESHOLD + 64);
-    let huge_rewrite = "R".repeat(MAX_PDX_SECTION_STREAM_THRESHOLD + 64);
 
     let pdx = PdxFile {
         stream_kind: PdxStreamKind::Session,
@@ -572,7 +560,7 @@ async fn streaming_pdx_encode_and_large_legacy_section_decoders_with_structured_
             idx: 0,
             start_seq: 0,
             end_seq: 2,
-            user_text: huge_prompt,
+            user_text: "hello".into(),
             user_text_spill: None,
             at: Some(1_700_000_000_000),
             duration_ms: 10,
@@ -587,9 +575,9 @@ async fn streaming_pdx_encode_and_large_legacy_section_decoders_with_structured_
         }],
         model_calls: vec![],
         tool_calls: vec![PdxToolCall {
-            call_id: "call-big".into(),
+            call_id: "call-1".into(),
             name: Some("bash".into()),
-            arguments: Some(huge_nums_args),
+            arguments: Some(r#"{"command":"cargo test"}"#.into()),
             turn: Some(0),
             call_seq: Some(1),
             result_seq: Some(2),
@@ -601,27 +589,10 @@ async fn streaming_pdx_encode_and_large_legacy_section_decoders_with_structured_
         }],
         usage_events: vec![],
         herder_events: vec![],
-        spokesman_rewrites: vec![
-            PdxSpokesmanRewrite {
-                seq: 3,
-                target_entry_id: "e2".into(),
-                original_text: "orig".into(),
-                rewritten_text: huge_rewrite,
-                original_model: Some("m1".into()),
-                spokesman_model: Some("m2".into()),
-            },
-            PdxSpokesmanRewrite {
-                seq: 4,
-                target_entry_id: "e3".into(),
-                original_text: String::new(),
-                rewritten_text: String::new(),
-                original_model: None,
-                spokesman_model: None,
-            },
-        ],
+        spokesman_rewrites: vec![],
         owner_trace_summaries: PdxOwnerTraceSummaries::default(),
         fold_checkpoint: PdxFoldCheckpoint::Session(SessionFoldCheckpoint {
-            session_id: "sess-big".into(),
+            session_id: "sess-stream".into(),
             device: "dev-1".into(),
             kind: "agent".into(),
             project: None,
@@ -653,83 +624,27 @@ async fn streaming_pdx_encode_and_large_legacy_section_decoders_with_structured_
         }),
     };
 
-    let writer = BufferedObjectWriter::new("legacy_big.pdx", &pool);
+    let writer = BufferedObjectWriter::new("stream.pdx", &pool);
     let noop_sink = |_: &str, _: &str| -> CoreResult<()> { Ok(()) };
-    encode_pdx_streaming::<_, CoreError, _>(&structured, pdx, writer, &objs, &noop_sink)
+    encode_pdx_streaming::<_, CoreError, _>(&structured, pdx.clone(), writer, &objs, &noop_sink)
         .await
         .unwrap();
 
-    let pdx_bytes = objs.get_all("legacy_big.pdx").await.unwrap();
-    let header = decode_pdx_header(&pdx_bytes).unwrap();
-    assert!(should_stream_pdx_section(header.section(SectionTag::ToolCalls).unwrap()));
-    assert!(should_stream_pdx_section(header.section(SectionTag::Turns).unwrap()));
-    assert!(should_stream_pdx_section(header.section(SectionTag::SpokesmanRewrites).unwrap()));
+    let pdx_bytes = objs.get_all("stream.pdx").await.unwrap();
+    assert_eq!(decode_pdx(&structured, &pdx_bytes).unwrap(), pdx);
 
-    // Stream ToolCalls -> zero-DOM summary extracted, arguments dropped, all metadata intact.
-    let mut tcs = Vec::new();
-    read_pdx_tool_calls_streaming(
-        &structured,
-        &objs,
-        "legacy_big.pdx",
-        &header,
-        ToolArgsMode::DropAndSummarize,
-        |_| true,
-        |tc| {
-            tcs.push(tc);
-            Ok(())
-        },
-    )
-    .await
-    .unwrap();
-    assert_eq!(tcs.len(), 1);
-    assert_eq!(tcs[0].tool_call.call_id, "call-big");
-    assert_eq!(tcs[0].tool_call.arguments, None);
-    assert_eq!(tcs[0].tool_call.output_size, Some(99));
-    assert_eq!(tcs[0].summary_160.as_deref(), Some("cargo test --all"));
-
-    // Stream Turns -> trimmed to 200 chars with was_truncated_in_decode = true, final_text dropped.
-    let mut turns = Vec::new();
-    read_pdx_turns_streaming(
-        &structured,
-        &objs,
-        "legacy_big.pdx",
-        &header,
-        |_, _, _| TurnDecodeAction::Bounded {
-            max_user_text_chars: Some(200),
-            drop_final_text: true,
-        },
-        |t| {
-            turns.push(t);
-            Ok(())
-        },
-    )
-    .await
-    .unwrap();
-    assert_eq!(turns.len(), 1);
-    assert!(turns[0].was_truncated_in_decode);
-    assert!(turns[0].final_text_dropped_in_decode);
-    assert_eq!(turns[0].turn.user_text.len(), 200);
-    assert_eq!(turns[0].turn.final_text, None);
-
-    // Stream SpokesmanRewrites -> MetadataOnly tracks both huge rewrite and empty sentinel in O(1) RAM.
-    let mut rews = Vec::new();
-    read_pdx_spokesman_rewrites_streaming(
-        &structured,
-        &objs,
-        "legacy_big.pdx",
-        &header,
-        |_, _| RewriteDecodeAction::MetadataOnly,
-        |r| {
-            rews.push(r);
-            Ok(())
-        },
-    )
-    .await
-    .unwrap();
-    assert_eq!(rews.len(), 2);
-    assert!(!rews[0].is_empty_sentinel);
-    assert!(rews[0].has_non_whitespace_rewritten);
-    assert!(rews[0].rewrite.rewritten_text.is_empty());
-    assert!(rews[1].is_empty_sentinel);
-    assert!(!rews[1].has_non_whitespace_rewritten);
+    let mut header = decode_pdx_header(&pdx_bytes).unwrap();
+    header
+        .sections
+        .iter_mut()
+        .find(|s| s.tag == SectionTag::ToolCalls)
+        .unwrap()
+        .raw_len = (MAX_PDX_SECTION_RAW_BYTES + 1) as u32;
+    let err = read_pdx_section(&structured, &objs, "stream.pdx", &header, SectionTag::ToolCalls)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CoreError::PayloadTooLarge(ref m) if m == LEGACY_PDX_TOO_LARGE_MSG),
+        "expected legacy too-large error, got {err:?}"
+    );
 }

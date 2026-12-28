@@ -43,12 +43,11 @@ account_id = "<32-char-cloudflare-account-id>"
 # tail_worker_name   = "pika-tail"
 
 # Optional Cloud-Hosted Durable Conversations Worker (workers/pika-conv, RFC-010 §4.2.1, §4.2.6)
-# Set PIKA_CLOUD_CONV_SECRET / PIKA_CLOUD_CONV_SEND_KEY via wrangler secret put (or scripts/rotate-cloud-conv-secret.sh).
+# Set PIKA_CLOUD_CONV_SECRET via wrangler secret put.
 # enable_cloud_conv          = false
 # conv_worker_name           = "pika-conv"
 # conv_compatibility_date    = "2026-10-01"
 # conv_max_db_bytes          = 805306368 # 768 MiB
-# conv_version               = "" # Optional PIKA_CONV_VERSION override (else deploy-edge.sh derives <pkg-version>-<git-sha>)
 # cloud_queue_name           = "pika-cloud-jobs"
 # cloud_dlq_name             = "pika-cloud-jobs-dlq"
 # pika_cloud_conv_enabled    = false
@@ -56,3 +55,10 @@ account_id = "<32-char-cloudflare-account-id>"
 # pika_cloud_conv_pause_exec = false
 # pika_cloud_conv_drain_mode = false
 # pika_cloud_conv_insecure   = false
+
+# Optional documents Worker (workers/pika-docs) with a private R2 bucket.
+# Set PIKA_DOCS_SECRET via `scripts/deploy-edge.sh --sync-docs-secret` or wrangler secret put.
+# enable_documents        = false
+# docs_worker_name        = "pika-docs"
+# docs_compatibility_date = "2026-10-01"
+# documents_bucket_name   = "pika-documents"

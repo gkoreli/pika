@@ -13,6 +13,8 @@ static ALLOC: pika_core::mem_cap::CapAlloc = pika_core::mem_cap::CapAlloc::new()
 
 pub mod cloud_edge;
 pub mod do_meta;
+#[cfg(target_arch = "wasm32")]
+pub(crate) mod document_edge;
 pub mod durable_object;
 pub mod platform;
 pub mod r2_objects;
@@ -106,10 +108,8 @@ pub fn worker_config_from_env(env: &worker::Env) -> auth::WorkerConfig {
     cfg.cloud_conv_drain_mode = env_bool_default_false(env, "PIKA_CLOUD_CONV_DRAIN_MODE");
     cfg.cloud_conv_insecure = env_bool_default_false(env, "PIKA_CLOUD_CONV_INSECURE");
     cfg.cloud_conv_secret = env_opt_str(env, "PIKA_CLOUD_CONV_SECRET");
-    cfg.cloud_conv_secret_next = env_opt_str(env, "PIKA_CLOUD_CONV_SECRET_NEXT");
-    cfg.cloud_conv_send_key = cloud_auth::HmacKeyId::from_env_opt(
-        env_opt_str(env, "PIKA_CLOUD_CONV_SEND_KEY").as_deref(),
-    );
+    cfg.documents_enabled = env_bool_default_false(env, "PIKA_DOCS_ENABLED");
+    cfg.documents_secret = env_opt_str(env, "PIKA_DOCS_SECRET");
     cfg
 }
 
@@ -274,8 +274,11 @@ mod entrypoints {
 
     use futures_util::StreamExt;
     use pika_backend::{ApiError, DoRpcError};
-    use pika_backend::auth::{AuthMode, WorkerConfig, check_api_v1_origin_csrf, parse_bearer_token};
+    use pika_backend::auth::{
+        AuthMode, WorkerConfig, check_api_v1_origin_csrf, check_cookie_ws_origin, parse_bearer_token,
+    };
     use pika_backend::cloud_auth::validate_cloud_uid;
+    use pika_backend::docs_auth::DocsScope;
     use pika_backend::handlers::cloud::check_cloud_owner_feature_gate;
     use pika_backend::handlers::{
         HttpResponse, IngestBatchWire, StageLineValidator, ingest_core_err_api, pct_decode,
@@ -1635,10 +1638,6 @@ mod entrypoints {
                 ApiError::new(409, "conversation_sealed").with_message(message),
                 req_id,
             ),
-            Ok(CommitBatchRpcResp::ConversationSealPending { message }) => api_err_response(
-                ApiError::new(409, "conversation_seal_pending").with_message(message),
-                req_id,
-            ),
             Ok(CommitBatchRpcResp::Forbidden { message }) => api_err_response(
                 ApiError::new(403, "forbidden").with_message(message),
                 req_id,
@@ -2625,7 +2624,7 @@ mod entrypoints {
         }
 
         // Handle the exact 7 `/__internal/cloud-conv/*` callbacks BEFORE tenant allowlist / PikaDO
-        // opening so dynamic HMAC `401` triggers ZERO PikaDO calls and `auth-status` / `tenants` work with `uid=""`.
+        // opening so dynamic HMAC `401` triggers ZERO PikaDO calls.
         if is_cloud_conv_internal_route(&resolved.rel_path) {
             let matched = match match_route(&resolved.rel_path) {
                 RouteMatch::Matched(m) => m,
@@ -2762,13 +2761,99 @@ mod entrypoints {
 
         let stub = Rc::new(env.durable_object("PIKA_DO")?.get_by_name(&resolved.uid)?);
 
+        // Pre-dispatched routes: documents, served by `workers/pika-docs`.
+        if matched.id.is_document_route() {
+            if !cfg.documents_enabled {
+                return api_err_response(
+                    ApiError::new(404, "documents_disabled").with_no_store(),
+                    &req_id,
+                );
+            }
+            let is_ws = matched.id == RouteId::OwnerDocumentLive;
+            let scope = if matches!(matched.id, RouteId::AgentDocuments | RouteId::AgentDocument) {
+                if !cfg.agent_enabled {
+                    return json_err(404, &req_id, "not_found");
+                }
+                match auth_node_rpc(
+                    &stub,
+                    &resolved.uid,
+                    &req_id,
+                    req.headers().get("authorization")?,
+                    // Its own permission: a node may read sessions without seeing documents, and the other way round.
+                    false,
+                )
+                .await
+                {
+                    Ok(node) if !node.document_access => {
+                        return api_err_response(
+                            ApiError::new(403, "document_access_denied")
+                                .with_message("The owner has not allowed the agents of this node to use documents")
+                                .with_no_store(),
+                            &req_id,
+                        );
+                    }
+                    Ok(node) => DocsScope::Node(node.node_id),
+                    Err(err) => return do_rpc_err_response(&err, &req_id),
+                }
+            } else {
+                let auth_hdr = req.headers().get("authorization")?;
+                if cfg.auth_mode == AuthMode::None && parse_bearer_token(auth_hdr.as_deref()).is_none() {
+                    return api_err_response(
+                        ApiError::new(403, "documents_auth_required")
+                            .with_message("Documents require a signed-in owner")
+                            .with_no_store(),
+                        &req_id,
+                    );
+                }
+                if let Some(resp) = authenticate_edge_owner_and_csrf(
+                    &req,
+                    &env,
+                    Some(&stub),
+                    &cfg,
+                    &resolved.uid,
+                    &method_str,
+                    host_hdr.as_deref(),
+                    is_https,
+                    &req_id,
+                    false,
+                )
+                .await?
+                {
+                    return Ok(resp);
+                }
+                if is_ws
+                    && parse_bearer_token(auth_hdr.as_deref()).is_none()
+                    && let Err(e) = check_cookie_ws_origin(
+                        req.headers().get("origin")?.as_deref(),
+                        host_hdr.as_deref(),
+                        is_https,
+                    )
+                {
+                    return api_err_response(ApiError::from(e).with_no_store(), &req_id);
+                }
+                DocsScope::Owner
+            };
+            if let Err(resp) = matched.id.validate_stage3(
+                &method_str,
+                &matched,
+                &query,
+                req.headers().get("content-type")?.as_deref(),
+                &cfg,
+            ) {
+                return http_resp_to_worker(*resp, &req_id);
+            }
+            return crate::document_edge::forward_to_documents(
+                req, &env, &cfg, &resolved.uid, &scope, &resolved.rel_path, &query, is_ws, &req_id,
+            )
+            .await;
+        }
+
         // Pre-dispatched routes: Cloud Conversations (`/api/v1/cloud/*`) orchestrated by EdgeWorker.
         // (`vault:magpie_cloud`, `cloud-providers`, `cloud-mcp` forward directly to PikaDO control HTTP.)
         if matches!(
             matched.id,
             RouteId::OwnerCloudModels
                 | RouteId::OwnerCloudQuota
-                | RouteId::OwnerCloudFreeze
                 | RouteId::OwnerCloudConversations
                 | RouteId::OwnerCloudConversation
                 | RouteId::OwnerCloudConversationSeal
@@ -3026,7 +3111,23 @@ mod entrypoints {
             }
         }
         let fwd_req = Request::new_with_init(url.as_str(), &init)?;
-        stub.fetch_with_request(fwd_req).await
+        let response = stub.fetch_with_request(fwd_req).await?;
+        // `PikaDO` closes its own sockets of a revoked session or token; live documents are in another Worker.
+        if cfg.documents_enabled
+            && matched.id.revokes_owner_credentials(&method_str)
+            && (200..300).contains(&response.status_code())
+        {
+            let uid = resolved.uid.clone();
+            ctx.wait_until(async move {
+                if let Err(error) = crate::document_edge::disconnect_documents(&env, &cfg, &uid).await {
+                    worker::console_error!(
+                        "{}",
+                        serde_json::json!({ "event": "documents.disconnect_failed", "error": error })
+                    );
+                }
+            });
+        }
+        Ok(response)
     }
 
     #[event(queue)]
@@ -3304,8 +3405,7 @@ mod entrypoints {
         Ok(())
     }
 
-    /// 15-min Cron Trigger reconciling pending Cloud maintenance alarms across up to 64 active
-    /// tenants tracked under `cloud-active-tenants/` (`RFC-010` §4.1.3 item 7).
+    /// 15-min Cron Trigger reconciling pending Cloud maintenance alarms for the single owner.
     #[event(scheduled)]
     pub async fn scheduled(
         _event: worker::ScheduledEvent,

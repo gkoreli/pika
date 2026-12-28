@@ -23,9 +23,8 @@ mod wasm_do {
         AuthNodeReq, AuthOwnerReq, CloudConvAccessRpcReq, CloudConvActivateRpcReq,
         CloudConvActivateRpcResp, CloudConvConfigRpcReq, CloudConvCreateRpcReq,
         CloudConvCreateRpcResp, CloudConvDeleteRpcReq, CloudConvListRpcReq, CloudConvMetaRpcReq,
-        CloudConvPatchRollbackRpcReq, CloudConvPatchRpcReq, CloudConvRepairBeginRpcReq,
-        CloudConvRepairCompleteRpcReq, CloudConvSealBeginRpcReq, CloudConvSealBeginRpcResp,
-        CloudConvSealRpcReq, CloudConvSyncPurgeDoneRpcReq, CloudMaintBeginRpcReq,
+        CloudConvPatchRpcReq, CloudConvRepairBeginRpcReq,
+        CloudConvRepairCompleteRpcReq, CloudConvSealRpcReq, CloudConvSyncPurgeDoneRpcReq, CloudMaintBeginRpcReq,
         CloudMaintCommitRpcReq, CloudMemoryCreateRpcReq, CloudMemoryReadRpcReq,
         CompactTombstonesPageReq, HerderRunDocReq, HerderRunPageReq, HerderRunPlanReq,
         IngestHeadsReq, IngestHeadsRpcOutcome, JobCommitRpcReq, NoObjects, PreflightRpcReq,
@@ -35,12 +34,9 @@ mod wasm_do {
         do_cloud_conv_activate, do_cloud_conv_config, do_cloud_conv_create, do_cloud_conv_delete,
         do_cloud_conv_get, do_cloud_conv_list, do_cloud_conv_memory_create,
         do_cloud_conv_memory_read, do_cloud_conv_meta, do_cloud_conv_patch,
-        do_cloud_conv_patch_rollback, do_cloud_conv_repair_begin, do_cloud_conv_repair_complete,
-        do_cloud_conv_seal, do_cloud_conv_seal_begin,
-        do_cloud_conv_sync_purge_done, do_cloud_freeze_bump, do_cloud_freeze_status,
-        do_cloud_magpie_creds, do_cloud_maint_begin, do_cloud_maint_commit,
-        do_cloud_maint_defer_disabled, do_cloud_model_sources, do_cloud_stage1_capability,
-        do_commit_batch,
+        do_cloud_conv_repair_begin, do_cloud_conv_repair_complete, do_cloud_conv_seal,
+        do_cloud_conv_sync_purge_done, do_cloud_magpie_creds, do_cloud_maint_begin, do_cloud_maint_commit,
+        do_cloud_maint_defer_disabled, do_cloud_model_sources, do_commit_batch,
         do_compact_tombstones_page, do_herder_run_doc, do_herder_run_page, do_herder_run_plan,
         do_ingest_heads_budgeted, do_job_begin, do_job_commit, do_preflight, do_read_pin_page,
         do_read_sealed_fallback, do_read_tail_chunk, do_reconcile_alarm_inspect,
@@ -603,32 +599,6 @@ mod wasm_do {
                     );
                     json_response(200, &resp)
                 }
-                "/__internal/cloud-conv-patch-rollback" => {
-                    let parsed: CloudConvPatchRollbackRpcReq = parse_rpc!(&body);
-                    let worker_cfg = crate::worker_config_from_env(&self.env);
-                    let resp = do_cloud_conv_patch_rollback(
-                        meta,
-                        &worker_cfg,
-                        &clock,
-                        Some(cached_default_model_catalog()),
-                        &parsed,
-                    );
-                    json_response(200, &resp)
-                }
-                "/__internal/cloud-conv-seal-begin" => {
-                    let parsed: CloudConvSealBeginRpcReq = parse_rpc!(&body);
-                    let now_ms = clock.now_ms();
-                    self.schedule_alarm_at(now_ms.saturating_add(PRE_TX_ALARM_LEAD_MS))
-                        .await?;
-                    let resp = do_cloud_conv_seal_begin(meta, &clock, &parsed);
-                    if let Some(CloudConvSealBeginRpcResp::Pending {
-                        next_reconcile_at, ..
-                    }) = &resp.data
-                    {
-                        self.schedule_alarm_at(*next_reconcile_at).await?;
-                    }
-                    json_response(200, &resp)
-                }
                 "/__internal/cloud-conv-seal" => {
                     let parsed: CloudConvSealRpcReq = parse_rpc!(&body);
                     let now_ms = clock.now_ms();
@@ -726,18 +696,6 @@ mod wasm_do {
                     {
                         self.schedule_alarm_at(ts).await?;
                     }
-                    json_response(200, &resp)
-                }
-                "/__internal/cloud-freeze-status" => {
-                    let resp = do_cloud_freeze_status(meta);
-                    json_response(200, &resp)
-                }
-                "/__internal/cloud-freeze-bump" => {
-                    let resp = do_cloud_freeze_bump(meta);
-                    json_response(200, &resp)
-                }
-                "/__internal/cloud-stage1-capability" => {
-                    let resp = do_cloud_stage1_capability(meta);
                     json_response(200, &resp)
                 }
                 "/__internal/reconcile-alarm" => {

@@ -1,0 +1,40 @@
+{
+	"name": "@pika/raster-worker",
+	"version": "0.9.1",
+	"private": true,
+	"description": "Cloudflare Worker that draws slides and diagrams as PNG. It holds nothing and has no public address.",
+	"type": "module",
+	"license": "MIT",
+	"engines": {
+		"node": ">=22.19.0"
+	},
+	"exports": {
+		"./client": "./src/client.ts"
+	},
+	"scripts": {
+		"assets": "node scripts/assets.mjs",
+		"typecheck": "node scripts/assets.mjs && tsc -p tsconfig.json",
+		"test": "node scripts/assets.mjs && vitest run --maxWorkers=2",
+		"dry-run": "cp -n wrangler.toml.example wrangler.toml; wrangler deploy --dry-run --outdir dist/dry-run"
+	},
+	"dependencies": {
+		"@fontsource/arimo": "5.3.1",
+		"@fontsource/cousine": "5.3.1",
+		"@fontsource/gelasio": "5.3.1",
+		"@fontsource/noto-sans-math": "5.3.1",
+		"@fontsource/noto-sans-sc": "5.3.2",
+		"@pika/docs-canvas": "workspace:*",
+		"@pika/docs-diagram": "workspace:*",
+		"@pika/docs-slides": "workspace:*",
+		"@pika/documents": "workspace:*",
+		"canvaskit-wasm": "0.40.0",
+		"yjs": "catalog:"
+	},
+	"devDependencies": {
+		"@cloudflare/workers-types": "5.20261217.1",
+		"@types/node": "catalog:",
+		"typescript": "catalog:",
+		"vitest": "catalog:",
+		"wrangler": "4.176.2"
+	}
+}

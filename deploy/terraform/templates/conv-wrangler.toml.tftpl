@@ -32,16 +32,18 @@ new_sqlite_classes = ["ConversationDO"]
 
 [[services]]
 binding = "PIKA_EDGE"
-service = ${jsonencode(worker_name)}
+service = ${jsonencode(worker_name)}%{ if enable_documents }
+
+[[services]]
+binding = "PIKA_DOCS"
+service = ${jsonencode(docs_worker_name)}%{ endif }
 
 [limits]
 cpu_ms = 300000
 
 [vars]
 PIKA_BASE_PATH = ${jsonencode(pika_base_path)}
-PIKA_CONV_MAX_DB_BYTES = ${jsonencode(conv_max_db_bytes)}%{ if conv_version != "" }
-PIKA_CONV_VERSION = ${jsonencode(conv_version)}%{ endif }
+PIKA_CONV_MAX_DB_BYTES = ${jsonencode(conv_max_db_bytes)}
 # Runtime secrets synced via `wrangler secret put` (never in Terraform state or git):
-# - PIKA_CLOUD_CONV_SECRET      (PRIMARY, required non-empty)
-# - PIKA_CLOUD_CONV_SECRET_NEXT (optional dual-secret rotation key)
-# - PIKA_CLOUD_CONV_SEND_KEY    ("primary" | "next")
+# - PIKA_CLOUD_CONV_SECRET      (shared HMAC secret, required non-empty)%{ if enable_documents }
+# - PIKA_DOCS_SECRET            (shared with workers/pika-docs; without it there are no document tools)%{ endif }

@@ -549,6 +549,7 @@ describe("Stage 3 & 4: SSE Watch, Memory Isolation, Magpie Web MCP, Direct Provi
 			getToolsConfig: () => ({ memory: true, web: false, mcp: false, browser: false }),
 			getPinnedLanguage: () => null,
 			getServiceBindingBudget: () => new ServiceBindingBudget(),
+			getProjectedContextBytes: async () => 0,
 			resolveMagpieCloud: async () => null,
 			resolveRemoteMcpServers: async () => [],
 		});

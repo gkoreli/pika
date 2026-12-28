@@ -1,0 +1,42 @@
+{
+	"name": "@pika/docs-worker",
+	"version": "0.9.1",
+	"private": true,
+	"description": "Cloudflare Worker with one Durable Object per Pika document.",
+	"type": "module",
+	"license": "MIT",
+	"engines": {
+		"node": ">=22.19.0"
+	},
+	"scripts": {
+		"typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.modules.json && tsc -p tsconfig.tests.json && tsc -p e2e/tsconfig.json",
+		"test": "vitest run --maxWorkers=2",
+		"test:e2e": "vitest run --config e2e/vitest.config.ts",
+		"dev:stack": "node e2e/dev.ts",
+		"e2e:latex": "node e2e/latex-real.ts",
+		"dry-run": "cp -n wrangler.toml.example wrangler.toml; wrangler deploy --dry-run --outdir dist/dry-run"
+	},
+	"dependencies": {
+		"@pika/docs-diagram": "workspace:*",
+		"@pika/docs-script": "workspace:*",
+		"@pika/docs-slides": "workspace:*",
+		"@pika/docs-source": "workspace:*",
+		"@pika/docs-table": "workspace:*",
+		"@pika/docs-text": "workspace:*",
+		"@pika/documents": "workspace:*",
+		"@pika/raster-worker": "workspace:*",
+		"yjs": "catalog:"
+	},
+	"devDependencies": {
+		"@cloudflare/vitest-plugin": "1.13.2",
+		"@cloudflare/workers-types": "5.20261217.1",
+		"@pika/protocol": "workspace:*",
+		"@types/node": "catalog:",
+		"@types/ws": "catalog:",
+		"playwright": "^1.65.1",
+		"typescript": "catalog:",
+		"vitest": "catalog:",
+		"wrangler": "4.176.2",
+		"ws": "catalog:"
+	}
+}

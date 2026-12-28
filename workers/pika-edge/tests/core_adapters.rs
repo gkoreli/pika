@@ -257,7 +257,7 @@ fn make_doc(at_ms: i64, sid: u32, seq: u32, entry_id: String, text: String) -> S
 }
 
 #[test]
-fn sqlite_test_meta_initializes_53_tables_rolls_back_and_enforces_bind_limit() {
+fn sqlite_test_meta_initializes_tables_rolls_back_and_enforces_bind_limit() {
     let meta = SqliteTestMeta::in_memory().unwrap();
     let table_count = meta
         .read(|r| {
@@ -268,7 +268,7 @@ fn sqlite_test_meta_initializes_53_tables_rolls_back_and_enforces_bind_limit() {
             .len())
         })
         .unwrap();
-    assert_eq!(table_count, 70);
+    assert_eq!(table_count, 72);
 
     // Rollback on Err
     let rollback_res: anyhow::Result<()> = meta.tx(|tx| {

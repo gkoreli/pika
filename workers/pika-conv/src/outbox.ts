@@ -1,7 +1,6 @@
 import type { SqliteDatabase } from "@earendil-works/chord/sqlite";
 import { buildEdgeInternalUrl, sha256Hex, signCloudConvHeaders, utf8ByteLength } from "./auth.ts";
 import type { ServiceBindingBudget } from "./limits.ts";
-import { makeOversizedLineStub } from "./projector.ts";
 import { chunkArray } from "./rescue.ts";
 import {
 	DEFAULT_MAX_BATCH_LINES,
@@ -9,7 +8,6 @@ import {
 	type HostMetaRow,
 	MAX_INLINE_BATCH_JSON_BYTES,
 	MAX_INLINE_BATCH_WIRE_BYTES,
-	MAX_OUTBOX_RECOMPUTE_BYTES,
 	MAX_SQLITE_BIND_PARAMS,
 	type OutboxMetaRow,
 	type OutboxRow,
@@ -91,52 +89,6 @@ function extractErrorCode(body: Record<string, unknown> | null): string {
 	}
 	if (typeof body.code === "string") return body.code;
 	return "";
-}
-
-const TRANSPORT_400_CODES = new Set(["invalid_json", "invalid_gzip", "empty_body", "batch_too_many_streams"]);
-
-/**
- * Strictly explicit line-attributed pre-commit 400 error codes (RFC-010 P1-03).
- * Generic `"bad_request"` is explicitly EXCLUDED so request-level or ambiguous 400s
- * can NEVER bisect and overwrite original archive lines with stubs!
- */
-const LINE_ATTRIBUTED_400_CODES = new Set(["invalid_staged_line", "invalid_staged_utf8", "invalid_jsonl_line"]);
-
-/**
- * Checks whether a line-attributed `400` response carries any indication that the server's
- * stream length disagrees with `expectedOffset` or that the offset may already be committed.
- */
-function hasAuthoritativeUncommittedProof(
-	body: Record<string, unknown> | null,
-	expectedOffset: number,
-	hadPriorUncertain: boolean,
-): { ok: true } | { ok: false; reason: string } {
-	if (hadPriorUncertain) {
-		return { ok: false, reason: "prior_uncertain_inflight_request" };
-	}
-	if (!body) {
-		return { ok: false, reason: "missing_structured_error_body" };
-	}
-	const details =
-		body.details && typeof body.details === "object" && !Array.isArray(body.details) ? (body.details as Record<string, unknown>) : body;
-	if (body.committed === true || details.committed === true) {
-		return { ok: false, reason: "server_reported_committed" };
-	}
-	const reportedOffset =
-		details.committedLength ??
-		details.serverLength ??
-		details.length ??
-		details.offset ??
-		body.committedLength ??
-		body.serverLength ??
-		body.length ??
-		body.offset;
-	if (reportedOffset !== undefined && reportedOffset !== null) {
-		if (typeof reportedOffset !== "number" || !Number.isSafeInteger(reportedOffset) || reportedOffset !== expectedOffset) {
-			return { ok: false, reason: `server_offset_mismatch:${String(reportedOffset)}!=${expectedOffset}` };
-		}
-	}
-	return { ok: true };
 }
 
 /**
@@ -249,10 +201,6 @@ export async function flushArchiveOutbox(cb: OutboxFlushCallbacks): Promise<Outb
 			ackedOffset: wm.acked_offset,
 			flushGen: meta.flush_gen,
 		};
-		const hadPriorUncertain =
-			meta.uncertain_ingest_offset !== null &&
-			meta.uncertain_ingest_offset !== undefined &&
-			meta.uncertain_ingest_offset === captured.ackedOffset;
 
 		// Decide inline batch vs single-line staging respecting actual JSON <= 2 MiB
 		let batchRows: OutboxRow[] = [];
@@ -358,7 +306,6 @@ export async function flushArchiveOutbox(cb: OutboxFlushCallbacks): Promise<Outb
 						stageBody,
 						stageResp.headers.get("retry-after"),
 						true,
-						hadPriorUncertain,
 					);
 					if (outcome.retryImmediately) continue;
 					return {
@@ -413,16 +360,6 @@ export async function flushArchiveOutbox(cb: OutboxFlushCallbacks): Promise<Outb
 		if (!cb.budget.tryConsume("flush")) {
 			return { progressed, exhaustedBudget: true };
 		}
-
-		// Record in-flight offset BEFORE sending POST /ingest/batch so even a crash mid-fetch
-		// leaves `uncertain_ingest_offset` set and prevents unsafe single-line stubbing (P1-03).
-		const marked = await cb.db.transaction(async (tx): Promise<boolean> => {
-			const checked = await verifyFourTuple(tx, captured);
-			if (!checked) return false;
-			await tx.run(`UPDATE host_meta SET uncertain_ingest_offset = ? WHERE singleton = 1`, captured.ackedOffset);
-			return true;
-		});
-		if (!marked) return { progressed };
 
 		const batchRelPath = "/__internal/cloud-conv/ingest/batch";
 		const batchUrl = buildEdgeInternalUrl(cb.env.PIKA_BASE_PATH, meta.uid, batchRelPath);
@@ -708,7 +645,6 @@ export async function flushArchiveOutbox(cb: OutboxFlushCallbacks): Promise<Outb
 			respBody,
 			resp.headers.get("retry-after"),
 			useStaged,
-			hadPriorUncertain,
 		);
 		if (outcome.progressed) progressed = true;
 		if (outcome.retryImmediately) continue;
@@ -789,7 +725,6 @@ async function handleFlushFailure(
 	body: Record<string, unknown> | null,
 	retryAfter: string | null,
 	wasStaged: boolean,
-	hadPriorUncertain: boolean,
 ): Promise<{
 	retryImmediately: boolean;
 	progressed?: boolean;
@@ -799,153 +734,8 @@ async function handleFlushFailure(
 }> {
 	const code = extractErrorCode(body);
 
-	// 400 handling (strict line-attributed proof vs never stubbing transport/generic/ambiguous 400s; P1-03)
+	// Any HTTP 400: preserve original outbox lines intact and escalate to `desynced`.
 	if (status === 400) {
-		if (code === "unsupported_protocol_version") {
-			await cb.db.transaction(async (tx) => {
-				const checked = await verifyFourTuple(tx, captured);
-				if (!checked) return;
-				await tx.run(
-					`UPDATE host_meta
-					 SET archive_state = 'desynced',
-					     meta_dirty = 1,
-					     meta_dirty_gen = meta_dirty_gen + 1,
-					     last_error = 'unsupported_protocol_version'
-					 WHERE singleton = 1`,
-				);
-			});
-			return { retryImmediately: false };
-		}
-
-		if (TRANSPORT_400_CODES.has(code)) {
-			await cb.db.transaction(async (tx) => {
-				const checked = await verifyFourTuple(tx, captured);
-				if (!checked) return;
-				const nextCount = checked.meta.transport_400_count + 1;
-				const nextState = nextCount >= 8 ? "desynced" : "paused";
-				const retryAt = nextState === "desynced" ? null : cb.now() + computeBackoffMs(nextCount - 1);
-				await tx.run(
-					`UPDATE host_meta
-					 SET transport_400_count = ?,
-					     archive_retry_attempts = archive_retry_attempts + 1,
-					     archive_state = ?,
-					     meta_dirty = 1,
-					     meta_dirty_gen = meta_dirty_gen + 1,
-					     next_archive_retry_at = ?,
-					     last_error = ?
-					 WHERE singleton = 1`,
-					nextCount,
-					nextState,
-					retryAt,
-					`transport_400:${code}`,
-				);
-			});
-			return { retryImmediately: false };
-		}
-
-		if (LINE_ATTRIBUTED_400_CODES.has(code)) {
-			const proof = hasAuthoritativeUncommittedProof(body, captured.ackedOffset, hadPriorUncertain);
-			if (!proof.ok) {
-				await cb.db.transaction(async (tx) => {
-					const checked = await verifyFourTuple(tx, captured);
-					if (!checked) return;
-					await tx.run(
-						`UPDATE host_meta
-						 SET archive_state = 'desynced',
-						     meta_dirty = 1,
-						     meta_dirty_gen = meta_dirty_gen + 1,
-						     last_error = ?
-						 WHERE singleton = 1`,
-						`line_400_unproven:${code}:${proof.reason}`.slice(0, 256),
-					);
-				});
-				return { retryImmediately: false };
-			}
-
-			if (batchRows.length > 1) {
-				const half = Math.max(1, Math.floor(batchRows.length / 2));
-				await cb.db.transaction(async (tx) => {
-					const checked = await verifyFourTuple(tx, captured);
-					if (!checked) return;
-					await tx.run(
-						`UPDATE host_meta
-						 SET current_max_batch_lines = ?,
-						     ok_batches_since_halve = 0,
-						     uncertain_ingest_offset = NULL
-						 WHERE singleton = 1`,
-						half,
-					);
-				});
-				return { retryImmediately: true };
-			}
-
-			// Single line: ONLY stub + recompute suffix offsets + bump flush_gen if remaining outbox <= 4 MiB!
-			const solo = batchRows[0]!;
-			const stubResult = await cb.db.transaction(async (tx): Promise<"stubbed" | "desynced" | "discarded"> => {
-				const checked = await verifyFourTuple(tx, captured);
-				if (!checked) return "discarded";
-				if (checked.wm.outbox_bytes > MAX_OUTBOX_RECOMPUTE_BYTES) {
-					await tx.run(
-						`UPDATE host_meta
-						 SET archive_state = 'desynced',
-						     meta_dirty = 1,
-						     meta_dirty_gen = meta_dirty_gen + 1,
-						     last_error = ?
-						 WHERE singleton = 1`,
-						`line_400_outbox_too_large:${code}`,
-					);
-					return "desynced";
-				}
-				const stub = makeOversizedLineStub(
-					`stub_${solo.outbox_seq}`,
-					null,
-					new Date(cb.now()).toISOString(),
-					"stubbed_invalid_line",
-					solo.wire_bytes,
-					solo.line_utf8.slice(0, 256),
-				);
-				await tx.run(`DELETE FROM host_staged_refs WHERE outbox_seq = ?`, solo.outbox_seq);
-				await tx.run(
-					`UPDATE host_archive_outbox SET line_utf8 = ?, wire_bytes = ? WHERE outbox_seq = ?`,
-					stub.lineUtf8,
-					stub.wireBytes,
-					solo.outbox_seq,
-				);
-				// Recompute all suffix offsets strictly from `acked_offset`!
-				const remaining = await tx.all<OutboxMetaRow>(
-					`SELECT outbox_seq, byte_offset, wire_bytes FROM host_archive_outbox ORDER BY outbox_seq ASC`,
-				);
-				let cursor = checked.wm.acked_offset;
-				for (const row of remaining) {
-					if (row.byte_offset !== cursor) {
-						await tx.run(`UPDATE host_archive_outbox SET byte_offset = ? WHERE outbox_seq = ?`, cursor, row.outbox_seq);
-					}
-					cursor += row.wire_bytes;
-				}
-				const newOutboxBytes = cursor - checked.wm.acked_offset;
-				await tx.run(
-					`UPDATE host_archive_watermarks SET next_byte_offset = ?, outbox_bytes = ? WHERE singleton = 1`,
-					cursor,
-					newOutboxBytes,
-				);
-				await tx.run(
-					`UPDATE host_meta
-					 SET flush_gen = flush_gen + 1,
-					     uncertain_ingest_offset = NULL,
-					     archive_retry_attempts = 0,
-					     projection_blocked_until_ack = CASE WHEN ? < ? THEN 0 ELSE projection_blocked_until_ack END,
-					     next_archive_retry_at = NULL
-					 WHERE singleton = 1`,
-					newOutboxBytes,
-					checked.wm.outbox_bytes,
-				);
-				return "stubbed";
-			});
-			return { retryImmediately: stubResult === "stubbed", progressed: stubResult === "stubbed" };
-		}
-
-		// Unknown / generic 400 (including `"bad_request"`): NEVER stub! Preserve original line intact and
-		// escalate to `desynced` + `meta_dirty = 1` (or backoff if transient) without overwriting outbox!
 		await cb.db.transaction(async (tx) => {
 			const checked = await verifyFourTuple(tx, captured);
 			if (!checked) return;
@@ -957,7 +747,7 @@ async function handleFlushFailure(
 				     next_archive_retry_at = NULL,
 				     last_error = ?
 				 WHERE singleton = 1`,
-				`unknown_400:${code || "bad_request"}`,
+				`http_400:${code || "bad_request"}`.slice(0, 256),
 			);
 		});
 		return { retryImmediately: false };

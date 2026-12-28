@@ -127,7 +127,7 @@ jobs:
         run: pnpm run typecheck
 
       - name: Check script syntax
-        run: bash -n scripts/e2e.sh scripts/perf.sh scripts/tf-edge.sh scripts/deploy-edge.sh scripts/rotate-cloud-conv-secret.sh scripts/install-node.sh
+        run: bash -n scripts/e2e.sh scripts/perf.sh scripts/tf-edge.sh scripts/deploy-edge.sh scripts/install-node.sh
 
   agent-modules:
     name: Protocol, agent modules & headless gates
@@ -154,6 +154,29 @@ jobs:
 
       - name: Run agent-modules offline test suite
         run: pnpm run test:agent-modules
+
+  documents:
+    name: Documents package & Workers (workers/pika-docs, workers/pika-raster)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22.19.0
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm --filter @pika/docs-worker... --filter @pika/docs-slides... --filter @pika/docs-diagram... --filter @pika/raster-worker... install --frozen-lockfile
+
+      - name: Run tests
+        run: pnpm run test:documents
+
+      - name: Bundle the Workers (dry run)
+        run: pnpm --filter @pika/raster-worker --filter @pika/docs-worker run dry-run
 
   pika-node:
     name: pika-node daemon
@@ -318,8 +341,8 @@ jobs:
             console.log(`Verified ${inputs.length} metafile inputs contain zero photon/pi-images references.`);
           '
 
-      - name: Check deploy & rotation script syntax
-        run: bash -n scripts/tf-edge.sh && bash -n scripts/deploy-edge.sh && bash -n scripts/rotate-cloud-conv-secret.sh
+      - name: Check deploy script syntax
+        run: bash -n scripts/tf-edge.sh && bash -n scripts/deploy-edge.sh
 
       - uses: hashicorp/setup-terraform@v4
         with:
@@ -335,4 +358,4 @@ jobs:
       - name: Run cloud-conv infra & rotation offline tests
         run: |
           pnpm --filter . install --frozen-lockfile
-          pnpm exec vitest run tests/cloud-conv-infra.test.ts
+          pnpm exec vitest run tests/cloud-conv-infra.test.ts tests/documents-infra.test.ts

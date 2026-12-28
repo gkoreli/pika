@@ -2,13 +2,12 @@
 
 mod common;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use common::WorkerHarness;
 use pika_backend::auth::{AuthMode, WorkerConfig};
 use pika_backend::cloud_auth::{
-    AggregatedAuthStatus, CLOUD_CONV_PROTO_VERSION, CloudConvSecrets, HEADER_PROTO_WIRE,
-    HmacDirection, HmacKeyId, WorkerAuthStatus, build_hmac_signing_input, secret_fingerprint,
+    CloudConvSecrets, HEADER_PROTO_WIRE, HmacDirection, build_hmac_signing_input,
     sign_cloud_conv_headers, validate_cloud_https_origin, validate_cloud_uid,
     validate_conversation_id, verify_cloud_conv_headers,
 };
@@ -18,28 +17,24 @@ use pika_backend::route_table::{
     RouteId, RouteMatch, match_route, parse_empty_or_empty_json_object_body,
 };
 use pika_backend::split_rpc::{
-    CLOUD_ACTIVE_TENANTS_CURSOR_KEY, CLOUD_ACTIVE_TENANTS_PREFIX,
-    CLOUD_CONTEXT_SYSTEM_RESERVE_TOKENS, CLOUD_CRON_MAX_TENANTS, CloudConvAccessRpcReq,
-    CloudConvActivateRpcReq, CloudConvActivateRpcResp, CloudConvConfigRpcReq,
-    CloudConvCreateRpcReq, CloudConvCreateRpcResp, CloudConvDeleteRpcReq, CloudConvListRpcReq,
-    CloudConvMetaRpcReq, CloudConvPatchRollbackRpcReq, CloudConvPatchRpcReq,
+    CLOUD_CONTEXT_SYSTEM_RESERVE_TOKENS, CloudConvAccessRpcReq, CloudConvActivateRpcReq,
+    CloudConvActivateRpcResp, CloudConvConfigRpcReq, CloudConvCreateRpcReq, CloudConvCreateRpcResp,
+    CloudConvDeleteRpcReq, CloudConvListRpcReq, CloudConvMetaRpcReq, CloudConvPatchRpcReq,
     CloudConvRepairBeginRpcReq, CloudConvRepairCompleteRpcReq, CloudConvSealRpcReq,
-    CloudConvSyncPurgeDoneRpcReq, CloudCronBackend, CloudCronListPage, CloudMaintBeginRpcReq,
-    CloudMaintCommitRpcReq, CloudMemoryReadRpcReq, CloudToolsPatch, CommitBatchRpc,
-    CommitBatchRpcResp, IngestHeadsReq, JobBeginRpcResp, JobCommitRpcReq, ReconcileAlarmResp,
-    available_input_context_window, build_cloud_magpie_quota_response, build_cloud_models_response,
-    check_config_sync_upstream_result,
-    cloud_active_tenant_key, delete_cloud_active_tenant_marker_guarded, do_cloud_conv_activate,
-    do_cloud_conv_config, do_cloud_conv_create, do_cloud_conv_delete, do_cloud_conv_get,
-    do_cloud_conv_list, do_cloud_conv_memory_create, do_cloud_conv_memory_read, do_cloud_conv_meta,
-    do_cloud_conv_patch, do_cloud_conv_patch_rollback, do_cloud_conv_repair_begin,
-    do_cloud_conv_repair_complete, do_cloud_conv_seal, do_cloud_conv_sync_purge_done,
-    do_cloud_maint_begin, do_cloud_maint_commit, do_cloud_maint_defer_disabled,
-    do_cloud_model_sources, do_cloud_stage1_capability, do_commit_batch, do_ingest_heads,
-    do_job_begin, do_job_commit, do_reconcile_alarm_inspect, normalize_direct_provider_models_list,
-    normalize_magpie_models_list, parse_cloud_memory_create_body, parse_conv_do_upstream_error,
-    parse_conv_status_active_context_tokens, run_cloud_reconcile_cron_step,
-    worker_execute_sweep_gc, worker_prepare_ingest_for_caller,
+    CloudConvSyncPurgeDoneRpcReq, CloudMaintBeginRpcReq, CloudMaintCommitRpcReq,
+    CloudMemoryReadRpcReq, CloudToolsPatch, CommitBatchRpc, CommitBatchRpcResp, IngestHeadsReq,
+    JobBeginRpcResp, JobCommitRpcReq, available_input_context_window,
+    build_cloud_magpie_quota_response, build_cloud_models_response,
+    check_config_sync_upstream_result, do_cloud_conv_activate, do_cloud_conv_config,
+    do_cloud_conv_create, do_cloud_conv_delete, do_cloud_conv_get, do_cloud_conv_list,
+    do_cloud_conv_memory_create, do_cloud_conv_memory_read, do_cloud_conv_meta,
+    do_cloud_conv_patch, do_cloud_conv_repair_begin, do_cloud_conv_repair_complete,
+    do_cloud_conv_seal, do_cloud_conv_sync_purge_done, do_cloud_maint_begin, do_cloud_maint_commit,
+    do_cloud_maint_defer_disabled, do_cloud_model_sources, do_commit_batch, do_ingest_heads, do_job_begin, do_job_commit, do_reconcile_alarm_inspect,
+    normalize_direct_provider_models_list, normalize_magpie_models_list,
+    parse_cloud_memory_create_body, parse_conv_do_upstream_error,
+    parse_conv_status_active_context_tokens, worker_execute_sweep_gc,
+    worker_prepare_ingest_for_caller,
 };
 use pika_backend::vault::{
     PutCloudMcpRequest, PutCloudMcpServerInput, PutCloudProviderInput, PutCloudProvidersRequest,
@@ -71,7 +66,6 @@ fn cloud_cfg() -> WorkerConfig {
         cloud_conv_accept_new: true,
         cloud_conv_insecure: true,
         cloud_conv_secret: Some("primary-secret-alpha-0123456789".to_owned()),
-        cloud_conv_secret_next: Some("next-secret-beta-9876543210".to_owned()),
         ..Default::default()
     }
 }
@@ -86,11 +80,9 @@ impl IntentSink for TestIntentSink<'_> {
 }
 
 #[test]
-fn hmac_utf8_lengths_rotation_skew_and_origin_validation() {
+fn hmac_utf8_lengths_skew_and_origin_validation() {
     let secrets = CloudConvSecrets {
         primary: Some("primary-secret-01".to_owned()),
-        next: Some("next-secret-02".to_owned()),
-        send_key: HmacKeyId::Primary,
     };
     let uid = "用户-alpha";
     let conv_id = "cc_testconv_1234";
@@ -99,7 +91,6 @@ fn hmac_utf8_lengths_rotation_skew_and_origin_validation() {
     // Verify UTF-8 byte length (not char count) in canonical signing string!
     let input = build_hmac_signing_input(
         HmacDirection::C2e,
-        HmacKeyId::Primary,
         now_ms,
         uid,
         conv_id,
@@ -135,7 +126,6 @@ fn hmac_utf8_lengths_rotation_skew_and_origin_validation() {
         now_ms + 299_000,
     )
     .unwrap();
-    assert_eq!(v.key_id, HmacKeyId::Primary);
     assert_eq!(v.scope_extra, "7");
 
     // Direction separation (`e2c` fails `c2e` verification)
@@ -189,40 +179,6 @@ fn hmac_utf8_lengths_rotation_skew_and_origin_validation() {
     .unwrap_err();
     assert_eq!(proto_err.status, 400);
     assert_eq!(proto_err.code, "unsupported_protocol_version");
-
-    // Rotation: switch send_key to Next and verify fingerprints
-    let next_secrets = CloudConvSecrets {
-        send_key: HmacKeyId::Next,
-        ..secrets.clone()
-    };
-    let next_hdrs = sign_cloud_conv_headers(
-        &next_secrets,
-        HmacDirection::C2e,
-        "",
-        "",
-        "GET",
-        "/__internal/cloud-conv/auth-status",
-        "",
-        now_ms,
-    )
-    .unwrap();
-    let v_next = verify_cloud_conv_headers(
-        &next_hdrs,
-        "GET",
-        &secrets,
-        HmacDirection::C2e,
-        "",
-        "",
-        "/__internal/cloud-conv/auth-status",
-        false,
-        now_ms,
-    )
-    .unwrap();
-    assert_eq!(v_next.key_id, HmacKeyId::Next);
-    let st = next_secrets.build_auth_status("0.4.1");
-    assert_eq!(st.proto, CLOUD_CONV_PROTO_VERSION);
-    assert_eq!(st.primary_fp, secret_fingerprint(secrets.primary.as_deref()));
-    assert_eq!(st.primary_fp.as_deref().unwrap().len(), 12);
 
     // Origin validator strict SSRF checks
     assert!(validate_cloud_https_origin("https://magpie.example.com").is_ok());
@@ -1158,7 +1114,6 @@ async fn cloud_lifecycle_ingest_ownership_session_protection_memory_and_maintena
                 conversation_id: conv_id.clone(),
                 claim_token,
             }],
-            seal_reconciles: vec![],
         },
     )
     .into_result()
@@ -1944,186 +1899,7 @@ fn astra_p0_03_p1_01_p1_02_patch_roundtrip_tools_mode_and_context_window() {
 }
 
 #[tokio::test]
-async fn astra_p1_09_rolling_cron_cursor_and_race_safe_markers() {
-    use std::collections::{BTreeSet, HashMap};
-    use std::sync::Mutex;
-
-    struct MockCronBackend {
-        objects: Mutex<BTreeMap<String, String>>,
-        tenant_empty: Mutex<HashMap<String, bool>>,
-        reconciled: Mutex<Vec<String>>,
-        /// Optional hook triggered inside `delete_key` to simulate a concurrent create racing mid-delete!
-        flip_non_empty_on_delete: Mutex<Option<String>>,
-        now_ms: i64,
-    }
-
-    impl MockCronBackend {
-        fn new(tenant_count: usize) -> Self {
-            let mut objects = BTreeMap::new();
-            let mut tenant_empty = HashMap::new();
-            for i in 1..=tenant_count {
-                let uid = format!("tenant-{i:04}");
-                let key = cloud_active_tenant_key(&uid);
-                objects.insert(key, json!({ "uid": uid, "updatedAt": 1_000 }).to_string());
-                tenant_empty.insert(uid, false);
-            }
-            Self {
-                objects: Mutex::new(objects),
-                tenant_empty: Mutex::new(tenant_empty),
-                reconciled: Mutex::new(Vec::new()),
-                flip_non_empty_on_delete: Mutex::new(None),
-                now_ms: 100_000,
-            }
-        }
-    }
-
-    impl CloudCronBackend for MockCronBackend {
-        async fn get_text(&self, key: &str) -> Result<Option<String>, String> {
-            Ok(self.objects.lock().unwrap().get(key).cloned())
-        }
-        async fn put_text(&self, key: &str, body: String) -> Result<(), String> {
-            self.objects.lock().unwrap().insert(key.to_owned(), body);
-            Ok(())
-        }
-        async fn delete_key(&self, key: &str) -> Result<(), String> {
-            self.objects.lock().unwrap().remove(key);
-            if let Some(race_uid) = self.flip_non_empty_on_delete.lock().unwrap().take() {
-                self.tenant_empty.lock().unwrap().insert(race_uid, false);
-            }
-            Ok(())
-        }
-        async fn list_page(
-            &self,
-            prefix: &str,
-            cursor: Option<&str>,
-            limit: usize,
-        ) -> Result<CloudCronListPage, String> {
-            if cursor == Some("expired-corrupt-cursor") {
-                return Err("cursor expired".to_owned());
-            }
-            let objs = self.objects.lock().unwrap();
-            let mut matched: Vec<String> = objs
-                .keys()
-                .filter(|k| k.starts_with(prefix))
-                .filter(|k| cursor.is_none_or(|c| k.as_str() > c))
-                .cloned()
-                .collect();
-            let truncated = matched.len() > limit;
-            if truncated {
-                matched.truncate(limit);
-            }
-            let next_cursor = if truncated {
-                matched.last().cloned()
-            } else {
-                None
-            };
-            Ok(CloudCronListPage {
-                keys: matched,
-                truncated,
-                cursor: next_cursor,
-            })
-        }
-        async fn reconcile_tenant(&self, uid: &str) -> Result<ReconcileAlarmResp, String> {
-            self.reconciled.lock().unwrap().push(uid.to_owned());
-            let empty = *self.tenant_empty.lock().unwrap().get(uid).unwrap_or(&true);
-            Ok(ReconcileAlarmResp {
-                alarm_armed: !empty,
-                next_alarm_ms: (!empty).then_some(self.now_ms + 1_000),
-                tenant_cloud_empty: empty,
-            })
-        }
-        fn now_ms(&self) -> i64 {
-            self.now_ms
-        }
-    }
-
-    // 1. Verify 65, 128, and 129 long-lived active tenants ALL receive reconciliation across ticks!
-    for total_tenants in [65usize, 128usize, 129usize] {
-        let backend = MockCronBackend::new(total_tenants);
-        let mut ticks = 0usize;
-        let mut wrapped = false;
-        while !wrapped && ticks < 10 {
-            let stats = run_cloud_reconcile_cron_step(&backend).await.unwrap();
-            assert_eq!(stats.skipped, 0, "cursor file must NOT count as skipped");
-            assert_eq!(stats.failed, 0);
-            assert!(stats.processed <= CLOUD_CRON_MAX_TENANTS);
-            wrapped = stats.wrapped;
-            ticks += 1;
-        }
-        assert!(wrapped, "cron must wrap after scanning all {total_tenants} tenants");
-        assert!(
-            backend
-                .objects
-                .lock()
-                .unwrap()
-                .contains_key(CLOUD_ACTIVE_TENANTS_CURSOR_KEY),
-            "rolling cursor must be persisted under {CLOUD_ACTIVE_TENANTS_CURSOR_KEY}"
-        );
-        let seen: BTreeSet<String> = backend.reconciled.lock().unwrap().iter().cloned().collect();
-        assert_eq!(
-            seen.len(),
-            total_tenants,
-            "ALL {total_tenants} tenants (including #65/#128/#129) must be reconciled!"
-        );
-        // Verify wrap: next tick starts from page 1 again (no starvation on subsequent cycles).
-        let after_wrap = run_cloud_reconcile_cron_step(&backend).await.unwrap();
-        assert!(after_wrap.processed > 0);
-    }
-
-    // 2. Stale/expired cursor falls back cleanly to page 1.
-    let stale_backend = MockCronBackend::new(5);
-    stale_backend
-        .put_text(
-            CLOUD_ACTIVE_TENANTS_CURSOR_KEY,
-            json!({ "cursor": "expired-corrupt-cursor", "updatedAt": 1 }).to_string(),
-        )
-        .await
-        .unwrap();
-    let recovered = run_cloud_reconcile_cron_step(&stale_backend).await.unwrap();
-    assert_eq!(recovered.processed, 5);
-    assert!(recovered.wrapped);
-
-    // 3. Guarded marker deletion against concurrent creates:
-    let race_backend = MockCronBackend::new(2);
-    let u1 = "tenant-0001";
-    let u2 = "tenant-0002";
-    // Case A: u1 is non-empty -> guarded delete aborts and keeps marker!
-    assert!(!delete_cloud_active_tenant_marker_guarded(&race_backend, u1).await);
-    assert!(
-        race_backend
-            .objects
-            .lock()
-            .unwrap()
-            .contains_key(&cloud_active_tenant_key(u1))
-    );
-    // Case B: u2 looks empty pre-delete, then concurrent create flips u2 non-empty DURING R2 delete
-    // -> post-delete barrier IMMEDIATELY restores the marker!
-    race_backend.tenant_empty.lock().unwrap().insert(u2.to_owned(), true);
-    *race_backend.flip_non_empty_on_delete.lock().unwrap() = Some(u2.to_owned());
-    assert!(!delete_cloud_active_tenant_marker_guarded(&race_backend, u2).await);
-    assert!(
-        race_backend
-            .objects
-            .lock()
-            .unwrap()
-            .contains_key(&cloud_active_tenant_key(u2)),
-        "post-delete barrier must restore R2 marker when a concurrent create races mid-delete"
-    );
-    // Case C: u2 genuinely remains empty -> marker deleted cleanly!
-    race_backend.tenant_empty.lock().unwrap().insert(u2.to_owned(), true);
-    assert!(delete_cloud_active_tenant_marker_guarded(&race_backend, u2).await);
-    assert!(
-        !race_backend
-            .objects
-            .lock()
-            .unwrap()
-            .contains_key(&cloud_active_tenant_key(u2))
-    );
-    let _ = CLOUD_ACTIVE_TENANTS_PREFIX;
-}
-
-#[tokio::test]
-async fn astra_p1_10_p0_05_p2_03_freeze_routes_order_id_stage1_capability_and_health_cloud_mode() {
+async fn astra_p1_10_p2_03_order_id_and_health_cloud_mode() {
     // 1. P1-10: `order=id` defaults `includeSealed = true`, while explicit `includeSealed=false` overrides.
     let q_id_default = parse_cloud_conversations_list_query(
         &QueryParams::parse_strict("order=id").unwrap(),
@@ -2144,223 +1920,13 @@ async fn astra_p1_10_p0_05_p2_03_freeze_routes_order_id_stage1_capability_and_he
     .unwrap();
     assert!(!q_upd_default.include_sealed);
 
-    // 2. P1-10: `GET /api/v1/cloud/freeze` & `POST /api/v1/cloud/freeze` (auth, CSRF, drain, counts, bump)
-    // 2a. Disabled -> 404 cloud_conv_disabled
     let mut disabled_h = WorkerHarness::new(WorkerConfig {
         auth_mode: AuthMode::None,
         cloud_conv_insecure: true,
         ..Default::default()
     });
-    let dis_resp = disabled_h
-        .call("/api/v1/cloud/freeze", "GET", vec![], vec![])
-        .await;
-    assert_eq!(dis_resp.status, 404);
-    assert_eq!(
-        serde_json::from_slice::<Value>(&dis_resp.body).unwrap()["error"],
-        "cloud_conv_disabled"
-    );
 
-    // 2b. AuthMode::None without `cloud_conv_insecure` -> 403 cloud_conv_auth_required
-    let mut no_auth_cfg = cloud_cfg();
-    no_auth_cfg.cloud_conv_insecure = false;
-    let mut no_auth_h = WorkerHarness::new(no_auth_cfg);
-    let auth_err = no_auth_h
-        .call("/api/v1/cloud/freeze", "GET", vec![], vec![])
-        .await;
-    assert_eq!(auth_err.status, 403);
-    assert_eq!(
-        serde_json::from_slice::<Value>(&auth_err.body).unwrap()["error"],
-        "cloud_conv_auth_required"
-    );
-
-    // 2c. Enabled & Drain modes: seed 1 initializing, 1 active, 1 sealed, 1 deleting (+ pending purge)
-    let mut drain_only_cfg = cloud_cfg();
-    drain_only_cfg.cloud_conv_enabled = false;
-    drain_only_cfg.cloud_conv_accept_new = false;
-    drain_only_cfg.cloud_conv_drain_mode = true;
-    let mut h = WorkerHarness::new(drain_only_cfg);
-    put_magpie_cloud_settings(
-        &h.meta,
-        &h.clock,
-        &h.worker_cfg,
-        DEFAULT_UID,
-        PutMagpieCloudSettingsRequest {
-            base_url: Some("https://magpie-cloud.example.com".to_owned()),
-            api_key: Some("sk-magpie-live-123456".to_owned()),
-        },
-    )
-    .unwrap();
-    let seed_conv = |id_tag: &str| -> (String, String) {
-        let out = do_cloud_conv_create(
-            &h.meta,
-            &h.worker_cfg,
-            &h.clock,
-            &h.id_gen,
-            None,
-            &CloudConvCreateRpcReq {
-                uid: DEFAULT_UID.to_owned(),
-                name: Some(id_tag.to_owned()),
-                ..Default::default()
-            },
-        )
-        .into_result()
-        .unwrap();
-        let CloudConvCreateRpcResp::NeedsInit {
-            conversation,
-            init_nonce,
-            ..
-        } = out
-        else {
-            panic!("expected NeedsInit");
-        };
-        (conversation.id, init_nonce)
-    };
-    let (_init_id, _) = seed_conv("init");
-    let (active_id, active_nonce) = seed_conv("active");
-    let (sealed_id, sealed_nonce) = seed_conv("sealed");
-    let (del_id, del_nonce) = seed_conv("deleting");
-    for (id, nonce) in [
-        (&active_id, &active_nonce),
-        (&sealed_id, &sealed_nonce),
-        (&del_id, &del_nonce),
-    ] {
-        do_cloud_conv_activate(
-            &h.meta,
-            &h.engine_cfg,
-            &h.clock,
-            &CloudConvActivateRpcReq {
-                uid: DEFAULT_UID.to_owned(),
-                id: id.clone(),
-                init_nonce: nonce.clone(),
-            },
-        )
-        .into_result()
-        .unwrap();
-    }
-    do_cloud_conv_seal(
-        &h.meta,
-        &h.clock,
-        &CloudConvSealRpcReq {
-            id: sealed_id,
-            manifest: CloudSealManifest {
-                sealed_entry_id: 1,
-                sealed_entry_count: 1,
-                sealed_inbox_count: 0,
-                sealed_sha256: "b".repeat(64),
-            },
-        },
-    )
-    .into_result()
-    .unwrap();
-    do_cloud_conv_delete(
-        &h.meta,
-        &h.engine_cfg,
-        &h.clock,
-        &CloudConvDeleteRpcReq {
-            uid: DEFAULT_UID.to_owned(),
-            id: del_id,
-            drain_mode: false,
-            expected_sealed_entry_id: None,
-            expected_sealed_sha256: None,
-        },
-    )
-    .into_result()
-    .unwrap();
-
-    // GET /api/v1/cloud/freeze in drain mode returns exact audit counts!
-    let get_frz = h.call("/api/v1/cloud/freeze", "GET", vec![], vec![]).await;
-    assert_eq!(get_frz.status, 200);
-    let gv: Value = serde_json::from_slice(&get_frz.body).unwrap();
-    assert_eq!(gv["freezeGen"], 0);
-    assert_eq!(gv["totalConversations"], 4);
-    assert_eq!(gv["initializingCount"], 1);
-    assert_eq!(gv["activeCount"], 1);
-    assert_eq!(gv["sealedCount"], 1);
-    assert_eq!(gv["deletingCount"], 1);
-    assert_eq!(gv["pendingPurgesCount"], 1);
-
-    // Cross-site POST /api/v1/cloud/freeze rejected by CSRF (403)!
-    let csrf_err = h
-        .call(
-            "/api/v1/cloud/freeze",
-            "POST",
-            vec![("sec-fetch-site", "cross-site")],
-            vec![],
-        )
-        .await;
-    assert_eq!(csrf_err.status, 403);
-
-    // Same-origin POST /api/v1/cloud/freeze (empty body) bumps freezeGen -> 1 and blocks new creates!
-    let post_frz = h
-        .call(
-            "/api/v1/cloud/freeze",
-            "POST",
-            vec![
-                ("host", "pika.example.com"),
-                ("origin", "https://pika.example.com"),
-            ],
-            vec![],
-        )
-        .await;
-    assert_eq!(post_frz.status, 200);
-    let pv: Value = serde_json::from_slice(&post_frz.body).unwrap();
-    assert_eq!(pv["freezeGen"], 1);
-    assert_eq!(pv["totalConversations"], 4);
-
-    let frozen_create = do_cloud_conv_create(
-        &h.meta,
-        &h.worker_cfg,
-        &h.clock,
-        &h.id_gen,
-        None,
-        &CloudConvCreateRpcReq {
-            uid: DEFAULT_UID.to_owned(),
-            ..Default::default()
-        },
-    )
-    .into_result()
-    .unwrap_err();
-    assert_eq!(frozen_create.status, 503);
-    assert_eq!(frozen_create.code, "cloud_conv_frozen");
-
-    // 3. P0-05: Live PikaDO Stage 1 capability probe & auth-status edge JSON contract
-    let cap_ok = do_cloud_stage1_capability(&h.meta).into_result().unwrap();
-    assert!(cap_ok.stage1_capable);
-    assert_eq!(cap_ok.pika_do_schema_version, 1);
-
-    // Drop one Stage 1 table -> `stage1Capable` flips to `false` (fail closed)!
-    h.meta
-        .tx(|tx| {
-            tx.execute("DROP TABLE pending_cloud_purges", &[])?;
-            Ok(())
-        })
-        .unwrap();
-    let cap_missing = do_cloud_stage1_capability(&h.meta).into_result().unwrap();
-    assert!(!cap_missing.stage1_capable);
-    assert_eq!(cap_missing.pika_do_schema_version, 1);
-
-    let secrets = cloud_cfg().cloud_conv_secrets();
-    let mut edge_auth = secrets.build_auth_status("0.4.1");
-    edge_auth.stage1_capable = Some(true);
-    edge_auth.pika_do_schema_version = Some(1);
-    let conv_auth: WorkerAuthStatus = serde_json::from_value(json!({
-        "primaryFp": edge_auth.primary_fp,
-        "nextFp": edge_auth.next_fp,
-        "sendKey": "primary",
-        "proto": "1",
-        "workerVersion": "0.4.1"
-    }))
-    .unwrap();
-    let agg_json = serde_json::to_value(AggregatedAuthStatus {
-        edge: edge_auth,
-        conv: conv_auth,
-    })
-    .unwrap();
-    assert_eq!(agg_json["edge"]["stage1Capable"], true);
-    assert_eq!(agg_json["edge"]["pikaDoSchemaVersion"], 1);
-    assert!(agg_json["conv"].get("stage1Capable").is_none());
-
-    // 4. P2-03: `/api/health` additive `cloudMode` alongside backward-compatible `cloudCapabilities`
+    // 2. P2-03: `/api/health` additive `cloudMode` alongside backward-compatible `cloudCapabilities`
     // 4a. Cloud fully off -> `cloudMode` omitted, `Cache-Control: no-store` always present
     let h_off = disabled_h.call("/api/health", "GET", vec![], vec![]).await;
     assert!(
@@ -2683,148 +2249,6 @@ fn astra_p1_02_bug1a_fail_closed_status_and_compensating_rollback() {
     assert_eq!(patched.conversation.model.as_deref(), Some("gpt-4o"));
     assert!(!patched.conversation.tools.memory);
     assert!(patched.conversation.tools.web);
-    let snap = patched
-        .previous_config
-        .expect("PATCH must return rollback snapshot");
-    assert_eq!(snap.expected_config_revision, 2);
-    assert_eq!(
-        snap.committed_data_access_mode,
-        CloudDataAccessMode::ExternalTools
-    );
-    assert_eq!(snap.data_access_mode, CloudDataAccessMode::Unrestricted);
-    assert_eq!(snap.model.as_deref(), Some("claude-sonnet-4-5"));
-
-    // Simulate ConversationDO returning 409 on `POST /__internal/config-sync`: execute rollback.
-    let rb = do_cloud_conv_patch_rollback(
-        &h.meta,
-        &h.worker_cfg,
-        &h.clock,
-        Some(&cat),
-        &CloudConvPatchRollbackRpcReq {
-            uid: DEFAULT_UID.to_owned(),
-            id: conv_id.clone(),
-            snapshot: snap.clone(),
-        },
-    )
-    .into_result()
-    .unwrap();
-    assert!(rb.rolled_back);
-    let restored_conv = rb.conversation.expect("rolled-back summary");
-    assert_eq!(restored_conv.config_revision, 3);
-    assert_eq!(
-        restored_conv.data_access_mode,
-        CloudDataAccessMode::Unrestricted
-    );
-    assert_eq!(restored_conv.model.as_deref(), Some("claude-sonnet-4-5"));
-    assert_eq!(restored_conv.thinking.as_deref(), Some("low"));
-    assert_eq!(restored_conv.service_tier.as_deref(), Some("standard"));
-    assert_eq!(restored_conv.language.as_deref(), Some("English"));
-    assert!(restored_conv.tools.memory);
-    assert!(!restored_conv.tools.web);
-
-    let restored_sync = rb.config_sync.expect("restored config_sync payload");
-    assert_eq!(restored_sync["configRevision"], 3);
-    assert_eq!(restored_sync["dataAccessMode"], "unrestricted");
-    assert_eq!(restored_sync["model"], "claude-sonnet-4-5");
-    assert_eq!(restored_sync["tools"]["memory"], true);
-    assert_eq!(restored_sync["tools"]["web"], false);
-    assert!(
-        restored_sync["modelMeta"].is_object(),
-        "restored config_sync must include resolved modelMeta"
-    );
-
-    // Reload directly from PikaDO SQLite to confirm persistence.
-    let reloaded = do_cloud_conv_get(
-        &h.meta,
-        &CloudConvAccessRpcReq {
-            id: conv_id.clone(),
-        },
-    )
-    .into_result()
-    .unwrap()
-    .conversation;
-    assert_eq!(reloaded.config_revision, 3);
-    assert_eq!(reloaded.model.as_deref(), Some("claude-sonnet-4-5"));
-    assert_eq!(reloaded.data_access_mode, CloudDataAccessMode::Unrestricted);
-
-    // Stale CAS revision (2 != current 3) MUST NOT roll back or overwrite newer state!
-    let stale_rb = do_cloud_conv_patch_rollback(
-        &h.meta,
-        &h.worker_cfg,
-        &h.clock,
-        Some(&cat),
-        &CloudConvPatchRollbackRpcReq {
-            uid: DEFAULT_UID.to_owned(),
-            id: conv_id.clone(),
-            snapshot: snap,
-        },
-    )
-    .into_result()
-    .unwrap();
-    assert!(!stale_rb.rolled_back);
-    assert!(stale_rb.conversation.is_none());
-    assert!(stale_rb.config_sync.is_none());
-
-    // Out-of-band `private_memory` latch preservation: PATCH model (rev 3 -> 4, Unrestricted ->
-    // Unrestricted), then latch `private_memory` via `do_cloud_conv_memory_read` (does not bump
-    // `config_revision`), then roll back rev 4 -> model reverts to `claude-sonnet-4-5` (rev 5)
-    // while `data_access_mode` MUST stay `PrivateMemory` (NEVER un-latched!).
-    let patched2 = do_cloud_conv_patch(
-        &h.meta,
-        &h.worker_cfg,
-        &h.clock,
-        Some(&cat),
-        &CloudConvPatchRpcReq {
-            uid: DEFAULT_UID.to_owned(),
-            id: conv_id.clone(),
-            model: Some("gpt-4o".to_owned()),
-            active_context_tokens: Some(10_000),
-            ..Default::default()
-        },
-    )
-    .into_result()
-    .unwrap();
-    assert_eq!(patched2.conversation.config_revision, 4);
-    assert_eq!(
-        patched2.conversation.data_access_mode,
-        CloudDataAccessMode::Unrestricted
-    );
-    let snap2 = patched2.previous_config.unwrap();
-
-    do_cloud_conv_memory_read(
-        &h.meta,
-        &h.clock,
-        &CloudMemoryReadRpcReq {
-            conversation_id: conv_id.clone(),
-            query: None,
-        },
-    )
-    .into_result()
-    .unwrap();
-
-    let rb2 = do_cloud_conv_patch_rollback(
-        &h.meta,
-        &h.worker_cfg,
-        &h.clock,
-        Some(&cat),
-        &CloudConvPatchRollbackRpcReq {
-            uid: DEFAULT_UID.to_owned(),
-            id: conv_id.clone(),
-            snapshot: snap2,
-        },
-    )
-    .into_result()
-    .unwrap();
-    assert!(rb2.rolled_back);
-    let conv_after_rb2 = rb2.conversation.unwrap();
-    assert_eq!(conv_after_rb2.config_revision, 5);
-    assert_eq!(conv_after_rb2.model.as_deref(), Some("claude-sonnet-4-5"));
-    assert_eq!(
-        conv_after_rb2.data_access_mode,
-        CloudDataAccessMode::PrivateMemory
-    );
-    assert!(!conv_after_rb2.tools.web);
-    assert!(!conv_after_rb2.tools.mcp);
 }
 
 // ============================================================================
@@ -3079,40 +2503,7 @@ fn opus_p0_1_do_meta_execute_uses_select_changes_despite_inflated_workerd_rows_w
         3
     );
 
-    // 3. PATCH rollback (`changed == 1` despite `rowsWritten == 3`, AND stale rev returns `changes()==0`!)
-    let snap = patched.previous_config.unwrap();
-    let rb = do_cloud_conv_patch_rollback(
-        &meta,
-        &worker_cfg,
-        &clock,
-        Some(&cat),
-        &CloudConvPatchRollbackRpcReq {
-            uid: DEFAULT_UID.to_owned(),
-            id: cid.clone(),
-            snapshot: snap.clone(),
-        },
-    )
-    .into_result()
-    .unwrap();
-    assert!(rb.rolled_back);
-    assert_eq!(rb.conversation.as_ref().unwrap().name.as_deref(), Some("Workerd Test"));
-    assert!(!rb.conversation.as_ref().unwrap().pinned);
-    let stale_rb = do_cloud_conv_patch_rollback(
-        &meta,
-        &worker_cfg,
-        &clock,
-        Some(&cat),
-        &CloudConvPatchRollbackRpcReq {
-            uid: DEFAULT_UID.to_owned(),
-            id: cid.clone(),
-            snapshot: snap,
-        },
-    )
-    .into_result()
-    .unwrap();
-    assert!(!stale_rb.rolled_back);
-
-    // 4. Archive-repair begin & complete (`changed == 1` despite `rowsWritten == 3`!)
+    // 3. Archive-repair begin & complete (`changed == 1` despite `rowsWritten == 3`!)
     let repair = do_cloud_conv_repair_begin(
         &meta,
         &engine_cfg,
@@ -3166,292 +2557,6 @@ fn opus_p0_1_do_meta_execute_uses_select_changes_despite_inflated_workerd_rows_w
     .into_result()
     .unwrap();
     assert_eq!(sealed.lifecycle_state, CloudLifecycleState::Sealed);
-}
-
-#[tokio::test]
-async fn astra_p0_03_fail_closed_historical_and_active_tenant_registry_and_paginated_inventory() {
-    use pika_backend::cloud_auth::{HmacDirection, sign_cloud_conv_headers, verify_cloud_conv_headers};
-    use pika_backend::query::{QueryParams, parse_cloud_internal_tenants_query};
-    use pika_backend::route_table::{RouteId, RouteMatch, match_route};
-    use pika_backend::routing::is_cloud_conv_internal_route;
-    use pika_backend::split_rpc::{
-        CLOUD_ACTIVE_TENANTS_CURSOR_KEY, CLOUD_HISTORICAL_TENANTS_PREFIX, CloudCronBackend,
-        CloudCronListPage, ReconcileAlarmResp, cloud_active_tenant_key,
-        cloud_historical_tenant_key, delete_cloud_active_tenant_marker_guarded,
-        list_cloud_tenants_page, register_cloud_tenant_markers,
-    };
-
-    struct RegistryMockBackend {
-        objects: std::sync::Mutex<BTreeMap<String, String>>,
-        fail_put_prefix: std::sync::Mutex<Option<String>>,
-        fail_reconcile_after_delete: std::sync::Mutex<Option<String>>,
-        fail_reconcile_now: std::sync::Mutex<BTreeSet<String>>,
-        tenant_empty: std::sync::Mutex<BTreeMap<String, bool>>,
-        now_ms: std::sync::atomic::AtomicI64,
-    }
-
-    impl RegistryMockBackend {
-        fn new() -> Self {
-            Self {
-                objects: std::sync::Mutex::new(BTreeMap::new()),
-                fail_put_prefix: std::sync::Mutex::new(None),
-                fail_reconcile_after_delete: std::sync::Mutex::new(None),
-                fail_reconcile_now: std::sync::Mutex::new(BTreeSet::new()),
-                tenant_empty: std::sync::Mutex::new(BTreeMap::new()),
-                now_ms: std::sync::atomic::AtomicI64::new(1_767_225_600_000),
-            }
-        }
-    }
-
-    impl CloudCronBackend for RegistryMockBackend {
-        async fn get_text(&self, key: &str) -> Result<Option<String>, String> {
-            Ok(self.objects.lock().unwrap().get(key).cloned())
-        }
-        async fn put_text(&self, key: &str, body: String) -> Result<(), String> {
-            if let Some(ref bad_prefix) = *self.fail_put_prefix.lock().unwrap()
-                && key.starts_with(bad_prefix)
-            {
-                return Err("injected R2 PUT failure".to_owned());
-            }
-            self.objects.lock().unwrap().insert(key.to_owned(), body);
-            Ok(())
-        }
-        async fn delete_key(&self, key: &str) -> Result<(), String> {
-            self.objects.lock().unwrap().remove(key);
-            if let Some(uid) = self.fail_reconcile_after_delete.lock().unwrap().take() {
-                self.fail_reconcile_now.lock().unwrap().insert(uid);
-            }
-            Ok(())
-        }
-        async fn list_page(
-            &self,
-            prefix: &str,
-            cursor: Option<&str>,
-            limit: usize,
-        ) -> Result<CloudCronListPage, String> {
-            let objs = self.objects.lock().unwrap();
-            let mut matched: Vec<String> = objs
-                .keys()
-                .filter(|k| k.starts_with(prefix))
-                .filter(|k| cursor.is_none_or(|c| k.as_str() > c))
-                .cloned()
-                .collect();
-            let truncated = matched.len() > limit;
-            if truncated {
-                matched.truncate(limit);
-            }
-            let next_cursor = if truncated {
-                matched.last().cloned()
-            } else {
-                None
-            };
-            Ok(CloudCronListPage {
-                keys: matched,
-                truncated,
-                cursor: next_cursor,
-            })
-        }
-        async fn reconcile_tenant(&self, uid: &str) -> Result<ReconcileAlarmResp, String> {
-            if self.fail_reconcile_now.lock().unwrap().contains(uid) {
-                return Err("DO unreachable during post-delete recheck".to_owned());
-            }
-            let empty = *self.tenant_empty.lock().unwrap().get(uid).unwrap_or(&true);
-            Ok(ReconcileAlarmResp {
-                alarm_armed: !empty,
-                next_alarm_ms: None,
-                tenant_cloud_empty: empty,
-            })
-        }
-        fn now_ms(&self) -> i64 {
-            self.now_ms.load(std::sync::atomic::Ordering::SeqCst)
-        }
-    }
-
-    // 1. Route & dynamic HMAC contract for `GET /__internal/cloud-conv/tenants`
-    assert!(is_cloud_conv_internal_route("/__internal/cloud-conv/tenants"));
-    let matched = match_route("/__internal/cloud-conv/tenants");
-    assert!(matches!(
-        matched,
-        RouteMatch::Matched(ref m) if m.id == RouteId::InternalCloudConvTenants
-    ));
-    assert!(RouteId::InternalCloudConvTenants.allows_method("GET"));
-    assert!(!RouteId::InternalCloudConvTenants.allows_method("POST"));
-    assert!(RouteId::InternalCloudConvTenants.is_cloud_internal_route());
-
-    let cfg = cloud_cfg();
-    let secrets = cfg.cloud_conv_secrets();
-    let now = 1_767_225_600_000;
-    let signed = sign_cloud_conv_headers(
-        &secrets,
-        HmacDirection::C2e,
-        "",
-        "",
-        "GET",
-        "/__internal/cloud-conv/tenants",
-        "",
-        now,
-    )
-    .unwrap();
-    assert!(
-        verify_cloud_conv_headers(
-            &signed,
-            "GET",
-            &secrets,
-            HmacDirection::C2e,
-            "",
-            "",
-            "/__internal/cloud-conv/tenants",
-            false,
-            now + 100,
-        )
-        .is_ok()
-    );
-    let tq = parse_cloud_internal_tenants_query(
-        &QueryParams::parse_strict("limit=2&cursor=abc").unwrap(),
-    )
-    .unwrap();
-    assert_eq!(tq.limit, 2);
-    assert_eq!(tq.cursor.as_deref(), Some("abc"));
-
-    // 2. Fail-closed registration when historical OR active R2 PUT fails -> 503 cloud_tenant_registry_unavailable!
-    let backend = RegistryMockBackend::new();
-    *backend.fail_put_prefix.lock().unwrap() = Some(CLOUD_HISTORICAL_TENANTS_PREFIX.to_owned());
-    let err_hist = register_cloud_tenant_markers(&backend, "alice").await.unwrap_err();
-    assert_eq!(err_hist.status, 503);
-    assert_eq!(err_hist.code, "cloud_tenant_registry_unavailable");
-
-    *backend.fail_put_prefix.lock().unwrap() = Some("cloud-active-tenants/".to_owned());
-    let err_act = register_cloud_tenant_markers(&backend, "alice").await.unwrap_err();
-    assert_eq!(err_act.status, 503);
-    assert_eq!(err_act.code, "cloud_tenant_registry_unavailable");
-    *backend.fail_put_prefix.lock().unwrap() = None;
-
-    // 3. Successful registration writes BOTH historical (`firstSeenAt`) and active markers; re-register preserves `firstSeenAt`!
-    for uid in ["alice", "bob", "carol"] {
-        register_cloud_tenant_markers(&backend, uid).await.unwrap();
-    }
-    let alice_hist_v1: Value = serde_json::from_str(
-        backend
-            .objects
-            .lock()
-            .unwrap()
-            .get(&cloud_historical_tenant_key("alice"))
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(alice_hist_v1["uid"], "alice");
-    let first_seen = alice_hist_v1["firstSeenAt"].as_i64().unwrap();
-    backend
-        .now_ms
-        .fetch_add(60_000, std::sync::atomic::Ordering::SeqCst);
-    register_cloud_tenant_markers(&backend, "alice").await.unwrap();
-    let alice_hist_v2: Value = serde_json::from_str(
-        backend
-            .objects
-            .lock()
-            .unwrap()
-            .get(&cloud_historical_tenant_key("alice"))
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(alice_hist_v2["firstSeenAt"].as_i64().unwrap(), first_seen);
-
-    // 4. Guarded delete:
-    //    - If post-delete `reconcile_tenant` returns `Err(...)`, MUST conservatively re-PUT active marker & return `false`!
-    //    - NEVER deletes `cloud-historical-tenants/*`!
-    backend.tenant_empty.lock().unwrap().insert("bob".to_owned(), true);
-    *backend.fail_reconcile_after_delete.lock().unwrap() = Some("bob".to_owned());
-    assert!(
-        !delete_cloud_active_tenant_marker_guarded(&backend, "bob").await,
-        "post-delete recheck error must conservatively restore active marker and return false"
-    );
-    assert!(
-        backend
-            .objects
-            .lock()
-            .unwrap()
-            .contains_key(&cloud_active_tenant_key("bob"))
-    );
-    assert!(
-        backend
-            .objects
-            .lock()
-            .unwrap()
-            .contains_key(&cloud_historical_tenant_key("bob"))
-    );
-
-    //    - Cleanly emptied `carol`: active marker deleted, PERMANENT historical marker RETAINED!
-    backend.tenant_empty.lock().unwrap().insert("carol".to_owned(), true);
-    assert!(delete_cloud_active_tenant_marker_guarded(&backend, "carol").await);
-    assert!(
-        !backend
-            .objects
-            .lock()
-            .unwrap()
-            .contains_key(&cloud_active_tenant_key("carol"))
-    );
-    assert!(
-        backend
-            .objects
-            .lock()
-            .unwrap()
-            .contains_key(&cloud_historical_tenant_key("carol")),
-        "historical tenant record MUST NEVER be deleted when tenant empties"
-    );
-
-    // Add `_cursor.json` to ensure inventory skips it cleanly.
-    backend
-        .put_text(
-            CLOUD_ACTIVE_TENANTS_CURSOR_KEY,
-            json!({ "cursor": null, "updatedAt": 1 }).to_string(),
-        )
-        .await
-        .unwrap();
-
-    // 5. Paginated `list_cloud_tenants_page` (`limit = 2`) enumerates ALL 3 historical & 2 active tenants!
-    let mut all_hist = BTreeSet::new();
-    let mut all_active = BTreeSet::new();
-    let mut cursor: Option<String> = None;
-    let mut pages = 0usize;
-    loop {
-        let page = list_cloud_tenants_page(&backend, cursor.as_deref(), 2)
-            .await
-            .unwrap();
-        for e in page.historical_tenants {
-            assert!(e.key.starts_with(CLOUD_HISTORICAL_TENANTS_PREFIX));
-            all_hist.insert(e.uid);
-        }
-        for e in page.active_tenants {
-            assert!(e.key.starts_with("cloud-active-tenants/"));
-            all_active.insert(e.uid);
-        }
-        pages += 1;
-        cursor = page.next_cursor;
-        if cursor.is_none() {
-            break;
-        }
-        assert!(pages < 10, "pagination must terminate cleanly");
-    }
-    assert_eq!(
-        all_hist,
-        BTreeSet::from(["alice".to_owned(), "bob".to_owned(), "carol".to_owned()])
-    );
-    assert_eq!(
-        all_active,
-        BTreeSet::from(["alice".to_owned(), "bob".to_owned()])
-    );
-
-    // 6. Corrupt historical marker fails closed (`500 cloud_tenant_registry_corrupt`)!
-    backend
-        .objects
-        .lock()
-        .unwrap()
-        .insert(cloud_historical_tenant_key("corrupt"), "not-json".to_owned());
-    let corrupt_err = list_cloud_tenants_page(&backend, None, 100)
-        .await
-        .unwrap_err();
-    assert_eq!(corrupt_err.status, 500);
-    assert_eq!(corrupt_err.code, "cloud_tenant_registry_corrupt");
 }
 
 #[test]
@@ -3777,10 +2882,9 @@ fn opus_p1_3_p2_8_p2_10_and_astra_p1_05_p1_10_provider_routing_least_privilege_a
 }
 
 #[test]
-fn astra_p1_04_opus_p2_1_p2_7_unified_language_metadata_patch_and_full_4xx_rollback() {
+fn astra_p1_04_opus_p2_1_unified_language_and_metadata_patch() {
     use pika_backend::split_rpc::{
         MAX_CLOUD_LANGUAGE_CHARS, normalize_agent_language, normalize_cloud_language,
-        should_rollback_config_sync_error,
     };
     use pika_core::catalog::CloudNameSource;
 
@@ -3822,14 +2926,6 @@ fn astra_p1_04_opus_p2_1_p2_7_unified_language_metadata_patch_and_full_4xx_rollb
         let err = normalize_cloud_language(Some(invalid)).unwrap_err();
         assert_eq!(err.status, 400, "expected 400 for {invalid:?}");
         assert_eq!(err.code, "invalid_language", "expected invalid_language for {invalid:?}");
-    }
-
-    // 2. Rollback decision covers ALL non-retryable 4xx (400, 403, 409, etc.), NOT transient 429/5xx!
-    for s in [400u16, 403, 409, 413, 415, 422] {
-        assert!(should_rollback_config_sync_error(s), "status {s} must roll back");
-    }
-    for s in [404u16, 410, 429, 500, 502, 503, 504] {
-        assert!(!should_rollback_config_sync_error(s), "status {s} must NOT roll back");
     }
 
     let h = WorkerHarness::new(cloud_cfg());
@@ -3939,28 +3035,6 @@ fn astra_p1_04_opus_p2_1_p2_7_unified_language_metadata_patch_and_full_4xx_rollb
     assert_eq!(mixed_patch.conversation.name_source, CloudNameSource::Auto);
     assert!(!mixed_patch.conversation.pinned);
     assert!(mixed_patch.conversation.archived);
-
-    let rb = do_cloud_conv_patch_rollback(
-        &h.meta,
-        &h.worker_cfg,
-        &h.clock,
-        None,
-        &CloudConvPatchRollbackRpcReq {
-            uid: DEFAULT_UID.to_owned(),
-            id: init_conv.id.clone(),
-            snapshot: mixed_patch.previous_config.unwrap(),
-        },
-    )
-    .into_result()
-    .unwrap();
-    assert!(rb.rolled_back);
-    let restored = rb.conversation.unwrap();
-    assert_eq!(restored.config_revision, 3);
-    assert_eq!(restored.name.as_deref(), Some("Metadata Renamed"));
-    assert_eq!(restored.name_source, CloudNameSource::Owner);
-    assert!(restored.pinned);
-    assert!(!restored.archived);
-    assert_eq!(restored.model.as_deref(), Some("claude-sonnet-4-5"));
 }
 
 #[tokio::test]
@@ -4011,7 +3085,6 @@ async fn astra_p1_07_p1_11_p2_03_p2_05_and_opus_p2_6_p2_9_p2_11_status_defer_aut
         folded_initializing: 0,
         deferred_repairs: 1,
         deferred_purges: 0,
-        deferred_seal_reconciles: 0,
         next_alarm_ms: now + 300_000,
     });
     assert_eq!(
@@ -4357,38 +3430,8 @@ fn verifier3_p1_2_and_p2_4_persisted_model_meta_hints_and_hint_patch_revision_ch
     assert_eq!(cfg_after_shrink["modelMeta"]["contextWindow"], 16_384);
     assert_eq!(cfg_after_shrink["modelMeta"]["maxTokens"], 2_048);
 
-    // 4. Compensating rollback restores previous `cloud:model_meta:<convId>` (`32_768 / 4_096`)!
-    let rb = do_cloud_conv_patch_rollback(
-        &h.meta,
-        &cfg,
-        &h.clock,
-        Some(&cat),
-        &CloudConvPatchRollbackRpcReq {
-            uid: DEFAULT_UID.to_owned(),
-            id: init_conv.id.clone(),
-            snapshot: shrink_ok.previous_config.expect("snapshot"),
-        },
-    )
-    .data
-    .unwrap();
-    assert!(rb.rolled_back);
-    assert_eq!(rb.config_sync.unwrap()["modelMeta"]["contextWindow"], 32_768);
-    let cfg_after_rb = do_cloud_conv_config(
-        &h.meta,
-        &cfg,
-        Some(&cat),
-        &CloudConvConfigRpcReq {
-            uid: DEFAULT_UID.to_owned(),
-            conversation_id: init_conv.id.clone(),
-        },
-    )
-    .data
-    .unwrap();
-    assert_eq!(cfg_after_rb["modelMeta"]["contextWindow"], 32_768);
-    assert_eq!(cfg_after_rb["modelMeta"]["maxTokens"], 4_096);
-
-    // 5. Switching model without hints CLEARS old `cloud:model_meta:<convId>` so the new model
-    //    does NOT inherit the old model's 32K cap!
+    // 4. Switching model without hints CLEARS old `cloud:model_meta:<convId>` so the new model
+    //    does NOT inherit the old model's 16K cap!
     let switched = do_cloud_conv_patch(
         &h.meta,
         &cfg,
@@ -4510,493 +3553,6 @@ fn verifier3_p1_2_and_p2_4_persisted_model_meta_hints_and_hint_patch_revision_ch
     );
 }
 
-// ============================================================================
-// R4 Dual-Review Fixes: Astra P0-01, Astra P1-01, Opus P1-2, Astra P2-04, Opus P2-17
-// ============================================================================
-
-#[tokio::test]
-async fn astra_p0_01_seal_pending_fault_injection_and_reconcile_edge_rpc() {
-    use pika_backend::split_rpc::{
-        CloudConvSealBeginRpcReq, CloudConvSealBeginRpcResp, SealReconcileProbeOutcome,
-        classify_conv_status_for_seal_reconcile, do_cloud_conv_seal_begin, do_cloud_freeze_status,
-    };
-    use pika_core::catalog::{CLOUD_SEAL_RECONCILE_LEASE_MS, CloudSealReconcileResult};
-
-    let h = WorkerHarness::new(cloud_cfg());
-    put_magpie_cloud_settings(
-        &h.meta,
-        &h.clock,
-        &h.worker_cfg,
-        DEFAULT_UID,
-        PutMagpieCloudSettingsRequest {
-            base_url: Some("https://magpie.example.com".to_owned()),
-            api_key: Some("sk-magpie-seal-test".to_owned()),
-        },
-    )
-    .unwrap();
-    let cat = default_model_catalog();
-
-    let CloudConvCreateRpcResp::NeedsInit {
-        conversation: init_conv,
-        init_nonce,
-        ..
-    } = do_cloud_conv_create(
-        &h.meta,
-        &h.worker_cfg,
-        &h.clock,
-        &h.id_gen,
-        Some(&cat),
-        &CloudConvCreateRpcReq {
-            uid: DEFAULT_UID.to_owned(),
-            model: Some("claude-sonnet-4-5".to_owned()),
-            ..Default::default()
-        },
-    )
-    .into_result()
-    .unwrap()
-    else {
-        panic!("expected NeedsInit");
-    };
-    assert!(
-        do_cloud_conv_activate(
-            &h.meta,
-            &h.engine_cfg,
-            &h.clock,
-            &CloudConvActivateRpcReq {
-                uid: DEFAULT_UID.to_owned(),
-                id: init_conv.id.clone(),
-                init_nonce: init_nonce.clone(),
-            },
-        )
-        .ok
-    );
-
-    // 1. Pre-intent `seal_pending` persisted BEFORE calling ConversationDO /seal.
-    let begin_resp = do_cloud_conv_seal_begin(
-        &h.meta,
-        &h.clock,
-        &CloudConvSealBeginRpcReq {
-            id: init_conv.id.clone(),
-        },
-    )
-    .into_result()
-    .unwrap();
-    let CloudConvSealBeginRpcResp::Pending {
-        conversation_id,
-        generation,
-        next_reconcile_at,
-    } = begin_resp
-    else {
-        panic!("expected Pending");
-    };
-    assert_eq!(conversation_id, init_conv.id);
-    assert_eq!(generation, 1);
-    assert_eq!(next_reconcile_at, h.clock.now_ms() + CLOUD_SEAL_RECONCILE_LEASE_MS);
-
-    let got = do_cloud_conv_get(
-        &h.meta,
-        &CloudConvAccessRpcReq {
-            id: init_conv.id.clone(),
-        },
-    )
-    .into_result()
-    .unwrap();
-    assert!(got.conversation.seal_pending);
-    assert_eq!(
-        do_cloud_freeze_status(&h.meta)
-            .into_result()
-            .unwrap()
-            .seal_pending_count,
-        1
-    );
-
-    // 2. Fault injection: ConversationDO committed seal, Edge crashed / lost response before
-    //    `/cloud-conv-seal`, and operator turned `drain_mode` OFF!
-    //    Plain DELETE MUST be unconditionally rejected with 409 `conversation_seal_pending`!
-    let del_err = do_cloud_conv_delete(
-        &h.meta,
-        &h.engine_cfg,
-        &h.clock,
-        &CloudConvDeleteRpcReq {
-            uid: DEFAULT_UID.to_owned(),
-            id: init_conv.id.clone(),
-            drain_mode: false,
-            expected_sealed_entry_id: None,
-            expected_sealed_sha256: None,
-        },
-    )
-    .into_result()
-    .unwrap_err();
-    assert_eq!(del_err.status, 409);
-    assert_eq!(del_err.code, "conversation_seal_pending");
-
-    // PATCH, repair-begin, and memory read/write are also rejected while `seal_pending`.
-    let patch_err = do_cloud_conv_patch(
-        &h.meta,
-        &h.worker_cfg,
-        &h.clock,
-        Some(&cat),
-        &CloudConvPatchRpcReq {
-            uid: DEFAULT_UID.to_owned(),
-            id: init_conv.id.clone(),
-            name: Some(Some("blocked".to_owned())),
-            ..Default::default()
-        },
-    )
-    .into_result()
-    .unwrap_err();
-    assert_eq!(patch_err.status, 409);
-    assert_eq!(patch_err.code, "conversation_seal_pending");
-
-    let repair_err = do_cloud_conv_repair_begin(
-        &h.meta,
-        &h.engine_cfg,
-        &h.clock,
-        &h.id_gen,
-        &CloudConvRepairBeginRpcReq {
-            uid: DEFAULT_UID.to_owned(),
-            id: init_conv.id.clone(),
-        },
-    )
-    .into_result()
-    .unwrap_err();
-    assert_eq!(repair_err.status, 409);
-    assert_eq!(repair_err.code, "conversation_seal_pending");
-
-    // 3. Verify `classify_conv_status_for_seal_reconcile` fail-closed truth table!
-    let sha = "c".repeat(64);
-    assert!(matches!(
-        classify_conv_status_for_seal_reconcile(&init_conv.id, Ok((500, b"{}"))),
-        SealReconcileProbeOutcome::Ambiguous(_)
-    ));
-    assert!(matches!(
-        classify_conv_status_for_seal_reconcile(
-            &init_conv.id,
-            Ok((200, br#"{"conversationId":"cc_other","sealed":false}"#))
-        ),
-        SealReconcileProbeOutcome::Ambiguous(_)
-    ));
-    assert_eq!(
-        classify_conv_status_for_seal_reconcile(
-            &init_conv.id,
-            Ok((
-                200,
-                format!(r#"{{"conversationId":"{}","sealed":true}}"#, init_conv.id).as_bytes()
-            ))
-        ),
-        SealReconcileProbeOutcome::NeedsSealFallback
-    );
-    assert!(matches!(
-        classify_conv_status_for_seal_reconcile(
-            &init_conv.id,
-            Ok((
-                200,
-                format!(
-                    r#"{{"conversationId":"{}","sealed":false,"sealInProgress":true}}"#,
-                    init_conv.id
-                )
-                .as_bytes()
-            ))
-        ),
-        SealReconcileProbeOutcome::Ambiguous(_)
-    ));
-    assert_eq!(
-        classify_conv_status_for_seal_reconcile(
-            &init_conv.id,
-            Ok((
-                200,
-                format!(
-                    r#"{{"conversationId":"{}","sealed":false,"sealInProgress":false}}"#,
-                    init_conv.id
-                )
-                .as_bytes()
-            ))
-        ),
-        SealReconcileProbeOutcome::ConfirmedNotSealed
-    );
-    let sealed_status_json = json!({
-        "conversationId": init_conv.id,
-        "sealed": true,
-        "sealedEntryId": 12,
-        "sealedEntryCount": 12,
-        "sealedInboxCount": 2,
-        "sealedSha256": sha,
-    })
-    .to_string();
-    let probe = classify_conv_status_for_seal_reconcile(
-        &init_conv.id,
-        Ok((200, sealed_status_json.as_bytes())),
-    );
-    let SealReconcileProbeOutcome::ConfirmedSealed(recovered_manifest) = probe else {
-        panic!("expected ConfirmedSealed, got {probe:?}");
-    };
-    assert_eq!(recovered_manifest.sealed_entry_id, 12);
-
-    // 4. Advance clock past reconcile lease -> CloudMaintenance claims & completes registration!
-    h.clock.advance(CLOUD_SEAL_RECONCILE_LEASE_MS + 100);
-    let maint_begin = do_cloud_maint_begin(
-        &h.meta,
-        &h.engine_cfg,
-        &h.clock,
-        &h.id_gen,
-        &CloudMaintBeginRpcReq {
-            uid: DEFAULT_UID.to_owned(),
-        },
-    )
-    .into_result()
-    .unwrap();
-    assert_eq!(maint_begin.seal_reconciles.len(), 1);
-    assert_eq!(maint_begin.seal_reconciles[0].conversation_id, init_conv.id);
-
-    let maint_commit = do_cloud_maint_commit(
-        &h.meta,
-        &h.clock,
-        &CloudMaintCommitRpcReq {
-            repairs: vec![],
-            purges: vec![],
-            seal_reconciles: vec![CloudSealReconcileResult::ConfirmedSealed {
-                conversation_id: init_conv.id.clone(),
-                manifest: recovered_manifest.clone(),
-            }],
-        },
-    )
-    .into_result()
-    .unwrap();
-    assert_eq!(maint_commit.seals_completed, 1);
-
-    let after_reconcile = do_cloud_conv_get(
-        &h.meta,
-        &CloudConvAccessRpcReq {
-            id: init_conv.id.clone(),
-        },
-    )
-    .into_result()
-    .unwrap();
-    assert_eq!(
-        after_reconcile.conversation.lifecycle_state,
-        CloudLifecycleState::Sealed
-    );
-    assert!(!after_reconcile.conversation.seal_pending);
-
-    // 5. Even after reconciliation, plain DELETE without manifest still fails (409
-    //    sealed_condition_mismatch), and verified DELETE WITH matching manifest succeeds!
-    let unverified_del = do_cloud_conv_delete(
-        &h.meta,
-        &h.engine_cfg,
-        &h.clock,
-        &CloudConvDeleteRpcReq {
-            uid: DEFAULT_UID.to_owned(),
-            id: init_conv.id.clone(),
-            drain_mode: false,
-            expected_sealed_entry_id: None,
-            expected_sealed_sha256: None,
-        },
-    )
-    .into_result()
-    .unwrap_err();
-    assert_eq!(unverified_del.status, 409);
-    assert_eq!(unverified_del.code, "sealed_condition_mismatch");
-
-    let verified_del = do_cloud_conv_delete(
-        &h.meta,
-        &h.engine_cfg,
-        &h.clock,
-        &CloudConvDeleteRpcReq {
-            uid: DEFAULT_UID.to_owned(),
-            id: init_conv.id.clone(),
-            drain_mode: false,
-            expected_sealed_entry_id: Some(12),
-            expected_sealed_sha256: Some(sha),
-        },
-    )
-    .into_result()
-    .unwrap();
-    assert!(!verified_del.already_deleted);
-}
-
-#[test]
-fn astra_p1_01_patch_compensation_preserves_concurrent_metadata_edits() {
-    let h = WorkerHarness::new(cloud_cfg());
-    put_magpie_cloud_settings(
-        &h.meta,
-        &h.clock,
-        &h.worker_cfg,
-        DEFAULT_UID,
-        PutMagpieCloudSettingsRequest {
-            base_url: Some("https://magpie.example.com".to_owned()),
-            api_key: Some("sk-magpie-p1-01".to_owned()),
-        },
-    )
-    .unwrap();
-    let cat = default_model_catalog();
-
-    let CloudConvCreateRpcResp::NeedsInit {
-        conversation: init_conv,
-        init_nonce,
-        ..
-    } = do_cloud_conv_create(
-        &h.meta,
-        &h.worker_cfg,
-        &h.clock,
-        &h.id_gen,
-        Some(&cat),
-        &CloudConvCreateRpcReq {
-            uid: DEFAULT_UID.to_owned(),
-            name: Some("Initial Title".to_owned()),
-            model: Some("claude-sonnet-4-5".to_owned()),
-            ..Default::default()
-        },
-    )
-    .into_result()
-    .unwrap()
-    else {
-        panic!("expected NeedsInit");
-    };
-    assert!(
-        do_cloud_conv_activate(
-            &h.meta,
-            &h.engine_cfg,
-            &h.clock,
-            &CloudConvActivateRpcReq {
-                uid: DEFAULT_UID.to_owned(),
-                id: init_conv.id.clone(),
-                init_nonce,
-            },
-        )
-        .ok
-    );
-
-    // Case 1: Interleave PATCH A (runtime model change only) -> PATCH B (metadata name + pinned +
-    // archived succeeds without bumping config_revision) -> PATCH A sync fails 4xx & compensates!
-    let patch_a = do_cloud_conv_patch(
-        &h.meta,
-        &h.worker_cfg,
-        &h.clock,
-        Some(&cat),
-        &CloudConvPatchRpcReq {
-            uid: DEFAULT_UID.to_owned(),
-            id: init_conv.id.clone(),
-            model: Some("gpt-4o".to_owned()),
-            active_context_tokens: Some(1_000),
-            ..Default::default()
-        },
-    )
-    .into_result()
-    .unwrap();
-    assert_eq!(patch_a.conversation.config_revision, 2);
-    let snap_a = patch_a.previous_config.expect("snapshot for runtime patch");
-    assert!(snap_a.name.is_none());
-    assert!(snap_a.pinned.is_none());
-    assert!(snap_a.archived.is_none());
-
-    let patch_b = do_cloud_conv_patch(
-        &h.meta,
-        &h.worker_cfg,
-        &h.clock,
-        Some(&cat),
-        &CloudConvPatchRpcReq {
-            uid: DEFAULT_UID.to_owned(),
-            id: init_conv.id.clone(),
-            name: Some(Some("Concurrent Winner".to_owned())),
-            pinned: Some(true),
-            archived: Some(true),
-            ..Default::default()
-        },
-    )
-    .into_result()
-    .unwrap();
-    assert!(!patch_b.needs_config_sync);
-    assert_eq!(patch_b.conversation.config_revision, 2);
-    assert!(patch_b.previous_config.is_none());
-
-    let rb_a = do_cloud_conv_patch_rollback(
-        &h.meta,
-        &h.worker_cfg,
-        &h.clock,
-        Some(&cat),
-        &CloudConvPatchRollbackRpcReq {
-            uid: DEFAULT_UID.to_owned(),
-            id: init_conv.id.clone(),
-            snapshot: snap_a,
-        },
-    )
-    .into_result()
-    .unwrap();
-    assert!(rb_a.rolled_back);
-    let after_a = rb_a.conversation.unwrap();
-    assert_eq!(after_a.config_revision, 3);
-    assert_eq!(after_a.model.as_deref(), Some("claude-sonnet-4-5"));
-    assert_eq!(after_a.name.as_deref(), Some("Concurrent Winner"));
-    assert_eq!(after_a.name_source, CloudNameSource::Owner);
-    assert!(after_a.pinned);
-    assert!(after_a.archived);
-
-    // Case 2: Combined PATCH C modifies model + name + pinned + archived; concurrent PATCH D
-    // modifies ONLY name -> PATCH C rollback reverts model, pinned, and archived while retaining
-    // PATCH D's name via per-field CAS!
-    let patch_c = do_cloud_conv_patch(
-        &h.meta,
-        &h.worker_cfg,
-        &h.clock,
-        Some(&cat),
-        &CloudConvPatchRpcReq {
-            uid: DEFAULT_UID.to_owned(),
-            id: init_conv.id.clone(),
-            model: Some("gpt-4o".to_owned()),
-            name: Some(Some("Patch C Name".to_owned())),
-            pinned: Some(false),
-            archived: Some(false),
-            active_context_tokens: Some(1_000),
-            ..Default::default()
-        },
-    )
-    .into_result()
-    .unwrap();
-    assert_eq!(patch_c.conversation.config_revision, 4);
-    let snap_c = patch_c.previous_config.expect("snapshot for combined patch");
-
-    let patch_d = do_cloud_conv_patch(
-        &h.meta,
-        &h.worker_cfg,
-        &h.clock,
-        Some(&cat),
-        &CloudConvPatchRpcReq {
-            uid: DEFAULT_UID.to_owned(),
-            id: init_conv.id.clone(),
-            name: Some(Some("Patch D Winner".to_owned())),
-            ..Default::default()
-        },
-    )
-    .into_result()
-    .unwrap();
-    assert_eq!(patch_d.conversation.config_revision, 4);
-
-    let rb_c = do_cloud_conv_patch_rollback(
-        &h.meta,
-        &h.worker_cfg,
-        &h.clock,
-        Some(&cat),
-        &CloudConvPatchRollbackRpcReq {
-            uid: DEFAULT_UID.to_owned(),
-            id: init_conv.id.clone(),
-            snapshot: snap_c,
-        },
-    )
-    .into_result()
-    .unwrap();
-    assert!(rb_c.rolled_back);
-    let after_c = rb_c.conversation.unwrap();
-    assert_eq!(after_c.config_revision, 5);
-    assert_eq!(after_c.model.as_deref(), Some("claude-sonnet-4-5"));
-    assert_eq!(
-        after_c.name.as_deref(),
-        Some("Patch D Winner"),
-        "concurrent metadata edit to name must not be clobbered by combined PATCH rollback"
-    );
-    assert!(after_c.pinned, "untouched pinned field must revert cleanly");
-    assert!(after_c.archived, "untouched archived field must revert cleanly");
-}
-
 #[test]
 fn opus_p1_2_active_context_tokens_preferred_over_bytes_div_ceil_3() {
     // 1. Prefer `activeContextTokens` over `activeContextBytes.div_ceil(3)` and `contextUsage.tokens`
@@ -5108,57 +3664,7 @@ fn opus_p1_2_active_context_tokens_preferred_over_bytes_div_ceil_3() {
 }
 
 #[tokio::test]
-async fn astra_p2_04_tenant_cron_gc_discoverability_after_last_conversation_deleted() {
-    use std::sync::Mutex;
-
-    struct SingleTenantCronBackend<'a> {
-        h: &'a WorkerHarness,
-        r2: Mutex<BTreeMap<String, String>>,
-    }
-
-    impl CloudCronBackend for SingleTenantCronBackend<'_> {
-        async fn get_text(&self, key: &str) -> Result<Option<String>, String> {
-            Ok(self.r2.lock().unwrap().get(key).cloned())
-        }
-        async fn put_text(&self, key: &str, body: String) -> Result<(), String> {
-            self.r2.lock().unwrap().insert(key.to_owned(), body);
-            Ok(())
-        }
-        async fn delete_key(&self, key: &str) -> Result<(), String> {
-            self.r2.lock().unwrap().remove(key);
-            Ok(())
-        }
-        async fn list_page(
-            &self,
-            prefix: &str,
-            _cursor: Option<&str>,
-            limit: usize,
-        ) -> Result<CloudCronListPage, String> {
-            let keys: Vec<String> = self
-                .r2
-                .lock()
-                .unwrap()
-                .keys()
-                .filter(|k| k.starts_with(prefix))
-                .take(limit)
-                .cloned()
-                .collect();
-            Ok(CloudCronListPage {
-                keys,
-                truncated: false,
-                cursor: None,
-            })
-        }
-        async fn reconcile_tenant(&self, _uid: &str) -> Result<ReconcileAlarmResp, String> {
-            do_reconcile_alarm_inspect(&self.h.meta, &self.h.clock)
-                .into_result()
-                .map_err(|e| e.code)
-        }
-        fn now_ms(&self) -> i64 {
-            self.h.clock.now_ms()
-        }
-    }
-
+async fn astra_p2_04_reconcile_alarm_gc_discoverability_after_last_conversation_deleted() {
     let h = WorkerHarness::new(cloud_cfg());
     put_magpie_cloud_settings(
         &h.meta,
@@ -5209,8 +3715,7 @@ async fn astra_p2_04_tenant_cron_gc_discoverability_after_last_conversation_dele
         .ok
     );
 
-    // Seed active-tenant marker and a retired R2 object (simulating cloud archive withdrawal).
-    let active_key = cloud_active_tenant_key(DEFAULT_UID);
+    // Seed a retired R2 object (simulating cloud archive withdrawal).
     let retired_delete_after = h.clock.now_ms() + 900_000;
     h.meta
         .tx(|tx| {
@@ -5257,25 +3762,13 @@ async fn astra_p2_04_tenant_cron_gc_discoverability_after_last_conversation_dele
         "tenant must NOT be marked empty while retired_objects remain for SweepGc"
     );
 
-    // Cron reconcile MUST keep active-tenant marker AND arm alarm for `retired_delete_after`!
-    let backend = SingleTenantCronBackend {
-        h: &h,
-        r2: Mutex::new(BTreeMap::from([(
-            active_key.clone(),
-            json!({ "uid": DEFAULT_UID, "updatedAt": h.clock.now_ms() }).to_string(),
-        )])),
-    };
+    // Reconcile alarm inspect MUST arm alarm for `retired_delete_after`!
     let inspect_future = do_reconcile_alarm_inspect(&h.meta, &h.clock)
         .into_result()
         .unwrap();
     assert!(!inspect_future.tenant_cloud_empty);
     assert!(inspect_future.alarm_armed);
     assert_eq!(inspect_future.next_alarm_ms, Some(retired_delete_after));
-
-    let stats1 = run_cloud_reconcile_cron_step(&backend).await.unwrap();
-    assert_eq!(stats1.processed, 1);
-    assert_eq!(stats1.markers_deleted, 0);
-    assert!(backend.r2.lock().unwrap().contains_key(&active_key));
 
     // Advance clock past `delete_after`, verify reconcile sees due GC work, then run SweepGc.
     h.clock.advance(901_000);
@@ -5326,11 +3819,12 @@ async fn astra_p2_04_tenant_cron_gc_discoverability_after_last_conversation_dele
     )
     .unwrap();
 
-    // Now that retired objects are swept, tenant is truly empty and Cron deletes active marker!
-    let stats2 = run_cloud_reconcile_cron_step(&backend).await.unwrap();
-    assert_eq!(stats2.processed, 1);
-    assert_eq!(stats2.markers_deleted, 1);
-    assert!(!backend.r2.lock().unwrap().contains_key(&active_key));
+    // Now that retired objects are swept, tenant is truly empty and no alarm is armed.
+    let inspect_empty = do_reconcile_alarm_inspect(&h.meta, &h.clock)
+        .into_result()
+        .unwrap();
+    assert!(inspect_empty.tenant_cloud_empty);
+    assert!(!inspect_empty.alarm_armed);
 }
 
 #[test]

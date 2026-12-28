@@ -46,6 +46,7 @@ Wraps Terraform/OpenTofu for `deploy/terraform`:
     PIKA_CLOUD_CONV_PAUSE_EXEC -> TF_VAR_pika_cloud_conv_pause_exec=true|false (also enables TF_VAR_enable_cloud_conv=true when truthy)
     PIKA_CLOUD_CONV_DRAIN_MODE -> TF_VAR_pika_cloud_conv_drain_mode=true|false (also enables TF_VAR_enable_cloud_conv=true when truthy)
     PIKA_CLOUD_CONV_INSECURE   -> TF_VAR_pika_cloud_conv_insecure=true|false
+    PIKA_DOCS_ENABLED          -> TF_VAR_enable_documents=true|false
 - For `init`, when `TF_STATE_BUCKET` and `CLOUDFLARE_ACCOUNT_ID` are set (and
   neither `-backend=false` nor `-backend-config` was passed), automatically
   passes R2 `-backend-config` flags (`bucket`, `key`, `endpoints`).
@@ -74,6 +75,7 @@ Environment:
   PIKA_CLOUD_CONV_PAUSE_EXEC    Optional boolean mapped to TF_VAR_pika_cloud_conv_pause_exec
   PIKA_CLOUD_CONV_DRAIN_MODE    Optional boolean mapped to TF_VAR_pika_cloud_conv_drain_mode
   PIKA_CLOUD_CONV_INSECURE      Optional boolean mapped to TF_VAR_pika_cloud_conv_insecure
+  PIKA_DOCS_ENABLED             Optional boolean mapped to TF_VAR_enable_documents (documents Worker and bucket)
   PIKA_NO_OP, CI             Bypass 1Password when set to 1/true
   PIKA_OP_ENV_FILE           Override default `.env.op` path
 EOF
@@ -238,6 +240,7 @@ map_bool_env_if_unset PIKA_CLOUD_CONV_ACCEPT_NEW TF_VAR_pika_cloud_conv_accept_n
 map_bool_env_if_unset PIKA_CLOUD_CONV_PAUSE_EXEC TF_VAR_pika_cloud_conv_pause_exec
 map_bool_env_if_unset PIKA_CLOUD_CONV_DRAIN_MODE TF_VAR_pika_cloud_conv_drain_mode
 map_bool_env_if_unset PIKA_CLOUD_CONV_INSECURE TF_VAR_pika_cloud_conv_insecure
+map_bool_env_if_unset PIKA_DOCS_ENABLED TF_VAR_enable_documents
 
 if [[ -z "${TF_VAR_enable_cloud_conv+x}" ]]; then
   if is_truthy "${PIKA_CLOUD_CONV_INFRA_ENABLED:-}" \

@@ -1,0 +1,25 @@
+# Cloudflare Worker that draws slides and diagrams for agents. It holds nothing: no bucket, no Durable Object, no secret,
+# and no public address. pika-docs reaches it through the service binding PIKA_RASTER, so deploy it BEFORE pika-docs.
+#
+# Its bundle is close to 3 MiB compressed, so it needs a paid Workers plan.
+
+name = "pika-raster"
+main = "src/index.ts"
+compatibility_date = "2026-10-01"
+workers_dev = false
+preview_urls = false
+
+# Fails when a font is missing.
+[build]
+command = "node scripts/assets.mjs"
+
+[assets]
+directory = "./fonts"
+binding = "FONTS"
+run_worker_first = true
+
+[observability]
+enabled = true
+
+[limits]
+cpu_ms = 30000

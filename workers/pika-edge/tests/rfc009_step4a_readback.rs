@@ -2628,3 +2628,206 @@ async fn step4a5_trace_unsealed_vs_sealed_duration_ms_byte_parity() {
         "unsealed tail trace must match sealed .pdx trace byte-for-byte"
     );
 }
+
+#[tokio::test]
+async fn pdx_v040_largest_line_stays_below_limit_and_oversized_legacy_section_errors_while_export_works() {
+    use pika_backend::read::{TurnsQuery, handle_session_export, handle_session_turns};
+    use pika_core::pdx::{
+        LEGACY_PDX_TOO_LARGE_MSG, MAX_PDX_SECTION_RAW_BYTES, SectionTag, decode_pdx_header,
+    };
+    use pika_core::pjl::PJL_MAX_LINE_BYTES;
+
+    let mut h = WorkerHarness::none_auth();
+    let (_nid, auth) = setup_published_node(&mut h, "/w/pdx-limit").await;
+
+    // 1. Seal a v0.4.0+ session containing a line right at the 32 MiB PJL_MAX_LINE_BYTES ceiling
+    //    (filled with 4-byte UTF-8 emoji for worst-case char-to-byte expansion) plus a huge tool-arg line.
+    let sid_max = "sess-pdx-max-line";
+    let skey_max = format!("session:{sid_max}");
+    let hdr = session_hdr(sid_max, "2026-06-01T00:00:00Z", "/w/pdx-limit");
+    assert_eq!(
+        h.ingest_batch(
+            &auth,
+            json!({ "streams": [{ "key": skey_max, "kind": "session", "offset": 0, "lines": [hdr] }] })
+        )
+        .await
+        .status,
+        200
+    );
+    let mut off = hdr.len() as u64 + 1;
+
+    // Build a single user message line right below PJL_MAX_LINE_BYTES (32 MiB) using 4-byte UTF-8 chars.
+    let prefix = r#"{"type":"message","id":"u_max","timestamp":"2026-06-01T00:00:01Z","message":{"role":"user","content":""#;
+    let suffix = r#""}}"#;
+    let max_payload_bytes = PJL_MAX_LINE_BYTES - 1 - prefix.len() - suffix.len();
+    let mut huge_user_line = String::with_capacity(PJL_MAX_LINE_BYTES);
+    huge_user_line.push_str(prefix);
+    huge_user_line.push_str(&"😀".repeat(max_payload_bytes / 4));
+    huge_user_line.push_str(suffix);
+    assert!(huge_user_line.len() < PJL_MAX_LINE_BYTES);
+    assert!(huge_user_line.len() + 1 >= PJL_MAX_LINE_BYTES - 8);
+
+    // Stage and commit the 32 MiB line via the real v0.4.0+ stage-line path.
+    let stage_resp = h
+        .call(
+            "/api/node/ingest/stage-line",
+            "PUT",
+            vec![("authorization", auth.as_str())],
+            huge_user_line.as_bytes().to_vec(),
+        )
+        .await;
+    assert_eq!(stage_resp.status, 200, "stage-line: {}", body_str(&stage_resp));
+    let staged_json = json_body(&stage_resp);
+    let commit_resp = h
+        .ingest_batch(
+            &auth,
+            json!({
+                "streams": [{
+                    "key": skey_max,
+                    "kind": "session",
+                    "offset": off,
+                    "lines": [],
+                    "stagedLines": [{
+                        "stagedKey": staged_json["stagedKey"],
+                        "rawBytes": staged_json["wireBytes"],
+                        "sha256": staged_json["sha256"]
+                    }]
+                }]
+            }),
+        )
+        .await;
+    assert_eq!(commit_resp.status, 200, "commit staged: {}", body_str(&commit_resp));
+    off += huge_user_line.len() as u64 + 1;
+
+    // Also append an assistant line with large tool arguments (~1 MiB).
+    let big_asst = assistant_msg(
+        "a_max",
+        "2026-06-01T00:00:02Z",
+        "Done",
+        vec![("c_big", "bash", json!({ "command": "x".repeat(1_000_000) }))],
+    );
+    assert_eq!(
+        h.ingest_batch(
+            &auth,
+            json!({ "streams": [{ "key": skey_max, "kind": "session", "offset": off, "lines": [big_asst] }] })
+        )
+        .await
+        .status,
+        200
+    );
+
+    seal_all(&h, &skey_max).await;
+    let sr_max = h
+        .meta
+        .read(|r| catalog::get_stream_by_key(r, &skey_max))
+        .unwrap()
+        .unwrap();
+    let segs_max = h.meta.read(|r| catalog::list_segments(r, sr_max.id)).unwrap();
+    assert!(!segs_max.is_empty());
+    let mut max_raw_section = 0usize;
+    for seg in &segs_max {
+        let pdx_bytes = h.objs.get_bytes(&seg.sidecar).unwrap();
+        let header = decode_pdx_header(&pdx_bytes).unwrap();
+        for s in &header.sections {
+            max_raw_section = max_raw_section.max(s.raw_len as usize);
+            assert!(
+                (s.raw_len as usize) < MAX_PDX_SECTION_RAW_BYTES / 4,
+                "v0.4.0+ section {:?} raw_len {} unexpectedly large",
+                s.tag,
+                s.raw_len
+            );
+        }
+    }
+    assert!(max_raw_section > 0);
+
+    // 2. Synthesize a legacy v0.3 `.pdx` with a > MAX_PDX_SECTION_RAW_BYTES Turns section:
+    //    `/turns` and `/trace` must return 413 "This old session is too large to show" without OOM,
+    //    while `/export` still returns every original `.pjl` line intact.
+    let sid_old = "sess-legacy-oversized-pdx";
+    let skey_old = format!("session:{sid_old}");
+    let old_lines = vec![
+        session_hdr(sid_old, "2026-06-01T00:00:00Z", "/w/pdx-limit"),
+        user_msg("uo1", "2026-06-01T00:00:01Z", "hello from v0.3"),
+        assistant_msg("ao1", "2026-06-01T00:00:02Z", "reply from v0.3", vec![]),
+    ];
+    assert_eq!(
+        h.ingest_batch(
+            &auth,
+            json!({ "streams": [{ "key": skey_old, "kind": "session", "offset": 0, "lines": old_lines }] })
+        )
+        .await
+        .status,
+        200
+    );
+    seal_all(&h, &skey_old).await;
+    let sr_old = h
+        .meta
+        .read(|r| catalog::get_stream_by_key(r, &skey_old))
+        .unwrap()
+        .unwrap();
+    let seg_old = h.meta.read(|r| catalog::list_segments(r, sr_old.id)).unwrap()[0].clone();
+    let mut legacy_pdx =
+        decode_pdx(&h.codec, &h.objs.get_bytes(&seg_old.sidecar).unwrap()).unwrap();
+    legacy_pdx.turns[0].user_text = "P".repeat(MAX_PDX_SECTION_RAW_BYTES + 1024);
+    let legacy_bytes = encode_pdx(&h.codec, &legacy_pdx).unwrap();
+    let legacy_hdr = decode_pdx_header(&legacy_bytes).unwrap();
+    assert!(
+        (legacy_hdr.section(SectionTag::Turns).unwrap().raw_len as usize)
+            > MAX_PDX_SECTION_RAW_BYTES
+    );
+    h.objs.put(&seg_old.sidecar, legacy_bytes).await.unwrap();
+
+    let turns_err = handle_session_turns(
+        &h.engine_cfg,
+        &h.meta,
+        &h.objs,
+        &h.codec,
+        &h.clock,
+        &h.sems,
+        sid_old,
+        ReadScope::Owner,
+        TurnsQuery::default(),
+    )
+    .await
+    .expect_err("oversized legacy .pdx must fail /turns");
+    assert_eq!(turns_err.status, 413);
+    assert_eq!(turns_err.message.as_deref(), Some(LEGACY_PDX_TOO_LARGE_MSG));
+
+    let Err(trace_err) = handle_session_trace(
+        &h.engine_cfg,
+        &h.meta,
+        &h.objs,
+        &h.codec,
+        &h.clock,
+        &h.sems,
+        sid_old,
+        ReadScope::Owner,
+        None,
+        None,
+    )
+    .await
+    else {
+        panic!("oversized legacy .pdx must fail /trace");
+    };
+    assert_eq!(trace_err.status, 413);
+    assert_eq!(trace_err.message.as_deref(), Some(LEGACY_PDX_TOO_LARGE_MSG));
+
+    let exported = handle_session_export(
+        &h.engine_cfg,
+        &h.meta,
+        &h.objs,
+        &h.codec,
+        &h.clock,
+        &h.sems,
+        sid_old,
+        ReadScope::Owner,
+    )
+    .await
+    .unwrap();
+    let exported_text = String::from_utf8(exported).unwrap();
+    let exported_lines: Vec<&str> = exported_text.lines().collect();
+    assert_eq!(exported_lines.len(), old_lines.len());
+    for (got, want) in exported_lines.iter().zip(&old_lines) {
+        assert_eq!(got, want);
+    }
+}

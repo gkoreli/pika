@@ -6,7 +6,6 @@ import { utf8ByteLength } from "./auth.ts";
 import { stripCompactionSummaryWrapper } from "./projector.ts";
 import { IncrementalSha256 } from "./sha256.ts";
 import {
-	type AdmissionEntry,
 	EXPORT_PAGE_MAX_BYTES,
 	MAX_SQLITE_BIND_PARAMS,
 	RESCUE_INBOX_DELTA_PAGE_MAX_BYTES,
@@ -202,13 +201,6 @@ export interface ExportBundleResult {
 	sealedSha256: string;
 	incomplete: boolean;
 	incompleteReason?: string;
-}
-
-export interface ReconciliationResult {
-	ok: boolean;
-	checkedCount: number;
-	missingSubmissionIds: number[];
-	reason?: string;
 }
 
 /**
@@ -529,154 +521,6 @@ async function readRawEntriesExportPage(
 	}
 	const lastId = rows.length > 0 ? Number(rows.at(-1)!.id) : Number(selectedIds.at(-1)!);
 	return { rows, lastId };
-}
-
-/**
- * Reconciles EVERY admitted non-cancelled user submission (from both `PikaAdmissionDoc.entries`
- * and Pi's durable `pi_submissions` table) against committed `pi_entries` and `InboxDoc.items`
- * using O(1) memory and `<= 90` SQLite bind parameters per query (RFC-010 P0-01).
- */
-export async function reconcileAdmittedSubmissions(
-	db: SqliteDatabase,
-	opts: {
-		conversationId?: number;
-		admissionEntries: readonly AdmissionEntry[];
-		inboxItems: readonly InboxItem[];
-	},
-): Promise<ReconciliationResult> {
-	const convId = opts.conversationId ?? Number(ROOT_CONVERSATION_ID);
-	const inboxIds = new Set<number>(opts.inboxItems.map((i) => Number(i.id)));
-	const expectedAdmissionIds = new Set<number>(opts.admissionEntries.map((e) => Number(e.submissionId)));
-	const seenAdmissionIds = new Set<number>();
-	const missingSubmissionIds: number[] = [];
-	let checkedCount = 0;
-
-	const subTbl = await db.get<{ name: string }>(
-		`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'pi_submissions'`,
-	);
-	if (!subTbl) {
-		if (expectedAdmissionIds.size > 0) {
-			return {
-				ok: false,
-				checkedCount: 0,
-				missingSubmissionIds: [...expectedAdmissionIds],
-				reason: "pi_submissions_table_missing",
-			};
-		}
-		return { ok: true, checkedCount: 0, missingSubmissionIds: [] };
-	}
-
-	const entriesTbl = await db.get<{ name: string }>(
-		`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'pi_entries'`,
-	);
-
-	let afterSubId = -1;
-	const pageSize = 64; // <= 64 entry IDs per batch => <= 65 SQLite bind params!
-
-	for (;;) {
-		const subRows = await db.all<{ id: number; status: string; record: string }>(
-			`SELECT id, status, record
-			 FROM pi_submissions
-			 WHERE conversation_id = ? AND id > ?
-			 ORDER BY id ASC
-			 LIMIT ?`,
-			convId,
-			afterSubId,
-			pageSize,
-		);
-		if (subRows.length === 0) break;
-
-		const entryChecks: Array<{ subId: number; entryId: number }> = [];
-
-		for (const row of subRows) {
-			const subId = Number(row.id);
-			afterSubId = subId;
-			if (expectedAdmissionIds.has(subId)) {
-				seenAdmissionIds.add(subId);
-			}
-
-			let parsed: { type?: unknown; status?: unknown; entry?: unknown; reason?: unknown };
-			try {
-				parsed = JSON.parse(row.record) as { type?: unknown; status?: unknown; entry?: unknown; reason?: unknown };
-			} catch {
-				return {
-					ok: false,
-					checkedCount,
-					missingSubmissionIds: [subId],
-					reason: `corrupt_submission_record_${subId}`,
-				};
-			}
-
-			const isTrackedUserInput = parsed.type === "input" || expectedAdmissionIds.has(subId);
-			if (!isTrackedUserInput) continue;
-
-			const status = typeof parsed.status === "string" ? parsed.status : row.status;
-			const reason = typeof parsed.reason === "string" ? parsed.reason : undefined;
-			const entryId =
-				typeof parsed.entry === "number" && Number.isSafeInteger(parsed.entry) ? parsed.entry : undefined;
-
-			// Explicitly cancelled submission (never placed and explicitly marked cancelled)
-			if (status === "unanswered" && entryId === undefined && reason === "cancelled") {
-				continue;
-			}
-
-			checkedCount++;
-
-			if (entryId !== undefined) {
-				entryChecks.push({ subId, entryId });
-			} else if (status === "queued") {
-				if (!inboxIds.has(subId)) {
-					missingSubmissionIds.push(subId);
-				}
-			} else {
-				// Neither placed in pi_entries nor present in pi.inbox -> lost admitted submission!
-				missingSubmissionIds.push(subId);
-			}
-		}
-
-		if (entryChecks.length > 0) {
-			if (!entriesTbl) {
-				for (const chk of entryChecks) missingSubmissionIds.push(chk.subId);
-			} else {
-				const uniqueEntryIds = [...new Set(entryChecks.map((c) => c.entryId))];
-				const foundIds = new Set<number>();
-				// Reserve 1 bind param for conversation_id -> chunk size <= MAX_SQLITE_BIND_PARAMS - 1 (89)
-				for (const chunk of chunkArray(uniqueEntryIds, MAX_SQLITE_BIND_PARAMS - 1)) {
-					const placeholders = chunk.map(() => "?").join(", ");
-					const existingRows = await db.all<{ id: number }>(
-						`SELECT id FROM pi_entries WHERE conversation_id = ? AND id IN (${placeholders})`,
-						convId,
-						...chunk,
-					);
-					for (const r of existingRows) {
-						foundIds.add(Number(r.id));
-					}
-				}
-				for (const chk of entryChecks) {
-					if (!foundIds.has(chk.entryId)) {
-						missingSubmissionIds.push(chk.subId);
-					}
-				}
-			}
-		}
-	}
-
-	for (const expectedId of expectedAdmissionIds) {
-		if (!seenAdmissionIds.has(expectedId)) {
-			missingSubmissionIds.push(expectedId);
-		}
-	}
-
-	if (missingSubmissionIds.length > 0) {
-		return {
-			ok: false,
-			checkedCount,
-			missingSubmissionIds,
-			reason: `missing_admitted_submissions:${missingSubmissionIds.slice(0, 8).join(",")}`,
-		};
-	}
-
-	return { ok: true, checkedCount, missingSubmissionIds: [] };
 }
 
 /**

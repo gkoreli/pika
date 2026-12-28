@@ -10,7 +10,13 @@
 **/.pi
 
 # Exclude workspace packages not needed by the pika server container image.
-workers
+workers/*
+!workers/pika-docs
+workers/pika-docs/*
+!workers/pika-docs/package.json
+!workers/pika-raster
+workers/pika-raster/*
+!workers/pika-raster/package.json
 tests
 scripts
 apps/desktop/*

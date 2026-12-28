@@ -7,22 +7,21 @@ FROM node:22-bookworm-slim AS web
 WORKDIR /src
 RUN corepack enable && corepack prepare pnpm@10.16.0 --activate
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml tsconfig.base.json ./
-COPY packages/protocol/package.json packages/protocol/package.json
-COPY packages/agent-modules/package.json packages/agent-modules/package.json
-COPY packages/pika-node/package.json packages/pika-node/package.json
+# Every packages/* member, so that a new one needs no line here. Dockerfile.dockerignore reduces
+# pika-node to its package.json and agent-modules to package.json and */README.md (read by the docs build).
+COPY packages/ packages/
+COPY workers/pika-docs/package.json workers/pika-docs/package.json
+COPY workers/pika-raster/package.json workers/pika-raster/package.json
 COPY apps/web/package.json apps/web/package.json
 COPY apps/desktop/package.json apps/desktop/package.json
 COPY e2e/package.json e2e/package.json
 RUN pnpm --filter @pika/web... install --frozen-lockfile
-# Workspace imports the zero-dep protocol package (@pika/protocol) and brand icon.
-COPY packages/protocol/ packages/protocol/
 COPY apps/web/ apps/web/
+# Brand icon.
 COPY assets/ assets/
 # Preserve repository-relative Markdown paths for the docs build's content whitelist.
-# Dockerfile.dockerignore filters packages/agent-modules/ down to package.json and */README.md.
 COPY README.md ./
 COPY docs/ docs/
-COPY packages/agent-modules/ packages/agent-modules/
 COPY crates/pika-server/README.md crates/pika-server/README.md
 RUN pnpm --filter @pika/web build
 

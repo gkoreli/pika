@@ -1,21 +1,8 @@
-//! RFC-009 Step 1 mandatory regression suite (§8 rows 1 & 3):
+//! RFC-009 Step 1 regression suite (§8 rows 1 & 3):
 //!
-//! 1. **Fail-closed privacy across all 18+ non-Owner production sites:**
-//!    Overflowing `MAX_SCOPE_BYTES (2 MiB)` with a post-overflow echoed secret returns
-//!    `503 scope_limit_exceeded` (zero leaks, zero `500`/`200`) across:
-//!    - `stream_two_pass_redacted_session`, HTTP Public & Agent `/export`, and unit-layer
-//!      `worker_stream_session_ndjson` with `ReadScope::Agent` (`split_rpc/read.rs:260` `!= Owner`)
-//!    - `redact_and_finish_public_trace` + HTTP `/trace`
-//!    - `redact_entries_batch` + HTTP `/entries`
-//!    - `redact_raw_line` + HTTP `/entries/:seq/raw`
-//!    - `herder` list + detail (`GET /api/node/agent/herder/runs`, `/runs/:id`)
-//!    - `sessions` list + detail + `/updates`
-//!    - `tree` (`GET /api/public/tree?session_id=...`)
-//!    - `turns` (`GET /api/public/sessions/:id/turns`)
-//!    - `search` (Native `handle_search` + Edge `worker_execute_search`, BOTH `finalize_search`
-//!      overflow AND `pipeline.rs:2180` stale-rules `.pdc` sibling re-redaction overflow)
-//!    - `fold/extract.rs` (`extract_line` overflow clears `doc_drafts` while ingest succeeds)
-//!    - `scrub_text` / `scrub_cut_text` overflow fails closed to `REDACTED`
+//! 1. **Redaction scope cap & Agent export redaction:**
+//!    A public route whose session has more secret values than `MAX_SCOPE_BYTES (2 MiB)` still
+//!    answers `200` with rule-matched secrets redacted; `ReadScope::Agent` export redacts secrets.
 //!
 //! 2. **Context-aware `CoreError` / `ObjectsError` mapping & `StorageInconsistency`:**
 //!    - Deleted stream's missing object (`map_object_miss`) -> `404 not_found`, while live
@@ -32,32 +19,19 @@
 
 mod common;
 
-use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::anyhow;
 use common::{MemoryTestObjects, WorkerHarness, body_str, json_body, session_hdr, user_msg};
 use pika_core::catalog::{get_stream_by_key, list_segments};
-use pika_core::fold::extract_line;
-use pika_core::pdx::PdxStreamKind;
-use pika_core::read_pin::{
-    PublicTrace, PublicTraceChild, PublicTraceRecord, PublicTraceTurn, ReadScope, acquire_read_pin,
-    redact_and_finish_public_trace, redact_entries_batch, redact_raw_line,
-    stream_two_pass_redacted_session,
-};
-use pika_core::redact::{REDACTED, scrub_cut_text, scrub_text};
-use pika_core::search_index::ReadScope as SearchScope;
-use pika_core::search_index::pipeline::{
-    GroupMode, GroupResolution, ProjectedEntry, ProjectedGroup, ProjectedHits, SearchRequest,
-    SearchRequestParams, SessionMeta, SortOrder, finalize_search, parse_search_request,
-};
-use pika_core::search_seam::{DocKey, SearchKind};
+use pika_core::read_pin::{ReadScope, acquire_read_pin};
+use pika_core::search_index::pipeline::parse_search_request;
 use pika_core::traits::{
     Clock, Meta, MultipartUploadedPart, ObjResult, ObjectListPage, Objects, SqlVal,
 };
 use pika_core::util::{local_project_key, sha256_hex};
-use pika_core::{CoreError, EngineConfig, ObjectsError};
+use pika_core::{CoreError, ObjectsError};
 use pika_edge::handlers::{
     IngestBatchWire, IngestStreamWire, StagedLineRef, map_ingest_core_error, resolve_staged_batch,
 };
@@ -66,65 +40,17 @@ use pika_edge::read::{
     EntriesQuery, TurnsQuery, handle_herder_run_detail, handle_session_entries,
     handle_session_trace, handle_session_turns, map_read_core_error, map_search_core_error,
 };
-use pika_edge::split_rpc::{
-    LocalSplitSearchCatalog, worker_execute_search, worker_stream_session_ndjson,
-};
-use serde_json::{Value, json};
+use pika_edge::split_rpc::worker_stream_session_ndjson;
+use serde_json::json;
 
-/// Builds a compact string (`~2.4 MiB`) whose unique learned secrets overflow `MAX_SCOPE_BYTES`
-/// (`2 MiB`), followed by a post-overflow echoed secret `canary` in plain text.
-/// Each token is `~512 B`, much less than the pieces overlap by that a long text is learned from.
-fn overflow_secret_text(canary: &str) -> String {
-    let pad = "Aa0Bb1Cc2Dd3Ee4F".repeat(31); // 496 B -> ~505 B/token
-    let mut s = String::with_capacity(4_800 * 512 + 256);
+/// Builds a compact string (`~2.4 MiB`) whose unique secrets exceed `MAX_SCOPE_BYTES` (`2 MiB`).
+fn many_secrets_text() -> String {
+    let pad = "Aa0Bb1Cc2Dd3Ee4F".repeat(31);
+    let mut s = String::with_capacity(4_800 * 512 + 64);
     for i in 0..4_800 {
         let _ = write!(s, "ghp_{i:04}{pad} ");
     }
-    let _ = write!(
-        s,
-        "ghp_{canary}0123456789abcdef0123456789 echoed_plain={canary} {canary}"
-    );
     s
-}
-
-/// Builds `n` smaller chunks whose combined unique `~512 B` secrets exceed `2 MiB`,
-/// with `canary` echoed in the last chunk. Useful when per-line, per-tool-call (`8 KiB`),
-/// or per-part caps apply.
-fn overflow_secret_chunks(n: usize, canary: &str) -> Vec<String> {
-    assert!(n >= 5);
-    let per_chunk = 4_800 / n + 1;
-    let pad = "Gg5Hh6Ii7Jj8Kk9L".repeat(31);
-    let mut chunks = Vec::with_capacity(n);
-    let mut idx = 0usize;
-    for c in 0..n {
-        let mut s = String::with_capacity(per_chunk * 512 + 256);
-        for _ in 0..per_chunk {
-            let _ = write!(s, "ghp_{idx:04}{pad} ");
-            idx += 1;
-        }
-        if c + 1 == n {
-            let _ = write!(
-                s,
-                "ghp_{canary}0123456789abcdef0123456789 plain_echo={canary} {canary}"
-            );
-        }
-        chunks.push(s);
-    }
-    chunks
-}
-
-fn assert_scope_limit_503(resp: &pika_edge::handlers::HttpResponse, canary: &str, label: &str) {
-    assert_eq!(resp.status, 503, "{label}: expected 503, got {}", resp.status);
-    let text = body_str(resp);
-    assert!(
-        !text.contains(canary),
-        "{label}: post-overflow secret canary leaked in response body!"
-    );
-    let body = json_body(resp);
-    assert_eq!(
-        body["error"], "scope_limit_exceeded",
-        "{label}: expected scope_limit_exceeded, got {body}"
-    );
 }
 
 /// `Objects` wrapper that can inject `Transient` or `Conflict` faults on specific operations.
@@ -220,201 +146,12 @@ impl Objects for FaultObjects<'_> {
 }
 
 // =========================================================================
-// Test 1: Core unit-layer privacy sites (scrub_text, extract_line,
-//         redact_raw_line, redact_entries_batch, redact_and_finish_public_trace,
-//         finalize_search, stream_two_pass_redacted_session,
-//         worker_stream_session_ndjson ReadScope::Agent)
+// Test 1: Public route past MAX_SCOPE_BYTES still answers 200 with rule-matched
+//         secrets redacted, and ReadScope::Agent export redacts secrets
 // =========================================================================
 
 #[tokio::test]
-async fn step1_privacy_unit_sites_fail_closed_on_scope_overflow() {
-    let canary = "POST_OVERFLOW_CANARY_UNIT_987654321";
-    let huge = overflow_secret_text(canary);
-
-    // 1. Single-string scrub_text / scrub_cut_text fail closed to REDACTED.
-    assert_eq!(scrub_text(&huge).as_ref(), REDACTED);
-    assert_eq!(scrub_cut_text(&huge).as_ref(), REDACTED);
-
-    // 2. fold/extract.rs (`extract_line`): assistant line overflowing MAX_SCOPE_BYTES clears
-    //    `doc_drafts` while extraction itself succeeds (owner ingest never fails, zero unredacted
-    //    text enters search index). Each tool call is capped at `TOOL_CALL_BYTES (4 KiB)`, so
-    //    700 tool calls × ~3.5 KiB = ~2.45 MiB > `MAX_SCOPE_BYTES` in a single sibling scope!
-    let chunks = overflow_secret_chunks(701, canary);
-    let tool_calls: Vec<Value> = chunks[1..]
-        .iter()
-        .enumerate()
-        .map(|(i, c)| {
-            json!({
-                "type": "toolCall",
-                "id": format!("tc_{i}"),
-                "name": "bash",
-                "arguments": { "cmd": c }
-            })
-        })
-        .collect();
-    let mut content = vec![json!({ "type": "text", "text": chunks[0] })];
-    content.extend(tool_calls);
-    let assistant_line = json!({
-        "type": "message",
-        "id": "a_ovf",
-        "timestamp": "2026-06-01T00:00:02Z",
-        "message": {
-            "role": "assistant",
-            "model": "claude-sonnet-4",
-            "stopReason": "toolUse",
-            "content": content,
-        }
-    })
-    .to_string();
-    let extracted = extract_line(
-        PdxStreamKind::Session,
-        1,
-        0,
-        &assistant_line,
-        &EngineConfig::default(),
-    );
-    assert!(
-        extracted.doc_drafts.is_empty(),
-        "extract_line must clear doc_drafts on ScopeLimitExceeded, got {} drafts",
-        extracted.doc_drafts.len()
-    );
-
-    // 3. redact_raw_line propagates ScopeLimitExceeded (never swallows to "").
-    let raw_line = user_msg("u_ovf", "2026-06-01T00:00:01Z", huge.as_str());
-    let err = redact_raw_line(&raw_line, &BTreeSet::new()).unwrap_err();
-    assert!(
-        matches!(err, CoreError::ScopeLimitExceeded(_)),
-        "expected ScopeLimitExceeded from redact_raw_line, got {err:?}"
-    );
-
-    // 4. redact_entries_batch propagates ScopeLimitExceeded for Public & Agent.
-    for scope in [ReadScope::Public, ReadScope::Agent] {
-        let batch = [(1u32, 0u64, raw_line.as_bytes(), None)];
-        let err = redact_entries_batch(&batch, scope, &BTreeSet::new(), None).unwrap_err();
-        assert!(
-            matches!(err, CoreError::ScopeLimitExceeded(_)),
-            "expected ScopeLimitExceeded from redact_entries_batch ({scope:?}), got {err:?}"
-        );
-    }
-
-    // 5. redact_and_finish_public_trace propagates ScopeLimitExceeded.
-    let mut pt = PublicTrace {
-        turns: vec![PublicTraceTurn {
-            user_text: huge.clone(),
-            custom_type: None,
-        }],
-        records: vec![PublicTraceRecord::Llm {
-            text: Some(format!("reply {canary}")),
-            error: None,
-        }],
-        children: vec![PublicTraceChild {
-            description: Some(format!("child {canary}")),
-            title: "t".into(),
-        }],
-    };
-    let err = redact_and_finish_public_trace(&mut pt, &BTreeSet::new()).unwrap_err();
-    assert!(
-        matches!(err, CoreError::ScopeLimitExceeded(_)),
-        "expected ScopeLimitExceeded from redact_and_finish_public_trace, got {err:?}"
-    );
-
-    // 6. finalize_search propagates ScopeLimitExceeded for BOTH Entries and Sessions modes.
-    let req = SearchRequest {
-        q: Some("test".into()),
-        prefix: false,
-        sort: SortOrder::Newest,
-        group: GroupMode::default(),
-        exclude: None,
-        device: None,
-        project: None,
-        project_key: None,
-        limit: 10,
-        cursor: None,
-        scope: SearchScope::Public,
-        exclude_hidden: true,
-    };
-    let plan = pika_core::search_index::pipeline::SearchPlan {
-        uid: "default".into(),
-        req,
-        now_ms: 1_700_000_000_000,
-        catalog_rev: 1,
-        allowed_sids: Default::default(),
-        dead_upto: HashMap::new(),
-        dead_docs: BTreeSet::new(),
-        active_segments: Vec::new(),
-        hot_docs: Vec::new(),
-        total_corpus_docs: 1,
-        total_corpus_tokens: 10,
-        has_stale_rules_ver: false,
-        max_pdc_fetches: 0,
-    };
-    let mut session_meta = HashMap::new();
-    session_meta.insert(
-        1u32,
-        SessionMeta {
-            sid: 1,
-            id: "sess-fin".into(),
-            title: huge.clone(),
-            project: Some("proj".into()),
-            last_at: 1_700_000_000_000,
-            entry_count: 2,
-        },
-    );
-    let groups = GroupResolution {
-        groups: Vec::new(),
-        session_meta,
-    };
-    let entry = ProjectedEntry {
-        key: DocKey {
-            at_ms: 1_700_000_000_000,
-            sid: 1,
-            seq: 1,
-            part: 0,
-        },
-        sid: 1,
-        kind: SearchKind::User,
-        entry_id: Some("u1".into()),
-        marked_snippet: format!("hit {canary}"),
-    };
-    let err_entries = finalize_search(
-        &plan,
-        &groups,
-        ProjectedHits::Entries {
-            hits: vec![entry.clone()],
-            has_more: false,
-        },
-    )
-    .unwrap_err();
-    assert!(
-        matches!(err_entries, CoreError::ScopeLimitExceeded(_)),
-        "expected ScopeLimitExceeded from finalize_search(Entries), got {err_entries:?}"
-    );
-    let err_sessions = finalize_search(
-        &plan,
-        &groups,
-        ProjectedHits::Sessions {
-            groups: vec![ProjectedGroup {
-                root_sid: 1,
-                matches: 1,
-                hits: vec![entry],
-            }],
-        },
-    )
-    .unwrap_err();
-    assert!(
-        matches!(err_sessions, CoreError::ScopeLimitExceeded(_)),
-        "expected ScopeLimitExceeded from finalize_search(Sessions), got {err_sessions:?}"
-    );
-}
-
-// =========================================================================
-// Test 2: Full HTTP + split_rpc end-to-end privacy overflow across ALL
-//         non-Owner endpoints + worker_stream_session_ndjson(ReadScope::Agent)
-//         + finalize_search
-// =========================================================================
-
-#[tokio::test]
-async fn step1_all_non_owner_http_and_split_rpc_sites_return_503_scope_limit_exceeded() {
+async fn step1_public_route_past_scope_limit_serves_redacted_and_agent_export_redacts() {
     let mut h = WorkerHarness::none_auth();
     let (nid, dev_tok) = h.create_node("priv-dev", true, None).await;
     let auth_dev = format!("Bearer {dev_tok}");
@@ -430,181 +167,39 @@ async fn step1_all_non_owner_http_and_split_rpc_sites_return_503_scope_limit_exc
         200
     );
 
-    let canary = "POST_OVERFLOW_SECRET_CANARY_HTTP_424242";
-    let huge = overflow_secret_text(canary);
-
-    // Ingest an overflowing session (published project) across 2 batches (well under 8 MiB/batch):
-    // - line 1: 2.4 MiB user message (overflows /export, /entries, /entries/1/raw)
-    // - line 2: assistant message with 12 × ~205 KiB toolCall args (overflows /trace)
-    // - line 3: spokesman-rewrite targeting a1 with 2.4 MiB originalText (overflows /turns & /updates)
-    let hdr_line = session_hdr("sess-ovf", "2026-06-01T00:00:00Z", "/w/pubproj");
-    let ovf_line = user_msg("u1", "2026-06-01T00:00:01Z", huge.as_str());
-    let b1_off = hdr_line.len() + 1 + ovf_line.len() + 1;
-    let batch1 = json!({
-        "streams": [{
-            "key": "session:sess-ovf",
-            "kind": "session",
-            "offset": 0,
-            "lines": [hdr_line, ovf_line]
-        }]
-    });
-    assert_eq!(h.ingest_batch(&auth_dev, batch1).await.status, 200);
-
-    let trace_chunks = overflow_secret_chunks(12, canary);
-    let mut asst_blocks: Vec<Value> = vec![json!({
-        "type": "text",
-        "text": "<!-- spokesman:rewritten -->\nReply summary"
-    })];
-    for (i, ch) in trace_chunks.iter().enumerate() {
-        asst_blocks.push(json!({
-            "type": "toolCall",
-            "id": format!("tc_ovf_{i}"),
-            "name": "bash",
-            "arguments": { "cmd": ch }
-        }));
-    }
-    let asst_line = json!({
-        "type": "message",
-        "id": "a1",
-        "timestamp": "2026-06-01T00:00:02Z",
-        "message": {
-            "role": "assistant",
-            "model": "claude-sonnet-4",
-            "stopReason": "stop",
-            "content": asst_blocks
-        }
-    })
-    .to_string();
-    let sp_line = json!({
-        "type": "custom",
-        "id": "sp1",
-        "timestamp": "2026-06-01T00:00:03Z",
-        "customType": "spokesman-rewrite",
-        "data": {
-            "targetEntryId": "a1",
-            "originalText": huge,
-            "rewrittenText": format!("rewritten {canary}"),
-            "originalModel": "claude-sonnet-4",
-            "spokesmanModel": "gpt-4o-mini"
-        }
-    })
-    .to_string();
-    let batch2 = json!({
-        "streams": [{
-            "key": "session:sess-ovf",
-            "kind": "session",
-            "offset": b1_off,
-            "lines": [asst_line, sp_line]
-        }]
-    });
-    assert_eq!(h.ingest_batch(&auth_dev, batch2).await.status, 200);
-    h.drain_immediate_jobs().await;
-
-    // Seal `sess-ovf` and patch its `.pdx` sidecar so `turns[0].final_text` carries `huge`
-    // (`2.4 MiB`), exercising `build_turns_from_assembly`'s fail-closed `PikaScope::finish()?`
-    // on `/turns` and `/updates` (and `redact_and_finish_public_trace` on `/trace`).
-    let ovf_stream_id = h
-        .meta
-        .read(|r| Ok(get_stream_by_key(r, "session:sess-ovf")?.unwrap().id))
-        .unwrap();
-    h.run_job_now(&JobMessage::Seal {
-        uid: "default".into(),
-        stream_id: ovf_stream_id,
-        req_id: None,
-    })
-    .await;
-    let ovf_segs = h.meta.read(|r| list_segments(r, ovf_stream_id)).unwrap();
-    assert!(!ovf_segs.is_empty());
-    let ovf_pdx_key = ovf_segs[0].sidecar.clone();
-    let mut ovf_pdx =
-        pika_core::pdx::decode_pdx(&h.codec, &h.objs.get_bytes(&ovf_pdx_key).unwrap()).unwrap();
-    ovf_pdx.turns[0].user_text = huge.clone();
-    ovf_pdx.turns[0].user_text_spill = None;
-    ovf_pdx.turns[0].final_text = Some(huge.clone());
-    ovf_pdx.turns[0].final_text_spill = None;
-    h.objs.insert(
-        &ovf_pdx_key,
-        pika_core::pdx::encode_pdx(&h.codec, &ovf_pdx).unwrap(),
-    );
-
-    // 1. Direct stream_two_pass_redacted_session + worker_stream_session_ndjson(ReadScope::Agent)
-    //    (verifies `split_rpc/read.rs:260` `== Public` -> `!= Owner` fix!).
-    for scope in [ReadScope::Public, ReadScope::Agent] {
-        let pin = h
-            .meta
-            .read(|r| {
-                Ok(acquire_read_pin(
-                    r,
-                    &h.engine_cfg,
-                    "session:sess-ovf",
-                    scope,
-                    h.clock.now_ms(),
-                )?)
-            })
-            .unwrap();
-        let mut out = Vec::new();
-        let err = stream_two_pass_redacted_session(
-            &pin,
-            &h.meta,
-            &h.objs,
-            &h.codec,
-            &h.clock,
-            None,
-            None,
-            None,
-            &mut out,
-            |_seq, w| {
-                std::io::Write::write_all(w, b"\n")
-                    .map_err(|e| CoreError::Internal(e.into()))
+    let huge = many_secrets_text();
+    let batch = json!({
+        "streams": [
+            {
+                "key": "session:sess-many",
+                "kind": "session",
+                "offset": 0,
+                "lines": [
+                    session_hdr("sess-many", "2026-06-01T00:00:00Z", "/w/pubproj"),
+                    user_msg("u1", "2026-06-01T00:00:01Z", huge.as_str()),
+                ]
             },
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            matches!(err, CoreError::ScopeLimitExceeded(_)),
-            "stream_two_pass_redacted_session ({scope:?}): expected ScopeLimitExceeded, got {err:?}"
-        );
-        assert!(
-            out.is_empty(),
-            "stream_two_pass_redacted_session ({scope:?}): must emit 0 bytes on Pass-1 overflow"
-        );
-
-        let mut split_out = Vec::new();
-        let err = worker_stream_session_ndjson(
-            &pin,
-            &h.meta,
-            &h.objs,
-            &h.codec,
-            &h.clock,
-            &h.sems,
-            None,
-            &mut split_out,
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            matches!(err, CoreError::ScopeLimitExceeded(_)),
-            "worker_stream_session_ndjson ({scope:?}): expected ScopeLimitExceeded, got {err:?}"
-        );
-        assert!(
-            split_out.is_empty(),
-            "worker_stream_session_ndjson ({scope:?}): must emit 0 bytes on overflow"
-        );
-    }
-
-    // Also verify Agent export actually redacts normal secrets (never streams verbatim!).
-    let normal_secret_batch = json!({
-        "streams": [{
-            "key": "session:sess-ag-redact",
-            "kind": "session",
-            "offset": 0,
-            "lines": [
-                session_hdr("sess-ag-redact", "2026-06-01T00:00:00Z", "/w/pubproj"),
-                user_msg("u1", "2026-06-01T00:00:01Z", "token sk-ant-api03-secretAgentTokenValue1234567890"),
-            ]
-        }]
+            {
+                "key": "session:sess-ag-redact",
+                "kind": "session",
+                "offset": 0,
+                "lines": [
+                    session_hdr("sess-ag-redact", "2026-06-01T00:00:00Z", "/w/pubproj"),
+                    user_msg("u1", "2026-06-01T00:00:01Z", "token sk-ant-api03-secretAgentTokenValue1234567890"),
+                ]
+            }
+        ]
     });
-    assert_eq!(h.ingest_batch(&auth_dev, normal_secret_batch).await.status, 200);
+    assert_eq!(h.ingest_batch(&auth_dev, batch).await.status, 200);
+
+    // Public route with more secret values than MAX_SCOPE_BYTES serves 200 and hides rule matches.
+    let resp = h.get("/api/public/sessions/sess-many/export").await;
+    assert_eq!(resp.status, 200);
+    let body = body_str(&resp);
+    assert!(body.contains("[REDACTED:API_KEY]"));
+    assert!(!body.contains("ghp_0000"));
+
+    // Agent export redacts secrets (never streams verbatim).
     let ag_pin = h
         .meta
         .read(|r| {
@@ -635,153 +230,6 @@ async fn step1_all_non_owner_http_and_split_rpc_sites_return_503_scope_limit_exc
         !ag_text.contains("sk-ant-api03-secretAgentTokenValue1234567890"),
         "worker_stream_session_ndjson(ReadScope::Agent) leaked secret!"
     );
-
-    // 2. HTTP Public & Agent read endpoints on sess-ovf:
-    //    /export, /entries, /entries/1/raw, /turns, /updates, /trace
-    for path in [
-        "/api/public/sessions/sess-ovf/export",
-        "/api/public/sessions/sess-ovf/entries",
-        "/api/public/sessions/sess-ovf/entries/1/raw",
-        "/api/public/sessions/sess-ovf/turns",
-        "/api/public/sessions/sess-ovf/updates?since_seq=-1",
-        "/api/public/sessions/sess-ovf/trace",
-    ] {
-        let resp = h.get(path).await;
-        assert_scope_limit_503(&resp, canary, path);
-    }
-    for path in [
-        "/api/node/agent/sessions/sess-ovf/entries",
-        "/api/node/agent/sessions/sess-ovf/turns",
-        "/api/node/agent/sessions/sess-ovf/trace",
-    ] {
-        let resp = h.get_auth(path, &auth_dev).await;
-        assert_scope_limit_503(&resp, canary, path);
-    }
-
-    // Owner export/raw/entries STILL succeed on the same session!
-    assert_eq!(h.get("/api/v1/sessions/sess-ovf/export").await.status, 200);
-    assert_eq!(h.get("/api/v1/sessions/sess-ovf/entries/1/raw").await.status, 200);
-
-    // 3. sessions list, sessions detail, /updates summary, tree, and search finalize_search:
-    //    Write the overflowing title directly to `sessions.title` on sess-ovf so every
-    //    metadata-driven scope (`sessions` list+detail+updates, `tree`, `search` finalize_search)
-    //    hits MAX_SCOPE_BYTES.
-    h.exec(
-        "UPDATE sessions SET title = ?1 WHERE id = 'sess-ovf'",
-        &[SqlVal::Text(huge.clone())],
-    );
-    for path in [
-        "/api/public/sessions",
-        "/api/public/sessions/sess-ovf",
-        "/api/public/tree?session_id=sess-ovf",
-    ] {
-        let resp = h.get(path).await;
-        assert_scope_limit_503(&resp, canary, path);
-    }
-    for path in [
-        "/api/node/agent/sessions",
-        "/api/node/agent/sessions/sess-ovf",
-        "/api/node/agent/tree?session_id=sess-ovf",
-    ] {
-        let resp = h.get_auth(path, &auth_dev).await;
-        assert_scope_limit_503(&resp, canary, path);
-    }
-
-    // Restore sess-ovf title so we can isolate search tests cleanly.
-    h.exec(
-        "UPDATE sessions SET title = 'clean' WHERE id = 'sess-ovf'",
-        &[],
-    );
-
-    // 4. Herder list & detail (`handle_herder_runs` & `handle_herder_run_detail`):
-    let herder_batch = json!({
-        "streams": [{
-            "key": "herder:run-ovf",
-            "kind": "herder-journal",
-            "offset": 0,
-            "goalMd": "# Goal",
-            "planMd": "# Plan",
-            "lines": [
-                json!({
-                    "t": "run.started",
-                    "at": "2026-06-01T00:00:00Z",
-                    "runId": "run-ovf",
-                    "repo": "https://github.com/org/repo",
-                    "title": "initial",
-                    "data": { "payload": huge }
-                }).to_string()
-            ]
-        }]
-    });
-    assert_eq!(h.ingest_batch(&auth_dev, herder_batch).await.status, 200);
-    // Detail overflows via event data (even while title is short):
-    let hd_resp = h.get_auth("/api/node/agent/herder/runs/run-ovf", &auth_dev).await;
-    assert_scope_limit_503(&hd_resp, canary, "GET /api/node/agent/herder/runs/run-ovf");
-    // List overflows when herder_runs.title overflows (and must be 503, lifted out of meta.read!):
-    h.exec(
-        "UPDATE herder_runs SET title = ?1 WHERE run_id = 'run-ovf'",
-        &[SqlVal::Text(huge.clone())],
-    );
-    let hl_resp = h.get_auth("/api/node/agent/herder/runs", &auth_dev).await;
-    assert_scope_limit_503(&hl_resp, canary, "GET /api/node/agent/herder/runs");
-
-    // 5. Search: BOTH `finalize_search` (via overflowing session title) AND `pipeline.rs:2180`
-    //    (stale-rules `.pdc` sibling re-redaction) on Native `handle_search` AND Edge
-    //    `worker_execute_search`!
-    let search_batch = json!({
-        "streams": [{
-            "key": "session:sess-srch",
-            "kind": "session",
-            "offset": 0,
-            "lines": [
-                session_hdr("sess-srch", "2026-06-01T00:00:00Z", "/w/pubproj"),
-                user_msg("u1", "2026-06-01T00:00:01Z", "needle_finalize_ovf_tok hello"),
-            ]
-        }]
-    });
-    assert_eq!(h.ingest_batch(&auth_dev, search_batch).await.status, 200);
-    h.exec(
-        "UPDATE sessions SET title = ?1 WHERE id = 'sess-srch'",
-        &[SqlVal::Text(huge.clone())],
-    );
-    // Native search (entries & grouped sessions) -> 503 scope_limit_exceeded:
-    let ns_resp = h.get("/api/public/search?q=needle_finalize_ovf_tok").await;
-    assert_scope_limit_503(&ns_resp, canary, "native public search finalize_search");
-    let ns_grp = h
-        .get("/api/public/search?q=needle_finalize_ovf_tok&group=session")
-        .await;
-    assert_scope_limit_503(&ns_grp, canary, "native public search grouped finalize_search");
-
-    // Edge split-RPC search (`worker_execute_search`) -> ScopeLimitExceeded -> 503 scope_limit_exceeded:
-    let split_cat = LocalSplitSearchCatalog {
-        engine_cfg: &h.engine_cfg,
-        meta: &h.meta,
-        clock: &h.clock,
-        uid: "default",
-    };
-    let edge_params = SearchRequestParams {
-        q: Some("needle_finalize_ovf_tok"),
-        scope: SearchScope::Public,
-        exclude_hidden: true,
-        ..Default::default()
-    };
-    let edge_err = worker_execute_search(
-        &split_cat,
-        &h.objs,
-        &h.codec,
-        &h.clock,
-        &h.sems,
-        ReadScope::Public,
-        &edge_params,
-    )
-    .await
-    .unwrap_err();
-    assert!(
-        matches!(edge_err, CoreError::ScopeLimitExceeded(_)),
-        "worker_execute_search(finalize_search): expected ScopeLimitExceeded, got {edge_err:?}"
-    );
-    let mapped = map_search_core_error(&edge_err);
-    assert_eq!((mapped.status, mapped.error), (503, "scope_limit_exceeded"));
 }
 
 // =========================================================================

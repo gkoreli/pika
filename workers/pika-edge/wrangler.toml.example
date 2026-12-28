@@ -58,6 +58,11 @@ dead_letter_queue = "pika-jobs-dlq"
 # [triggers]
 # crons = ["*/15 * * * *"]
 
+# Optional documents binding (generated automatically by Terraform when enable_documents = true). Deploy workers/pika-docs first:
+# [[services]]
+# binding = "PIKA_DOCS"
+# service = "pika-docs"
+
 [limits]
 cpu_ms = 300000
 
@@ -77,10 +82,11 @@ PIKA_CLOUD_CONV_ACCEPT_NEW = "false"
 PIKA_CLOUD_CONV_PAUSE_EXEC = "false"
 PIKA_CLOUD_CONV_DRAIN_MODE = "false"
 PIKA_CLOUD_CONV_INSECURE = "false"
+# Optional documents; "true" needs the PIKA_DOCS binding above and the PIKA_DOCS_SECRET secret:
+PIKA_DOCS_ENABLED = "false"
 # Set built-in password auth secret via `wrangler secret put` (never commit secrets):
 # - PIKA_AUTH_PASSWORD_HASH      (recommended: pbkdf2_sha256$<iters>$<salt_b64url>$<hash_b64url> or sha256$<hex>)
 # - PIKA_AUTH_PASSWORD           (fallback plaintext password if PIKA_AUTH_PASSWORD_HASH is unset)
 # - PIKA_VAULT_KEY               (32-byte hex/base64 master key for AES-256-GCM synced Magpie & Cloud vaults)
-# - PIKA_CLOUD_CONV_SECRET       (PRIMARY shared HMAC secret for workers/pika-edge <-> workers/pika-conv, RFC-010 §4.2.6)
-# - PIKA_CLOUD_CONV_SECRET_NEXT  (optional dual-secret rotation key for scripts/rotate-cloud-conv-secret.sh)
-# - PIKA_CLOUD_CONV_SEND_KEY     ("primary" | "next", active outbound HMAC key selector)
+# - PIKA_CLOUD_CONV_SECRET       (shared HMAC secret for workers/pika-edge <-> workers/pika-conv, RFC-010 §4.2.6)
+# - PIKA_DOCS_SECRET             (shared with workers/pika-docs, and workers/pika-conv when Cloud Conversations are on)

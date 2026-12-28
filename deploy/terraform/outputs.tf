@@ -33,6 +33,8 @@ output "wrangler_toml" {
     pika_cloud_conv_pause_exec = var.pika_cloud_conv_pause_exec
     pika_cloud_conv_drain_mode = var.pika_cloud_conv_drain_mode
     pika_cloud_conv_insecure   = var.pika_cloud_conv_insecure
+    enable_documents           = var.enable_documents
+    docs_worker_name           = var.docs_worker_name
   })
 }
 
@@ -56,10 +58,36 @@ output "conv_wrangler_toml" {
     conv_compatibility_date = var.conv_compatibility_date
     pika_base_path          = var.pika_base_path
     conv_max_db_bytes       = var.conv_max_db_bytes
-    conv_version            = trimspace(var.conv_version)
     enable_tail_worker      = var.enable_tail_worker
     tail_worker_name        = var.tail_worker_name
+    enable_documents        = var.enable_documents
+    docs_worker_name        = var.docs_worker_name
   }) : ""
+}
+
+output "docs_wrangler_toml" {
+  description = "Rendered workers/pika-docs/wrangler.toml content synced by scripts/deploy-edge.sh when enable_documents is true."
+
+  value = var.enable_documents ? templatefile("${path.module}/templates/docs-wrangler.toml.tftpl", {
+    docs_worker_name        = var.docs_worker_name
+    docs_compatibility_date = var.docs_compatibility_date
+    documents_bucket_name   = cloudflare_r2_bucket.documents[0].name
+  }) : ""
+}
+
+output "enable_documents" {
+  description = "Whether the workers/pika-docs documents Worker and its R2 bucket are enabled."
+  value       = var.enable_documents
+}
+
+output "docs_worker_name" {
+  description = "Cloudflare documents Worker script name."
+  value       = var.docs_worker_name
+}
+
+output "documents_bucket_name" {
+  description = "Provisioned documents R2 bucket name bound as DOCUMENT_ASSETS, or null when enable_documents is false."
+  value       = var.enable_documents ? cloudflare_r2_bucket.documents[0].name : null
 }
 
 output "enable_cloud_conv" {

@@ -7,14 +7,6 @@
 //!   passthrough (`/messages`, `/events`, `/export`, `/commands`), consuming ZERO `IsolateMemoryPool`
 //!   permits and performing ZERO WASM body copies.
 
-pub use pika_backend::split_rpc::{
-    CLOUD_ACTIVE_TENANTS_CURSOR_KEY, CLOUD_ACTIVE_TENANTS_PREFIX, CLOUD_CRON_MAX_TENANTS,
-    CLOUD_HISTORICAL_TENANTS_PREFIX, CloudCronBackend, CloudCronCursorState, CloudCronListPage,
-    CloudCronReconcileStats, CloudTenantInventoryEntry, CloudTenantsInventoryResp,
-    cloud_active_tenant_key, cloud_historical_tenant_key, delete_cloud_active_tenant_marker_guarded,
-    list_cloud_tenants_page, register_cloud_tenant_markers, run_cloud_reconcile_cron_step,
-};
-
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod wasm {
     use std::pin::pin;
@@ -24,15 +16,14 @@ pub(crate) mod wasm {
     use futures_util::{StreamExt, stream};
     use pika_backend::auth::WorkerConfig;
     use pika_backend::cloud_auth::{
-        AggregatedAuthStatus, HEADER_CONV_ID, HEADER_SCOPE, HmacDirection, WorkerAuthStatus,
-        sign_cloud_conv_headers, validate_cloud_https_origin, validate_cloud_provider_base_url,
-        validate_cloud_uid, validate_conversation_id, verify_cloud_conv_headers,
+        HEADER_CONV_ID, HEADER_SCOPE, HmacDirection, sign_cloud_conv_headers,
+        validate_cloud_https_origin, validate_cloud_provider_base_url, validate_cloud_uid,
+        validate_conversation_id, verify_cloud_conv_headers,
     };
     use pika_backend::handlers::HttpResponse;
     use pika_backend::query::{
         QueryParams, parse_cloud_conversations_list_query, parse_cloud_delete_query,
         parse_cloud_internal_conv_id_query, parse_cloud_internal_memory_query,
-        parse_cloud_internal_tenants_query,
     };
     use pika_backend::route_table::{
         MAX_EMPTY_ACTION_BODY_BYTES, MatchedRoute, RouteId, parse_empty_or_empty_json_object_body,
@@ -43,30 +34,23 @@ pub(crate) mod wasm {
         CloudConvAccessRpcReq, CloudConvAccessRpcResp, CloudConvActivateRpcReq,
         CloudConvActivateRpcResp, CloudConvConfigRpcReq, CloudConvCreateRpcReq,
         CloudConvCreateRpcResp, CloudConvDeleteRpcReq, CloudConvDeleteRpcResp, CloudConvListRpcReq,
-        CloudConvListRpcResp, CloudConvMetaRpcReq, CloudConvPatchRollbackRpcReq,
-        CloudConvPatchRollbackRpcResp, CloudConvPatchRpcReq, CloudConvPatchRpcResp,
+        CloudConvListRpcResp, CloudConvMetaRpcReq, CloudConvPatchRpcReq, CloudConvPatchRpcResp,
         CloudConvRepairBeginRpcReq, CloudConvRepairBeginRpcResp, CloudConvRepairCompleteRpcReq,
-        CloudConvRepairCompleteRpcResp, CloudConvSealBeginRpcReq, CloudConvSealBeginRpcResp,
-        CloudConvSealRpcReq, CloudConvSealRpcResp, CloudConvSyncPurgeDoneRpcReq,
-        CloudConvSyncPurgeDoneRpcResp, CloudCronBackend, CloudCronListPage, CloudDoRpcResult,
-        CloudMaintBeginRpcReq, CloudMaintCommitRpcReq, CloudMemoryReadRpcReq,
-        CloudMagpieCredsResp, CloudModelSourcesResp, CloudStage1CapabilityResp,
-        MAX_CLOUD_MODEL_PROBE_CONCURRENCY, ReconcileAlarmResp, SealReconcileProbeOutcome,
+        CloudConvRepairCompleteRpcResp, CloudConvSealRpcReq, CloudConvSealRpcResp,
+        CloudConvSyncPurgeDoneRpcReq, CloudConvSyncPurgeDoneRpcResp, CloudDoRpcResult,
+        CloudMagpieCredsResp, CloudMaintBeginRpcReq, CloudMaintCommitRpcReq, CloudMemoryReadRpcReq,
+        CloudModelSourcesResp, MAX_CLOUD_MODEL_PROBE_CONCURRENCY, ReconcileAlarmResp,
         build_cloud_magpie_quota_response, build_cloud_models_response,
-        check_config_sync_upstream_result, classify_conv_status_for_seal_reconcile,
-        delete_cloud_active_tenant_marker_guarded, is_cloud_purge_confirmed,
-        list_cloud_tenants_page, merge_cloud_conv_status, normalize_direct_provider_models_list,
-        normalize_magpie_models_list, parse_cloud_memory_create_body,
-        parse_conv_do_upstream_error, parse_conv_status_active_context_tokens,
-        register_cloud_tenant_markers, run_cloud_reconcile_cron_step,
-        should_rollback_config_sync_error,
+        check_config_sync_upstream_result, is_cloud_purge_confirmed, merge_cloud_conv_status,
+        normalize_direct_provider_models_list, normalize_magpie_models_list,
+        parse_cloud_memory_create_body, parse_conv_do_upstream_error,
+        parse_conv_status_active_context_tokens,
     };
     use pika_backend::vault::CloudDirectProviderPlain;
     use pika_backend::{ApiError, DoRpcError};
     use pika_core::catalog::{
-        CloudFreezeStatus, CloudLifecycleState, CloudMaintenanceBegin,
-        CloudMaintenanceCommitOutcome, CloudPurgeResult, CloudRepairResult, CloudSealManifest,
-        CloudSealReconcileResult,
+        CloudLifecycleState, CloudMaintenanceBegin, CloudMaintenanceCommitOutcome,
+        CloudPurgeResult, CloudRepairResult, CloudSealManifest,
     };
     use pika_core::traits::Clock;
     use serde_json::{Value, json};
@@ -205,7 +189,7 @@ pub(crate) mod wasm {
     }
 
     /// Percent-encodes a single URL path segment (identical to JS `encodeURIComponent` for valid cloud UIDs).
-    fn encode_path_segment(seg: &str) -> String {
+    pub(crate) fn encode_path_segment(seg: &str) -> String {
         let mut out = String::with_capacity(seg.len());
         for b in seg.bytes() {
             if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
@@ -432,137 +416,6 @@ pub(crate) mod wasm {
                     .with_message("PIKA_CONV response exceeded byte limit")
             })?;
         Ok((status, bytes))
-    }
-
-    // ========================================================================
-    // Active Tenant R2 Marker Helpers (15-min Cron Reconciliation, P1-09)
-    // ========================================================================
-
-    struct EdgeCloudCronBackend<'a> {
-        bucket: worker::Bucket,
-        namespace: worker::ObjectNamespace,
-        req_id: &'a str,
-    }
-
-    impl CloudCronBackend for EdgeCloudCronBackend<'_> {
-        async fn get_text(&self, key: &str) -> std::result::Result<Option<String>, String> {
-            let Some(obj) = self
-                .bucket
-                .get(key)
-                .execute()
-                .await
-                .map_err(|e| e.to_string())?
-            else {
-                return Ok(None);
-            };
-            let Some(body) = obj.body() else {
-                return Ok(None);
-            };
-            body.text().await.map(Some).map_err(|e| e.to_string())
-        }
-
-        async fn put_text(&self, key: &str, body: String) -> std::result::Result<(), String> {
-            self.bucket
-                .put(key, body)
-                .execute()
-                .await
-                .map(|_| ())
-                .map_err(|e| e.to_string())
-        }
-
-        async fn delete_key(&self, key: &str) -> std::result::Result<(), String> {
-            self.bucket.delete(key).await.map_err(|e| e.to_string())
-        }
-
-        async fn list_page(
-            &self,
-            prefix: &str,
-            cursor: Option<&str>,
-            limit: usize,
-        ) -> std::result::Result<CloudCronListPage, String> {
-            let mut builder = self.bucket.list().prefix(prefix).limit(limit as u32);
-            if let Some(c) = cursor {
-                builder = builder.cursor(c);
-            }
-            let listed = builder.execute().await.map_err(|e| e.to_string())?;
-            let keys = listed.objects().into_iter().map(|o| o.key()).collect();
-            let truncated = listed.truncated();
-            let next_cursor = if truncated { listed.cursor() } else { None };
-            Ok(CloudCronListPage {
-                keys,
-                truncated,
-                cursor: next_cursor,
-            })
-        }
-
-        async fn reconcile_tenant(
-            &self,
-            uid: &str,
-        ) -> std::result::Result<ReconcileAlarmResp, String> {
-            let stub = self
-                .namespace
-                .get_by_name(uid)
-                .map_err(|e| e.to_string())?;
-            call_do_cloud_rpc::<_, ReconcileAlarmResp>(
-                &stub,
-                uid,
-                self.req_id,
-                "/__internal/reconcile-alarm",
-                &json!({}),
-                16 * 1024,
-            )
-            .await
-            .map_err(|e| format!("{}: {}", e.code, e.message))
-        }
-
-        fn now_ms(&self) -> i64 {
-            WasmClock.now_ms()
-        }
-    }
-
-    /// Fail-closed tenant registration (`Astra P0-03`): writes BOTH permanent
-    /// `cloud-historical-tenants/<sha256(uid)>.json` and active
-    /// `cloud-active-tenants/<sha256(uid)>.json` before conversation activation succeeds.
-    async fn register_cloud_tenant_markers_strict(
-        env: &Env,
-        uid: &str,
-        req_id: &str,
-    ) -> std::result::Result<(), ApiError> {
-        let bucket = env.bucket("PIKA_OBJECTS").map_err(|_| {
-            ApiError::new(503, "cloud_tenant_registry_unavailable")
-                .with_message("PIKA_OBJECTS binding is unavailable for cloud tenant registry")
-                .with_no_store()
-        })?;
-        let namespace = env.durable_object("PIKA_DO").map_err(|_| {
-            ApiError::new(503, "cloud_tenant_registry_unavailable")
-                .with_message("PIKA_DO binding is unavailable for cloud tenant registry")
-                .with_no_store()
-        })?;
-        let backend = EdgeCloudCronBackend {
-            bucket,
-            namespace,
-            req_id,
-        };
-        register_cloud_tenant_markers(&backend, uid).await
-    }
-
-    async fn ensure_cloud_tenant_markers_best_effort(env: &Env, uid: &str, req_id: &str) {
-        let _ = register_cloud_tenant_markers_strict(env, uid, req_id).await;
-    }
-
-    async fn delete_cloud_active_tenant_marker(env: &Env, uid: &str, req_id: &str) {
-        let Ok(bucket) = env.bucket("PIKA_OBJECTS") else {
-            return;
-        };
-        let Ok(namespace) = env.durable_object("PIKA_DO") else {
-            return;
-        };
-        let backend = EdgeCloudCronBackend {
-            bucket,
-            namespace,
-            req_id,
-        };
-        let _ = delete_cloud_active_tenant_marker_guarded(&backend, uid).await;
     }
 
     // ========================================================================
@@ -938,51 +791,6 @@ pub(crate) mod wasm {
             RouteId::OwnerCloudQuota => {
                 handle_edge_cloud_quota(is_head, stub, uid, req_id).await
             }
-            RouteId::OwnerCloudFreeze if method_str == "GET" => {
-                let status: CloudFreezeStatus = match call_do_cloud_rpc(
-                    stub,
-                    uid,
-                    req_id,
-                    "/__internal/cloud-freeze-status",
-                    &json!({}),
-                    32 * 1024,
-                )
-                .await
-                {
-                    Ok(s) => s,
-                    Err(api) => return api_err_resp(api, req_id),
-                };
-                json_resp(200, req_id, Vec::new(), &status)
-            }
-            RouteId::OwnerCloudFreeze => {
-                let ct = req.headers().get("content-type")?;
-                let body_bytes =
-                    match read_request_bounded(&mut req, MAX_EMPTY_ACTION_BODY_BYTES).await {
-                        Ok(b) => b,
-                        Err(413) => return api_err_resp(ApiError::payload_too_large(), req_id),
-                        Err(_) => {
-                            return api_err_resp(ApiError::bad_request("invalid body"), req_id);
-                        }
-                    };
-                if let Err(api) = parse_empty_or_empty_json_object_body(&body_bytes, ct.as_deref())
-                {
-                    return api_err_resp(api, req_id);
-                }
-                let status: CloudFreezeStatus = match call_do_cloud_rpc(
-                    stub,
-                    uid,
-                    req_id,
-                    "/__internal/cloud-freeze-bump",
-                    &json!({}),
-                    32 * 1024,
-                )
-                .await
-                {
-                    Ok(s) => s,
-                    Err(api) => return api_err_resp(api, req_id),
-                };
-                json_resp(200, req_id, Vec::new(), &status)
-            }
             RouteId::OwnerCloudConversations if matches!(method_str.as_str(), "GET" | "HEAD") => {
                 let parsed = match parse_cloud_conversations_list_query(qp) {
                     Ok(q) => q,
@@ -1064,12 +872,6 @@ pub(crate) mod wasm {
                         init_body,
                         ..
                     } => {
-                        // Astra P0-03: Fail closed BEFORE ConversationDO init / activation CAS if
-                        // permanent historical or active tenant R2 marker registration fails!
-                        if let Err(api) = register_cloud_tenant_markers_strict(env, uid, req_id).await
-                        {
-                            return api_err_resp(api, req_id);
-                        }
                         let init_res = call_pika_conv_json(
                             env,
                             cfg,
@@ -1262,9 +1064,6 @@ pub(crate) mod wasm {
                     if access.conversation.lifecycle_state == CloudLifecycleState::Sealed {
                         return api_err_resp(ApiError::new(409, "conversation_sealed"), req_id);
                     }
-                    if access.conversation.seal_pending {
-                        return api_err_resp(ApiError::new(409, "conversation_seal_pending"), req_id);
-                    }
                     if access.conversation.lifecycle_state != CloudLifecycleState::Active {
                         return api_err_resp(ApiError::new(409, "conversation_initializing"), req_id);
                     }
@@ -1342,43 +1141,6 @@ pub(crate) mod wasm {
                     Err(api) => check_config_sync_upstream_result(Err(api)),
                 };
                 if let Err(api) = sync_check {
-                    // Astra P1-04 / Opus P2-7: If ConversationDO returns ANY non-retryable 4xx
-                    // (e.g., 400 invalid_language or 409 context_exceeds_target_model_window /
-                    // memory_already_exposed) after PikaDO committed, execute a CAS-fenced
-                    // compensating PikaDO rollback restoring ALL fields atomically!
-                    if should_rollback_config_sync_error(api.status)
-                        && let Some(snapshot) = patched.previous_config
-                        && let Ok(rb) = call_do_cloud_rpc::<_, CloudConvPatchRollbackRpcResp>(
-                            stub,
-                            uid,
-                            req_id,
-                            "/__internal/cloud-conv-patch-rollback",
-                            &CloudConvPatchRollbackRpcReq {
-                                uid: uid.to_owned(),
-                                id: conv_id.to_owned(),
-                                snapshot,
-                            },
-                            128 * 1024,
-                        )
-                        .await
-                        && rb.rolled_back
-                        && let Some(ref restored_sync) = rb.config_sync
-                    {
-                        let _ = call_pika_conv_json(
-                            env,
-                            cfg,
-                            uid,
-                            conv_id,
-                            "POST",
-                            "/__internal/config-sync",
-                            "",
-                            req_id,
-                            Some(restored_sync),
-                            Some(Duration::from_secs(5)),
-                            16 * 1024,
-                        )
-                        .await;
-                    }
                     return api_err_resp(api, req_id);
                 }
 
@@ -1428,7 +1190,8 @@ pub(crate) mod wasm {
                     )
                     .await
                     && is_cloud_purge_confirmed(st, &bytes)
-                    && let Ok(sync_done) = call_do_cloud_rpc::<_, CloudConvSyncPurgeDoneRpcResp>(
+                {
+                    let _ = call_do_cloud_rpc::<_, CloudConvSyncPurgeDoneRpcResp>(
                         stub,
                         uid,
                         req_id,
@@ -1439,10 +1202,7 @@ pub(crate) mod wasm {
                         },
                         16 * 1024,
                     )
-                    .await
-                    && sync_done.tenant_cloud_empty
-                {
-                    delete_cloud_active_tenant_marker(env, uid, req_id).await;
+                    .await;
                 }
 
                 streamed_response(
@@ -1466,15 +1226,12 @@ pub(crate) mod wasm {
                     return api_err_resp(api, req_id);
                 }
 
-                // Astra P0-01: Atomically persist recoverable `seal_pending` protection in PikaDO
-                // BEFORE calling `ConversationDO POST /__internal/seal`. Fails closed (404 -> 503)
-                // on N-1 PikaDO lacking the route so seal NEVER runs without durable pre-intent.
-                let seal_begin: CloudConvSealBeginRpcResp = match call_do_cloud_rpc(
+                let access: CloudConvAccessRpcResp = match call_do_cloud_rpc(
                     stub,
                     uid,
                     req_id,
-                    "/__internal/cloud-conv-seal-begin",
-                    &CloudConvSealBeginRpcReq {
+                    "/__internal/cloud-conv-get",
+                    &CloudConvAccessRpcReq {
                         id: conv_id.to_owned(),
                     },
                     64 * 1024,
@@ -1484,8 +1241,28 @@ pub(crate) mod wasm {
                     Ok(v) => v,
                     Err(api) => return api_err_resp(api, req_id),
                 };
-                if let CloudConvSealBeginRpcResp::AlreadySealed { sealed } = seal_begin {
-                    return json_resp(200, req_id, Vec::new(), &sealed);
+                match access.conversation.lifecycle_state {
+                    CloudLifecycleState::Sealed => {
+                        let already = CloudConvSealRpcResp {
+                            id: access.conversation.id,
+                            lifecycle_state: CloudLifecycleState::Sealed,
+                            sealed_entry_id: access.conversation.sealed_entry_id.unwrap_or(0),
+                            sealed_entry_count: access.conversation.sealed_entry_count.unwrap_or(0),
+                            sealed_inbox_count: access.conversation.sealed_inbox_count.unwrap_or(0),
+                            sealed_sha256: access.conversation.sealed_sha256.unwrap_or_default(),
+                        };
+                        return json_resp(200, req_id, Vec::new(), &already);
+                    }
+                    CloudLifecycleState::Initializing => {
+                        return api_err_resp(
+                            ApiError::new(409, "conversation_initializing"),
+                            req_id,
+                        );
+                    }
+                    CloudLifecycleState::Deleting => {
+                        return api_err_resp(ApiError::new(410, "conversation_deleted"), req_id);
+                    }
+                    CloudLifecycleState::Active => {}
                 }
 
                 let (st, bytes) = match call_pika_conv_json(
@@ -1686,14 +1463,7 @@ pub(crate) mod wasm {
                     Err(api) => return api_err_resp(api, req_id),
                 };
                 match access.conversation.lifecycle_state {
-                    CloudLifecycleState::Active => {
-                        if access.conversation.seal_pending {
-                            return api_err_resp(
-                                ApiError::new(409, "conversation_seal_pending"),
-                                req_id,
-                            );
-                        }
-                    }
+                    CloudLifecycleState::Active => {}
                     CloudLifecycleState::Sealed => {
                         return api_err_resp(ApiError::new(409, "conversation_sealed"), req_id);
                     }
@@ -1753,12 +1523,6 @@ pub(crate) mod wasm {
                 };
                 match access.conversation.lifecycle_state {
                     CloudLifecycleState::Active => {
-                        if access.conversation.seal_pending {
-                            return api_err_resp(
-                                ApiError::new(409, "conversation_seal_pending"),
-                                req_id,
-                            );
-                        }
                         if cfg.cloud_conv_drain_mode && matches!(cmd_type, "compact" | "continue") {
                             return api_err_resp(
                                 ApiError::new(409, "cloud_conv_drain_mode").with_message(
@@ -1906,17 +1670,7 @@ pub(crate) mod wasm {
 
         let secrets = cfg.cloud_conv_secrets();
         // 2. Feature / drain gate (`503 cloud_conv_disabled`)
-        // `auth-status` and `tenants` are active whenever secrets are configured OR cloud/drain is
-        // active so secret rotation, bootstrap, and decommissioning audits can run cleanly.
-        let gate_ok = if matches!(
-            matched.id,
-            RouteId::InternalCloudConvAuthStatus | RouteId::InternalCloudConvTenants
-        ) {
-            secrets.has_any_secret() || cfg.cloud_conv_any_active()
-        } else {
-            cfg.cloud_conv_any_active()
-        };
-        if !gate_ok {
+        if !cfg.cloud_conv_any_active() {
             return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
                 ApiError::new(503, "cloud_conv_disabled"),
                 req_id,
@@ -1931,217 +1685,6 @@ pub(crate) mod wasm {
                 .map(|(_, v)| v.as_str())
         };
         let now_ms = WasmClock.now_ms();
-
-        // Special case: `GET /__internal/cloud-conv/auth-status` (operator/Edge dynamic HMAC
-        // with `uid=""`, `convId=""`, `scopeExtra=""`; aggregates Edge + Conv fingerprints).
-        if matched.id == RouteId::InternalCloudConvAuthStatus {
-            if let Err(api) = verify_cloud_conv_headers(
-                &headers_vec,
-                &method_str,
-                &secrets,
-                HmacDirection::C2e,
-                "",
-                "",
-                "/__internal/cloud-conv/auth-status",
-                false,
-                now_ms,
-            ) {
-                return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
-                    api, req_id,
-                )?));
-            }
-            let mut edge_status = secrets.build_auth_status(env!("CARGO_PKG_VERSION"));
-            // P0-05: Probe live PikaDO Stage 1 capability via read-only RPC so deploy scripts can
-            // gate `ACCEPT_NEW=true` on live PikaDO Stage 1 readiness (failing closed on N-1 404).
-            let probe_uid = if !resolved.uid.is_empty() {
-                resolved.uid.as_str()
-            } else if !cfg.single_user.is_empty() {
-                cfg.single_user.as_str()
-            } else {
-                "default"
-            };
-            let stub = match env
-                .durable_object("PIKA_DO")
-                .and_then(|ns| ns.get_by_name(probe_uid))
-            {
-                Ok(stub) => stub,
-                Err(e) => {
-                    return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
-                        ApiError::new(503, "pika_do_unavailable")
-                            .with_message(format!("PIKA_DO binding unavailable during auth-status: {e}"))
-                            .with_no_store(),
-                        req_id,
-                    )?));
-                }
-            };
-            // Astra P0-02: Preserve 3-state capability probe semantics:
-            // - Ok(cap) -> authoritative Stage 1 capability & schema version
-            // - Err(503 cloud_conv_disabled) -> legacy N-1 PikaDO missing `/__internal/cloud-stage1-capability` (HTTP 404 mapped by `call_do_cloud_rpc`)
-            // - Any other DO / storage / transport error -> return non-2xx so deploy-edge.sh retries/aborts instead of misclassifying as `not_stage1`!
-            let (stage1_capable, pika_do_schema_version) = match call_do_cloud_rpc::<
-                _,
-                CloudStage1CapabilityResp,
-            >(
-                &stub,
-                probe_uid,
-                req_id,
-                "/__internal/cloud-stage1-capability",
-                &json!({}),
-                16 * 1024,
-            )
-            .await
-            {
-                Ok(cap) => (cap.stage1_capable, cap.pika_do_schema_version),
-                Err(api) if api.status == 503 && api.code == "cloud_conv_disabled" => (false, 0),
-                Err(api) => {
-                    let status = if api.status >= 500 { api.status } else { 502 };
-                    return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
-                        ApiError::new(status, "pika_do_capability_probe_failed")
-                            .with_message(format!(
-                                "PIKA_DO Stage 1 capability probe failed ({} {}): {}",
-                                api.status,
-                                api.code,
-                                api.message_or_code()
-                            ))
-                            .with_no_store(),
-                        req_id,
-                    )?));
-                }
-            };
-            edge_status.stage1_capable = Some(stage1_capable);
-            edge_status.pika_do_schema_version = Some(pika_do_schema_version);
-            let (st, bytes) = match call_pika_conv_json(
-                env,
-                cfg,
-                "",
-                "",
-                "GET",
-                "/__internal/auth-status",
-                "",
-                req_id,
-                None,
-                Some(CLOUD_MAINT_CALL_TIMEOUT),
-                32 * 1024,
-            )
-            .await
-            {
-                Ok(v) => v,
-                Err(api) => {
-                    return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
-                        api, req_id,
-                    )?));
-                }
-            };
-            if !(200..300).contains(&st) {
-                return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
-                    ApiError::new(502, "cloud_conv_auth_status_failed")
-                        .with_message(format!("PIKA_CONV auth-status returned HTTP {st}")),
-                    req_id,
-                )?));
-            }
-            let conv_status: WorkerAuthStatus = match serde_json::from_slice(&bytes) {
-                Ok(s) => s,
-                Err(_) => {
-                    return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
-                        ApiError::new(502, "cloud_conv_auth_status_invalid"),
-                        req_id,
-                    )?));
-                }
-            };
-            let agg = AggregatedAuthStatus {
-                edge: edge_status,
-                conv: conv_status,
-            };
-            return Ok(CloudInternalDispatchOutcome::Responded(json_resp(
-                200,
-                req_id,
-                Vec::new(),
-                &agg,
-            )?));
-        }
-
-        // Special case: `GET /__internal/cloud-conv/tenants` (operator dynamic HMAC with `uid=""`,
-        // `convId=""`, `scopeExtra=""`, `relPath="/__internal/cloud-conv/tenants"`; paginated
-        // listing of ALL permanent historical & active tenants from R2 for global decommissioning
-        // audits, `Astra P0-03`).
-        if matched.id == RouteId::InternalCloudConvTenants {
-            if let Err(api) = verify_cloud_conv_headers(
-                &headers_vec,
-                &method_str,
-                &secrets,
-                HmacDirection::C2e,
-                "",
-                "",
-                "/__internal/cloud-conv/tenants",
-                false,
-                now_ms,
-            ) {
-                return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
-                    api, req_id,
-                )?));
-            }
-            let qp = match QueryParams::parse_strict(raw_query) {
-                Ok(q) => q,
-                Err(api) => {
-                    return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
-                        api, req_id,
-                    )?));
-                }
-            };
-            let parsed_q = match parse_cloud_internal_tenants_query(&qp) {
-                Ok(q) => q,
-                Err(api) => {
-                    return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
-                        api, req_id,
-                    )?));
-                }
-            };
-            let bucket = match env.bucket("PIKA_OBJECTS") {
-                Ok(b) => b,
-                Err(_) => {
-                    return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
-                        ApiError::new(503, "cloud_tenant_registry_unavailable")
-                            .with_message("PIKA_OBJECTS binding is unavailable"),
-                        req_id,
-                    )?));
-                }
-            };
-            let namespace = match env.durable_object("PIKA_DO") {
-                Ok(n) => n,
-                Err(_) => {
-                    return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
-                        ApiError::new(503, "cloud_tenant_registry_unavailable")
-                            .with_message("PIKA_DO binding is unavailable"),
-                        req_id,
-                    )?));
-                }
-            };
-            let backend = EdgeCloudCronBackend {
-                bucket,
-                namespace,
-                req_id,
-            };
-            let inv = match list_cloud_tenants_page(
-                &backend,
-                parsed_q.cursor.as_deref(),
-                parsed_q.limit,
-            )
-            .await
-            {
-                Ok(v) => v,
-                Err(api) => {
-                    return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
-                        api, req_id,
-                    )?));
-                }
-            };
-            return Ok(CloudInternalDispatchOutcome::Responded(json_resp(
-                200,
-                req_id,
-                Vec::new(),
-                &inv,
-            )?));
-        }
 
         // Best-effort query parse for `convId` fallback when `X-Pika-Cloud-Conv-Id` is absent;
         // NEVER return query parse errors BEFORE verifying protocol header (400) & HMAC (401)!
@@ -2279,18 +1822,9 @@ pub(crate) mod wasm {
                         )?));
                     }
                 };
-                if access.conversation.lifecycle_state == CloudLifecycleState::Sealed
-                    || access.conversation.seal_pending
-                {
+                if access.conversation.lifecycle_state == CloudLifecycleState::Sealed {
                     return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
-                        ApiError::new(
-                            409,
-                            if access.conversation.seal_pending {
-                                "conversation_seal_pending"
-                            } else {
-                                "conversation_sealed"
-                            },
-                        ),
+                        ApiError::new(409, "conversation_sealed"),
                         req_id,
                     )?));
                 }
@@ -2671,119 +2205,11 @@ pub(crate) mod wasm {
                 .await
         };
 
-        let seal_reconcile_results: Vec<CloudSealReconcileResult> = if !conv_available {
-            begin
-                .seal_reconciles
-                .into_iter()
-                .map(|s| CloudSealReconcileResult::SkippedDisabled {
-                    conversation_id: s.conversation_id,
-                    generation: s.generation,
-                })
-                .collect()
-        } else {
-            stream::iter(begin.seal_reconciles)
-                .map(|s| async move {
-                    let status_res = call_pika_conv_json(
-                        env,
-                        cfg_ref,
-                        uid,
-                        &s.conversation_id,
-                        "GET",
-                        "/status",
-                        "",
-                        req_id,
-                        None,
-                        Some(CLOUD_MAINT_CALL_TIMEOUT),
-                        64 * 1024,
-                    )
-                    .await;
-                    let probe = match status_res {
-                        Ok((st, ref bytes)) => classify_conv_status_for_seal_reconcile(
-                            &s.conversation_id,
-                            Ok((st, bytes.as_slice())),
-                        ),
-                        Err(api) => {
-                            classify_conv_status_for_seal_reconcile(&s.conversation_id, Err(api))
-                        }
-                    };
-                    match probe {
-                        SealReconcileProbeOutcome::ConfirmedSealed(manifest) => {
-                            CloudSealReconcileResult::ConfirmedSealed {
-                                conversation_id: s.conversation_id,
-                                manifest,
-                            }
-                        }
-                        SealReconcileProbeOutcome::NeedsSealFallback => {
-                            match call_pika_conv_json(
-                                env,
-                                cfg_ref,
-                                uid,
-                                &s.conversation_id,
-                                "POST",
-                                "/__internal/seal",
-                                "",
-                                req_id,
-                                Some(&json!({})),
-                                Some(CLOUD_MAINT_CALL_TIMEOUT),
-                                64 * 1024,
-                            )
-                            .await
-                            {
-                                Ok((st, bytes)) if (200..300).contains(&st) => {
-                                    match serde_json::from_slice::<CloudSealManifest>(&bytes) {
-                                        Ok(manifest) => CloudSealReconcileResult::ConfirmedSealed {
-                                            conversation_id: s.conversation_id,
-                                            manifest,
-                                        },
-                                        Err(_) => CloudSealReconcileResult::Failed {
-                                            conversation_id: s.conversation_id,
-                                            generation: s.generation,
-                                            error: "invalid seal manifest during reconcile"
-                                                .to_owned(),
-                                        },
-                                    }
-                                }
-                                Ok((st, bytes)) => CloudSealReconcileResult::Failed {
-                                    conversation_id: s.conversation_id,
-                                    generation: s.generation,
-                                    error: format!(
-                                        "seal fallback HTTP {st}: {}",
-                                        String::from_utf8_lossy(&bytes)
-                                    ),
-                                },
-                                Err(api) => CloudSealReconcileResult::Failed {
-                                    conversation_id: s.conversation_id,
-                                    generation: s.generation,
-                                    error: format!("{}: {}", api.code, api.message),
-                                },
-                            }
-                        }
-                        SealReconcileProbeOutcome::ConfirmedNotSealed => {
-                            CloudSealReconcileResult::ConfirmedNotSealed {
-                                conversation_id: s.conversation_id,
-                                generation: s.generation,
-                            }
-                        }
-                        SealReconcileProbeOutcome::Ambiguous(error) => {
-                            CloudSealReconcileResult::Failed {
-                                conversation_id: s.conversation_id,
-                                generation: s.generation,
-                                error,
-                            }
-                        }
-                    }
-                })
-                .buffer_unordered(4)
-                .collect()
-                .await
-        };
-
         let commit_req = CloudMaintCommitRpcReq {
             repairs: repair_results,
             purges: purge_results,
-            seal_reconciles: seal_reconcile_results,
         };
-        let Ok(outcome) = call_do_cloud_rpc::<_, CloudMaintenanceCommitOutcome>(
+        let Ok(_outcome) = call_do_cloud_rpc::<_, CloudMaintenanceCommitOutcome>(
             stub,
             uid,
             req_id,
@@ -2795,48 +2221,47 @@ pub(crate) mod wasm {
         else {
             return false;
         };
-
-        if outcome.tenant_cloud_empty {
-            delete_cloud_active_tenant_marker(env, uid, req_id).await;
-        } else {
-            // Re-ensure both historical & active tenant markers whenever the tenant is non-empty (`P1-09`, `Astra P0-03`).
-            ensure_cloud_tenant_markers_best_effort(env, uid, req_id).await;
-        }
         true
     }
 
     // ========================================================================
-    // 15-min Cron Trigger (`cloud-active-tenants/` rolling cursor <= 64 tenants/run)
+    // 15-min Cron Trigger (single owner `/__internal/reconcile-alarm`)
     // ========================================================================
 
     pub(crate) async fn run_cloud_reconcile_cron(env: &Env) -> Result<()> {
-        let Ok(bucket) = env.bucket("PIKA_OBJECTS") else {
-            return Ok(());
-        };
         let Ok(namespace) = env.durable_object("PIKA_DO") else {
             return Ok(());
         };
-        let backend = EdgeCloudCronBackend {
-            bucket,
-            namespace,
-            req_id: "cron_reconcile",
+        let cfg = crate::worker_config_from_env(env);
+        let uid = if cfg.single_user.is_empty() {
+            "default"
+        } else {
+            cfg.single_user.as_str()
         };
-        match run_cloud_reconcile_cron_step(&backend).await {
-            Ok(stats) => {
+        let Ok(stub) = namespace.get_by_name(uid) else {
+            return Ok(());
+        };
+        match call_do_cloud_rpc::<_, ReconcileAlarmResp>(
+            &stub,
+            uid,
+            "cron_reconcile",
+            "/__internal/reconcile-alarm",
+            &json!({}),
+            16 * 1024,
+        )
+        .await
+        {
+            Ok(resp) => {
                 console_log!(
-                    "cloud_reconcile_cron processed={} skipped={} failed={} wrapped={} markersDeleted={}",
-                    stats.processed,
-                    stats.skipped,
-                    stats.failed,
-                    stats.wrapped,
-                    stats.markers_deleted,
+                    "cloud_reconcile_cron uid={} alarmArmed={}",
+                    uid,
+                    resp.alarm_armed,
                 );
-                Ok(())
             }
             Err(err) => {
-                console_warn!("cloud_reconcile_cron failed: {err}");
-                Ok(())
+                console_warn!("cloud_reconcile_cron uid={} failed: {}", uid, err.code);
             }
         }
+        Ok(())
     }
 }

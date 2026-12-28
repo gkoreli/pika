@@ -2,7 +2,6 @@ import type { JsonValue } from "@earendil-works/chord/json";
 import type { Api, ModelCost, ModelInputModality } from "@earendil-works/pi-ai";
 
 export const CLOUD_CONV_PROTO_VERSION = "1";
-export const WORKER_VERSION = "0.4.1";
 export const PIKA_CONTROL_PLANE_UNAVAILABLE = "PIKA_CONTROL_PLANE_UNAVAILABLE";
 export const SB_BUDGET_EXHAUSTED = "SB_BUDGET_EXHAUSTED";
 export const CONFIG_CACHE_TTL_MS = 10_000;
@@ -31,7 +30,6 @@ export const IMAGE_TOKEN_COST_ESTIMATE = 1_600;
 export const RESCUE_INBOX_DELTA_PAGE_ROWS = 64;
 export const RESCUE_INBOX_DELTA_PAGE_MAX_BYTES = 512 * KiB;
 export const MAX_OUTBOX_BYTES = 64 * MiB;
-export const MAX_OUTBOX_RECOMPUTE_BYTES = 4 * MiB;
 export const MAX_INLINE_BATCH_WIRE_BYTES = 1 * MiB;
 export const MAX_INLINE_BATCH_JSON_BYTES = 2 * MiB;
 export const MAX_STUB_BYTES = 256 * KiB;
@@ -67,9 +65,9 @@ export interface Env {
 	PIKA_BASE_PATH?: string;
 	PIKA_CONV_MAX_DB_BYTES?: string;
 	PIKA_CLOUD_CONV_SECRET?: string;
-	PIKA_CLOUD_CONV_SECRET_NEXT?: string;
-	PIKA_CLOUD_CONV_SEND_KEY?: string;
-	PIKA_CONV_VERSION?: string;
+	/** Documents (workers/pika-docs). Both are set or the conversation has no document tools. */
+	PIKA_DOCS?: Fetcher;
+	PIKA_DOCS_SECRET?: string;
 }
 
 export type CloudDataAccessMode = "unrestricted" | "private_memory" | "external_tools";

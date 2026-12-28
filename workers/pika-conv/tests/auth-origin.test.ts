@@ -1,7 +1,6 @@
 import { env, SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import {
-	buildAuthStatus,
 	buildEdgeInternalUrl,
 	buildHmacSigningInput,
 	HEADER_KEY_ID,
@@ -9,7 +8,6 @@ import {
 	HEADER_TIMESTAMP,
 	HEADER_TOKEN,
 	normalizeBasePath,
-	secretFingerprint,
 	signCloudConvHeaders,
 	verifyCloudConvRequest,
 } from "../src/auth.ts";
@@ -38,13 +36,12 @@ describe("Auth, HMAC, BasePath, Origin Validation, and Worker Entrypoint", () =>
 		expect(() => buildEdgeInternalUrl("", "bad%20uid", "/__internal/cloud-conv/config")).toThrow();
 	});
 
-	it("computes exact UTF-8-byte-length-prefixed HMAC and verifies dual-secret rotation + skew + scope", async () => {
+	it("computes exact UTF-8-byte-length-prefixed HMAC and verifies skew + scope", async () => {
 		const uid = "用户-α"; // multi-byte UTF-8: 10 bytes, 4 code units
 		const convId = "cc_test_conv_0001";
 		const scopeExtra = "nonce-é"; // 8 UTF-8 bytes, 7 code units
 		const signing = buildHmacSigningInput({
 			dir: "e2c",
-			keyId: "primary",
 			timestampMs: 1_700_000_000_000,
 			uid,
 			convId,
@@ -66,14 +63,12 @@ describe("Auth, HMAC, BasePath, Origin Validation, and Worker Entrypoint", () =>
 			].join("\n"),
 		);
 
-		const dualEnv: Env = {
+		const authEnv: Env = {
 			...typedEnv,
 			PIKA_CLOUD_CONV_SECRET: "primary-secret-value",
-			PIKA_CLOUD_CONV_SECRET_NEXT: "next-secret-value",
-			PIKA_CLOUD_CONV_SEND_KEY: "next",
 		};
 		const nowMs = 1_700_000_100_000;
-		const headers = await signCloudConvHeaders(dualEnv, {
+		const headers = await signCloudConvHeaders(authEnv, {
 			dir: "e2c",
 			uid,
 			convId,
@@ -82,11 +77,11 @@ describe("Auth, HMAC, BasePath, Origin Validation, and Worker Entrypoint", () =>
 			scopeExtra,
 			nowMs,
 		});
-		expect(headers[HEADER_KEY_ID]).toBe("next");
+		expect(headers[HEADER_KEY_ID]).toBe("primary");
 		expect(headers[HEADER_PROTO]).toBe("1");
 
 		const req = new Request("https://pika-conv.internal/test", { method: "POST", headers });
-		const ok = await verifyCloudConvRequest(req, dualEnv, {
+		const ok = await verifyCloudConvRequest(req, authEnv, {
 			dir: "e2c",
 			uid,
 			convId,
@@ -97,7 +92,7 @@ describe("Auth, HMAC, BasePath, Origin Validation, and Worker Entrypoint", () =>
 		expect(ok.ok).toBe(true);
 
 		// Out of ±300s skew window -> 401
-		const expired = await verifyCloudConvRequest(req, dualEnv, {
+		const expired = await verifyCloudConvRequest(req, authEnv, {
 			dir: "e2c",
 			uid,
 			convId,
@@ -111,19 +106,10 @@ describe("Auth, HMAC, BasePath, Origin Validation, and Worker Entrypoint", () =>
 		badProtoHeaders.set(HEADER_PROTO, "2");
 		const badProto = await verifyCloudConvRequest(
 			new Request("https://pika-conv.internal/test", { method: "POST", headers: badProtoHeaders }),
-			dualEnv,
+			authEnv,
 			{ dir: "e2c", uid, convId, relPath: "/__internal/init", nowMs },
 		);
 		expect(badProto).toMatchObject({ ok: false, status: 400, code: "unsupported_protocol_version" });
-
-		// Live fingerprints
-		const status = await buildAuthStatus(dualEnv);
-		expect(status.primaryFp).toBe(await secretFingerprint("primary-secret-value"));
-		expect(status.nextFp).toBe(await secretFingerprint("next-secret-value"));
-		expect(status.primaryFp).toHaveLength(12);
-		expect(status.nextFp).toHaveLength(12);
-		expect(status.sendKey).toBe("next");
-		expect(status.proto).toBe("1");
 	});
 
 	it("strictly validates outbound HTTPS origins and rejects redirects", async () => {
@@ -167,36 +153,12 @@ describe("Auth, HMAC, BasePath, Origin Validation, and Worker Entrypoint", () =>
 		await expect(controlled("http://api.example.com/v1/models")).rejects.toThrow("Blocked outbound URL");
 	});
 
-	it("enforces GET /__internal/auth-status HMAC, Content-Encoding 415, and 3 MiB streaming cap on Worker fetch", async () => {
-		// Unauthenticated -> 400 (missing proto) or 401 (bad token)
-		const unauth = await SELF.fetch("https://pika-conv.internal/__internal/auth-status");
+	it("enforces HMAC, Content-Encoding 415, and 3 MiB streaming cap on Worker fetch", async () => {
+		const msgUrl = "https://pika-conv.internal/u/default/conversations/cc_worker_test_01/messages";
+		// Unauthenticated -> 400 (missing proto)
+		const unauth = await SELF.fetch(msgUrl, { method: "POST", body: "{}" });
 		expect(unauth.status).toBe(400);
 
-		const authHeaders = await signCloudConvHeaders(typedEnv, {
-			dir: "e2c",
-			uid: "",
-			convId: "",
-			method: "GET",
-			relPath: "/__internal/auth-status",
-		});
-		const okResp = await SELF.fetch("https://pika-conv.internal/__internal/auth-status", {
-			method: "GET",
-			headers: authHeaders,
-		});
-		expect(okResp.status).toBe(200);
-		const authJson = (await okResp.json()) as { primaryFp: string; sendKey: string; proto: string };
-		expect(authJson.proto).toBe("1");
-		expect(authJson.sendKey).toBe("primary");
-		expect(authJson.primaryFp).toHaveLength(12);
-
-		// Wrong token -> 401
-		const badTokenHeaders = { ...authHeaders, [HEADER_TOKEN]: "0".repeat(64) };
-		const denied = await SELF.fetch("https://pika-conv.internal/__internal/auth-status", {
-			headers: badTokenHeaders,
-		});
-		expect(denied.status).toBe(401);
-
-		// Content-Encoding -> 415
 		const msgPath = "/messages";
 		const msgHeaders = await signCloudConvHeaders(typedEnv, {
 			dir: "e2c",
@@ -205,14 +167,22 @@ describe("Auth, HMAC, BasePath, Origin Validation, and Worker Entrypoint", () =>
 			method: "POST",
 			relPath: msgPath,
 		});
-		const encodedResp = await SELF.fetch(
-			"https://pika-conv.internal/u/default/conversations/cc_worker_test_01/messages",
-			{
-				method: "POST",
-				headers: { ...msgHeaders, "content-encoding": "gzip", "content-type": "application/json" },
-				body: "{}",
-			},
-		);
+
+		// Wrong token -> 401
+		const badTokenHeaders = { ...msgHeaders, [HEADER_TOKEN]: "0".repeat(64) };
+		const denied = await SELF.fetch(msgUrl, {
+			method: "POST",
+			headers: { ...badTokenHeaders, "content-type": "application/json" },
+			body: "{}",
+		});
+		expect(denied.status).toBe(401);
+
+		// Content-Encoding -> 415
+		const encodedResp = await SELF.fetch(msgUrl, {
+			method: "POST",
+			headers: { ...msgHeaders, "content-encoding": "gzip", "content-type": "application/json" },
+			body: "{}",
+		});
 		expect(encodedResp.status).toBe(415);
 
 		// Streaming > 3 MiB body (without Content-Length) rejected with 413 BEFORE JSON.parse
@@ -223,26 +193,20 @@ describe("Auth, HMAC, BasePath, Origin Validation, and Worker Entrypoint", () =>
 				controller.close();
 			},
 		});
-		const oversizedResp = await SELF.fetch(
-			"https://pika-conv.internal/u/default/conversations/cc_worker_test_01/messages",
-			{
-				method: "POST",
-				headers: { ...msgHeaders, "content-type": "application/json" },
-				body: bigStream,
-			},
-		);
+		const oversizedResp = await SELF.fetch(msgUrl, {
+			method: "POST",
+			headers: { ...msgHeaders, "content-type": "application/json" },
+			body: bigStream,
+		});
 		expect(oversizedResp.status).toBe(413);
 
 		// Invalid timestamp -> 401
 		const badTsHeaders = { ...msgHeaders, [HEADER_TIMESTAMP]: "not-a-number" };
-		const badTsResp = await SELF.fetch(
-			"https://pika-conv.internal/u/default/conversations/cc_worker_test_01/messages",
-			{
-				method: "POST",
-				headers: badTsHeaders,
-				body: "{}",
-			},
-		);
+		const badTsResp = await SELF.fetch(msgUrl, {
+			method: "POST",
+			headers: { ...badTsHeaders, "content-type": "application/json" },
+			body: "{}",
+		});
 		expect(badTsResp.status).toBe(401);
 	});
 });

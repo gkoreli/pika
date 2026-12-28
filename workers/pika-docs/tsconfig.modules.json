@@ -1,0 +1,11 @@
+{
+	// The files that import the document types. Those packages are checked as source, and with fewer rules than this one:
+	// docs-text names DOM types (for the browser's half of its schema) and does not use noUncheckedIndexedAccess.
+	"extends": "./tsconfig.json",
+	"compilerOptions": {
+		"lib": ["ES2024", "DOM", "DOM.Iterable"],
+		"noUncheckedIndexedAccess": false
+	},
+	"include": ["src/index.ts", "src/modules.ts", "tests/modules.test.ts"],
+	"exclude": []
+}

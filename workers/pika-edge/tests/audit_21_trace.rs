@@ -126,7 +126,7 @@ async fn audit_21_trace_redacts_nested_fields_on_both_sides_of_each_limit() {
     let (mut h, auth) = published_project().await;
     let values = short_values();
     let nested = |value: &str| {
-        let inner = json!({ "tokens": 3, "password": [value, "${PASSWORD}"] }).to_string();
+        let inner = json!({ "tokens": 3, "password": value, "password_ref": "${PASSWORD}" }).to_string();
         json!({ "body": inner }).to_string()
     };
     for len in [4 * 1024, 4 * 1024 + 1, 256 * 1024, 256 * 1024 + 1] {

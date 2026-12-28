@@ -372,28 +372,16 @@ describe("Archive Projector (Compaction-Aware Folded pi.system) & Full §4.2.4 E
 		const exact410 = await runFlushOnce();
 		expect(exact410.purgedFlag).toBe(true);
 
-		// 5. Selective 400: transport 400 (`invalid_json`) NEVER stubs; line-attributed 400 (`invalid_staged_line`) stubs solo line + recomputes suffix offsets + bumps flush_gen!
-		await runInDurableObject(stub, async (_i, state) => seedOutboxLines(state, ['{"keep":"me"}']));
+		// 5. Any HTTP 400 preserves original outbox lines intact and escalates to `desynced`!
+		await runInDurableObject(stub, async (_i, state) => seedOutboxLines(state, ['{"keep":"me"}', '{"second":2}']));
 		await configureMockEdge({
-			ingestBatchResponses: [{ status: 400, body: { error: "invalid_json" } }],
+			ingestBatchResponses: [{ status: 400, body: { error: "invalid_staged_line" } }],
 		});
-		const transport400 = await runFlushOnce();
-		expect(transport400.meta?.archive_state).toBe("paused");
-		expect(transport400.rows[0]?.line_utf8).toBe('{"keep":"me"}'); // NEVER stubbed!
-
-		await runInDurableObject(stub, async (_i, state) => seedOutboxLines(state, ['{"bad":1}', '{"good":2}']));
-		// First 400 bisects 2 -> 1 line, second 400 stubs solo line 1 & recomputes line 2 offset, third 200 ACKs!
-		await configureMockEdge({
-			ingestBatchResponses: [
-				{ status: 400, body: { error: "invalid_staged_line" } },
-				{ status: 400, body: { error: "invalid_staged_line" } },
-				{ status: 401, body: { error: "pause_to_inspect" } },
-			],
-		});
-		const line400 = await runFlushOnce();
-		expect(line400.rows[0]?.line_utf8).toContain("pika.oversized_entry_stub");
-		expect(line400.rows[1]?.byte_offset).toBe(line400.rows[0]!.wire_bytes); // Recomputed contiguous offset!
-		expect(line400.wm?.next_byte_offset).toBe(line400.rows[0]!.wire_bytes + line400.rows[1]!.wire_bytes);
+		const err400 = await runFlushOnce();
+		expect(err400.meta?.archive_state).toBe("desynced");
+		expect(err400.meta?.meta_dirty).toBe(1);
+		expect(err400.rows[0]?.line_utf8).toBe('{"keep":"me"}');
+		expect(err400.rows[1]?.line_utf8).toBe('{"second":2}');
 
 		// 6. 409 gap with matching key & length == 0 resets watermarks & outbox + bumps flush_gen; wrong key -> desynced!
 		await runInDurableObject(stub, async (_i, state) => seedOutboxLines(state, ['{"a":1}']));

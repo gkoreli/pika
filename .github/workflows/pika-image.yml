@@ -24,6 +24,11 @@ on:
       - crates/pika-server/**
       - apps/web/**
       - packages/protocol/**
+      - packages/documents/**
+      - packages/docs-*/**
+      - packages/*/package.json
+      - workers/pika-docs/package.json
+      - workers/pika-raster/package.json
       - packages/agent-modules/**/README.md
       - assets/**
       - README.md

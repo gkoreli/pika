@@ -1,5 +1,4 @@
 import {
-	buildAuthStatus,
 	deriveDoName,
 	HEADER_CONV_ID,
 	HEADER_SCOPE,
@@ -9,7 +8,7 @@ import {
 	verifyCloudConvRequest,
 } from "./auth.ts";
 import { ConversationDO } from "./conversation-do.ts";
-import { errorResponse, jsonResponse, readBodyBounded } from "./limits.ts";
+import { errorResponse, readBodyBounded } from "./limits.ts";
 import { type Env, MAX_COMMAND_BODY_BYTES, MAX_REQUEST_BODY_BYTES } from "./types.ts";
 
 export { ConversationDO };
@@ -66,13 +65,9 @@ function strictDecodeSegment(raw: string): string | null {
  * Matches `/u/<uid>/conversations/<convId><actionPath>`.
  */
 function parseConversationRoute(pathname: string):
-	| { kind: "auth-status" }
 	| { kind: "conv"; route: MatchedConvRoute }
 	| { kind: "error"; status: 400 | 404; code: string; message: string } {
 	const norm = normalizeRelPath(pathname);
-	if (norm === "/__internal/auth-status" || norm === "/__internal/cloud-conv/auth-status") {
-		return { kind: "auth-status" };
-	}
 
 	const match = /^\/u\/([^/]+)\/conversations\/([^/]+)(\/.*)$/.exec(norm);
 	if (!match) {
@@ -124,25 +119,7 @@ export default {
 			return errorResponse(415, "unsupported_media_type", "Content-Encoding is not accepted");
 		}
 
-		// 3. `/__internal/auth-status`
-		if (parsed.kind === "auth-status") {
-			if (method !== "GET") {
-				return errorResponse(405, "method_not_allowed", "Expected GET", undefined, { Allow: "GET" });
-			}
-			const normPath = normalizeRelPath(url.pathname);
-			const verified = await verifyCloudConvRequest(request, env, {
-				dir: "e2c",
-				uid: "",
-				convId: "",
-				relPath: normPath,
-			});
-			if (!verified.ok) {
-				return errorResponse(verified.status, verified.code, verified.message);
-			}
-			return jsonResponse(await buildAuthStatus(env));
-		}
-
-		// 4. Per-conversation Edge -> Conv routes
+		// 3. Per-conversation Edge -> Conv routes
 		const { route } = parsed;
 		if (!route.allowedMethods.includes(method)) {
 			return errorResponse(405, "method_not_allowed", `Method ${method} not allowed`, undefined, {

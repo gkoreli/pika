@@ -876,6 +876,7 @@ describe("RFC-010 Cross-Layer Wire Contract Parity (Web <-> Edge <-> Conv)", () 
 			getToolsConfig: () => ({ memory: true, web: false, mcp: false, browser: false }),
 			getPinnedLanguage: () => null,
 			getServiceBindingBudget: () => new ServiceBindingBudget(),
+			getProjectedContextBytes: async () => 0,
 			resolveMagpieCloud: async () => null,
 			resolveRemoteMcpServers: async () => [],
 		};

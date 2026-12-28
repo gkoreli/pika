@@ -1,6 +1,7 @@
-import { CLOUD_CONV_PROTO_VERSION, type Env, WORKER_VERSION } from "./types.ts";
+import { CLOUD_CONV_PROTO_VERSION, type Env } from "./types.ts";
 
 export const HMAC_DOMAIN = "pika-cloud-conv/v1";
+export const CLOUD_CONV_KEY_ID = "primary";
 export const HMAC_MAX_SKEW_MS = 300_000;
 
 export const HEADER_PROTO = "X-Pika-Cloud-Conv-Proto";
@@ -11,7 +12,6 @@ export const HEADER_SCOPE = "X-Pika-Cloud-Conv-Scope";
 export const HEADER_CONV_ID = "X-Pika-Cloud-Conv-Id";
 
 export type HmacDirection = "c2e" | "e2c";
-export type HmacKeyId = "primary" | "next";
 
 const encoder = new TextEncoder();
 
@@ -100,7 +100,6 @@ export function buildEdgeInternalUrl(
  */
 export function buildHmacSigningInput(params: {
 	dir: HmacDirection;
-	keyId: HmacKeyId;
 	timestampMs: number;
 	uid: string;
 	convId: string;
@@ -114,7 +113,7 @@ export function buildHmacSigningInput(params: {
 	return [
 		HMAC_DOMAIN,
 		params.dir,
-		params.keyId,
+		CLOUD_CONV_KEY_ID,
 		String(params.timestampMs),
 		`${utf8ByteLength(params.uid)}:${params.uid}`,
 		`${utf8ByteLength(params.convId)}:${params.convId}`,
@@ -147,13 +146,8 @@ export async function verifyHmacToken(secret: string, signingInput: string, toke
 	return crypto.subtle.verify("HMAC", key, sigBytes, encoder.encode(signingInput));
 }
 
-export function resolveSendKeyId(env: Env): HmacKeyId {
-	return env.PIKA_CLOUD_CONV_SEND_KEY?.trim() === "next" ? "next" : "primary";
-}
-
-export function resolveSecretForKeyId(env: Env, keyId: HmacKeyId): string | null {
-	const raw = keyId === "next" ? env.PIKA_CLOUD_CONV_SECRET_NEXT : env.PIKA_CLOUD_CONV_SECRET;
-	const trimmed = raw?.trim();
+export function resolveSecret(env: Env): string | null {
+	const trimmed = env.PIKA_CLOUD_CONV_SECRET?.trim();
 	return trimmed && trimmed.length > 0 ? trimmed : null;
 }
 
@@ -169,15 +163,13 @@ export async function signCloudConvHeaders(
 		nowMs?: number;
 	},
 ): Promise<Record<string, string>> {
-	const keyId = resolveSendKeyId(env);
-	const secret = resolveSecretForKeyId(env, keyId);
+	const secret = resolveSecret(env);
 	if (!secret) {
-		throw new Error(`Missing HMAC secret for send key "${keyId}"`);
+		throw new Error("Missing PIKA_CLOUD_CONV_SECRET");
 	}
 	const timestampMs = Math.trunc(params.nowMs ?? Date.now());
 	const signingInput = buildHmacSigningInput({
 		dir: params.dir,
-		keyId,
 		timestampMs,
 		uid: params.uid,
 		convId: params.convId,
@@ -188,7 +180,7 @@ export async function signCloudConvHeaders(
 	const token = await computeHmacToken(secret, signingInput);
 	const headers: Record<string, string> = {
 		[HEADER_PROTO]: CLOUD_CONV_PROTO_VERSION,
-		[HEADER_KEY_ID]: keyId,
+		[HEADER_KEY_ID]: CLOUD_CONV_KEY_ID,
 		[HEADER_TIMESTAMP]: String(timestampMs),
 		[HEADER_TOKEN]: token,
 	};
@@ -202,7 +194,7 @@ export async function signCloudConvHeaders(
 }
 
 export type VerifyResult =
-	| { ok: true; keyId: HmacKeyId; timestampMs: number; scopeExtra: string }
+	| { ok: true; timestampMs: number; scopeExtra: string }
 	| { ok: false; status: 400 | 401; code: string; message: string };
 
 export async function verifyCloudConvRequest(
@@ -228,12 +220,11 @@ export async function verifyCloudConvRequest(
 	}
 
 	const keyIdRaw = request.headers.get(HEADER_KEY_ID)?.trim();
-	if (keyIdRaw !== "primary" && keyIdRaw !== "next") {
+	if (keyIdRaw !== CLOUD_CONV_KEY_ID) {
 		return { ok: false, status: 401, code: "unauthorized", message: "Invalid or missing HMAC key id" };
 	}
-	const keyId: HmacKeyId = keyIdRaw;
 
-	const secret = resolveSecretForKeyId(env, keyId);
+	const secret = resolveSecret(env);
 	if (!secret) {
 		return { ok: false, status: 401, code: "unauthorized", message: "Requested HMAC key is not configured" };
 	}
@@ -260,7 +251,6 @@ export async function verifyCloudConvRequest(
 
 	const signingInput = buildHmacSigningInput({
 		dir: expected.dir,
-		keyId,
 		timestampMs,
 		uid: expected.uid,
 		convId: expected.convId,
@@ -272,33 +262,7 @@ export async function verifyCloudConvRequest(
 	if (!valid) {
 		return { ok: false, status: 401, code: "unauthorized", message: "Invalid HMAC signature" };
 	}
-	return { ok: true, keyId, timestampMs, scopeExtra };
-}
-
-export async function secretFingerprint(secret: string | undefined): Promise<string | null> {
-	const trimmed = secret?.trim();
-	if (!trimmed) return null;
-	return (await sha256Hex(trimmed)).slice(0, 12);
-}
-
-export async function buildAuthStatus(env: Env): Promise<{
-	primaryFp: string | null;
-	nextFp: string | null;
-	sendKey: HmacKeyId;
-	proto: string;
-	workerVersion: string;
-}> {
-	const [primaryFp, nextFp] = await Promise.all([
-		secretFingerprint(env.PIKA_CLOUD_CONV_SECRET),
-		secretFingerprint(env.PIKA_CLOUD_CONV_SECRET_NEXT),
-	]);
-	return {
-		primaryFp,
-		nextFp,
-		sendKey: resolveSendKeyId(env),
-		proto: CLOUD_CONV_PROTO_VERSION,
-		workerVersion: env.PIKA_CONV_VERSION?.trim() || WORKER_VERSION,
-	};
+	return { ok: true, timestampMs, scopeExtra };
 }
 
 export async function deriveDoName(uid: string, convId: string): Promise<string> {

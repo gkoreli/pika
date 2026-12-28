@@ -30,7 +30,8 @@ import {
 	normalizePostMessageBody,
 	PikaAdmissionDoc,
 } from "./admission.ts";
-import { buildEdgeInternalUrl, resolveSecretForKeyId, resolveSendKeyId, signCloudConvHeaders, utf8ByteLength } from "./auth.ts";
+import { documentsAvailable } from "./documents.ts";
+import { buildEdgeInternalUrl, resolveSecret, signCloudConvHeaders, utf8ByteLength } from "./auth.ts";
 import {
 	ControlPlaneConfigUnavailableError,
 	errorResponse,
@@ -60,9 +61,7 @@ import {
 	createCanonicalExportStream,
 	fitSingleWireEntryToBudget,
 	type NormalizedWireEntry,
-	reconcileAdmittedSubmissions,
 	rescueReadEntriesPage,
-	rescueReadInbox,
 	SchemaSkewError,
 } from "./rescue.ts";
 import { CloudSseHub } from "./sse.ts";
@@ -268,7 +267,7 @@ function isSchemaSkewError(err: unknown): boolean {
 }
 
 function hasActiveSendSecret(env: Env): boolean {
-	return resolveSecretForKeyId(env, resolveSendKeyId(env)) !== null;
+	return resolveSecret(env) !== null;
 }
 
 function computeCloudStatusFromDocs(opts: { sealed: boolean; execPaused: boolean; live?: LiveState; inboxCount: number }): CloudStatus {
@@ -914,6 +913,12 @@ export class ConversationDO extends DurableObject<Env> {
 					getToolsConfig: () => parseToolsJson(this.#metaCache?.tools_json),
 					getPinnedLanguage: () => this.#metaCache?.pinned_language ?? null,
 					getServiceBindingBudget: () => this.#currentServiceBindingBudget(),
+					getProjectedContextBytes: async () => {
+						const { harness, conversation } = await this.#ensureOpen();
+						const { messages } = await conversation.context(BACKGROUND_CONTEXT);
+						const inbox = await harness.snapshot(InboxDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
+						return estimateActiveContextBytes(messages) + estimatePendingInboxContextBytes(inbox?.items ?? []);
+					},
 					resolveMagpieCloud: async () => {
 						const cfg = await this.#fetchFreshConfigForRuntime(undefined, true);
 						if (cfg?.lifecycleState !== "active" || (cfg as { paused?: unknown }).paused === true) {
@@ -1075,7 +1080,7 @@ export class ConversationDO extends DurableObject<Env> {
 			if (!conv) {
 				const modelMeta = parseModelMeta(initialMeta.model_meta_json);
 				const toolsCfg = parseToolsJson(initialMeta.tools_json);
-				const enabledToolNames = computeEnabledCloudToolNames(toolsCfg, initialMeta.data_access_mode);
+				const enabledToolNames = computeEnabledCloudToolNames(toolsCfg, initialMeta.data_access_mode, documentsAvailable(this.env));
 				const extTools = registry
 					.snapshot()
 					.tools()
@@ -2860,7 +2865,7 @@ export class ConversationDO extends DurableObject<Env> {
 			if (this.#onBeforeConfigureForTest) {
 				await this.#onBeforeConfigureForTest();
 			}
-			const enabledToolNames = computeEnabledCloudToolNames(nextTools, nextMode);
+			const enabledToolNames = computeEnabledCloudToolNames(nextTools, nextMode, documentsAvailable(this.env));
 			const selectedTools = this.#registry!.snapshot()
 				.tools()
 				.map((t) => t.tool)
@@ -2975,7 +2980,7 @@ export class ConversationDO extends DurableObject<Env> {
 			}
 			// Concurrent irreversible mode latch occurred mid-sync -> restore Pi configuration to latestMeta & return 409!
 			const latestTools = parseToolsJson(latestMeta.tools_json);
-			const latestEnabled = computeEnabledCloudToolNames(latestTools, latestMeta.data_access_mode);
+			const latestEnabled = computeEnabledCloudToolNames(latestTools, latestMeta.data_access_mode, documentsAvailable(this.env));
 			const restoredTools = this.#registry!.snapshot()
 				.tools()
 				.map((t) => t.tool)
@@ -3005,15 +3010,13 @@ export class ConversationDO extends DurableObject<Env> {
 	}
 
 	/**
-	 * Lossless decommissioning `POST /__internal/seal` (RFC-010 §4.2.5 item 2, P0-01, P0-02):
+	 * Lossless decommissioning `POST /__internal/seal` (RFC-010 §4.2.5, P0-01, P0-02):
 	 * 1. Rejects immediately (`507 storage_full`) if runtime `#storageFullDetected` was observed.
 	 * 2. Atomically sets `PikaAdmissionDoc.sealed = true` inside `conversation.commit`.
 	 * 3. Stops every live task strictly via `harness.abortTask(taskId, chordCtx)` (preserving ALL queued
 	 *    `pi.inbox` items!), NEVER swallows `waitForTask()` failures, and proves ZERO live tasks via
 	 *    final `harness.inspect()` (`409 seal_tasks_still_active` otherwise).
-	 * 4. Reconciles EVERY admitted non-cancelled user submission against `pi_entries` and `InboxDoc.items`
-	 *    (`409 seal_reconciliation_failed` if ANY submission is missing).
-	 * 5. Computes deterministic manifest in O(1) memory via `computeCanonicalExportManifest` and refuses
+	 * 4. Computes deterministic manifest in O(1) memory via `computeCanonicalExportManifest` and refuses
 	 *    to commit irreversible `sealed` if `incomplete === true` or `#storageFullDetected`.
 	 */
 	async #handleSeal(): Promise<Response> {
@@ -3127,43 +3130,9 @@ export class ConversationDO extends DurableObject<Env> {
 				}
 
 				const db = this.#ensureDb();
-				const admSnap = await harness.snapshot(PikaAdmissionDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
-				const inboxSnap = await harness.snapshot(InboxDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
-				const inboxItems = inboxSnap?.items ?? [];
 
-				// 3. Authoritative submission reconciliation (P0-01)
-				const reconciliation = await reconcileAdmittedSubmissions(db, {
-					conversationId: Number(ROOT_CONVERSATION_ID),
-					admissionEntries: admSnap?.entries ?? [],
-					inboxItems,
-				});
-				if (!reconciliation.ok) {
-					return errorResponse(
-						409,
-						"seal_reconciliation_failed",
-						reconciliation.reason ?? "Admitted user submissions failed reconciliation",
-						{ missingSubmissionIds: reconciliation.missingSubmissionIds },
-					);
-				}
-
-				// Verify SQLite rescue reader can also reconstruct pi.inbox cleanly and matches live snapshot
-				// (catches revision corruption or divergence before committing irreversible seal!)
-				const rescuedInbox = await rescueReadInbox(db, Number(ROOT_CONVERSATION_ID));
-				if (
-					rescuedInbox.incomplete ||
-					rescuedInbox.items.length !== inboxItems.length ||
-					JSON.stringify(rescuedInbox.items) !== JSON.stringify(inboxItems)
-				) {
-					return errorResponse(
-						409,
-						"export_incomplete",
-						rescuedInbox.reason ?? "pi.inbox rescue state is incomplete or diverged from live snapshot",
-					);
-				}
-
-				// 4. O(1)-memory streaming manifest computation (P0-02)
+				// 3. O(1)-memory streaming manifest computation (P0-02)
 				const manifestResult = await computeCanonicalExportManifest(db, {
-					overrideInboxItems: inboxItems,
 					forceIncomplete: this.#storageFullDetected,
 					forceIncompleteReason: this.#storageFullDetected ? "storage_full_detected" : undefined,
 				});

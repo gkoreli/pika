@@ -21,7 +21,6 @@ import { selectEntryIdsSizeFirst } from "../src/projector.ts";
 import { buildCloudModels, setTestProviderStreamFactory } from "../src/provider.ts";
 import {
 	computeCanonicalExportManifest,
-	reconcileAdmittedSubmissions,
 	rescueReadEntriesPage,
 } from "../src/rescue.ts";
 import { IncrementalSha256 } from "../src/sha256.ts";
@@ -403,41 +402,9 @@ describe("RFC-010 Astra Audit P0 / P1 / P2 Regressions (§5.2 Matrix)", () => {
 	});
 
 	// -------------------------------------------------------------------------
-	// P0-01: Strict Seal Reconciliation, Zero-Live-Task Proof, Incomplete Blocking, Sticky storageFull
-	it("blocks seal on missing admitted submission, active task timeout, incomplete export, and sticky runtime storageFull (P0-01)", async () => {
+	// P0-01: Zero-Live-Task Proof, Incomplete Blocking, Sticky storageFull
+	it("blocks seal on active task timeout, incomplete export, and sticky runtime storageFull (P0-01)", async () => {
 		const uid = "alice";
-
-		// Case A: Missing admitted submission in pi_entries -> 409 seal_reconciliation_failed, remains unsealed!
-		const convA = "cc_seal_recon_01";
-		setTestProviderStreamFactory((model) => {
-			const s = createAssistantMessageEventStream();
-			queueMicrotask(() => {
-				const msg = makeAssistant(model, [{ type: "text", text: "ok" }]);
-				s.push({ type: "done", reason: "stop", message: msg });
-				s.end(msg);
-			});
-			return s;
-		});
-		await initConv(uid, convA);
-		expect(
-			(await signedFetch(uid, convA, "POST", "/messages", { body: { requestId: "sub-a1", text: "must exist" } }))
-				.status,
-		).toBe(202);
-		await waitForStatus(uid, convA, "idle");
-
-		const stubA = typedEnv.CONVERSATION_DO.getByName(await deriveDoName(uid, convA));
-		await runInDurableObject(stubA, async (_i, state) => {
-			// Delete the user entry that submission sub-a1 points to!
-			state.storage.sql.exec(`DELETE FROM pi_entries WHERE record LIKE '%"pi.user"%'`);
-		});
-		const reconFail = await signedFetch(uid, convA, "POST", "/__internal/seal");
-		expect(reconFail.status).toBe(409);
-		const reconBody = (await reconFail.json()) as { error: string; missingSubmissionIds?: number[] };
-		expect(reconBody.error).toBe("seal_reconciliation_failed");
-		expect((reconBody.missingSubmissionIds ?? []).length).toBeGreaterThanOrEqual(1);
-		// Verify DO did NOT commit irreversible sealed=1!
-		const stA = (await (await signedFetch(uid, convA, "GET", "/status")).json()) as { sealed: boolean };
-		expect(stA.sealed).toBe(false);
 
 		// Case B: Un-settleable live task -> waitForTask error NOT swallowed -> 409 seal_tasks_still_active!
 		const convB = "cc_seal_live_001";
@@ -722,6 +689,7 @@ describe("RFC-010 Astra Audit P0 / P1 / P2 Regressions (§5.2 Matrix)", () => {
 			getToolsConfig: () => ({ memory: false, web: true, mcp: true, browser: false }),
 			getPinnedLanguage: () => null,
 			getServiceBindingBudget: () => new ServiceBindingBudget(),
+			getProjectedContextBytes: async () => 0,
 			resolveMagpieCloud: async () => null,
 			resolveRemoteMcpServers: async () => [],
 		};
@@ -805,6 +773,7 @@ describe("RFC-010 Astra Audit P0 / P1 / P2 Regressions (§5.2 Matrix)", () => {
 						getToolsConfig: () => ({ memory: false, web: false, mcp: true, browser: false }),
 						getPinnedLanguage: () => null,
 						getServiceBindingBudget: () => new ServiceBindingBudget(),
+						getProjectedContextBytes: async () => 0,
 						resolveMagpieCloud: async () => null,
 						resolveRemoteMcpServers: async () => [mcpServer],
 						getBaseFetch: () => mockMcpFetch,
@@ -899,118 +868,6 @@ describe("RFC-010 Astra Audit P0 / P1 / P2 Regressions (§5.2 Matrix)", () => {
 		expect(resultSummary.remoteSideEffectCalls).toBe(1); // NEVER replayed!
 		expect(resultSummary.isError).toBe(true);
 		expect(resultSummary.toolResultText).toContain("interrupted");
-	});
-
-	// -------------------------------------------------------------------------
-	// P1-03: Strict Outbox 400 Error Classification & Uncertain In-Flight Guard
-	it("refuses to stub on generic 400 bad_request, prior uncertain in-flight request, or mismatched offset, while allowing proven invalid_jsonl_line (P1-03)", async () => {
-		const uid = "alice";
-		const convId = "cc_outbox_p103_1";
-		await initConv(uid, convId, { nonce: "nonce-p103" });
-		const stub = typedEnv.CONVERSATION_DO.getByName(await deriveDoName(uid, convId));
-
-		const seedAndFlush = async (lines: string[], resetUncertain = true) =>
-			runInDurableObject(stub, async (_i, state) => {
-				const db = new DurableObjectSqliteDatabase(
-					state.storage as unknown as ConstructorParameters<typeof DurableObjectSqliteDatabase>[0],
-				);
-				if (lines.length > 0) {
-					await db.transaction(async (tx) => {
-						await tx.run(`DELETE FROM host_archive_outbox`);
-						await tx.run(`DELETE FROM host_staged_refs`);
-						let off = 0;
-						for (const line of lines) {
-							const w = utf8ByteLength(line) + 1;
-							await tx.run(
-								`INSERT INTO host_archive_outbox (byte_offset, wire_bytes, line_utf8) VALUES (?, ?, ?)`,
-								off,
-								w,
-								line,
-							);
-							off += w;
-						}
-						await tx.run(
-							`UPDATE host_archive_watermarks SET acked_offset = 0, next_byte_offset = ?, outbox_bytes = ? WHERE singleton = 1`,
-							off,
-							off,
-						);
-						await tx.run(
-							`UPDATE host_meta
-							 SET archive_state = 'pending',
-							     next_archive_retry_at = NULL,
-							     archive_retry_attempts = 0,
-							     current_max_batch_lines = 64,
-							     ${resetUncertain ? "uncertain_ingest_offset = NULL," : ""}
-							     last_error = NULL
-							 WHERE singleton = 1`,
-						);
-					});
-				} else {
-					await db.run(
-						`UPDATE host_meta SET archive_state = 'pending', next_archive_retry_at = NULL WHERE singleton = 1`,
-					);
-				}
-
-				const res = await flushArchiveOutbox({
-					env: typedEnv,
-					db,
-					budget: new ServiceBindingBudget(),
-					now: () => Date.now(),
-					isPurged: () => false,
-					fetchConfig: async () => ({ status: 200, body: { lifecycleState: "active" } }),
-					onPurgeConfirmed: async () => {},
-					onConfigConverge: async () => {},
-				});
-				const meta = await db.get<HostMetaRow>(`SELECT * FROM host_meta WHERE singleton = 1`);
-				const rows = await db.all<{ line_utf8: string; byte_offset: number; wire_bytes: number }>(
-					`SELECT line_utf8, byte_offset, wire_bytes FROM host_archive_outbox ORDER BY outbox_seq ASC`,
-				);
-				return { res, meta, rows };
-			});
-
-		// 1. Generic `400 bad_request` MUST NOT stub -> preserves original line & marks desynced + meta_dirty = 1!
-		await configureMockEdge({
-			ingestBatchResponses: [{ status: 400, body: { error: "bad_request" } }],
-		});
-		const badReq = await seedAndFlush(['{"important":"user_data"}']);
-		expect(badReq.meta?.archive_state).toBe("desynced");
-		expect(badReq.meta?.meta_dirty).toBe(1);
-		expect(badReq.rows[0]?.line_utf8).toBe('{"important":"user_data"}');
-
-		// 2. Prior uncertain in-flight request (502 lost response -> uncertain_ingest_offset = 0) followed by `400 invalid_staged_line`
-		// MUST NOT stub!
-		await configureMockEdge({
-			ingestBatchResponses: [
-				{ status: 502, body: { error: "bad_gateway" } },
-				{ status: 400, body: { error: "invalid_staged_line" } },
-			],
-		});
-		const step1 = await seedAndFlush(['{"keep":"after_502"}']);
-		expect(step1.meta?.archive_state).toBe("paused");
-		expect(step1.meta?.uncertain_ingest_offset).toBe(0);
-
-		const step2 = await seedAndFlush([], false);
-		expect(step2.meta?.archive_state).toBe("desynced");
-		expect(step2.meta?.meta_dirty).toBe(1);
-		expect(step2.rows[0]?.line_utf8).toBe('{"keep":"after_502"}');
-
-		// 3. Server-reported mismatched offset in `400 invalid_jsonl_line` -> MUST NOT stub!
-		await configureMockEdge({
-			ingestBatchResponses: [{ status: 400, body: { error: "invalid_jsonl_line", details: { length: 16 } } }],
-		});
-		const mismatchOff = await seedAndFlush(['{"keep":"offset_mismatch"}']);
-		expect(mismatchOff.meta?.archive_state).toBe("desynced");
-		expect(mismatchOff.rows[0]?.line_utf8).toBe('{"keep":"offset_mismatch"}');
-
-		// 4. Clean `400 invalid_jsonl_line` with zero prior uncertain requests -> stubs cleanly!
-		await configureMockEdge({
-			ingestBatchResponses: [
-				{ status: 400, body: { error: "invalid_jsonl_line", details: { offset: 0 } } },
-				{ status: 401, body: { error: "stop_for_inspect" } },
-			],
-		});
-		const cleanStub = await seedAndFlush(['{"corrupt_line":1}']);
-		expect(cleanStub.rows[0]?.line_utf8).toContain("pika.oversized_entry_stub");
 	});
 
 	// -------------------------------------------------------------------------
@@ -1131,15 +988,9 @@ describe("RFC-010 Astra Audit P0 / P1 / P2 Regressions (§5.2 Matrix)", () => {
 				expect(page.hasMore).toBe(count < 200);
 			}
 
-			// Also verify streaming manifest & submission reconciliation stay strictly <= 100 params!
+			// Also verify streaming manifest stays strictly <= 100 params!
 			const manifest = await computeCanonicalExportManifest(strictDb, { conversationId: 1 });
 			expect(manifest.sealedEntryCount).toBe(200);
-			const recon = await reconcileAdmittedSubmissions(strictDb, {
-				conversationId: 1,
-				admissionEntries: [],
-				inboxItems: [],
-			});
-			expect(recon.ok).toBe(true);
 		});
 
 		// Real HTTP GET /messages?limit=200 succeeds cleanly with zero `entries` duplication
