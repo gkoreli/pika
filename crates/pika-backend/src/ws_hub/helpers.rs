@@ -166,6 +166,11 @@ pub(super) fn valid_node_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
+/// Validates an optional client-supplied Relay message ID: 1..=64 printable ASCII bytes with no whitespace.
+pub(super) fn valid_relay_message_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_graphic())
+}
+
 pub fn is_reserved_room_prefix(name: &str) -> bool {
     name.starts_with("ws-") || name.starts_with("proj-")
 }

@@ -476,8 +476,41 @@ fn resolve_room_mentions(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum SenderKey<'a> {
+    Web,
+    Session(&'a str),
+    Raw(&'a str),
+}
+
+fn sender_key<'a>(val: &'a Value, raw: &'a str) -> SenderKey<'a> {
+    if val.get("kind").and_then(Value::as_str) == Some("web") {
+        return SenderKey::Web;
+    }
+    if let Some(sid) = val
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return SenderKey::Session(sid);
+    }
+    SenderKey::Raw(raw)
+}
+
+fn same_sender(existing_json: &str, incoming_val: &Value, incoming_json: &str) -> bool {
+    let existing_val = serde_json::from_str::<Value>(existing_json).unwrap_or(Value::Null);
+    sender_key(&existing_val, existing_json) == sender_key(incoming_val, incoming_json)
+}
+
+fn parse_notified_vec(raw: Option<&str>) -> Vec<Value> {
+    raw.and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default()
+}
+
 pub(super) struct RelayMessageSpec<'a> {
     pub msg_id: &'a str,
+    pub client_supplied_id: bool,
     pub from_val: &'a Value,
     pub from_json: &'a str,
     pub text: &'a str,
@@ -499,11 +532,17 @@ pub(super) enum RoomSendOutcome {
     UnknownRoom,
     NotMember,
     RoomArchived,
+    IdConflict,
     Delivered {
         notified: Vec<Value>,
         unmatched: Vec<String>,
         ambiguous: Vec<Value>,
     },
+}
+
+pub(super) enum DirectSendOutcome {
+    Sent { status: &'static str },
+    IdConflict,
 }
 
 pub(super) fn deliver_room_message<M: Meta>(
@@ -519,10 +558,15 @@ pub(super) fn deliver_room_message<M: Meta>(
                       outcome: RoomSendOutcome|
          -> anyhow::Result<Result<ResolvedMentions, RoomSendOutcome>> {
             if target.record_reject_events {
+                let reject_id = if msg.client_supplied_id {
+                    id_gen.next_ulid(msg.now)
+                } else {
+                    msg.msg_id.to_owned()
+                };
                 insert_relay_event_tx(
                     tx,
                     &RelayEventInsert {
-                        id: msg.msg_id,
+                        id: &reject_id,
                         now: msg.now,
                         from_json: msg.from_json,
                         to_json: target.to_json,
@@ -548,9 +592,7 @@ pub(super) fn deliver_room_message<M: Meta>(
             return reject(tx, "unknown_room", RoomSendOutcome::UnknownRoom);
         };
         let seq = rrow.get_i64(0)?;
-        if rrow.get_opt_i64(1)?.is_some() {
-            return reject(tx, "room_archived", RoomSendOutcome::RoomArchived);
-        }
+        let archived = rrow.get_opt_i64(1)?.is_some();
         if let Some(s) = target.sender_sid
             && !tx.exists(
                 "SELECT 1 FROM relay_room_members WHERE room = ?1 AND session_id = ?2",
@@ -558,6 +600,59 @@ pub(super) fn deliver_room_message<M: Meta>(
             )?
         {
             return reject(tx, "not_member", RoomSendOutcome::NotMember);
+        }
+
+        if msg.client_supplied_id {
+            if let Some(ev) = tx.query_opt(
+                "SELECT from_json, room, status FROM relay_events WHERE id = ?1",
+                sql_params!(msg.msg_id),
+            )? {
+                let existing_from = ev.get_str(0)?;
+                let existing_room = ev.get_opt_str(1)?;
+                let existing_status = ev.get_str(2)?;
+                if existing_room == Some(target.room)
+                    && existing_status != "rejected"
+                    && same_sender(existing_from, msg.from_val, msg.from_json)
+                {
+                    let notified_raw = tx.query_scalar::<String>(
+                        "SELECT notified_json FROM relay_room_messages WHERE room = ?1 AND id = ?2 LIMIT 1",
+                        sql_params!(target.room, msg.msg_id),
+                    )?;
+                    return Ok(Err(RoomSendOutcome::Delivered {
+                        notified: parse_notified_vec(notified_raw.as_deref()),
+                        unmatched: Vec::new(),
+                        ambiguous: Vec::new(),
+                    }));
+                }
+                return Ok(Err(RoomSendOutcome::IdConflict));
+            }
+            if let Some(rm) = tx.query_opt(
+                "SELECT room, from_json, notified_json FROM relay_room_messages WHERE id = ?1 LIMIT 1",
+                sql_params!(msg.msg_id),
+            )? {
+                let existing_room = rm.get_str(0)?;
+                let existing_from = rm.get_str(1)?;
+                if existing_room == target.room
+                    && same_sender(existing_from, msg.from_val, msg.from_json)
+                {
+                    return Ok(Err(RoomSendOutcome::Delivered {
+                        notified: parse_notified_vec(Some(rm.get_str(2)?)),
+                        unmatched: Vec::new(),
+                        ambiguous: Vec::new(),
+                    }));
+                }
+                return Ok(Err(RoomSendOutcome::IdConflict));
+            }
+            if tx.exists(
+                "SELECT 1 FROM relay_mailbox WHERE id = ?1",
+                sql_params!(msg.msg_id),
+            )? {
+                return Ok(Err(RoomSendOutcome::IdConflict));
+            }
+        }
+
+        if archived {
+            return reject(tx, "room_archived", RoomSendOutcome::RoomArchived);
         }
 
         let dev_names = load_device_names(tx)?;
@@ -905,8 +1000,68 @@ pub(super) fn deliver_direct_message<M: Meta>(
     skip_conn_id: Option<&str>,
     payload: Option<&Value>,
     msg: &RelayMessageSpec<'_>,
-) -> anyhow::Result<bool> {
-    let (targets, to_handle) = meta.tx(|tx| {
+) -> anyhow::Result<DirectSendOutcome> {
+    enum DirectTx {
+        Insert {
+            targets: Vec<String>,
+            to_handle: Option<String>,
+        },
+        Duplicate {
+            status: &'static str,
+        },
+        IdConflict,
+    }
+
+    let tx_res = meta.tx(|tx| {
+        if msg.client_supplied_id {
+            if let Some(ev) = tx.query_opt(
+                "SELECT from_json, to_json, room, status FROM relay_events WHERE id = ?1",
+                sql_params!(msg.msg_id),
+            )? {
+                let existing_from = ev.get_str(0)?;
+                let existing_to_raw = ev.get_str(1)?;
+                let existing_room = ev.get_opt_str(2)?;
+                let existing_status = ev.get_str(3)?;
+                let existing_to_sid = serde_json::from_str::<Value>(existing_to_raw)
+                    .ok()
+                    .and_then(|v| v.get("sessionId").and_then(Value::as_str).map(str::to_owned));
+                if existing_room.is_none()
+                    && existing_status != "rejected"
+                    && existing_to_sid.as_deref() == Some(target)
+                    && same_sender(existing_from, msg.from_val, msg.from_json)
+                {
+                    let status = match existing_status {
+                        "delivered" => "delivered",
+                        "expired" => "expired",
+                        _ => {
+                            let conns = tx.query_col::<String>(
+                                "SELECT conn_id FROM relay_presence WHERE session_id = ?1 AND conn_id IS NOT NULL",
+                                sql_params!(target),
+                            )?;
+                            if conns.iter().any(|c| skip_conn_id != Some(c.as_str())) {
+                                "delivered"
+                            } else {
+                                "queued"
+                            }
+                        }
+                    };
+                    return Ok(DirectTx::Duplicate { status });
+                }
+                return Ok(DirectTx::IdConflict);
+            }
+            if tx.exists(
+                "SELECT 1 FROM relay_mailbox WHERE id = ?1",
+                sql_params!(msg.msg_id),
+            )? {
+                return Ok(DirectTx::IdConflict);
+            }
+            if tx.exists(
+                "SELECT 1 FROM relay_room_messages WHERE id = ?1",
+                sql_params!(msg.msg_id),
+            )? {
+                return Ok(DirectTx::IdConflict);
+            }
+        }
         insert_relay_event_tx(
             tx,
             &RelayEventInsert {
@@ -946,8 +1101,17 @@ pub(super) fn deliver_direct_message<M: Meta>(
             sql_params!(target),
         )?;
         let handle = handle_of_tx(tx, target)?;
-        Ok((conns, handle))
+        Ok(DirectTx::Insert {
+            targets: conns,
+            to_handle: handle,
+        })
     })?;
+
+    let (targets, to_handle) = match tx_res {
+        DirectTx::Insert { targets, to_handle } => (targets, to_handle),
+        DirectTx::Duplicate { status } => return Ok(DirectSendOutcome::Sent { status }),
+        DirectTx::IdConflict => return Ok(DirectSendOutcome::IdConflict),
+    };
 
     let mut out_frame = json!({
         "type": "message",
@@ -971,7 +1135,9 @@ pub(super) fn deliver_direct_message<M: Meta>(
             pushed = true;
         }
     }
-    Ok(pushed)
+    Ok(DirectSendOutcome::Sent {
+        status: if pushed { "delivered" } else { "queued" },
+    })
 }
 
 #[cfg(test)]

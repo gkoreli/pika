@@ -10,7 +10,7 @@ use super::agents::{
     list_agent_rooms_tx, reconcile_node_agent_tx, reconcile_project_room_tx, remove_node_agent_tx,
 };
 use super::delivery::{
-    RejectedRelayEvent, RelayMessageSpec, RoomDeliveryTarget, RoomSendOutcome,
+    DirectSendOutcome, RejectedRelayEvent, RelayMessageSpec, RoomDeliveryTarget, RoomSendOutcome,
     deliver_direct_message, deliver_room_message, extract_mentions, handle_relay_ack,
     load_mailbox_rows_tx, record_rejected_relay_event, resolve_direct_target_or_handle_tx,
     send_mailbox_item,
@@ -21,7 +21,7 @@ use super::handles::{
 use super::helpers::{
     broadcast_relay_conns, consume_ws_rate_limit, load_device_names, normalize_room_name,
     room_target_val, send_json, send_sent_rejected, send_unsupported_msg, set_opt, val_bool,
-    val_str, val_str_cap, val_str_list, valid_room_name, valid_session_id,
+    val_str, val_str_cap, val_str_list, valid_relay_message_id, valid_room_name, valid_session_id,
 };
 use super::rooms::{
     RoomMemberUpsert, build_room_summary_from_row_tx, room_kind_tx, upsert_room_member_tx,
@@ -584,6 +584,14 @@ fn handle_relay_v2_send<M: Meta>(
     now: i64,
 ) -> anyhow::Result<()> {
     let client_id = val.get("clientId").and_then(Value::as_str).map(str::to_owned);
+    let client_msg_id: Option<String> = match val.get("id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if valid_relay_message_id(s) => Some(s.clone()),
+        Some(_) => {
+            send_sent_rejected(transport, conn_id, client_id.as_deref(), "invalid_id");
+            return Ok(());
+        }
+    };
     let target_sid = val_str(val, &["toSessionId", "to"]).map(str::to_owned);
     let room_name = val_str(val, &["room"]).map(str::to_owned);
     let urgent = val.get("urgent").and_then(Value::as_bool).unwrap_or(false);
@@ -740,7 +748,10 @@ fn handle_relay_v2_send<M: Meta>(
             return Ok(());
         }
 
-        let msg_id = id_gen.next_ulid(now);
+        let (msg_id, client_supplied_id) = match client_msg_id {
+            Some(id) => (id, true),
+            None => (id_gen.next_ulid(now), false),
+        };
         let explicit_mentions: Vec<String> = val
             .get("mentions")
             .and_then(Value::as_array)
@@ -772,6 +783,7 @@ fn handle_relay_v2_send<M: Meta>(
 
         let spec = RelayMessageSpec {
             msg_id: &msg_id,
+            client_supplied_id,
             from_val: &from_val,
             from_json: &from_json,
             text: &text_str,
@@ -796,6 +808,9 @@ fn handle_relay_v2_send<M: Meta>(
             }
             RoomSendOutcome::RoomArchived => {
                 send_sent_rejected(transport, conn_id, client_id.as_deref(), "room_archived");
+            }
+            RoomSendOutcome::IdConflict => {
+                send_sent_rejected(transport, conn_id, client_id.as_deref(), "id_conflict");
             }
             RoomSendOutcome::Delivered {
                 notified,
@@ -826,10 +841,14 @@ fn handle_relay_v2_send<M: Meta>(
     }
 
     if let Some((target, to_val)) = resolved_direct {
-        let msg_id = id_gen.next_ulid(now);
+        let (msg_id, client_supplied_id) = match client_msg_id {
+            Some(id) => (id, true),
+            None => (id_gen.next_ulid(now), false),
+        };
         let to_json = to_val.to_string();
         let spec = RelayMessageSpec {
             msg_id: &msg_id,
+            client_supplied_id,
             from_val: &from_val,
             from_json: &from_json,
             text: &text_str,
@@ -838,7 +857,7 @@ fn handle_relay_v2_send<M: Meta>(
             hops,
             now,
         };
-        let pushed = deliver_direct_message(
+        let status = match deliver_direct_message(
             meta,
             transport,
             &target,
@@ -846,7 +865,13 @@ fn handle_relay_v2_send<M: Meta>(
             None,
             val.get("payload").map(|_| &payload_val),
             &spec,
-        )?;
+        )? {
+            DirectSendOutcome::Sent { status } => status,
+            DirectSendOutcome::IdConflict => {
+                send_sent_rejected(transport, conn_id, client_id.as_deref(), "id_conflict");
+                return Ok(());
+            }
+        };
         if let Some(ref cid) = client_id {
             send_json(
                 transport,
@@ -855,7 +880,7 @@ fn handle_relay_v2_send<M: Meta>(
                     "type": "sent",
                     "clientId": cid,
                     "id": msg_id,
-                    "status": if pushed { "delivered" } else { "queued" },
+                    "status": status,
                     "to": to_val,
                 }),
             );

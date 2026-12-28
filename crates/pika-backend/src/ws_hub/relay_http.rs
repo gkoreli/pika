@@ -5,13 +5,14 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::delivery::{
-    RelayMessageSpec, RoomDeliveryTarget, RoomSendOutcome, deliver_direct_message,
-    deliver_room_message, extract_mentions, resolve_direct_target_or_handle_tx,
+    DirectSendOutcome, RelayMessageSpec, RoomDeliveryTarget, RoomSendOutcome,
+    deliver_direct_message, deliver_room_message, extract_mentions,
+    resolve_direct_target_or_handle_tx,
 };
 use super::handles::load_session_handles_tx;
 use super::helpers::{
     enrich_labels, load_device_names, normalize_room_name, parse_json_arr, room_target_val,
-    set_opt, valid_room_name,
+    set_opt, valid_relay_message_id, valid_room_name,
 };
 use super::{HubHttpError, WsTransport};
 
@@ -140,6 +141,8 @@ pub fn http_relay_events<M: Meta>(
 #[serde(rename_all = "camelCase")]
 pub struct PostRelayMessageInput {
     #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
     pub to: Option<String>,
     #[serde(default)]
     pub room: Option<String>,
@@ -197,7 +200,15 @@ pub fn http_relay_post_message<M: Meta>(
     };
 
     let now = clock.now_ms();
-    let msg_id = id_gen.next_ulid(now);
+    let (msg_id, client_supplied_id) = match input.id {
+        Some(raw) => {
+            if !valid_relay_message_id(&raw) {
+                return Err(HubHttpError::new(400, "invalid_id"));
+            }
+            (raw, true)
+        }
+        None => (id_gen.next_ulid(now), false),
+    };
     let from_val = json!({ "kind": "web" });
     let from_json = from_val.to_string();
 
@@ -226,6 +237,7 @@ pub fn http_relay_post_message<M: Meta>(
         let to_json = to_val.to_string();
         let spec = RelayMessageSpec {
             msg_id: &msg_id,
+            client_supplied_id,
             from_val: &from_val,
             from_json: &from_json,
             text: &input.text,
@@ -252,6 +264,9 @@ pub fn http_relay_post_message<M: Meta>(
                 } => (notified, unmatched, ambiguous),
                 RoomSendOutcome::RoomArchived => {
                     return Err(HubHttpError::new(403, "room_archived"));
+                }
+                RoomSendOutcome::IdConflict => {
+                    return Err(HubHttpError::new(409, "id_conflict"));
                 }
                 RoomSendOutcome::UnknownRoom | RoomSendOutcome::NotMember => {
                     return Err(HubHttpError::new(404, "unknown_room"));
@@ -284,6 +299,7 @@ pub fn http_relay_post_message<M: Meta>(
     let to_json = to_val.to_string();
     let spec = RelayMessageSpec {
         msg_id: &msg_id,
+        client_supplied_id,
         from_val: &from_val,
         from_json: &from_json,
         text: &input.text,
@@ -292,7 +308,7 @@ pub fn http_relay_post_message<M: Meta>(
         hops: 0,
         now,
     };
-    let pushed = deliver_direct_message(
+    let status = match deliver_direct_message(
         meta,
         transport,
         &resolved_sid,
@@ -301,11 +317,17 @@ pub fn http_relay_post_message<M: Meta>(
         None,
         &spec,
     )
-    .map_err(HubHttpError::from_err)?;
+    .map_err(HubHttpError::from_err)?
+    {
+        DirectSendOutcome::Sent { status } => status,
+        DirectSendOutcome::IdConflict => {
+            return Err(HubHttpError::new(409, "id_conflict"));
+        }
+    };
 
     Ok(json!({
         "id": msg_id,
-        "status": if pushed { "delivered" } else { "queued" },
+        "status": status,
         "to": to_val,
     }))
 }
