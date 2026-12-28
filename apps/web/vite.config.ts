@@ -154,7 +154,7 @@ export default defineConfig(({ mode }) => ({
 		plugins: () => [shikiDietPlugin({ worker: true })],
 	},
 	optimizeDeps: {
-		exclude: ["@gkoreli/ghostty-vt-js"],
+		exclude: ["@gkoreli/ghostty-vt-js", "@sqlite.org/sqlite-wasm"],
 	},
 	server: {
 		// Herder worktrees live under `.git/`, which Vite's default deny list blocks for test modules.
@@ -162,8 +162,8 @@ export default defineConfig(({ mode }) => ({
 		// (`../../packages/protocol/src`) and pnpm-symlinked `.wasm?url` assets under `../../node_modules`.
 		fs:
 			mode === "test" || mode === "mock"
-				? { deny: [".env", ".env.*", "*.{crt,pem}"], allow: [".", "../../assets", "../../packages/protocol/src", "../../node_modules"] }
-				: { allow: [".", "../../assets", "../../packages/protocol/src", "../../node_modules"] },
+				? { deny: [".env", ".env.*", "*.{crt,pem}"], allow: [".", "../../assets", "../../packages/protocol/src", "../../packages/documents/src", "../../packages/docs-source/src", "../../packages/docs-canvas/src", "../../packages/docs-diagram/src", "../../packages/docs-slides/src", "../../packages/docs-table/src", "../../packages/docs-text/src", "../../node_modules"] }
+				: { allow: [".", "../../assets", "../../packages/protocol/src", "../../packages/documents/src", "../../packages/docs-source/src", "../../packages/docs-canvas/src", "../../packages/docs-diagram/src", "../../packages/docs-slides/src", "../../packages/docs-table/src", "../../packages/docs-text/src", "../../node_modules"] },
 		proxy:
 			mode === "mock"
 				? undefined
@@ -176,7 +176,8 @@ export default defineConfig(({ mode }) => ({
 		outDir: "dist",
 		emptyOutDir: true,
 		chunkSizeWarningLimit: 700,
-		assetsInlineLimit: (filePath) => (filePath.endsWith(".wasm") ? false : undefined),
+		// The page's policy allows no `data:` fonts.
+		assetsInlineLimit: (filePath) => (/\.(?:wasm|woff2?|ttf)$/.test(filePath) ? false : undefined),
 		// Minified builds drop license comments unless asked; keep them, such as the model marks' MIT notice.
 		rolldownOptions: { output: { comments: { legal: true } } },
 	},

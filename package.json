@@ -11,12 +11,15 @@
 		"pnpm": ">=10.0.0"
 	},
 	"scripts": {
-		"test": "pnpm run test:gates && pnpm run test:protocol && pnpm run test:agent-modules && pnpm run test:node && pnpm run test:web && pnpm run test:desktop",
+		"test": "pnpm run test:gates && pnpm run test:protocol && pnpm run test:outbox && pnpm run test:documents && pnpm run test:agent-modules && pnpm run test:node && pnpm run test:web && pnpm run test:desktop",
 		"test:gates": "vitest run tests/collection-manifest.test.ts tests/agent-modules-headless.test.ts tests/design-system-gate.test.ts",
 		"test:protocol": "pnpm --filter @pika/protocol test",
+		"test:outbox": "pnpm --filter @pika/outbox test",
+		"test:documents": "pnpm --filter @pika/documents --filter @pika/docs-script --filter @pika/docs-worker --filter @pika/docs-slides --filter @pika/docs-diagram --filter @pika/raster-worker test",
 		"test:agent-modules": "pnpm --filter @pika/agent-modules test",
 		"test:node": "pnpm --filter @pika/node test",
 		"test:web": "pnpm --filter @pika/web test",
+		"test:model": "pnpm --filter @pika/web exec vitest run --config tests/outbox-model/vitest.model.config.ts",
 		"test:desktop": "pnpm --filter @pika/desktop test",
 		"test:desktop:e2e": "pnpm --filter @pika/desktop test:e2e",
 		"typecheck": "tsc -p tsconfig.json && pnpm -r --if-present typecheck",
