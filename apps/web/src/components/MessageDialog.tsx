@@ -1,10 +1,13 @@
+import { newEntryId } from "@pika/outbox";
 import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { Link } from "react-router";
 import { ApiError, apiErrorCode, useApi } from "../lib/api";
 import { deviceLabel } from "../lib/devices";
 import { MAX_TEXT_BYTES, reasonMessage, RELAY_EVENTS_KEY, sessionLabel, targetLabel, utf8Length } from "../lib/relay";
+import { sendRelayIdempotent } from "../lib/relaySend";
 import type { OnlineSession } from "../lib/types";
+import { PlainTextarea } from "./PlainField";
 import { Icon } from "./icons";
 import { KeycapGroup } from "./Keycap";
 import { BUTTON, Callout, cx, Dialog } from "./ui";
@@ -50,7 +53,7 @@ export function MessageDialog({ session, onClose }: { session: OnlineSession; on
 			// Nothing below the composer, the dialog frame's own Escape included, sees it.
 			event.stopPropagation();
 			// Escape while composing with an input method cancels the composition, not the dialog.
-			if (event.isComposing) return;
+			if (event.isComposing || event.keyCode === 229) return;
 			event.preventDefault();
 			if (!busyRef.current && textValue.current === "") close.current();
 		};
@@ -72,7 +75,7 @@ export function MessageDialog({ session, onClose }: { session: OnlineSession; on
 		setBusy(true);
 		// The previous result stays, dimmed, until this one replaces it, so nothing moves under the pointer.
 		try {
-			const sent = await api.sendRelayMessage({ to: session.id, text, urgent });
+			const sent = await sendRelayIdempotent(api, { to: session.id, text, urgent }, { id: newEntryId("msg") });
 			const to = targetLabel({ device: session.device, deviceName: session.deviceName, name: session.name, title: session.title, ...sent.to, sessionId: session.id });
 			setResult(
 				sent.status === "delivered"
@@ -106,31 +109,31 @@ export function MessageDialog({ session, onClose }: { session: OnlineSession; on
 			}}
 		>
 			<div data-message-dialog={session.id}>
-				<div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-[13px] text-muted">
+				<div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-ui text-muted">
 					<span className="flex items-center gap-1">
-						<Icon name="device" size={13} />
+						<Icon name="device" size={14} />
 						{deviceLabel(session)}
 					</span>
 					{session.project && (
 						<span className="flex items-center gap-1">
-							<Icon name="folder" size={13} />
+							<Icon name="folder" size={14} />
 							{session.project}
 						</span>
 					)}
-					<span className="mono !text-[12px] break-all">{session.id}</span>
+					<span className="mono !text-meta break-all">{session.id}</span>
 					<Link
 						to={`/chatrooms?dm=${encodeURIComponent(session.id)}`}
 						onClick={onClose}
-						className="ml-auto inline-flex items-center gap-1 text-[12.5px] font-medium text-accent underline decoration-accent/35 underline-offset-[3px] hover:decoration-accent"
+						className="ml-auto inline-flex items-center gap-1 text-meta font-medium text-accent underline decoration-accent/35 underline-offset-[3px] hover:decoration-accent"
 					>
-						<Icon name="message" size={13} />
+						<Icon name="message" size={14} />
 						Open in Chatrooms
 					</Link>
 				</div>
 				<label htmlFor={textId} className="sr-only">
 					Message text
 				</label>
-				<textarea
+				<PlainTextarea
 					id={textId}
 					ref={textRef}
 					value={text}
@@ -143,27 +146,29 @@ export function MessageDialog({ session, onClose }: { session: OnlineSession; on
 					rows={5}
 					placeholder="Write a message. The session gets it as a new turn, marked as coming from you in the web UI."
 					aria-invalid={tooLong}
-					className="mt-3 block w-full resize-y rounded-[5px] border border-line-strong bg-page px-3 py-2 text-[13.5px] leading-relaxed outline-none placeholder:text-subtle focus-visible:border-accent"
+					className="mt-3 block w-full resize-y rounded-sm border border-line-strong bg-page px-3 py-2 text-talk outline-none placeholder:text-subtle focus-visible:border-blue-glyph"
 				/>
 				<div className="mt-3 flex flex-wrap items-center gap-2">
-					<label className="flex items-center gap-2 text-[13.5px]">
+					<label className="flex items-center gap-2 text-ui">
 						<input type="checkbox" checked={urgent} onChange={(event) => setUrgent(event.target.checked)} className="accent-accent" />
 						Urgent
-						<span className="text-[12.5px] text-muted">(interrupts a busy session)</span>
+						<span className="text-meta text-muted">(interrupts a busy session)</span>
 					</label>
-					<span className="ml-auto inline-flex items-center gap-1.5 text-[12px] text-muted">
+					<span className="ml-auto inline-flex items-center gap-1.5 text-meta text-muted">
 						<KeycapGroup keys={["cmd", "enter"]} tone="subtle" />
 						<span>to send</span>
 					</span>
-					<button type="button" onClick={onClose} disabled={busy} className={BUTTON.secondary}>
-						Close
-					</button>
-					<button type="button" onClick={() => void send()} disabled={!canSend} className={BUTTON.primary}>
-						{busy ? "Sending…" : "Send"}
-					</button>
+					<span className="inline-flex gap-2">
+						<button type="button" onClick={onClose} disabled={busy} className={BUTTON.secondary}>
+							Close
+						</button>
+						<button type="button" onClick={() => void send()} disabled={!canSend} className={BUTTON.primary}>
+							{busy ? "Sending…" : "Send"}
+						</button>
+					</span>
 				</div>
 				{/* Below the buttons, so neither appearing nor changing moves them. */}
-				{tooLong && <div className="mt-2 text-[13px] text-red">The message is too long: the limit is 32 KiB.</div>}
+				{tooLong && <div className="mt-2 text-ui text-red">The message is too long: the limit is 32 KiB.</div>}
 				{result && (
 					<div
 						className={cx("mt-3 transition-opacity", busy && "opacity-50")}
@@ -172,7 +177,7 @@ export function MessageDialog({ session, onClose }: { session: OnlineSession; on
 						data-send-result={result.status}
 					>
 						<Callout tone={result.status === "delivered" ? "green" : result.status === "queued" ? "yellow" : "red"} title={result.status === "rejected" ? "Not sent" : undefined}>
-							<div className="text-[14px]">{result.text}</div>
+							<div className="text-ui">{result.text}</div>
 						</Callout>
 					</div>
 				)}
