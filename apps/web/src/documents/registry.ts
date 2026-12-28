@@ -30,6 +30,7 @@ export type ModeLoader = () => Promise<{ default: DocumentMode }>;
 export type ModeLoaders = Partial<Record<KnownDocumentType, ModeLoader>>;
 
 export const MODE_LOADERS: ModeLoaders = {
+	text: late(() => import("./modes/text")),
 };
 
 /** What a server that does not say `types` can create. Diagrams came after these and before the field, so such a server may lack them. */
