@@ -6,7 +6,7 @@ import {
 	type CSSProperties, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode,
 } from "react";
 import { FileTypeIcon } from "../../components/FileTypeIcon";
-import { Icon } from "../../components/icons";
+import { Icon, uiIcon } from "../../components/icons";
 import { KubaiCodeEmptyHero, KubaiWorkspaceEmptyHero } from "../../components/KubaiIcons";
 import { BUTTON, cx } from "../../components/ui";
 import { ApiContext } from "../../lib/api";
@@ -27,10 +27,13 @@ import type { AgentMutationMeta } from "../optimistic-ledger";
 import { resolveSlashCommands } from "../slash-commands";
 import type { CodeEditorSelection } from "../CodeEditor";
 import { EditorTabBody, diffKind } from "../FilePanel";
-import { baseName, type NodeFiles } from "../files";
+import { baseName, type NodeFiles, within } from "../files";
+import type { DocumentMachines } from "../../documents/host";
+import type { FileAgents } from "./fileAgents";
 import { BrowserTab } from "../panes/BrowserTab";
 import { DesktopTab } from "../panes/DesktopTab";
 import { TerminalSplitView } from "../panes/TerminalSplitView";
+import { scrollActiveTabIntoView } from "./StudioBars";
 import { TerminalSlotsContext, type TerminalCommand, type TerminalSlots } from "../panes/slot-contract";
 import type { PaneDirection, PaneTree } from "../panes/pane-tree";
 import { AgentStreamProvider, type AgentStreamSource } from "./AgentStreamContext";
@@ -38,6 +41,7 @@ import { AgentOverflowMenu } from "./AgentThreadView";
 import type { HarnessSlashCommand } from "./ComposerDock";
 import { ReviewCommentsCard } from "./DiffReviewControls";
 import type { WorkspaceSummary } from "../../lib/types";
+import type { SendOutcome } from "../message-drafts";
 import type { DraftNodeOption, DraftThreadSubmitParams } from "./DraftThreadView";
 import { ThreadTabShell } from "./ThreadTabShell";
 import { FloatingHighlightsCard, type FloatingHighlightsChangedFile, type FloatingHighlightsTerminalItem } from "./FloatingHighlightsCard";
@@ -90,6 +94,7 @@ export interface AgentThreadActions {
 	stop(agentId: string, signal?: AgentSignal): Promise<void>;
 	stopTask?(agentId: string, target: StopTaskTarget): Promise<AgentStopTaskResult>;
 	archive?(agentId: string, archived: boolean): Promise<void>;
+	dismissInterruption?(agentId: string): Promise<void>;
 	deleteSession?(agent: AgentInfo): void;
 	openBrowser?(agentId: string): void;
 	openShell?(): void;
@@ -133,7 +138,7 @@ export interface WorkspaceViewProps {
 	onOpenHighlights?: () => void;
 	onCloseHighlights?: () => void;
 	onConnectProvider?: (providerId?: string) => void;
-	onSubmitDraft?: (tabId: string, params: DraftThreadSubmitParams) => Promise<void>;
+	onSubmitDraft?: (tabId: string, params: DraftThreadSubmitParams) => Promise<SendOutcome>;
 	onOpenSpawnDialog?: () => void;
 	terminals: ReadonlyMap<string, TerminalInfo>;
 	agents?: ReadonlyMap<string, AgentInfo>;
@@ -154,6 +159,9 @@ export interface WorkspaceViewProps {
 	onEditorSelectionChange?: (selection: CodeEditorSelection | null) => void;
 	onAddToChat?: (selection: CodeContextSelection) => void;
 	onAddToNewChat?: (selection: CodeContextSelection) => void;
+	fileAgents?: FileAgents;
+	documentMachines?: DocumentMachines;
+	appSidebarVisible?: boolean;
 	onFindInFiles?: (query: string) => void;
 	surfaceChips?: readonly SurfaceContextChip[];
 	onDismissSurfaceChip?: (id: string) => void;
@@ -167,6 +175,8 @@ export interface WorkspaceViewProps {
 	sendingReviewComments?: boolean;
 	onRefreshChanges?: () => void;
 	onQuickOpen?: () => void;
+	/** Shows the files of the place, from a mode whose sidebar does not list them. */
+	onShowFiles?: () => void;
 	actions: WorkspaceActions;
 	onLayout: () => void;
 }
@@ -380,7 +390,7 @@ export function WorkspaceView(props: WorkspaceViewProps) {
 								onSelectChangedFile: props.onSelectChangedFile,
 							})}
 							connected={Boolean(props.agentConnected ?? true)}
-							className={cx("max-lg:hidden", hasVisibleTabStrip && "top-12 max-h-[calc(100%-60px)]")}
+							{...(hasVisibleTabStrip ? { className: "top-12 max-h-[calc(100%-60px)]" } : {})}
 						/>
 					)}
 					{target && (
@@ -400,7 +410,7 @@ export function WorkspaceView(props: WorkspaceViewProps) {
 				</div>
 				<DragOverlay dropAnimation={null}>
 					{draggedTab && (
-						<div className="flex h-8 items-center gap-1.5 rounded-sm border border-line bg-page px-3 text-[12.5px] font-medium shadow-md">
+						<div className="flex h-7 items-center gap-1.5 rounded-sm border border-line bg-page px-3 text-ui font-medium shadow-md">
 							{tabTitle(draggedTab, props.terminals, props.agents).name}
 						</div>
 					)}
@@ -490,7 +500,7 @@ function GroupDivider({ row, ratio, onLive, onCommit }: { row: boolean; ratio: n
 			onPointerDown={down} onPointerMove={move} onPointerUp={(e) => finish(false, e.pointerId)}
 			onPointerCancel={() => finish(true)} onLostPointerCapture={(e) => finish(false, e.pointerId)}
 			onDoubleClick={() => onCommit(0.5)} onKeyDown={key} data-group-divider=""
-			className={cx("relative shrink-0 touch-none bg-line outline-none hover:bg-line-strong focus-visible:bg-accent", row ? "w-[5px] cursor-col-resize" : "h-[5px] cursor-row-resize")}
+			className={cx("relative shrink-0 touch-none bg-line outline-none hover:bg-line-strong focus-visible:bg-blue-glyph", row ? "w-[5px] cursor-col-resize" : "h-[5px] cursor-row-resize")}
 		/>
 	);
 }
@@ -507,6 +517,7 @@ function GroupPanel({
 	const isThreadOrEmpty = !active || active.kind === "agent" || active.kind === "draft";
 	const hideTabStrip = isTabStripHidden(ws, group, view.majorMode);
 	const codePlaceholder = view.majorMode === "code" && !multi && isThreadOrEmpty;
+	const listsFiles = view.majorMode === "code" || view.majorMode === "writing";
 	const focusIfNeeded = () => {
 		if (!focused) actions.focusGroup(group.id);
 	};
@@ -540,12 +551,20 @@ function GroupPanel({
 				) : (
 					<EmptyCanvas
 						attr="data-group-empty" hero={<KubaiWorkspaceEmptyHero size={48} />} maxWidth="max-w-[340px]"
-						message="Nothing open here. Open a file from the explorer, or start a terminal."
+						message={listsFiles ? "Nothing open here. Open a file from the sidebar, or start a terminal." : "Nothing open here. Files are listed in Code and Write."}
 						action={
-							<button type="button" className={cx(BUTTON.secondary, "h-7")} onClick={() => actions.newTerminal(group.id)}>
-								<Icon name="plus" size={13} />
-								New terminal
-							</button>
+							<div className="flex flex-wrap justify-center gap-2">
+								{!listsFiles && view.onShowFiles && (
+									<button type="button" className={cx(BUTTON.secondary, "h-7")} onClick={view.onShowFiles} data-show-files="">
+										<Icon name="file" {...uiIcon(14)} />
+										Show files in Code
+									</button>
+								)}
+								<button type="button" className={cx(BUTTON.secondary, "h-7")} onClick={() => actions.newTerminal(group.id)}>
+									<Icon name="plus" {...uiIcon(14)} />
+									New terminal
+								</button>
+							</div>
 						}
 					/>
 				)}
@@ -556,7 +575,7 @@ function GroupPanel({
 
 function EmptyCanvas({ attr, hero, maxWidth, message, action }: { attr: string; hero: ReactNode; maxWidth: string; message: string; action?: ReactNode }) {
 	return (
-		<div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 p-6 text-center text-[13px] text-muted" {...{ [attr]: "" }}>
+		<div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 p-6 text-center text-ui text-muted" {...{ [attr]: "" }}>
 			{hero}
 			<p className={cx(maxWidth, "leading-[1.5]")}>{message}</p>
 			{action}
@@ -642,6 +661,7 @@ function ThreadTabShellBody({ tab, view }: { tab: AgentTab | DraftTab; view: Wor
 			onSelectChatroom: view.onSelectChatroom, mutationMeta, onLoadMore: aa?.loadMore, onReadEntry: aa?.readEntry,
 			onReadContextDetails: aa?.readContextDetails,
 			onPrewarm: aa?.prewarm, onStopTask: aa?.stopTask, onArchive: aa?.archive, onDelete: aa?.deleteSession,
+			onDismissInterruption: aa?.dismissInterruption,
 			onOpenBrowser: aa?.openBrowser, onOpenShell: aa?.openShell, streamSource: view.streamSource,
 			projectTerminals: view.projectTerminals, onSelectTerminal: view.onSelectTerminal,
 			onNewProjectTerminal: view.onNewProjectTerminal, onKillTerminal: view.onKillTerminal,
@@ -658,6 +678,13 @@ function ThreadTabShellBody({ tab, view }: { tab: AgentTab | DraftTab; view: Wor
 			</HudTelemetryContext.Provider>
 		</div>
 	);
+}
+
+/** The innermost worktree that holds a file. */
+function worktreeOf(checkouts: readonly Checkout[] | undefined, path: string): { path: string; branch?: string } | undefined {
+	const found = (checkouts ?? []).flatMap((checkout) => checkout.worktrees).filter((worktree) => within(path, worktree.path));
+	const best = found.sort((a, b) => b.path.length - a.path.length)[0];
+	return best && { path: best.path, ...(best.branch ? { branch: best.branch } : {}) };
 }
 
 function TabBody({ tab, groupId, view }: { tab: WorkspaceTab; groupId: string; view: WorkspaceViewProps }) {
@@ -691,13 +718,15 @@ function TabBody({ tab, groupId, view }: { tab: WorkspaceTab; groupId: string; v
 		return wrap(<DesktopTab key={tab.id} node={tab.nodeId} nodeName={view.nodeName} channel={view.channel} clientRole={view.clientRole} displayId={tab.displayId} mintIceServers={mintIceServers} />);
 	}
 	const editorTab = view.editorSnapshot.tabs.find((item) => item.key === tab.id);
-	if (!editorTab) return <div className="flex flex-1 items-center justify-center text-[13px] text-muted">Opening {sanitize(baseName(tab.path))}…</div>;
+	if (!editorTab) return <div className="flex flex-1 items-center justify-center text-ui text-muted">Opening {sanitize(baseName(tab.path))}…</div>;
 	const { node, nodeName, home, editors: store, editorKeys: keys, theme, diffInline, onDiffInline } = view;
 	return wrap(
 		<EditorTabBody
 			{...{ node, nodeName, home, store, keys, theme, diffInline, onDiffInline }}
 			sourceGroupId={groupId}
 			tab={editorTab}
+			offline={view.editorSnapshot.offline === true}
+			codeOnly={view.editorSnapshot.codeOnly === true}
 			onEdit={() => actions.promote(tab.id)}
 			{...opt({
 				onSelectionChange: view.onEditorSelectionChange,
@@ -706,6 +735,11 @@ function TabBody({ tab, groupId, view }: { tab: WorkspaceTab; groupId: string; v
 				onFindInFiles: view.onFindInFiles,
 				onAddReviewComment: view.onAddReviewComment,
 				onRefreshChanges: view.onRefreshChanges,
+				fileAgents: view.fileAgents,
+				machines: view.documentMachines,
+				appSidebarVisible: view.appSidebarVisible,
+				worktree: worktreeOf(view.checkouts, editorTab.path),
+				onShowDiff: view.onSelectChangedFile && (() => view.onSelectChangedFile!(editorTab.path)),
 			})}
 		/>,
 		true,
@@ -715,8 +749,25 @@ function TabBody({ tab, groupId, view }: { tab: WorkspaceTab; groupId: string; v
 function TabStrip({ group, view, focused, onMenu, rename }: { group: Group; view: WorkspaceViewProps; focused: boolean; onMenu: (menu: Menu) => void; rename: TabRenameControl }) {
 	const { ws, actions } = view;
 	const strip = useRef<HTMLDivElement>(null);
+	const tabListRef = useRef<HTMLDivElement>(null);
 	const active = activeTab(ws, group.id);
+	const activeIdRef = useRef(group.activeTabId);
+	activeIdRef.current = group.activeTabId;
 	const multi = Object.keys(ws.groups).length > 1;
+
+	useLayoutEffect(() => {
+		scrollActiveTabIntoView(tabListRef.current, group.activeTabId);
+	}, [group.activeTabId, group.tabOrder.length]);
+
+	useEffect(() => {
+		const list = tabListRef.current;
+		if (!list || typeof ResizeObserver === "undefined") return;
+		const observer = new ResizeObserver(() => {
+			scrollActiveTabIntoView(list, activeIdRef.current);
+		});
+		observer.observe(list);
+		return () => observer.disconnect();
+	}, [group.tabOrder.length]);
 
 	const focusTab = (index: number) => {
 		const id = group.tabOrder[Math.max(0, Math.min(group.tabOrder.length - 1, index))];
@@ -744,7 +795,7 @@ function TabStrip({ group, view, focused, onMenu, rename }: { group: Group; view
 			ref={strip} style={{ height: TAB_STRIP_HEIGHT }} data-tab-strip={group.id}
 			className={cx("flex shrink-0 items-stretch border-b border-line bg-[var(--ws-shell,var(--color-sidebar))]", focused && "shadow-[inset_0_1.5px_0_var(--color-ink)]")}
 		>
-			<div className="flex min-w-0 flex-1 items-stretch overflow-x-auto [scrollbar-width:thin]" role="tablist" aria-label="Tabs">
+			<div ref={tabListRef} className="flex min-w-0 flex-1 items-stretch overflow-x-auto [scrollbar-width:thin]" role="tablist" aria-label="Tabs">
 				{group.tabOrder.map((id) => {
 					const tab = ws.tabs[id];
 					return tab ? <TabItem key={id} tab={tab} active={group.activeTabId === id} view={view} onKeyDown={keyDown} onMenu={onMenu} rename={rename} /> : null;
@@ -768,7 +819,7 @@ function TabStrip({ group, view, focused, onMenu, rename }: { group: Group; view
 					type="button" className="flex w-8 shrink-0 items-center justify-center text-muted hover:bg-hover hover:text-ink"
 					aria-label="New terminal here" {...tip("New terminal here")} onClick={() => actions.newTerminal(group.id)} data-group-new-terminal={group.id}
 				>
-					<Icon name="plus" size={13} />
+					<Icon name="plus" {...uiIcon(14)} />
 				</button>
 			)}
 		</div>
@@ -790,12 +841,12 @@ function TerminalActions({ tab, view }: { tab: TerminalTab; view: WorkspaceViewP
 }
 
 const STRIP_ICON_BUTTON =
-	"flex w-7 shrink-0 items-center justify-center text-muted outline-none hover:bg-hover hover:text-ink focus-visible:shadow-[inset_0_0_0_2px_var(--color-accent)] disabled:opacity-45 disabled:hover:bg-transparent disabled:hover:text-muted";
+	"flex w-7 shrink-0 items-center justify-center text-muted outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-[-2px] focus-visible:outline-blue-glyph disabled:opacity-45 disabled:hover:bg-transparent disabled:hover:text-muted";
 
 function AgentStripButton({ label, icon, disabled, onClick, attr }: { label: string; icon: "globe" | "terminal"; disabled: boolean; onClick: () => void; attr: string }) {
 	return (
 		<button type="button" disabled={disabled} className={STRIP_ICON_BUTTON} aria-label={label} {...tip(label)} onClick={onClick} {...{ [attr]: "" }}>
-			<Icon name={icon} size={14} />
+			<Icon name={icon} {...uiIcon(14)} />
 		</button>
 	);
 }
@@ -888,7 +939,7 @@ function TabItem({
 		<div
 			ref={setRef}
 			className={cx(
-				"group relative flex max-w-[220px] shrink-0 items-center border-r border-line text-[12px]",
+				"group relative flex max-w-[220px] shrink-0 items-center border-r border-line text-meta",
 				active ? "bg-[var(--ws-inset,var(--color-page))] font-medium text-ink" : "text-muted hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink",
 				isDragging && "opacity-40",
 			)}
@@ -910,7 +961,7 @@ function TabItem({
 					<InlineRename
 						initial={view.terminals.get(tab.focused)?.label ?? name}
 						label={`Rename ${name}`}
-						className="h-5 w-[120px] text-[12px]"
+						className="h-5 w-[120px] text-meta"
 						onCommit={(next) => {
 							rename.onCommitRename(tab.focused, next);
 							scheduleFocusRestore();
@@ -924,7 +975,7 @@ function TabItem({
 			) : (
 				<button
 					type="button" role="tab" aria-selected={active} tabIndex={active ? 0 : -1}
-					className="flex h-full min-w-0 items-center gap-1.5 pr-1 pl-2.5 outline-none focus-visible:shadow-[inset_0_0_0_2px_var(--color-accent)]"
+					className="flex h-full min-w-0 items-center gap-1.5 pr-1 pl-2.5 outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-[-2px] focus-visible:outline-blue-glyph"
 					{...tip(title)} onClick={() => actions.activate(tab.id)} onDoubleClick={() => preview && actions.promote(tab.id)}
 					{...dragAttributes} {...listeners}
 				>
@@ -932,12 +983,12 @@ function TabItem({
 					{mark ? (
 						<StatusGlyph mark={mark} />
 					) : tab.kind === "file" || tab.kind === "lsp-target" ? (
-						<FileTypeIcon path={tab.path} size={13} />
+						<FileTypeIcon path={tab.path} size={14} />
 					) : (
-						<Icon name={TAB_KIND_ICON[tab.kind] ?? "file"} size={12} className="shrink-0" />
+						<Icon name={TAB_KIND_ICON[tab.kind] ?? "file"} {...uiIcon(14)} className="shrink-0" />
 					)}
 					<span className={cx("min-w-0 truncate", preview && "italic")}>{name}</span>
-					{detail && <span className="shrink-0 text-[11px] text-muted">{detail}</span>}
+					{detail && <span className="shrink-0 text-meta text-muted">{detail}</span>}
 				</button>
 			)}
 			<button
@@ -948,10 +999,10 @@ function TabItem({
 				{dirty ? (
 					<>
 						<span className="size-2 rounded-full bg-ink group-hover:hidden" aria-hidden="true" data-dirty-marker="" />
-						<Icon name="close" size={11} className="hidden group-hover:block" />
+						<Icon name="close" {...uiIcon(14)} className="hidden group-hover:block" />
 					</>
 				) : (
-					<Icon name="close" size={11} className={cx(!active && "opacity-0 group-hover:opacity-100")} />
+					<Icon name="close" {...uiIcon(14)} className={cx(!active && "opacity-0 group-hover:opacity-100")} />
 				)}
 			</button>
 		</div>

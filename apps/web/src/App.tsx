@@ -10,30 +10,38 @@ import { Skeleton, SkeletonLines } from "./components/ui";
 import { PortalContainer } from "./components/ui-shadcn/portal";
 import { ApiContext, ApiError, PikaApi } from "./lib/api";
 import { DesktopContext, desktopConfigChanged, getDesktopBridge, parseApiBaseMeta, setApiBaseMeta, syncDesktopMeta, useDesktop as useDesktopState, type DesktopConfig, type DesktopState } from "./lib/desktop";
+import { latePart } from "./lib/onDemand";
 import { hasWorkspaceFeature, useHealth } from "./lib/relay";
 import { isDashboardPath, isWorkspacePath, WorkspaceModeContext, type WorkspaceModeState } from "./lib/workspaceMode";
 import { LoginPage } from "./pages/Login";
 import { NotFoundPage } from "./pages/NotFound";
+import type { SettingsPageProps } from "./pages/Settings";
 
 // Route-level code splitting: every primary page loads on demand so the initial `index.js` entry stays lean.
-const ActiveSessionsPage = lazy(() => import("./pages/ActiveSessions").then((module) => ({ default: module.ActiveSessionsPage })));
-const ArenaPage = lazy(() => import("./pages/Arena").then((module) => ({ default: module.ArenaPage })));
-const ChatroomsPage = lazy(() => import("./pages/Chatrooms").then((module) => ({ default: module.ChatroomsPage })));
-const DocsPage = lazy(() => import("./pages/Docs").then((module) => ({ default: module.DocsPage })));
-const ExtensionsPage = lazy(() => import("./pages/Extensions").then((module) => ({ default: module.ExtensionsPage })));
-const HerderRunPage = lazy(() => import("./pages/HerderRuns").then((module) => ({ default: module.HerderRunPage })));
-const HerderRunsPage = lazy(() => import("./pages/HerderRuns").then((module) => ({ default: module.HerderRunsPage })));
-const MemoryPage = lazy(() => import("./pages/Memory").then((module) => ({ default: module.MemoryPage })));
-const SearchPage = lazy(() => import("./pages/Search").then((module) => ({ default: module.SearchPage })));
-const SessionListPage = lazy(() => import("./pages/SessionList").then((module) => ({ default: module.SessionListPage })));
-const SessionViewPage = lazy(() => import("./pages/SessionView").then((module) => ({ default: module.SessionViewPage })));
-const SettingsPage = lazy(() => import("./pages/Settings").then((module) => ({ default: module.SettingsPage })));
-const StatisticsPage = lazy(() => import("./pages/Statistics").then((module) => ({ default: module.StatisticsPage })));
+// One that does not load says so in its own place (`latePart`).
+const ActiveSessionsPage = latePart(() => import("./pages/ActiveSessions").then((module) => module.ActiveSessionsPage), { name: "The list of active sessions" });
+const ArenaPage = latePart(() => import("./pages/Arena").then((module) => module.ArenaPage), { name: "Arena" });
+const ChatroomsPage = latePart(() => import("./pages/Chatrooms").then((module) => module.ChatroomsPage), { name: "The chatrooms" });
+const DocsPage = latePart(() => import("./pages/Docs").then((module) => module.DocsPage), { name: "The documentation" });
+const ExtensionsPage = latePart(() => import("./pages/Extensions").then((module) => module.ExtensionsPage), { name: "Extensions" });
+const HerderRunPage = latePart(() => import("./pages/HerderRuns").then((module) => module.HerderRunPage), { name: "The Herder run" });
+const HerderRunsPage = latePart(() => import("./pages/HerderRuns").then((module) => module.HerderRunsPage), { name: "The Herder runs" });
+const MemoryPage = latePart(() => import("./pages/Memory").then((module) => module.MemoryPage), { name: "Memory" });
+const SearchPage = latePart(() => import("./pages/Search").then((module) => module.SearchPage), { name: "Search" });
+const SessionListPage = latePart(() => import("./pages/SessionList").then((module) => module.SessionListPage), { name: "The list of sessions" });
+const SessionViewPage = latePart(() => import("./pages/SessionView").then((module) => module.SessionViewPage), { name: "The session" });
+const SettingsPage = latePart<SettingsPageProps>(() => import("./pages/Settings").then((module) => module.SettingsPage), { name: "Settings" });
+const StatisticsPage = latePart(() => import("./pages/Statistics").then((module) => module.StatisticsPage), { name: "Statistics" });
 // Workspace bundles Ghostty VT and its renderers; it loads on demand too.
-const WorkspacePage = lazy(() => import("./pages/Workspace").then((module) => ({ default: module.WorkspacePage })));
+const WorkspacePage = latePart(() => import("./pages/Workspace").then((module) => module.WorkspacePage), { name: "Workspace" });
+const PairPage = latePart(() => import("./pages/Pair").then((module) => module.PairPage), { name: "Pair" });
 // Dev-only Live Design Studio (`/__design`); strictly dead-code eliminated in production builds.
 const DevDesignPlayground = import.meta.env.DEV
 	? lazy(() => import("./dev/DesignPlayground").then((module) => ({ default: module.DesignPlayground })))
+	: null;
+// Dev-only: the document modes on in-memory documents (`/__documents/<type>`).
+const DevDocuments = import.meta.env.DEV
+	? lazy(() => import("./documents/dev/DocumentsDev").then((module) => ({ default: module.DocumentsDev })))
 	: null;
 
 function PageLoading() {
@@ -65,7 +73,7 @@ function SessionPageLoading() {
 function WorkspaceLoading() {
 	return (
 		<div className="flex h-full flex-col bg-page" aria-busy="true" aria-label="Loading Workspace" data-workspace="">
-			<div className="h-10 shrink-0 border-b border-line bg-sidebar" />
+			<div className="h-11 shrink-0 border-b border-line bg-sidebar" />
 		</div>
 	);
 }
@@ -74,21 +82,21 @@ function WorkspaceErrorFallback({ error, reset }: { error: unknown; reset: () =>
 	const detail = error instanceof Error ? error.message : typeof error === "string" ? error : "Unexpected rendering error.";
 	return (
 		<div className="flex h-full items-center justify-center bg-page p-6 text-ink" role="alert" data-workspace-error="">
-			<div className="w-full max-w-[420px] rounded-[12px] border border-line bg-raised p-5 shadow-float">
-				<h1 className="text-[14px] font-semibold text-ink">Workspace failed to render</h1>
-				<p className="mt-1.5 break-words font-mono text-[12px] text-muted">{detail}</p>
+			<div className="w-full max-w-[420px] rounded-md border border-line bg-raised p-5 shadow-float">
+				<h1 className="text-ui font-semibold text-ink">Workspace failed to render</h1>
+				<p className="mt-1.5 break-words font-mono text-meta text-muted">{detail}</p>
 				<div className="mt-4 flex items-center gap-2">
 					<button
 						type="button"
 						onClick={reset}
-						className="inline-flex h-[28px] items-center rounded-[6px] bg-ink px-3 text-[12px] font-medium text-page transition-opacity hover:opacity-85"
+						className="inline-flex h-7 items-center rounded-sm bg-ink px-3 text-meta font-medium text-page transition-opacity hover:opacity-85"
 					>
 						Try again
 					</button>
 					<button
 						type="button"
 						onClick={() => window.location.reload()}
-						className="inline-flex h-[28px] items-center rounded-[6px] border border-line bg-soft px-3 text-[12px] font-medium text-ink transition-colors hover:bg-hover"
+						className="inline-flex h-7 items-center rounded-sm border border-line bg-soft px-3 text-meta font-medium text-ink transition-colors hover:bg-hover"
 					>
 						Reload window
 					</button>
@@ -272,6 +280,15 @@ export function AppRoutes() {
 		);
 	}
 
+	const devDocuments = DevDocuments ? /^\/__documents(?:\/([a-z]+))?\/?$/.exec(location.pathname) : null;
+	if (DevDocuments && devDocuments) {
+		return (
+			<Suspense fallback={null}>
+				<DevDocuments key={devDocuments[1]} type={devDocuments[1] ?? "sample"} />
+			</Suspense>
+		);
+	}
+
 	if (desktop.bridge && desktop.loading && !isDocs) {
 		return null;
 	}
@@ -300,7 +317,9 @@ export function AppRoutes() {
 					<Route path="workspace/chatrooms" element={<WorkspaceRoute />} />
 					<Route path="workspace/chatrooms/:room" element={<WorkspaceRoute />} />
 					<Route path="workspace/cloud/:conversationId?" element={<WorkspaceRoute />} />
+					<Route path="workspace/documents/:documentId?" element={<WorkspaceRoute />} />
 					<Route path="workspace/:node?/:terminal?" element={<WorkspaceRoute />} />
+					<Route path="pair/:nodeId" element={<Suspense fallback={<WorkspaceLoading />}><PairPage /></Suspense>} />
 					{/* Full-viewport unified Settings shell (shared with Workspace ClientSettingsView, no Dashboard masthead). */}
 					<Route path="settings" element={<Suspense fallback={<WorkspaceLoading />}><SettingsPage /></Suspense>} />
 					<Route path="settings/nodes/:nodeId" element={<Suspense fallback={<WorkspaceLoading />}><SettingsPage initialTab="nodes" /></Suspense>} />

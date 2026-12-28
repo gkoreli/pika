@@ -1,11 +1,13 @@
 import { type MutableRefObject, useCallback, useRef } from "react";
 import type { NavigateFunction } from "react-router";
+import { isPhoneViewport } from "../../lib/phone";
 import type { WorkspaceSummary } from "../../lib/types";
 import { type MenuEntry, menuBelow, type useMenu } from "../../nodes/chrome/Menu";
 import type { PikaArchiveSection } from "../../nodes/chrome/PikaArchiveView";
 import { homePath, type NodesClient, type NodeView } from "../../nodes/client";
-import { sanitize } from "../../nodes/contract";
+import { type AgentInfo, sanitize } from "../../nodes/contract";
 import { diffControlAt } from "../../nodes/FilePanel";
+import type { DocumentKeys } from "../../documents/host";
 import { requestSearchFocus } from "../../nodes/search-helpers";
 import { focusNext, focusPrevious } from "../../nodes/panes/pane-tree";
 import type { useInbox } from "../../nodes/workspace/AgentRail";
@@ -24,9 +26,15 @@ import type { RailNode } from "../../nodes/workspace/places";
 import { OTHER, type WorkspaceHub } from "../../nodes/workspace/store";
 import { layerKey } from "../../nodes/workspace/TerminalLayer";
 import type { WorkspaceActions } from "../../nodes/workspace/WorkspaceView";
-import type { WorkspaceRouteView, WorkspaceShellStore } from "./store";
-import { byData, FOCUS_FILES, focusFirst, shown } from "./useNodeWorkspaceHooks";
+import { documentWorkspaceUrl, type WorkspaceRouteView, type WorkspaceShellStore } from "./store";
+import { byData, EDITOR_FIELDS, FOCUS_FILES, focusFirst, shown } from "./useNodeWorkspaceHooks";
 import type { useSurfaceModes } from "./useSurfaceModes";
+
+export interface SelectMajorModeTarget {
+	node?: string;
+	agentId?: string;
+	draft?: boolean;
+}
 
 /**
  * Registers global workspace keyboard commands on `shell.commands` and provides domain/mode/place
@@ -38,6 +46,9 @@ export function useWorkspaceCommands(params: {
 	hub: WorkspaceHub;
 	navigate: NavigateFunction;
 	routeView: WorkspaceRouteView;
+	documentsEnabled: boolean;
+	lastDocumentsPathRef: MutableRefObject<string>;
+	documentKeysRef: MutableRefObject<DocumentKeys>;
 	lastWorkspacePathRef: MutableRefObject<string>;
 	prevSessionKeyRef: MutableRefObject<string | undefined>;
 	revealed: MutableRefObject<string | undefined>;
@@ -61,6 +72,7 @@ export function useWorkspaceCommands(params: {
 	actions: WorkspaceActions | undefined;
 	placeMenu: ReturnType<typeof useMenu>;
 	surfaces: ReturnType<typeof useSurfaceModes>;
+	agentOf: (node: string, agentId: string) => AgentInfo | undefined;
 	showPane: (node: string, terminalId: string, place?: string) => void;
 	showAgent: (node: string, agentId: string, place?: string) => void;
 	openDraftThread: (node: string, where?: string) => void;
@@ -73,6 +85,9 @@ export function useWorkspaceCommands(params: {
 		hub,
 		navigate,
 		routeView,
+		documentsEnabled,
+		lastDocumentsPathRef,
+		documentKeysRef,
 		lastWorkspacePathRef,
 		prevSessionKeyRef,
 		revealed,
@@ -96,6 +111,7 @@ export function useWorkspaceCommands(params: {
 		actions,
 		placeMenu,
 		surfaces,
+		agentOf,
 		showPane,
 		showAgent,
 		openDraftThread,
@@ -104,8 +120,27 @@ export function useWorkspaceCommands(params: {
 	} = params;
 
 	const selectMajorMode = useCallback(
-		(next: MajorMode) => {
+		(next: MajorMode, target?: SelectMajorModeTarget) => {
 			shell.setMachineOverviewNodeId(null);
+			if (next === "agent") {
+				const targetNode = target?.node ?? ready?.info.id;
+				if (target?.draft && targetNode) {
+					shell.setDomain("agents");
+					shell.setLayout({ domain: "agents", majorMode: "agent" });
+					openDraftThread(targetNode, targetNode === ready?.info.id ? place : undefined);
+					return;
+				}
+				const targetAgentId = target?.agentId ?? (domain === "documents" ? resolvedBoundAgentId : undefined);
+				if (targetNode && targetAgentId && agentOf(targetNode, targetAgentId)) {
+					const key = `${targetNode}:${targetAgentId}`;
+					saveSessionMajorMode(key, "agent");
+					prevSessionKeyRef.current = key;
+					shell.setDomain("agents");
+					shell.setLayout({ domain: "agents", majorMode: "agent" });
+					showAgent(targetNode, targetAgentId);
+					return;
+				}
+			}
 			if (activeSessionKey) saveSessionMajorMode(activeSessionKey, next);
 			if (domain !== "agents") {
 				shell.setDomain("agents");
@@ -166,6 +201,7 @@ export function useWorkspaceCommands(params: {
 		},
 		[
 			activeSessionKey,
+			agentOf,
 			client,
 			domain,
 			lastWorkspacePathRef,
@@ -194,8 +230,9 @@ export function useWorkspaceCommands(params: {
 				if (target === "pika") shell.setLayout({ domain: "pika", railOpen: true });
 				else if (target === "conversations") shell.setLayout({ domain: "conversations", railOpen: true });
 				else if (target === "bots") shell.setLayout({ domain: "bots", railOpen: true });
-				else shell.setLayout({ domain: target });
-				if (routeView === "active") navigate(target === "chatrooms" ? "/workspace/chatrooms" : lastWorkspacePathRef.current);
+				else if (target !== "documents") shell.setLayout({ domain: target });
+				if (target === "documents") navigate(lastDocumentsPathRef.current);
+				else if (routeView === "active") navigate(target === "chatrooms" ? "/workspace/chatrooms" : lastWorkspacePathRef.current);
 				return;
 			}
 			if (next === "agents" && domain === "agents" && majorMode !== "agent") {
@@ -203,9 +240,12 @@ export function useWorkspaceCommands(params: {
 				return;
 			}
 			shell.setDomain(next);
-			if (next === "fleet") {
+			if (next === "documents") {
+				// The rail returns to the open document; pressed again there, it goes to the list.
+				navigate(domain === "documents" ? documentWorkspaceUrl() : lastDocumentsPathRef.current);
+			} else if (next === "fleet") {
 				shell.setLayout({ domain: "fleet" });
-				if (routeView === "chatrooms") navigate(lastWorkspacePathRef.current);
+				if (routeView === "chatrooms" || routeView === "documents") navigate(lastWorkspacePathRef.current);
 			} else if (next === "pika") {
 				shell.setLayout({ domain: "pika", railOpen: true });
 				if (routeView !== "workspace") navigate(lastWorkspacePathRef.current);
@@ -223,7 +263,7 @@ export function useWorkspaceCommands(params: {
 				if (routeView !== "workspace") navigate(lastWorkspacePathRef.current);
 			}
 		},
-		[domain, lastWorkspacePathRef, majorMode, navigate, routeView, selectMajorMode, shell],
+		[domain, lastDocumentsPathRef, lastWorkspacePathRef, majorMode, navigate, routeView, selectMajorMode, shell],
 	);
 
 	const handleSelectChatroom = useCallback(
@@ -363,7 +403,10 @@ export function useWorkspaceCommands(params: {
 		const reopened = activeTab(ws.layout(place));
 		if (reopened) focusTabInPlace(reopened.id);
 	};
-	page["sidebar.left"] = () => shell.setLayout({ railOpen: !railOpen });
+	page["sidebar.left"] = () => {
+		if (isPhoneViewport()) shell.setPhoneSheet(shell.getState().phoneSheet === "sidebar" ? null : "sidebar");
+		else shell.setLayout({ railOpen: !railOpen });
+	};
 	const withFocusedPane = (fn: (tab: Extract<WorkspaceTab, { kind: "terminal" }>, act: WorkspaceActions) => false | undefined) => {
 		const tab = workspace && activeTab(workspace);
 		if (!tab || tab.kind !== "terminal" || !actions) return false;
@@ -397,15 +440,15 @@ export function useWorkspaceCommands(params: {
 	};
 	page["focus.editor"] = () => {
 		const group = workspace && document.querySelector(`[data-group-id="${CSS.escape(workspace.activeGroupId)}"]`);
-		const inGroup = [...(group?.querySelectorAll(".monaco-editor textarea") ?? [])].filter(shown);
-		const editor = inGroup.at(-1) ?? [...document.querySelectorAll("[data-workspace] .monaco-editor textarea")].filter(shown).at(-1);
+		const inGroup = [...(group?.querySelectorAll(EDITOR_FIELDS) ?? [])].filter(shown);
+		const editor = inGroup.at(-1) ?? [...(document.querySelector("[data-workspace]")?.querySelectorAll(EDITOR_FIELDS) ?? [])].filter(shown).at(-1);
 		if (editor) return void editor.focus();
 		return false;
 	};
 	page["diff.next"] = () => diffControlAt(document.activeElement)?.go("next") ?? false;
 	page["diff.previous"] = () => diffControlAt(document.activeElement)?.go("previous") ?? false;
 	page["files.toggle"] = () => {
-		if (!ready) return false;
+		if (!ready || domain === "documents") return false;
 		if (domain === "agents" && majorMode === "code" && railOpen) {
 			selectMajorMode("agent");
 		} else {
@@ -414,7 +457,7 @@ export function useWorkspaceCommands(params: {
 		}
 	};
 	const openSearchInFiles = (replace: boolean) => {
-		if (!ready) return false;
+		if (!ready || domain === "documents") return false;
 		const rawSelection = typeof window !== "undefined" ? window.getSelection()?.toString() ?? "" : "";
 		const seeded = rawSelection.trim();
 		const singleLineSeed = seeded && !seeded.includes("\n") && seeded.length <= 200 ? seeded : undefined;
@@ -424,6 +467,8 @@ export function useWorkspaceCommands(params: {
 	page["search.files"] = () => openSearchInFiles(false);
 	page["search.replace"] = () => openSearchInFiles(true);
 	page["chat.addSelection"] = () => {
+		// In Documents the open document owns this key and "comment" (`DocumentsWorkspace`).
+		if (domain === "documents") return documentKeysRef.current.askAgent?.() ?? false;
 		if (!ready) return false;
 		if (surfaces.codeSelection) {
 			surfaces.addCodeSelectionToChat(surfaces.codeSelection);
@@ -436,12 +481,23 @@ export function useWorkspaceCommands(params: {
 		}
 		return false;
 	};
-	page["mode.switcher"] = () => shell.setModeSwitcherOpen((open) => !open);
+	// The switcher stands in the bar of Agents; from Documents its key goes there and opens it.
+	page["mode.switcher"] = () => {
+		if (domain !== "documents") return shell.setModeSwitcherOpen((open) => !open);
+		handleSelectDomain("agents");
+		shell.setModeSwitcherOpen(true);
+	};
 	for (const mode of ["agent", "code", "writing", "browser", "desktop"] as const) {
 		page[`mode.${mode}`] = () => selectMajorMode(mode);
 	}
+	page["doc.comment"] = () => (domain === "documents" ? (documentKeysRef.current.comment?.() ?? false) : false);
+	page["mode.documents"] = () => (documentsEnabled ? handleSelectDomain("documents") : false);
 	page["highlights.toggle"] = () => shell.setLayout({ highlightsOpen: !highlightsOpen });
-	page["companion.toggle"] = () => shell.setLayout({ companionOpen: !companionOpen });
+	page["companion.toggle"] = () => {
+		if (domain === "documents" && documentKeysRef.current.showAgent?.()) return;
+		if (isPhoneViewport()) shell.setPhoneSheet(shell.getState().phoneSheet === "agent" ? null : "agent");
+		else shell.setLayout({ companionOpen: !companionOpen });
+	};
 	page.settings = () => shell.toggleClientSettings("general");
 
 	return {

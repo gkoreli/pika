@@ -1,14 +1,16 @@
 import { type ReactNode, useMemo, useState } from "react";
 import { CloudConversationCanvas } from "../../cloud/CloudConversationCanvas";
 import type { CloudConversationsController } from "../../cloud/useCloudConversations";
+import { Icon } from "../../components/icons";
 import { BUTTON, Callout, cx } from "../../components/ui";
 import { PortalContainer } from "../../components/ui-shadcn/portal";
 import type { IceServersResponse, WorkspaceSummary } from "../../lib/types";
 import { FleetCanvas, type FleetCanvasProps, type FleetNodeItem } from "../../nodes/chrome/FleetView";
 import { PikaArchiveCanvas, type PikaArchiveSection } from "../../nodes/chrome/PikaArchiveView";
+import { SidebarColumn, type SidebarColumnState, SidebarFrameProvider } from "../../nodes/chrome/SidebarColumn";
 import { tip, WorkspaceTooltips } from "../../nodes/chrome/Tooltips";
 import { WORKSPACE_ROOT } from "../../nodes/chrome/tokens";
-import type { AgentThreadState, NodesClient, NodesSnapshot, NodeView } from "../../nodes/client";
+import { agentLabel, type AgentThreadState, type NodesClient, type NodesSnapshot, type NodeView } from "../../nodes/client";
 import type { AgentInfo, AgentModelProviderCatalog, Checkout, TerminalInfo } from "../../nodes/contract";
 import type { EditorSnapshot, EditorStore } from "../../nodes/editor";
 import { BrowserTab } from "../../nodes/panes/BrowserTab";
@@ -25,6 +27,8 @@ import { type MajorMode, saveSessionMajorMode, type ShellDomain } from "../../no
 import { newId, tabTerminals, type Workspace, type WorkspaceTab } from "../../nodes/workspace/model";
 import { CodeStatusBar } from "../../nodes/workspace/CodeStatusBar";
 import { CodeTerminalDrawer } from "../../nodes/workspace/StudioBars";
+import type { DocumentMachines } from "../../documents/host";
+import type { FileAgents } from "../../nodes/workspace/fileAgents";
 import type { CodeContextSelection, SurfaceContextChip } from "../../nodes/workspace/surfaceContext";
 import type { SlotRegistry } from "../../nodes/workspace/slots";
 import { TerminalLayer } from "../../nodes/workspace/TerminalLayer";
@@ -36,8 +40,10 @@ import { ChatroomsWorkbenchCanvas, type ChatroomsWorkspaceController } from "./u
 import { EMPTY_MODEL_PROVIDERS } from "./useNodeWorkspaceHooks";
 import type { useSurfaceModes } from "./useSurfaceModes";
 import type { useTerminalPaneActions } from "./useTerminalPaneActions";
+import type { SelectMajorModeTarget } from "./useWorkspaceCommands";
+import { usePhoneViewport } from "../../lib/phone";
 import { selectWorkspaceCanvas } from "./shellSelectors";
-import { useWorkspaceShell, useWorkspaceShellSelector } from "./WorkspaceContext";
+import { useCompanionOpen, useWorkspaceShell, useWorkspaceShellSelector } from "./WorkspaceContext";
 import { useShallow } from "zustand/react/shallow";
 import { NodeGate } from "./WorkspaceSidebars";
 
@@ -53,9 +59,6 @@ export function renderWorkspaceSharedDomain({
 	fleet: Omit<FleetCanvasProps, "chatroomsPath">;
 	chatrooms?: {
 		ctrl: ChatroomsWorkspaceController;
-		sidebarOpen?: boolean;
-		onToggleSidebar?: () => void;
-		darwinDesktop?: boolean;
 	};
 }): ReactNode | null {
 	if (domain === "pika") {
@@ -75,12 +78,7 @@ export function renderWorkspaceSharedDomain({
 	if (domain === "chatrooms" && chatrooms) {
 		return (
 			<div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-page text-ink" data-workspace-subview="chatrooms">
-				<ChatroomsWorkbenchCanvas
-					ctrl={chatrooms.ctrl}
-					{...(chatrooms.sidebarOpen !== undefined ? { sidebarOpen: chatrooms.sidebarOpen } : {})}
-					{...(chatrooms.onToggleSidebar ? { onToggleSidebar: chatrooms.onToggleSidebar } : {})}
-					{...(chatrooms.darwinDesktop !== undefined ? { darwinDesktop: chatrooms.darwinDesktop } : {})}
-				/>
+				<ChatroomsWorkbenchCanvas ctrl={chatrooms.ctrl} />
 			</div>
 		);
 	}
@@ -92,61 +90,48 @@ export function WorkspaceEmpty({ title, children }: { title: string; children?: 
 	return (
 		<div className="flex min-h-0 flex-1 items-center justify-center p-8" data-empty-state="">
 			<div className="max-w-[420px] text-center">
-				<h2 className="text-[14px] font-semibold text-ink">{title}</h2>
-				{children && <p className="mt-1.5 text-[13px] leading-[1.5] text-muted">{children}</p>}
+				<h2 className="text-ui font-semibold text-ink">{title}</h2>
+				{children && <p className="mt-1.5 text-talk text-muted">{children}</p>}
 			</div>
 		</div>
 	);
 }
 
-/**
- * Workspace v2 Codex-inspired recessed shell + rounded inset canvas sheet (`docs/specs/DESIGN.workspace.v2.md` §2).
- */
+/** The window: one sidebar, then the canvas under its bar. The frame owns the sidebar's column; a view passes only what it lists. */
 export function WorkspaceFrame({
 	activityRail,
+	column,
 	sidebar,
 	topStrip,
 	darwinDesktop = false,
 	children,
 	overlays,
 }: {
+	/** The places, the fleet, and Settings (`ActivityRail`), which hold `sidebar` between them. */
 	activityRail: ReactNode;
+	column: SidebarColumnState;
 	sidebar?: ReactNode;
+	/** The bar of the canvas. A view that draws its own puts `ShowSidebarButton` first in it. */
 	topStrip?: ReactNode;
 	darwinDesktop?: boolean;
 	children: ReactNode;
 	overlays?: ReactNode;
 }) {
 	const [root, setRoot] = useState<HTMLDivElement | null>(null);
-	const hasSidebar = Boolean(sidebar);
-	const liftTopStripToTitlebar = darwinDesktop && !hasSidebar;
 	return (
 		<div ref={setRoot} className="ws-shell relative flex h-full min-h-0 overflow-hidden" data-nodes-page="" {...WORKSPACE_ROOT}>
 			<PortalContainer.Provider value={root}>
-				{activityRail}
-				{sidebar}
-				{liftTopStripToTitlebar ? (
-					<div className="flex min-h-0 min-w-0 flex-1 flex-col">
-						{topStrip ?? <div className="h-10 shrink-0" data-electron-drag="" aria-hidden="true" />}
-						<div className="flex min-h-0 min-w-0 flex-1 flex-col md:px-1.5 md:pb-1.5">
-							<div className="ws-inset-sheet flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden border-t border-[var(--ws-line,var(--color-line))] md:rounded-[8px] md:border">
-								<div className="relative flex min-h-0 min-w-0 flex-1 flex-col">{children}</div>
-							</div>
-						</div>
+				<SidebarFrameProvider column={column} darwinDesktop={darwinDesktop} root={root}>
+					{column.open && (
+						<SidebarColumn column={column} darwinDesktop={darwinDesktop} content={sidebar}>
+							{activityRail}
+						</SidebarColumn>
+					)}
+					<div className="ws-inset-sheet flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+						{topStrip}
+						<div className="relative flex min-h-0 min-w-0 flex-1 flex-col">{children}</div>
 					</div>
-				) : (
-					<div className={cx("flex min-h-0 min-w-0 flex-1 flex-col", hasSidebar ? "md:py-1.5 md:pr-1.5 md:pl-0" : "md:p-1.5")}>
-						<div
-							className={cx(
-								"ws-inset-sheet flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden md:rounded-[8px] md:border md:border-[var(--ws-line,var(--color-line))]",
-								hasSidebar && "max-md:border-l max-md:border-[var(--ws-line,var(--color-line))]",
-							)}
-						>
-							{topStrip}
-							<div className="relative flex min-h-0 min-w-0 flex-1 flex-col">{children}</div>
-						</div>
-					</div>
-				)}
+				</SidebarFrameProvider>
 				{overlays}
 				<WorkspaceTooltips root={root} />
 			</PortalContainer.Provider>
@@ -183,8 +168,12 @@ export interface WorkspaceMainCanvasProps {
 	onNewProjectTerminal?: (() => void) | undefined;
 	onSelectChangedFile: (path: string) => void;
 	onOpenChangesSidebar?: () => void;
+	onShowFiles?: () => void;
 	onOpenPlaceMenu?: (anchor: HTMLElement) => void;
 	onSelectSurfaceChip?: (chip: SurfaceContextChip) => void;
+	fileAgents?: FileAgents;
+	documentMachines?: DocumentMachines;
+	appSidebarVisible?: boolean;
 	codeBranch?: string;
 	codeChangedCount?: number;
 	onSelectChatroom: (room: string) => void;
@@ -201,13 +190,11 @@ export interface WorkspaceMainCanvasProps {
 	companionWidth: number;
 	setCompanionWidth: (width: number) => void;
 	companionSessions: readonly CompanionSessionOption[];
-	selectMajorMode: (mode: MajorMode) => void;
+	selectMajorMode: (mode: MajorMode, target?: SelectMajorModeTarget) => void;
 	agentCtrl: ReturnType<typeof useAgentWorkspaceActions>;
 	botsCtrl: BotsWorkspaceController;
 	cloudCtrl: CloudConversationsController;
 	chatroomsCtrl: ChatroomsWorkspaceController;
-	sidebarShown: boolean;
-	darwinDesktop: boolean;
 	surfaces: ReturnType<typeof useSurfaceModes>;
 	terminalCtrl: ReturnType<typeof useTerminalPaneActions>;
 	relayOn: boolean;
@@ -223,6 +210,221 @@ export interface WorkspaceMainCanvasProps {
 	onStopAgent?: (nodeId: string, agentId: string) => void;
 	onNewTerminal?: (nodeId: string, place?: string) => void;
 	onSelectCheckout?: (nodeId: string, checkout: Checkout) => void;
+}
+
+export type CompanionDockProps = Pick<
+	WorkspaceMainCanvasProps,
+	| "client"
+	| "readyFiles"
+	| "readyListFolders"
+	| "readyDraftPickNative"
+	| "home"
+	| "place"
+	| "placeRoot"
+	| "modelCatalogs"
+	| "canAgent"
+	| "onSelectSurfaceChip"
+	| "onSelectChatroom"
+	| "onConnectProvider"
+	| "resolvedBoundAgentId"
+	| "boundAgentInfo"
+	| "boundAgentThread"
+	| "companionWidth"
+	| "setCompanionWidth"
+	| "companionSessions"
+	| "selectMajorMode"
+	| "agentCtrl"
+	| "surfaces"
+> & {
+	ready: NodeView;
+	/** Replaces the bound-session switch: Documents lists the sessions of every node, not only this one's. */
+	sessionChoice?: { sessions: readonly CompanionSessionOption[]; activeId: string | undefined; onSelect: (id: string) => void };
+	/** Above the thread. */
+	notice?: ReactNode;
+	/** Beside the bar of the canvas, as in Documents. That bar then has the only button that hides and shows the agent. */
+	atWindowTop?: boolean;
+};
+
+/** The Docked Right Agent (`docs/specs/DESIGN_SYSTEM.md`, "Docked agent"), beside every human-driven mode and Documents. */
+export function CompanionDock({
+	client,
+	ready,
+	readyFiles,
+	readyListFolders,
+	readyDraftPickNative,
+	home,
+	place,
+	placeRoot,
+	modelCatalogs,
+	canAgent,
+	onSelectSurfaceChip,
+	onSelectChatroom,
+	onConnectProvider,
+	resolvedBoundAgentId,
+	boundAgentInfo,
+	boundAgentThread,
+	companionWidth,
+	setCompanionWidth,
+	companionSessions,
+	selectMajorMode,
+	agentCtrl,
+	surfaces,
+	sessionChoice,
+	notice,
+	atWindowTop = false,
+}: CompanionDockProps) {
+	const shell = useWorkspaceShell();
+	const layout = useWorkspaceShellSelector((state) => state.layout);
+	const { agentActions } = agentCtrl;
+	const offline = !!sessionChoice && ready.link.kind !== "ready" && !!boundAgentInfo;
+	const companionMode: "draft" | "agent" = !agentCtrl.companionDraft && boundAgentInfo && (agentActions || offline) ? "agent" : "draft";
+	const companionDraftSurfaceKey = agentCtrl.companionDraftKeyByNode[ready.info.id] ?? `companion-draft:${ready.info.id}`;
+	const companionSurfaceKey =
+		companionMode === "agent" && boundAgentInfo
+			? (agentCtrl.companionAgentMountKey[`${ready.info.id}:${boundAgentInfo.agentId}`] ??
+				`companion:${ready.info.id}:${boundAgentInfo.agentId}`)
+			: companionDraftSurfaceKey;
+	const phone = usePhoneViewport();
+	const companion = useCompanionOpen();
+	return (
+		<CompanionAgentPane
+			open={companion.open}
+			width={companionWidth}
+			onWidthChange={setCompanionWidth}
+			sessions={sessionChoice?.sessions ?? companionSessions}
+			{...(offline && boundAgentInfo ? { fallbackTitle: agentLabel(boundAgentInfo) } : {})}
+			{...(sessionChoice
+				? sessionChoice.activeId && !agentCtrl.companionDraft
+					? { activeSessionId: sessionChoice.activeId }
+					: {}
+				: !agentCtrl.companionDraft && resolvedBoundAgentId
+					? { activeSessionId: resolvedBoundAgentId }
+					: {})}
+			onSelectSession={(sessionId) => {
+				if (sessionChoice) return sessionChoice.onSelect(sessionId);
+				saveSessionMajorMode(`${ready.info.id}:${sessionId}`, layout.majorMode);
+				agentCtrl.setCompanionDraft(false);
+				agentCtrl.setBoundAgentByNode((current) => ({ ...current, [ready.info.id]: sessionId }));
+			}}
+			{...(canAgent
+				? {
+						onNewSession: () => {
+							agentCtrl.setCompanionDraftKeyByNode((prev) => ({
+								...prev,
+								[ready.info.id]: `companion-draft:${ready.info.id}:${newId("cd-")}`,
+							}));
+							agentCtrl.setCompanionDraft(true);
+						},
+					}
+				: {})}
+			headerActions={
+				<button
+					type="button"
+					aria-label="Open in Agent view"
+					data-companion-expand=""
+					onClick={() =>
+						selectMajorMode(
+							"agent",
+							companionMode === "agent" && boundAgentInfo
+								? { node: ready.info.id, agentId: boundAgentInfo.agentId }
+								: { node: ready.info.id, draft: true },
+						)
+					}
+					{...tip("Open in Agent view", "mode.agent")}
+					className="flex size-7 shrink-0 items-center justify-center rounded-sm text-muted transition-colors duration-[120ms] hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-glyph"
+				>
+					<svg
+						width="16"
+						height="16"
+						viewBox="0 0 24 24"
+						fill="none"
+						stroke="currentColor"
+						strokeWidth="1.5"
+						strokeLinecap="round"
+						strokeLinejoin="round"
+						aria-hidden="true"
+					>
+						<path d="M15 3h6v6" />
+						<path d="M9 21H3v-6" />
+						<path d="M21 3l-7 7" />
+						<path d="M3 21l7-7" />
+					</svg>
+				</button>
+			}
+			{...(atWindowTop && !phone ? { atWindowTop } : { ...(atWindowTop ? { atWindowTop } : {}), onCollapse: () => companion.setOpen(false) })}
+		>
+			{notice}
+			<ThreadTabShell
+				key={companionSurfaceKey}
+				mode={companionMode}
+				mountKey={companionSurfaceKey}
+				node={ready.info.id}
+				nodeName={ready.info.name}
+				home={home}
+				connected={!offline && Boolean(client?.channel(ready.info.id))}
+				offlineDraft={offline}
+				{...(client?.clientRole(ready.info.id) ? { clientRole: client.clientRole(ready.info.id) } : {})}
+				providers={modelCatalogs.get(ready.info.id) ?? EMPTY_MODEL_PROVIDERS}
+				{...(readyFiles ? { files: readyFiles } : {})}
+				checkouts={ready.checkouts ?? []}
+				activeWorktreePath={placeRoot}
+				{...(readyListFolders ? { listFolders: readyListFolders } : {})}
+				{...(readyDraftPickNative ? { onPickNative: readyDraftPickNative } : {})}
+				{...(place ? { onOpenSpawnDialog: () => shell.setSpawningAgent({ node: ready.info.id, place }) } : {})}
+				onSubmitDraft={agentCtrl.submitCompanionDraft}
+				{...(companionMode === "agent" && boundAgentInfo ? { agent: boundAgentInfo, thread: boundAgentThread } : {})}
+				highlightsOpen={false}
+				availableCommands={
+					client
+						? client.resolveCommands(ready.info.id, companionMode === "agent" ? boundAgentInfo?.agentId : undefined, "agent")
+						: resolveSlashCommands(
+								"agent",
+								companionMode === "agent" ? boundAgentThread?.availableCommands : undefined,
+								ready.learnedCommands?.agent,
+							)
+				}
+				learnedCommands={client?.learnedCommands(ready.info.id, "agent") ?? ready.learnedCommands?.agent}
+				{...(companionMode === "agent" && boundAgentInfo && ready.agentMutationMeta?.get(boundAgentInfo.agentId)
+					? { mutationMeta: ready.agentMutationMeta.get(boundAgentInfo.agentId) }
+					: {})}
+				storeOwnedOptimistic={Boolean(client)}
+				surfaceChips={surfaces.activeSurfaceChips}
+				onDismissSurfaceChip={surfaces.dismissSurfaceChip}
+				onConsumeSurfaceChips={surfaces.consumeSurfaceChips}
+				{...(onSelectSurfaceChip ? { onSelectSurfaceChip } : {})}
+				onConnectProvider={(providerId) => onConnectProvider(ready.info.id, providerId)}
+				{...(agentActions
+					? {
+							onAttach: agentActions.attach,
+							onDetach: agentActions.detach,
+							...(agentActions.loadMore ? { onLoadMore: agentActions.loadMore } : {}),
+							...(agentActions.readEntry ? { onReadEntry: agentActions.readEntry } : {}),
+							...(agentActions.readContextDetails ? { onReadContextDetails: agentActions.readContextDetails } : {}),
+							onCommand: agentActions.command,
+							...(agentActions.prewarm ? { onPrewarm: agentActions.prewarm } : {}),
+							onRespond: agentActions.respond,
+							onStop: agentActions.stop,
+							...(agentActions.stopTask ? { onStopTask: agentActions.stopTask } : {}),
+							...(agentActions.archive ? { onArchive: agentActions.archive } : {}),
+							...(agentActions.dismissInterruption ? { onDismissInterruption: agentActions.dismissInterruption } : {}),
+							...(agentActions.deleteSession ? { onDelete: agentActions.deleteSession } : {}),
+						}
+					: {})}
+				{...(companionMode === "agent" && boundAgentInfo && !client?.isSpawningAgent(ready.info.id, boundAgentInfo.agentId)
+					? {
+							onChangeServiceTier: (tier) =>
+								agentCtrl.handleChangeServiceTier(ready.info.id, boundAgentInfo.agentId, tier).catch((err) => {
+									shell.reportActionError(err);
+									throw err;
+								}),
+						}
+					: {})}
+				onSelectChatroom={onSelectChatroom}
+				compact
+				hideHeader
+			/>
+		</CompanionAgentPane>
+	);
 }
 
 /** Active canvas surface across Pika Archive, Chatrooms, Conversations, and Agents studio modes. */
@@ -272,19 +474,12 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 		mintIceServers,
 		resolvedBoundAgentId,
 		boundAgentInfo,
-		boundAgentThread,
 		boundAgentRunning,
 		codeDrawerTerminal,
-		companionWidth,
-		setCompanionWidth,
-		companionSessions,
-		selectMajorMode,
 		agentCtrl,
 		botsCtrl,
 		cloudCtrl,
 		chatroomsCtrl,
-		sidebarShown,
-		darwinDesktop,
 		surfaces,
 		terminalCtrl,
 		relayOn,
@@ -342,9 +537,6 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 		},
 		chatrooms: {
 			ctrl: chatroomsCtrl,
-			sidebarOpen: sidebarShown,
-			onToggleSidebar: () => shell.setLayout({ railOpen: !layout.railOpen }),
-			darwinDesktop,
 		},
 	});
 	if (sharedDomainCanvas) return sharedDomainCanvas;
@@ -361,9 +553,6 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 					onDismissError={botsCtrl.clearError}
 					activeTab={botsCtrl.activeTab}
 					onSelectTab={botsCtrl.setActiveTab}
-					sidebarOpen={sidebarShown}
-					onToggleSidebar={() => shell.setLayout({ railOpen: !layout.railOpen })}
-					darwinDesktop={darwinDesktop}
 					deliveriesByWebhook={botsCtrl.deliveriesByWebhook}
 					providersByNode={modelCatalogs}
 					clientRoleOf={(targetNodeId) => client?.clientRole(targetNodeId)}
@@ -414,6 +603,7 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 						if (!client) throw new Error("Workspace is not connected.");
 						return client.stopAgentTask(targetNodeId, agentId, target);
 					}}
+					dismissInterruptionOn={agentCtrl.dismissInterruptionOn}
 					onChangeServiceTier={agentCtrl.handleChangeServiceTier}
 					onSelectChatroom={onSelectChatroom}
 				/>
@@ -460,7 +650,7 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 					<Callout tone="red">
 						<span>{actionError ?? ready?.error}</span>
 						{(actionErrorRequestId ?? ready?.errorRequestId) && (
-							<span className="ml-2 font-mono text-[11px] opacity-80" data-error-request-id={actionErrorRequestId ?? ready?.errorRequestId}>
+							<span className="ml-2 font-mono text-meta opacity-80" data-error-request-id={actionErrorRequestId ?? ready?.errorRequestId}>
 								Request ID: {actionErrorRequestId ?? ready?.errorRequestId}
 							</span>
 						)}
@@ -475,6 +665,41 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 			{/* The terminal layer lives here whatever shows, so no terminal is built again for a node or place switch. */}
 			<div className="relative flex min-h-0 flex-1">
 				<div className="flex min-h-0 min-w-0 flex-1 flex-col">
+					{ready && ready.justPairedAt !== undefined && client && (
+						<div className="shrink-0 px-6 pt-3 pb-1 max-sm:px-4">
+							<div
+								role="status"
+								data-pair-connected-banner={ready.info.id}
+								className="mx-auto flex w-full max-w-[680px] flex-wrap items-center justify-between gap-x-3 gap-y-1.5 rounded-sm border border-green/25 bg-green-soft px-3.5 py-2 text-ui text-green"
+							>
+								<div className="flex min-w-0 items-center gap-2">
+									<Icon name="checkCircle" size={14} className="shrink-0 text-green" />
+									<span className="font-medium sm:truncate">This browser is now connected to {ready.info.name}.</span>
+								</div>
+								<div className="flex shrink-0 items-center gap-2">
+									<button
+										type="button"
+										onClick={() => {
+											client.dismissJustPaired(ready.info.id);
+											shell.openClientSettings("nodes", ready.info.id);
+										}}
+										className="text-ui font-medium text-blue hover:underline"
+										data-pair-manage-settings=""
+									>
+										Manage in Settings
+									</button>
+									<button
+										type="button"
+										aria-label="Dismiss"
+										onClick={() => client.dismissJustPaired(ready.info.id)}
+										className="inline-flex size-6 items-center justify-center rounded-xs text-green/80 hover:bg-hover hover:text-green"
+									>
+										<Icon name="close" size={14} />
+									</button>
+								</div>
+							</div>
+						</div>
+					)}
 					<div className="relative flex min-h-0 min-w-0 flex-1">
 						{ready && layout.majorMode === "browser" ? (
 							resolvedBoundAgentId ? (
@@ -610,6 +835,9 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 								onDismissSurfaceChip={surfaces.dismissSurfaceChip}
 								onConsumeSurfaceChips={surfaces.consumeSurfaceChips}
 								{...(onSelectSurfaceChip ? { onSelectSurfaceChip } : {})}
+								{...(props.fileAgents ? { fileAgents: props.fileAgents } : {})}
+								{...(props.documentMachines ? { documentMachines: props.documentMachines } : {})}
+								{...(props.appSidebarVisible !== undefined ? { appSidebarVisible: props.appSidebarVisible } : {})}
 								reviewComments={surfaces.reviewComments}
 								onAddReviewComment={(comment) => surfaces.setReviewComments((prev) => [...prev, comment])}
 								onRemoveReviewComment={(id) => surfaces.setReviewComments((prev) => prev.filter((item) => item.id !== id))}
@@ -618,6 +846,7 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 								sendingReviewComments={surfaces.sendingReviewComments}
 								onRefreshChanges={onRefreshChanges}
 								{...(readyFiles ? { onQuickOpen: () => shell.setQuickOpen(true) } : {})}
+								{...(readyFiles && props.onShowFiles ? { onShowFiles: props.onShowFiles } : {})}
 								actions={terminalCtrl.actions}
 								onLayout={onLayout}
 							/>
@@ -674,138 +903,7 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 					)}
 				</div>
 
-				{ready &&
-					layout.majorMode !== "agent" &&
-					(() => {
-						const companionMode: "draft" | "agent" = !agentCtrl.companionDraft && boundAgentInfo && agentActions ? "agent" : "draft";
-						const companionDraftSurfaceKey = agentCtrl.companionDraftKeyByNode[ready.info.id] ?? `companion-draft:${ready.info.id}`;
-						const companionSurfaceKey =
-							companionMode === "agent" && boundAgentInfo
-								? (agentCtrl.companionAgentMountKey[`${ready.info.id}:${boundAgentInfo.agentId}`] ??
-									`companion:${ready.info.id}:${boundAgentInfo.agentId}`)
-								: companionDraftSurfaceKey;
-						return (
-							<CompanionAgentPane
-								open={layout.companionOpen}
-								width={companionWidth}
-								onWidthChange={setCompanionWidth}
-								sessions={companionSessions}
-								{...(!agentCtrl.companionDraft && resolvedBoundAgentId ? { activeSessionId: resolvedBoundAgentId } : {})}
-								onSelectSession={(sessionId) => {
-									saveSessionMajorMode(`${ready.info.id}:${sessionId}`, layout.majorMode);
-									agentCtrl.setCompanionDraft(false);
-									agentCtrl.setBoundAgentByNode((current) => ({ ...current, [ready.info.id]: sessionId }));
-								}}
-								{...(canAgent
-									? {
-											onNewSession: () => {
-												agentCtrl.setCompanionDraftKeyByNode((prev) => ({
-													...prev,
-													[ready.info.id]: `companion-draft:${ready.info.id}:${newId("cd-")}`,
-												}));
-												agentCtrl.setCompanionDraft(true);
-											},
-										}
-									: {})}
-								headerActions={
-									<button
-										type="button"
-										aria-label="Open in Agent view"
-										data-companion-expand=""
-										onClick={() => selectMajorMode("agent")}
-										{...tip("Open in Agent view", "mode.agent")}
-										className="flex size-6 shrink-0 items-center justify-center rounded-[5px] text-muted transition-colors duration-[120ms] hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
-									>
-										<svg
-											width="13"
-											height="13"
-											viewBox="0 0 24 24"
-											fill="none"
-											stroke="currentColor"
-											strokeWidth="1.5"
-											strokeLinecap="round"
-											strokeLinejoin="round"
-											aria-hidden="true"
-										>
-											<path d="M15 3h6v6" />
-											<path d="M9 21H3v-6" />
-											<path d="M21 3l-7 7" />
-											<path d="M3 21l7-7" />
-										</svg>
-									</button>
-								}
-								onCollapse={() => shell.setLayout({ companionOpen: false })}
-							>
-								<ThreadTabShell
-									key={companionSurfaceKey}
-									mode={companionMode}
-									mountKey={companionSurfaceKey}
-									node={ready.info.id}
-									nodeName={ready.info.name}
-									home={home}
-									connected={Boolean(client?.channel(ready.info.id))}
-									{...(client?.clientRole(ready.info.id) ? { clientRole: client.clientRole(ready.info.id) } : {})}
-									providers={modelCatalogs.get(ready.info.id) ?? EMPTY_MODEL_PROVIDERS}
-									{...(readyFiles ? { files: readyFiles } : {})}
-									checkouts={ready.checkouts ?? []}
-									activeWorktreePath={placeRoot}
-									{...(readyListFolders ? { listFolders: readyListFolders } : {})}
-									{...(readyDraftPickNative ? { onPickNative: readyDraftPickNative } : {})}
-									{...(place ? { onOpenSpawnDialog: () => shell.setSpawningAgent({ node: ready.info.id, place }) } : {})}
-									onSubmitDraft={agentCtrl.submitCompanionDraft}
-									{...(companionMode === "agent" && boundAgentInfo ? { agent: boundAgentInfo, thread: boundAgentThread } : {})}
-									highlightsOpen={false}
-									availableCommands={
-										client
-											? client.resolveCommands(ready.info.id, companionMode === "agent" ? boundAgentInfo?.agentId : undefined, "agent")
-											: resolveSlashCommands(
-													"agent",
-													companionMode === "agent" ? boundAgentThread?.availableCommands : undefined,
-													ready.learnedCommands?.agent,
-												)
-									}
-									learnedCommands={client?.learnedCommands(ready.info.id, "agent") ?? ready.learnedCommands?.agent}
-									{...(companionMode === "agent" && boundAgentInfo && ready.agentMutationMeta?.get(boundAgentInfo.agentId)
-										? { mutationMeta: ready.agentMutationMeta.get(boundAgentInfo.agentId) }
-										: {})}
-									storeOwnedOptimistic={Boolean(client)}
-									surfaceChips={surfaces.activeSurfaceChips}
-									onDismissSurfaceChip={surfaces.dismissSurfaceChip}
-									onConsumeSurfaceChips={surfaces.consumeSurfaceChips}
-									{...(onSelectSurfaceChip ? { onSelectSurfaceChip } : {})}
-									onConnectProvider={(providerId) => onConnectProvider(ready.info.id, providerId)}
-									{...(agentActions
-										? {
-												onAttach: agentActions.attach,
-												onDetach: agentActions.detach,
-												...(agentActions.loadMore ? { onLoadMore: agentActions.loadMore } : {}),
-												...(agentActions.readEntry ? { onReadEntry: agentActions.readEntry } : {}),
-												...(agentActions.readContextDetails ? { onReadContextDetails: agentActions.readContextDetails } : {}),
-												onCommand: agentActions.command,
-												...(agentActions.prewarm ? { onPrewarm: agentActions.prewarm } : {}),
-												onRespond: agentActions.respond,
-												onStop: agentActions.stop,
-												...(agentActions.stopTask ? { onStopTask: agentActions.stopTask } : {}),
-												...(agentActions.archive ? { onArchive: agentActions.archive } : {}),
-												...(agentActions.deleteSession ? { onDelete: agentActions.deleteSession } : {}),
-											}
-										: {})}
-									{...(companionMode === "agent" && boundAgentInfo && !client?.isSpawningAgent(ready.info.id, boundAgentInfo.agentId)
-										? {
-												onChangeServiceTier: (tier) =>
-													agentCtrl.handleChangeServiceTier(ready.info.id, boundAgentInfo.agentId, tier).catch((err) => {
-														shell.reportActionError(err);
-														throw err;
-													}),
-											}
-										: {})}
-									onSelectChatroom={onSelectChatroom}
-									compact
-									hideHeader
-								/>
-							</CompanionAgentPane>
-						);
-					})()}
+				{ready && layout.majorMode !== "agent" && <CompanionDock {...props} ready={ready} />}
 
 				<TerminalLayer
 					registry={registry}

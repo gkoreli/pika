@@ -6,8 +6,6 @@ import {
 } from "@tanstack/react-virtual";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import {
-	lazy,
-	Suspense,
 	useCallback,
 	useEffect,
 	useLayoutEffect,
@@ -20,15 +18,25 @@ import {
 	type ReactNode,
 } from "react";
 import { FileTypeIcon } from "../components/FileTypeIcon";
-import { Icon, UI_ICON_STROKE } from "../components/icons";
+import { Icon, uiIcon } from "../components/icons";
+import { LateAction, lateDetail, lateTitle } from "../components/LateFailure";
+import { Button } from "../components/ui-shadcn/button";
+import type { DocumentMachines } from "../documents/host";
+import type { OpenFileProps } from "../documents/OpenFile";
 import { copyText } from "../lib/clipboard";
 import { BUTTON, Callout, cx, Segmented } from "../components/ui";
+import { keepLoading, late } from "../lib/late";
+import { onDemand, useLate, whenIdle } from "../lib/onDemand";
+import { readLocal, writeLocal } from "../lib/storage";
 import type { Theme } from "../lib/theme";
 import { CHANGE_GROUPS, changeMode, type Change, type ChangeGroup, type ChangesSnapshot, type ChangesStore } from "./changes";
 import { homePath } from "./client";
 import type { CodeEditorSelection, DiffControl } from "./CodeEditor";
 import { sanitize, type DirEntry } from "./contract";
-import { type DiffTab, type EditorStore, type EditorTab, type FileTab, type LspTargetTab } from "./editor";
+import { ReviewCopies } from "./ReviewCopies";
+import { DocumentDiskBar } from "./DocumentDiskBar";
+import { isDocumentPath } from "./document-text";
+import { type DiffTab, type EditorStore, type EditorTab, type FileTab, type FileViewKind, type LspTargetTab } from "./editor";
 import { baseName, dirName, joinPath, READ_LIMIT_LABEL, type NodeFiles } from "./files";
 import { isMenuKey, menuAtPointer, menuBelow, useMenu, type MenuAnchor, type MenuEntry } from "./chrome/Menu";
 import { tip } from "./chrome/Tooltips";
@@ -41,6 +49,7 @@ import {
 } from "./workspace/DiffReviewControls";
 import { LspTargetHeader } from "./workspace/LspTargetView";
 import { computeDiffHunks, type DiffHunk, type ReviewComment } from "./workspace/reviewComments";
+import type { FileAgents } from "./workspace/fileAgents";
 import type { CodeContextSelection } from "./workspace/surfaceContext";
 
 /**
@@ -50,7 +59,7 @@ import type { CodeContextSelection } from "./workspace/surfaceContext";
 
 // Monaco and its worker are the page's largest chunk; they load with the first open tab.
 let pruneLoadedModels: ((scope: string, open: ReadonlySet<string>) => void) | undefined;
-const CodeEditor = lazy(() =>
+const codeEditor = late(() =>
 	import("./CodeEditor").then((mod) => {
 		if (Object.hasOwn(mod, "pruneModels") && typeof mod.pruneModels === "function") {
 			pruneLoadedModels = mod.pruneModels;
@@ -58,10 +67,41 @@ const CodeEditor = lazy(() =>
 		return mod;
 	}),
 );
+const monacoOffline = late(() => import("./monaco/offline"));
+const CodeEditor = onDemand(() => codeEditor().then((mod) => mod.default), <EditorLoading />, { name: "The code editor" });
+
+/**
+ * Fetches the code editor once a document is shown and the browser is idle, so that "Open as code" works without a
+ * connection. Nobody asked for it, so a failure says nothing, and it is left out where the owner saves data.
+ */
+function fetchCodeEditorEarly(): (() => void) | undefined {
+	if ((navigator as { connection?: { saveData?: boolean } }).connection?.saveData) return;
+	let stop = whenIdle(() => {
+		stop = keepLoading(
+			() =>
+				codeEditor()
+					.then(monacoOffline)
+					.then((mod) => mod.prepareOffline()),
+			(error) => console.debug("pika: the code editor was not fetched early", error),
+		);
+	});
+	return () => stop();
+}
 
 /** Drops Monaco models for tabs no longer open in `scope` (a no-op until the editor chunk has loaded). */
 export function pruneCodeEditorModels(scope: string, open: ReadonlySet<string>): void {
 	pruneLoadedModels?.(scope, open);
+}
+
+// ProseMirror and Yjs load with the first document.
+const OpenFile = onDemand(() => import("../documents/OpenFile").then((module) => module.default), <EditorLoading />, { name: "The document editor" });
+
+const FILE_VIEW_KEY = "pika-file-view";
+/** Markdown opens as a document, unless the owner chose code the last time. */
+export const showsDocument = (tab: FileTab): boolean => isDocumentPath(tab.path) && (tab.view ?? readLocal(FILE_VIEW_KEY)) !== "code";
+function chooseView(store: EditorStore, key: string, view: FileViewKind): void {
+	writeLocal(FILE_VIEW_KEY, view);
+	store.setView(key, view);
 }
 
 const noop = () => () => {};
@@ -124,7 +164,7 @@ export type FlatTreeRow =
 	| { kind: "file"; key: string; dir: string; depth: number; path: string; entry: DirEntry; open: false }
 	| { kind: "truncated"; key: string; dir: string; depth: number; count: number };
 
-const TREE_ROW_HEIGHT = 26;
+const TREE_ROW_HEIGHT = 28;
 const TREE_NOTICE_HEIGHT = 40;
 const TREE_OVERSCAN = 12;
 
@@ -256,10 +296,10 @@ export function Explorer(props: ExplorerProps) {
 
 	return (
 		<div className="flex min-h-0 flex-1 flex-col" data-explorer="">
-			<div className="flex h-9 shrink-0 items-center gap-1.5 border-b border-line px-2">
+			<div className="flex h-11 shrink-0 items-center gap-1.5 border-b border-line px-2">
 				<button
 					type="button"
-					className="flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded-[4px] px-1.5 text-left text-[13px] font-medium hover:bg-hover"
+					className="flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded-xs px-1.5 text-left text-ui font-medium hover:bg-hover"
 					aria-haspopup="menu"
 					aria-expanded={rootMenu.openFor === "Folder"}
 					aria-label={`Folder: ${homePath(sanitize(root), props.home)}`}
@@ -281,9 +321,9 @@ export function Explorer(props: ExplorerProps) {
 					{...tip("Show another folder")}
 					data-file-root={root}
 				>
-					<Icon name="folder" size={13} className="shrink-0 text-muted" />
+					<Icon name="folder" {...uiIcon(14)} className="shrink-0 text-muted" />
 					<span className="min-w-0 flex-1 truncate">{homePath(sanitize(root), props.home)}</span>
-					<ChevronDown size={12} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth className="shrink-0 text-subtle" aria-hidden="true" />
+					<ChevronDown {...uiIcon(14)} className="shrink-0 text-subtle" />
 				</button>
 				<button
 					type="button"
@@ -293,10 +333,11 @@ export function Explorer(props: ExplorerProps) {
 					onClick={() => props.onHidden(!hidden)}
 					data-show-hidden=""
 				>
-					<Icon name="eye" size={14} />
+					<Icon name="eye" {...uiIcon(14)} />
 					<span className="sr-only">Show dotfiles</span>
 				</button>
 			</div>
+			<ReviewCopies files={files} open={(path) => props.onOpenFile(path, "open")} />
 			<div
 				ref={setScrollEl}
 				className="min-h-0 flex-1 overflow-auto"
@@ -317,7 +358,7 @@ export function Explorer(props: ExplorerProps) {
 						onMenu={onEntryMenu}
 					/>
 				) : (
-					<p className="p-3 text-[13px] text-muted">Not connected.</p>
+					<p className="p-3 text-talk text-muted">Not connected.</p>
 				)}
 			</div>
 			{entryMenu.menu}
@@ -350,7 +391,7 @@ export function ChangesPanel({
 			{connected ? (
 				<ChangesList view={view} home={home} activeKey={activeKey} onOpen={onOpen} onRefresh={onRefresh} scrollEl={scrollEl} />
 			) : (
-				<p className="p-3 text-[13px] text-muted">Not connected.</p>
+				<p className="p-3 text-talk text-muted">Not connected.</p>
 			)}
 		</div>
 	);
@@ -365,6 +406,10 @@ export interface EditorTabBodyProps {
 	tab: EditorTab;
 	/** Every editor key open on the node; Monaco drops the models of others. */
 	keys: readonly string[];
+	/** The node is not connected now. */
+	offline?: boolean;
+	/** The node is too old for files that save by themselves. */
+	codeOnly?: boolean;
 	theme: Theme;
 	/** Optional tab-group ID for split-aware LSP navigation. */
 	sourceGroupId?: string;
@@ -384,6 +429,12 @@ export interface EditorTabBodyProps {
 	onAddReviewComment?: (comment: ReviewComment) => void;
 	/** Refreshes git changes after a single-hunk revert writes to disk. */
 	onRefreshChanges?: () => void;
+	/** For a file in the document editor: its worktree, the agents a remark can go to, and the diff against git. */
+	worktree?: { path: string; branch?: string };
+	fileAgents?: FileAgents;
+	machines?: DocumentMachines;
+	appSidebarVisible?: boolean;
+	onShowDiff?: () => void;
 }
 
 /** The diffs on screen, by `(node, tab key)`, for the diff shortcuts: the one focus is in moves. */
@@ -607,13 +658,13 @@ function VirtualizedFileTree({
 		switch (row.kind) {
 			case "loading":
 				return (
-					<div className="flex h-[26px] items-center text-[12px] text-muted" style={indent} role="status">
+					<div className="flex h-7 items-center text-meta text-muted" style={indent} role="status">
 						Loading…
 					</div>
 				);
 			case "error":
 				return (
-					<div className="py-1 pr-2 text-[12px] text-red" style={indent} data-tree-error={row.dir}>
+					<div className="py-1 pr-2 text-meta text-red" style={indent} data-tree-error={row.dir}>
 						{sanitize(row.error)}{" "}
 						<button type="button" className="underline" onClick={() => void tree?.refresh(row.dir)}>
 							Retry
@@ -622,7 +673,7 @@ function VirtualizedFileTree({
 				);
 			case "unwatched":
 				return (
-					<div className="px-2 py-1 text-[12px] text-muted" data-tree-unwatched="">
+					<div className="px-2 py-1 text-meta text-muted" data-tree-unwatched="">
 						Not watched: changes on the node show after a refresh.{" "}
 						<button type="button" className="underline" onClick={() => void tree?.refresh(row.dir)}>
 							Refresh
@@ -631,13 +682,13 @@ function VirtualizedFileTree({
 				);
 			case "empty":
 				return (
-					<div className="flex h-[26px] items-center text-[12px] text-muted" style={indent}>
+					<div className="flex h-7 items-center text-meta text-muted" style={indent}>
 						{row.onlyDotfiles ? "Only dotfiles" : "Empty"}
 					</div>
 				);
 			case "truncated":
 				return (
-					<div className="py-1 pr-2 text-[12px] text-muted" style={indent} data-tree-truncated={row.dir}>
+					<div className="py-1 pr-2 text-meta text-muted" style={indent} data-tree-truncated={row.dir}>
 						Showing the first {row.count.toLocaleString("en")} entries; the node lists no more of a directory.
 					</div>
 				);
@@ -653,7 +704,7 @@ function VirtualizedFileTree({
 						aria-selected={row.path === activePath}
 						data-active={row.path === activePath ? "true" : undefined}
 						className={cx(
-							"flex h-[26px] w-full items-center gap-1.5 rounded-[4px] pr-2 text-left text-[13px] ws-nav-row",
+							"flex h-7 w-full items-center gap-1.5 rounded-xs pr-2 text-left text-ui ws-nav-row",
 							row.path === activePath && "font-medium",
 						)}
 						style={indent}
@@ -671,9 +722,7 @@ function VirtualizedFileTree({
 						<span className="flex w-3 shrink-0 justify-center text-muted" aria-hidden="true">
 							{folder && (
 								<ChevronRight
-									size={12}
-									strokeWidth={UI_ICON_STROKE}
-									absoluteStrokeWidth
+									{...uiIcon(14)}
 									className={cx("motion-safe:transition-transform", row.open && "rotate-90")}
 								/>
 							)}
@@ -725,7 +774,7 @@ function VirtualizedFileTree({
 }
 
 function Centered({ children }: { children: ReactNode }) {
-	return <div className="flex min-h-0 flex-1 items-center justify-center p-6 text-center text-[13px] text-muted">{children}</div>;
+	return <div className="flex min-h-0 flex-1 items-center justify-center p-6 text-center text-ui text-muted">{children}</div>;
 }
 
 function EditorLoading() {
@@ -739,30 +788,40 @@ function TabBody(
 		diffControl: MutableRefObject<DiffControl | null>;
 	},
 ) {
-	const { tab, store, nodeName } = props;
-	const editor = (
-		<Suspense fallback={<EditorLoading />}>
-			<CodeEditor
-				scope={props.node}
-				tab={tab}
-				open={props.keys}
-				theme={props.theme}
-				{...(props.sourceGroupId ? { sourceGroupId: props.sourceGroupId } : {})}
-				onChange={(key, text) => {
-					store.edit(key, text);
-					props.onEdit?.(key);
-				}}
-				onSave={(key) => void store.save(key)}
-				onClearReveal={(key) => store.clearReveal(key)}
-				{...(props.onSelectionChange ? { onSelectionChange: props.onSelectionChange } : {})}
-				{...(props.onAddToChat ? { onAddToChat: props.onAddToChat } : {})}
-				{...(props.onAddToNewChat ? { onAddToNewChat: props.onAddToNewChat } : {})}
-				{...(props.onFindInFiles ? { onFindInFiles: props.onFindInFiles } : {})}
-				diffInline={props.diffInline}
-				onDiff={props.onDiff}
-			/>
-		</Suspense>
+	const { tab, store, nodeName, codeOnly, node, machines } = props;
+	const asDocument = tab.kind === "file" && showsDocument(tab) && !codeOnly;
+	// A local folder only compiles on its own machine.
+	const ownMachines = useMemo<DocumentMachines | undefined>(() => {
+		if (!machines) return undefined;
+		return {
+			list: machines.list.filter((machine) => machine.id === node),
+			preferredId: node,
+			connect: (id) => (id === node ? machines.connect(id) : undefined),
+		};
+	}, [machines, node]);
+	const renderEditor = (target: EditorTab) => (
+		<CodeEditor
+			scope={props.node}
+			tab={target}
+			open={props.keys}
+			theme={props.theme}
+			{...(props.sourceGroupId ? { sourceGroupId: props.sourceGroupId } : {})}
+			onChange={(key, text, undo) => {
+				store.edit(key, text, undo);
+				props.onEdit?.(key);
+			}}
+			onSave={(key) => void store.save(key)}
+			onClearReveal={(key) => store.clearReveal(key)}
+			onComposing={(key, on) => store.holdDocument(key, on)}
+			{...(props.onSelectionChange ? { onSelectionChange: props.onSelectionChange } : {})}
+			{...(props.onAddToChat ? { onAddToChat: props.onAddToChat } : {})}
+			{...(props.onAddToNewChat ? { onAddToNewChat: props.onAddToNewChat } : {})}
+			{...(props.onFindInFiles ? { onFindInFiles: props.onFindInFiles } : {})}
+			diffInline={props.diffInline}
+			onDiff={props.onDiff}
+		/>
 	);
+	const editor = renderEditor(tab);
 
 	if (tab.kind === "diff") return <DiffBody {...props} tab={tab} editor={editor} />;
 	if (tab.kind === "lsp-target") return <LspTargetBody tab={tab} home={props.home} editor={editor} />;
@@ -787,12 +846,119 @@ function TabBody(
 			</div>
 		);
 	}
+	const branch = props.worktree?.branch ?? tab.document?.branch;
+	if (asDocument) {
+		return (
+			<DocumentBody
+				key={tab.key}
+					store={store}
+					tab={tab}
+					nodeName={nodeName}
+					connected={!props.offline}
+					{...(props.worktree ? { root: props.worktree.path } : {})}
+					{...(branch ? { branch: branch.startsWith("HEAD ") ? branch.slice(0, 12) : branch } : {})}
+					{...(props.fileAgents ? { agents: props.fileAgents } : {})}
+					{...(ownMachines ? { machines: ownMachines } : {})}
+					{...(props.appSidebarVisible !== undefined ? { appSidebarVisible: props.appSidebarVisible } : {})}
+					{...(props.onShowDiff ? { onShowDiff: props.onShowDiff } : {})}
+					comparison={editor}
+					renderComparison={(target) => (target.key === tab.key ? editor : renderEditor(target))}
+					onEdit={() => props.onEdit?.(tab.key)}
+				/>
+		);
+	}
+	const relative = props.worktree?.path && tab.path.startsWith(`${props.worktree.path}/`) ? tab.path.slice(props.worktree.path.length + 1) : homePath(tab.path, props.home);
 	return (
 		<>
-			<FileStatus tab={tab} store={store} nodeName={nodeName} />
+			{isDocumentPath(tab.path) ? (
+				<div className="flex h-11 shrink-0 items-center justify-end gap-2 border-b border-line px-4 max-sm:px-3">
+					<span className="hidden min-w-0 flex-1 truncate font-mono text-meta text-subtle [direction:rtl] max-sm:block" data-file-path="">
+						<bdi>{sanitize(relative)}</bdi>
+					</span>
+					{codeOnly ? (
+						<span className="min-w-0 truncate text-meta text-muted" data-document-needs-update="">
+							Update Pika on {nodeName} to open this file as a document
+						</span>
+					) : (
+						<Button type="button" variant="ghost" size="sm" onClick={() => chooseView(store, tab.key, "document")} data-open-as-document="">
+							Open as document
+						</Button>
+					)}
+				</div>
+			) : (
+				<div className="hidden h-11 shrink-0 items-center border-b border-line px-3 max-sm:flex" data-file-bar="">
+					<span className="min-w-0 flex-1 truncate font-mono text-meta text-subtle [direction:rtl]" data-file-path="">
+						<bdi>{sanitize(relative)}</bdi>
+					</span>
+				</div>
+			)}
+			<FileStatus tab={tab} store={store} nodeName={nodeName} offline={props.offline === true} />
 			{editor}
 		</>
 	);
+}
+
+/** Nothing is said, and the text does not move, for a load that is shorter. */
+const SLOW_MS = 500;
+
+/**
+ * A file as a document. It stays until the code editor is there: "Open as code" changes the view only then, so a
+ * failure takes neither the text nor the place in it. After a failure the view does not change by itself, as the owner
+ * may be writing again.
+ */
+function DocumentBody(props: Omit<OpenFileProps, "onOpenCode" | "codeNotice" | "onShown">) {
+	const { store, tab } = props;
+	const [asked, setAsked] = useState(false);
+	const { value, error, loading } = useLate(codeEditor, asked);
+	const show = () => chooseView(store, tab.key, "code");
+	const here = useRef(false);
+	useEffect(() => {
+		here.current = true;
+		return () => {
+			here.current = false;
+		};
+	}, []);
+	const [slow, setSlow] = useState(false);
+	useEffect(() => {
+		if (!asked) return;
+		const timer = setTimeout(() => setSlow(true), SLOW_MS);
+		return () => {
+			clearTimeout(timer);
+			setSlow(false);
+		};
+	}, [asked]);
+	const openCode = () => {
+		if (codeEditor.getState().value) return show();
+		setAsked(true);
+		codeEditor().then(
+			() => here.current && show(),
+			() => {},
+		);
+	};
+	const notice = !asked || (!error && !slow) ? undefined : (
+		<div
+			role={error ? "alert" : "status"}
+			className={cx("flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2 border-b border-line px-4 py-2 text-ui text-ink", error ? "bg-yellow-soft" : "bg-soft")}
+			data-code-notice={error?.reason ?? (value ? "ready" : "loading")}
+		>
+			<p className="min-w-0 flex-1 basis-[280px]">
+				{error ? `${lateTitle("The code editor", error.reason)}. ${lateDetail(error.reason)}` : value ? "The code editor is loaded now." : "Loading the code editor…"}
+			</p>
+			{error ? (
+				<LateAction reason={error.reason} loading={loading} onRetry={openCode} />
+			) : (
+				value && (
+					<Button type="button" size="sm" variant="outline" onClick={show}>
+						Open as code
+					</Button>
+				)
+			)}
+			<Button type="button" size="sm" variant="ghost" onClick={() => setAsked(false)}>
+				Close
+			</Button>
+		</div>
+	);
+	return <OpenFile {...props} onOpenCode={openCode} codeNotice={notice} onShown={fetchCodeEditorEarly} />;
 }
 
 /** A read-only external/stdlib target tab opened via LSP Go-to-Definition (`RFC-011` §4.3.2 #2). */
@@ -878,18 +1044,18 @@ function DiffBody(props: EditorTabBodyProps & { tab: DiffTab; editor: ReactNode;
 	return (
 		// Focus anywhere in here counts as being in the diff, for its shortcuts.
 		<div className="flex min-h-0 flex-1 flex-col" data-diff-view={tab.key} data-diff-node={props.node}>
-			<div className="flex shrink-0 flex-col border-b border-line px-3 py-1 text-[12px] text-muted" data-diff-header={tab.path}>
+			<div className="flex shrink-0 flex-col border-b border-line px-3 py-1 text-meta text-muted" data-diff-header={tab.path}>
 				<div className="flex min-h-7 items-center gap-2">
 					<div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
 						<span className="max-w-[180px] shrink-0 truncate font-medium text-ink" {...tip(homePath(sanitize(tab.path), props.home))}>
 							{baseName(sanitize(tab.path))}
 						</span>
-						<span className="min-w-0 truncate text-[11px] text-subtle" data-diff-labels="">
+						<span className="min-w-0 truncate text-meta text-subtle" data-diff-labels="">
 							{tab.mode === "untracked" ? "Untracked: every line is new" : `${tab.labels[0]} → ${tab.labels[1]}`}
 							{from && <span title={sanitize(tab.from)}>, renamed from {from}</span>}
 						</span>
 						{showsDiff && diffChanges !== undefined && (
-							<span className="shrink-0 text-[11px] text-subtle tabular-nums" data-diff-count={diffChanges}>
+							<span className="shrink-0 text-meta text-subtle tabular-nums" data-diff-count={diffChanges}>
 								{diffChanges === 1 ? "1 change" : `${diffChanges.toLocaleString("en")} changes`}
 							</span>
 						)}
@@ -905,7 +1071,7 @@ function DiffBody(props: EditorTabBodyProps & { tab: DiffTab; editor: ReactNode;
 									onClick={() => props.diffControl.current?.go("previous")}
 									data-diff-previous=""
 								>
-									<Icon name="arrowDown" size={12} className="rotate-180" />
+									<Icon name="arrowDown" {...uiIcon(14)} className="rotate-180" />
 									<span className="sr-only">Previous change</span>
 								</button>
 								<button
@@ -916,7 +1082,7 @@ function DiffBody(props: EditorTabBodyProps & { tab: DiffTab; editor: ReactNode;
 									onClick={() => props.diffControl.current?.go("next")}
 									data-diff-next=""
 								>
-									<Icon name="arrowDown" size={12} />
+									<Icon name="arrowDown" {...uiIcon(14)} />
 									<span className="sr-only">Next change</span>
 								</button>
 								<Segmented
@@ -931,13 +1097,13 @@ function DiffBody(props: EditorTabBodyProps & { tab: DiffTab; editor: ReactNode;
 								/>
 							</>
 						)}
-						<button type="button" className={cx(BUTTON.quiet, "h-6 px-1.5 text-[12px]")} onClick={() => void store.refreshDiff(tab.key)} data-diff-refresh="">
+						<button type="button" className={cx(BUTTON.quiet, "h-6 px-1.5 text-ui")} onClick={() => void store.refreshDiff(tab.key)} data-diff-refresh="">
 							Refresh
 						</button>
 					</span>
 				</div>
 				{hasReviewRow && (
-					<div className="flex min-h-[26px] items-center gap-1.5 pt-1" data-diff-review-row="">
+					<div className="flex min-h-7 items-center gap-1.5 pt-1" data-diff-review-row="">
 						{hunks.length > 0 && (
 							<DiffHunkInlineControls
 								hunks={hunks}
@@ -968,7 +1134,7 @@ function DiffBody(props: EditorTabBodyProps & { tab: DiffTab; editor: ReactNode;
 				/>
 			)}
 			{revertError && (
-				<div className="shrink-0 border-b border-line bg-red/5 px-3 py-1.5 text-[12px] text-red" role="alert" data-hunk-revert-error="">
+				<div className="shrink-0 border-b border-line bg-red/5 px-3 py-1.5 text-meta text-red" role="alert" data-hunk-revert-error="">
 					{sanitize(revertError)}
 				</div>
 			)}
@@ -1013,7 +1179,7 @@ export type FlatChangeRow =
 	| { kind: "item"; key: string; group: ChangeGroup; change: Change; editorKey: string }
 	| { kind: "truncated"; key: string; count: number };
 
-const CHANGES_ROW_HEIGHT = 26;
+const CHANGES_ROW_HEIGHT = 28;
 const CHANGES_HEADER_HEIGHT = 28;
 const CHANGES_NOTICE_HEIGHT = 36;
 const CHANGES_OVERSCAN = 12;
@@ -1049,7 +1215,7 @@ function ChangeRowButton({ change, editorKey, activeKey, onOpen }: { change: Cha
 		<button
 			type="button"
 			className={cx(
-				"flex w-full items-center gap-2 py-[3px] pr-2 pl-3 text-left text-[13px] hover:bg-hover disabled:cursor-default disabled:opacity-60",
+				"flex w-full items-center gap-2 py-[3px] pr-2 pl-3 text-left text-ui hover:bg-hover disabled:cursor-default disabled:opacity-60",
 				editorKey === activeKey && "bg-hover font-medium",
 			)}
 			{...tip(change.submodule ? `${sanitize(change.relative)} is a submodule; open it as a project of its own` : sanitize(change.relative))}
@@ -1059,12 +1225,12 @@ function ChangeRowButton({ change, editorKey, activeKey, onOpen }: { change: Cha
 			data-change={change.path}
 			data-change-code={change.code}
 		>
-			<span className="w-3 shrink-0 text-center font-mono text-[11px] text-muted" aria-label={codeName(change.code)}>
+			<span className="w-3 shrink-0 text-center font-mono text-meta text-muted" aria-label={codeName(change.code)}>
 				{change.code}
 			</span>
-			<FileTypeIcon path={change.path} size={13} />
+			<FileTypeIcon path={change.path} size={14} />
 			<span className={cx("min-w-0 shrink truncate", change.code === "D" && "line-through")}>{sanitize(baseName(change.relative))}</span>
-			{dir && <span className="min-w-0 flex-1 truncate text-[11px] text-muted">{sanitize(dir)}</span>}
+			{dir && <span className="min-w-0 flex-1 truncate text-meta text-muted">{sanitize(dir)}</span>}
 		</button>
 	);
 }
@@ -1123,7 +1289,7 @@ function VirtualizedChangesBody({
 					if (items.length === 0) return null;
 					return (
 						<section key={group} aria-label={title} data-change-group={group}>
-							<h3 className="px-3 pt-2 pb-0.5 text-[12px] font-semibold text-muted">
+							<h3 className="px-3 pt-2 pb-0.5 text-meta font-semibold text-muted">
 								{title} <span className="tabular-nums">{items.length.toLocaleString("en")}</span>
 							</h3>
 							<ul>
@@ -1141,7 +1307,7 @@ function VirtualizedChangesBody({
 					);
 				})}
 				{view.truncated && (
-					<p className="px-3 py-2 text-[12px] text-muted" data-changes-truncated="">
+					<p className="px-3 py-2 text-talk text-muted" data-changes-truncated="">
 						Showing the first {view.count.toLocaleString("en")} changes; the node lists no more.
 					</p>
 				)}
@@ -1163,7 +1329,7 @@ function VirtualizedChangesBody({
 						style={{ transform: `translateY(${vItem.start}px)` }}
 					>
 						{row.kind === "header" ? (
-							<h3 className="px-3 pt-2 pb-0.5 text-[12px] font-semibold text-muted" data-change-group-header={row.group}>
+							<h3 className="px-3 pt-2 pb-0.5 text-meta font-semibold text-muted" data-change-group-header={row.group}>
 								{row.title} <span className="tabular-nums">{row.count.toLocaleString("en")}</span>
 							</h3>
 						) : row.kind === "item" ? (
@@ -1171,7 +1337,7 @@ function VirtualizedChangesBody({
 								<ChangeRowButton change={row.change} editorKey={row.editorKey} activeKey={activeKey} onOpen={onOpen} />
 							</div>
 						) : (
-							<p className="px-3 py-2 text-[12px] text-muted" data-changes-truncated="">
+							<p className="px-3 py-2 text-talk text-muted" data-changes-truncated="">
 								Showing the first {row.count.toLocaleString("en")} changes; the node lists no more.
 							</p>
 						)}
@@ -1200,15 +1366,15 @@ export function ChangesList({
 }) {
 	if (view.status === "loading") {
 		return (
-			<p className="px-3 py-2 text-[12px] text-muted" role="status">
+			<p className="px-3 py-2 text-talk text-muted" role="status">
 				Loading…
 			</p>
 		);
 	}
-	if (view.status === "not_repo") return <p className="px-3 py-2 text-[13px] text-muted" data-changes-state="not_repo">This folder is not in a git work tree.</p>;
+	if (view.status === "not_repo") return <p className="px-3 py-2 text-talk text-muted" data-changes-state="not_repo">This folder is not in a git work tree.</p>;
 	if (view.status === "failed") {
 		return (
-			<div className="px-3 py-2 text-[12px] text-red" data-changes-state="failed">
+			<div className="px-3 py-2 text-meta text-red" data-changes-state="failed">
 				{sanitize(view.error)}{" "}
 				<button type="button" className="underline" onClick={onRefresh}>
 					Retry
@@ -1218,8 +1384,8 @@ export function ChangesList({
 	}
 	return (
 		<>
-			<div className="flex items-center gap-1.5 px-3 py-1 text-[12px] text-muted">
-				<Icon name="branch" size={12} className="shrink-0" />
+			<div className="flex items-center gap-1.5 px-3 py-1 text-meta text-muted">
+				<Icon name="branch" {...uiIcon(14)} className="shrink-0" />
 				<span className="min-w-0 flex-1 truncate" {...tip(sanitize(view.top))} data-changes-branch={view.branch ?? ""}>
 					{view.branch ? sanitize(view.branch) : "Detached HEAD"} · {homePath(sanitize(view.top), home)}
 				</span>
@@ -1228,7 +1394,7 @@ export function ChangesList({
 				</button>
 			</div>
 			{view.count === 0 ? (
-				<p className="px-3 py-2 text-[13px] text-muted" data-changes-state="clean">
+				<p className="px-3 py-2 text-talk text-muted" data-changes-state="clean">
 					No changes.
 				</p>
 			) : (
@@ -1242,13 +1408,26 @@ const CODE_NAMES: Record<string, string> = { M: "modified", A: "added", D: "dele
 const codeName = (code: string): string => CODE_NAMES[code] ?? code;
 
 /** The line above a file's editor: where it lives, saving, and anything that changed on the node. */
-function FileStatus({ tab, store, nodeName }: { tab: FileTab; store: EditorStore; nodeName: string }) {
+function FileStatus({ tab, store, nodeName, offline }: { tab: FileTab; store: EditorStore; nodeName: string; offline: boolean }) {
 	const disk = tab.disk;
 	const name = sanitize(tab.name);
+	if (tab.document) {
+		// It saves by itself, about every second while one types: only what goes wrong is worth a line.
+		return (
+			<>
+				<DocumentDiskBar tab={tab} store={store} nodeName={sanitize(nodeName)} connected={!offline} />
+				{(tab.saveError || offline) && (
+					<div className="flex h-7 shrink-0 items-center border-b border-line px-3 text-meta text-red" role="alert" data-save-error="">
+						{offline ? `${sanitize(nodeName)} is offline` : `Not saved: ${sanitize(tab.saveError)}`}
+					</div>
+				)}
+			</>
+		);
+	}
 	return (
 		<>
 			{disk && (
-				<div className="shrink-0 border-b border-ink bg-soft px-3 py-2 text-[13px]" role="alert" data-disk-change={disk.kind}>
+				<div className="shrink-0 border-b border-ink bg-soft px-3 py-2 text-ui" role="alert" data-disk-change={disk.kind}>
 					<p>
 						{disk.kind === "deleted"
 							? `${name} was deleted on ${nodeName}. Saving writes it again.`
@@ -1270,8 +1449,7 @@ function FileStatus({ tab, store, nodeName }: { tab: FileTab; store: EditorStore
 						</div>
 					)}
 					{tab.compare && disk.kind !== "deleted" && (
-						<div className="mt-1 text-[12px] text-muted">
-							Left: the file on {nodeName}. Right: your buffer, still editable.
+						<div className="mt-1 text-meta text-muted">
 							{tab.body.kind === "text" && disk.hasLeadingBom !== undefined && disk.hasLeadingBom !== tab.body.hasLeadingBom && (
 								<span className="ml-2 text-ink" data-compare-bom-change="">
 									({disk.hasLeadingBom ? "UTF-8 BOM added on disk" : "UTF-8 BOM removed on disk"})
@@ -1282,7 +1460,7 @@ function FileStatus({ tab, store, nodeName }: { tab: FileTab; store: EditorStore
 				</div>
 			)}
 			{(tab.saveError || tab.saving || !tab.watched) && (
-				<div className="flex h-7 shrink-0 items-center gap-3 border-b border-line px-3 text-[12px] text-muted">
+				<div className="flex h-7 shrink-0 items-center gap-3 border-b border-line px-3 text-meta text-muted">
 					{tab.saving && <span role="status">Saving…</span>}
 					{tab.saveError && (
 						<span className="text-red" role="alert" data-save-error="">
