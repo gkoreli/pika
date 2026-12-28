@@ -446,24 +446,14 @@ pub fn fold_session_lines_with_prices(
 
                 let mut pre_marked_private_parts: BTreeSet<u16> = BTreeSet::new();
                 for tc in tool_calls {
-                    let prev = catalog::get_stream_tool_call_compat(
-                        tx,
-                        stream_id,
-                        &tc.call_id,
-                        tc.legacy_call_id.as_deref(),
-                    )?;
+                    let prev = catalog::get_stream_tool_call(tx, stream_id, &tc.call_id)?;
                     let already_memory = prev.as_ref().is_some_and(|p| {
                         p.is_memory || p.name.as_deref().is_some_and(is_memory_tool)
                     });
                     let already_arena = prev
                         .as_ref()
                         .is_some_and(|p| p.name.as_deref().is_some_and(is_arena_tool))
-                        || catalog::is_stream_arena_call_compat(
-                            tx,
-                            stream_id,
-                            &tc.call_id,
-                            tc.legacy_call_id.as_deref(),
-                        )?;
+                        || catalog::is_stream_arena_call(tx, stream_id, &tc.call_id)?;
                     let eff_is_arena = tc.is_arena || already_arena;
                     if (tc.is_memory || already_memory || eff_is_arena)
                         && let Some(p) = tc.part
@@ -528,7 +518,6 @@ pub fn fold_session_lines_with_prices(
             }
             SessionLineFact::ToolResult {
                 call_id: Some(call_id),
-                legacy_call_id,
                 tool_name,
                 is_error,
                 nested_memory: is_nested_mem,
@@ -536,23 +525,18 @@ pub fn fold_session_lines_with_prices(
                 nested_call_ids,
                 ..
             } => {
-                let prev = catalog::get_stream_tool_call_compat(
-                    tx,
-                    stream_id,
-                    call_id,
-                    legacy_call_id.as_deref(),
-                )?;
+                let prev = catalog::get_stream_tool_call(tx, stream_id, call_id)?;
                 let mut nested_mem_by_call_id = false;
                 let mut nested_arena_by_call_id = false;
                 for ncid in nested_call_ids {
-                    if catalog::get_stream_tool_call_compat(tx, stream_id, ncid, None)?
+                    if catalog::get_stream_tool_call(tx, stream_id, ncid)?
                         .is_some_and(|p| {
                             p.is_memory || p.name.as_deref().is_some_and(is_memory_tool)
                         })
                     {
                         nested_mem_by_call_id = true;
                     }
-                    if catalog::is_stream_arena_call_compat(tx, stream_id, ncid, None)? {
+                    if catalog::is_stream_arena_call(tx, stream_id, ncid)? {
                         nested_arena_by_call_id = true;
                     }
                 }
@@ -568,12 +552,7 @@ pub fn fold_session_lines_with_prices(
                 let prev_is_arena = prev
                     .as_ref()
                     .is_some_and(|p| p.name.as_deref().is_some_and(is_arena_tool))
-                    || catalog::is_stream_arena_call_compat(
-                        tx,
-                        stream_id,
-                        call_id,
-                        legacy_call_id.as_deref(),
-                    )?;
+                    || catalog::is_stream_arena_call(tx, stream_id, call_id)?;
                 let effective_is_memory = own_is_memory || prev_is_memory;
                 let effective_is_arena = own_is_arena || prev_is_arena;
                 if effective_is_memory || effective_is_arena {
@@ -630,11 +609,11 @@ pub fn fold_session_lines_with_prices(
             } => {
                 let mut nested_priv_by_call_id = false;
                 for ncid in nested_call_ids {
-                    if catalog::get_stream_tool_call_compat(tx, stream_id, ncid, None)?
+                    if catalog::get_stream_tool_call(tx, stream_id, ncid)?
                         .is_some_and(|p| {
                             p.is_memory || p.name.as_deref().is_some_and(is_memory_tool)
                         })
-                        || catalog::is_stream_arena_call_compat(tx, stream_id, ncid, None)?
+                        || catalog::is_stream_arena_call(tx, stream_id, ncid)?
                     {
                         nested_priv_by_call_id = true;
                         break;

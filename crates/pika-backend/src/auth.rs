@@ -1,11 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use pika_core::catalog::{
-    JoinTicketRow, OwnerTokenRow, PkceCodeRow, check_rate_limit, delete_owner_token,
-    delete_rate_limit, delete_setting, get_blob_setting, get_node_by_token_hash,
-    get_owner_token_by_hash, insert_join_ticket, insert_owner_token, insert_pkce_code,
-    prune_expired_join_tickets, prune_expired_pkce_codes, prune_rate_limits_with_prefix,
-    record_rate_limit_hit, refund_rate_limit_hit, set_blob_setting, take_pkce_code,
+    JoinTicketRow, OwnerTokenRow, PkceCodeRow, delete_owner_token, delete_rate_limit,
+    delete_setting, get_blob_setting, get_node_by_token_hash, get_owner_token_by_hash,
+    insert_join_ticket, insert_owner_token, insert_pkce_code, prune_expired_join_tickets,
+    prune_expired_pkce_codes, prune_rate_limits_with_prefix, set_blob_setting, take_pkce_code,
     touch_owner_token,
 };
 use pika_core::sql_params;
@@ -183,8 +182,9 @@ pub struct WorkerConfig {
     pub cloud_conv_drain_mode: bool,
     pub cloud_conv_insecure: bool,
     pub cloud_conv_secret: Option<String>,
-    pub cloud_conv_secret_next: Option<String>,
-    pub cloud_conv_send_key: crate::cloud_auth::HmacKeyId,
+    /// Cloud documents (`workers/pika-docs`). Only the Cloudflare edge can turn this on.
+    pub documents_enabled: bool,
+    pub documents_secret: Option<String>,
 }
 
 impl WorkerConfig {
@@ -203,8 +203,6 @@ impl WorkerConfig {
     pub fn cloud_conv_secrets(&self) -> crate::cloud_auth::CloudConvSecrets {
         crate::cloud_auth::CloudConvSecrets {
             primary: self.cloud_conv_secret.clone(),
-            next: self.cloud_conv_secret_next.clone(),
-            send_key: self.cloud_conv_send_key,
         }
     }
 }
@@ -260,8 +258,8 @@ impl Default for WorkerConfig {
             cloud_conv_drain_mode: false,
             cloud_conv_insecure: false,
             cloud_conv_secret: None,
-            cloud_conv_secret_next: None,
-            cloud_conv_send_key: crate::cloud_auth::HmacKeyId::Primary,
+            documents_enabled: false,
+            documents_secret: None,
         }
     }
 }
@@ -714,6 +712,19 @@ pub fn check_api_v1_origin_csrf(
     Ok(())
 }
 
+/// The handshake of a WebSocket that a cookie signs in. It is a `GET`, but browsers send cookies along with it from any
+/// site and always name the page in `Origin`, so unlike for other requests a missing `Origin` is refused.
+pub fn check_cookie_ws_origin(
+    origin_hdr: Option<&str>,
+    host_hdr: Option<&str>,
+    is_https: bool,
+) -> Result<(), AuthError> {
+    if origin_hdr.is_none() {
+        return Err(AuthError::new(403, "forbidden_origin"));
+    }
+    is_same_origin(origin_hdr, None, host_hdr, is_https)
+}
+
 /// Stage-3 strictly header-only `Content-Type: application/json` validation (`415`).
 pub fn check_json_content_type(content_type: Option<&str>) -> Result<(), AuthError> {
     let ct = content_type.unwrap_or("").trim();
@@ -904,9 +915,8 @@ pub struct LoginRequest {
 }
 
 enum LoginAttempt {
-    /// Counted in both limits, and in the global counter's window that started at
-    /// `global_window_start_ms`.
-    Counted { global_window_start_ms: i64 },
+    /// Counted in both sliding limits.
+    Counted,
     /// A limit is exhausted; nothing was written.
     Refused { retry_after_secs: u64 },
 }
@@ -946,11 +956,7 @@ fn check_login_attempts(
         .filter(|remaining_ms| *remaining_ms > 0))
 }
 
-/// Counts a login attempt in the client's and the global limit, unless one of them is exhausted.
-///
-/// The rows of the single attempts make both intervals slide. An earlier build that shares the
-/// database knows only the fixed-window counters under the limit keys themselves, so these are
-/// still written, and refuse as well.
+/// Counts a login attempt in the client's and the global sliding limit, unless one is exhausted.
 fn count_login_attempt(
     tx: &mut dyn MetaTx,
     ip_rl_key: &str,
@@ -964,9 +970,7 @@ fn count_login_attempt(
         (ip_rl_key, LOGIN_IP_WINDOW_MS, ip_max),
         (RL_LOGIN_GLOBAL, LOGIN_GLOBAL_WINDOW_MS, global_max),
     ] {
-        longest_wait_ms = longest_wait_ms
-            .max(check_login_attempts(tx, key, now, window_ms, max)?)
-            .max(check_rate_limit(tx, key, now, window_ms, max)?);
+        longest_wait_ms = longest_wait_ms.max(check_login_attempts(tx, key, now, window_ms, max)?);
     }
     if let Some(ms) = longest_wait_ms {
         return Ok(LoginAttempt::Refused {
@@ -974,8 +978,6 @@ fn count_login_attempt(
         });
     }
 
-    // Each kind of attempt goes after its own window. The first pattern also matches the counters
-    // of the clients; the global counter stays.
     prune_rate_limits_with_prefix(tx, "login:ip:%", now.saturating_sub(LOGIN_IP_WINDOW_MS))?;
     prune_rate_limits_with_prefix(
         tx,
@@ -988,11 +990,7 @@ fn count_login_attempt(
             sql_params!(login_attempt_key(key, attempt_id), now),
         )?;
     }
-    record_rate_limit_hit(tx, ip_rl_key, now, LOGIN_IP_WINDOW_MS)?;
-    let global = record_rate_limit_hit(tx, RL_LOGIN_GLOBAL, now, LOGIN_GLOBAL_WINDOW_MS)?;
-    Ok(LoginAttempt::Counted {
-        global_window_start_ms: global.window_start_ms,
-    })
+    Ok(LoginAttempt::Counted)
 }
 
 /// Clears the client's failures and takes the successful attempt itself out of the global limit.
@@ -1000,15 +998,13 @@ fn take_back_login_attempt(
     tx: &mut dyn MetaTx,
     ip_rl_key: &str,
     attempt_id: &str,
-    global_window_start_ms: i64,
 ) -> anyhow::Result<()> {
     tx.execute(
         "DELETE FROM rate_limits WHERE key >= ?1 AND key < ?2",
         &login_attempt_range(ip_rl_key),
     )?;
     delete_rate_limit(tx, &login_attempt_key(RL_LOGIN_GLOBAL, attempt_id))?;
-    delete_rate_limit(tx, ip_rl_key)?;
-    refund_rate_limit_hit(tx, RL_LOGIN_GLOBAL, global_window_start_ms)
+    Ok(())
 }
 
 /// Deletes every login attempt and counter, so that a restart of the native server lifts both
@@ -1047,11 +1043,11 @@ pub fn handle_login<M: Meta>(
     let ip_rl_key = format!("{RL_LOGIN_IP_PREFIX}{}", limiter_key(client_addr));
     let attempt_id = id_gen.next_ulid(now);
 
-    let global_window_start_ms = match meta
+    match meta
         .tx(|tx| count_login_attempt(tx, &ip_rl_key, &attempt_id, now))
         .map_err(|_| AuthError::new(500, "internal_error"))?
     {
-        LoginAttempt::Counted { global_window_start_ms } => global_window_start_ms,
+        LoginAttempt::Counted => {}
         LoginAttempt::Refused { retry_after_secs } => {
             return Err(AuthError::too_many(retry_after_secs));
         }
@@ -1074,7 +1070,7 @@ pub fn handle_login<M: Meta>(
     let sid_clone = id_hash.clone();
 
     meta.tx(|tx| {
-        take_back_login_attempt(tx, &ip_rl_key, &attempt_id, global_window_start_ms)?;
+        take_back_login_attempt(tx, &ip_rl_key, &attempt_id)?;
         tx.execute(
             "INSERT INTO auth_sessions (id_hash, created_at, last_seen_at, expires_at, user_agent, ip) VALUES (?1, ?2, ?2, ?3, ?4, ?5)",
             &[
@@ -1733,6 +1729,15 @@ mod tests {
         assert!(validate_loopback_redirect_uri("http://127.0.0.1:42000/callback?x=1").is_err());
         assert!(validate_loopback_redirect_uri("http://127.0.0.1:42000/callback#frag").is_err());
         assert!(validate_loopback_redirect_uri("http://127.0.0.1:42000/other").is_err());
+    }
+
+    #[test]
+    fn a_websocket_with_a_cookie_needs_the_origin_of_the_page() {
+        let check = |origin| check_cookie_ws_origin(origin, Some("pika.example"), true).map_err(|e| e.status);
+        assert_eq!(check(Some("https://pika.example")), Ok(()));
+        for origin in [None, Some("null"), Some("https://evil.example"), Some("http://pika.example")] {
+            assert_eq!(check(origin), Err(403), "{origin:?}");
+        }
     }
 
     #[test]

@@ -1,5 +1,5 @@
 //! The login limits hold in every interval: an attempt counts for the 15 minutes and the hour that
-//! follow it, wherever they start, and the counters of an earlier build still refuse.
+//! follow it, wherever they start.
 
 mod common;
 
@@ -21,12 +21,9 @@ use pika_backend::auth::{
     AuthError, AuthMode, BackendConfig, RL_LOGIN_GLOBAL, SETTING_PASSWORD_HASH, handle_login,
     hash_password_pbkdf2,
 };
-use pika_core::catalog::{
-    check_rate_limit, delete_rate_limit, init_schema, prune_rate_limits_with_prefix,
-    record_rate_limit_hit, refund_rate_limit_hit, set_blob_setting,
-};
+use pika_core::catalog::{init_schema, set_blob_setting};
 use pika_core::traits::{
-    Clock, IdGen, Meta, MetaRead, QueryTagCounters, SqlRowCounts, with_query_tag_counters,
+    Clock, IdGen, Meta, QueryTagCounters, SqlRowCounts, with_query_tag_counters,
 };
 use pika_core::util::sha256_hex;
 use serde_json::json;
@@ -143,11 +140,6 @@ impl Db {
             .with_immediate_tx(|tx| Ok(tx.execute_batch(sql)?))
             .unwrap();
     }
-
-    /// Leaves only the rows of single attempts, so that they alone decide.
-    fn drop_counters(&self) {
-        self.execute("DELETE FROM rate_limits WHERE instr(key, '#') = 0");
-    }
 }
 
 fn rows_of(meta: &RusqliteMeta) -> Rows {
@@ -235,32 +227,7 @@ fn audit_41_the_global_limit_holds_in_an_hour_that_begins_later() {
 }
 
 #[test]
-fn audit_41_counters_of_an_earlier_build_still_refuse() {
-    for (key, count, secs) in [(CLIENT_KEY, 5, 840), (RL_LOGIN_GLOBAL, 100, 3_540)] {
-        let db = Db::new();
-        db.write(key, count, START - MINUTE);
-        let before = db.rows();
-        for guess in [password(), "wrong".to_owned()] {
-            assert_eq!(db.login(CLIENT, START, &guess), Login::Refused(secs), "{key}");
-        }
-        assert_eq!(db.rows(), before, "{key}");
-    }
-}
-
-#[test]
-fn audit_41_failures_counted_by_two_builds_add_up() {
-    let db = Db::new();
-    db.write(CLIENT_KEY, 3, START - MINUTE);
-    db.write(RL_LOGIN_GLOBAL, 3, START - MINUTE);
-    db.fail(CLIENT, START);
-    db.fail(CLIENT, START);
-    let rows = db.rows();
-    assert_eq!((rows[CLIENT_KEY], rows[RL_LOGIN_GLOBAL]), ((5, START - MINUTE), (5, START - MINUTE)));
-    assert_eq!(db.guess(CLIENT, START), Login::Refused(840));
-}
-
-#[test]
-fn audit_41_a_failure_stores_one_row_per_limit_and_both_counters() {
+fn audit_41_a_failure_stores_one_row_per_limit() {
     let db = Db::new();
     for i in 0..3 {
         db.fail(CLIENT, START + i);
@@ -270,16 +237,12 @@ fn audit_41_a_failure_stores_one_row_per_limit_and_both_counters() {
     assert_eq!(of_client.values().copied().collect::<Vec<_>>(), [START, START + 1, START + 2]);
     assert!(of_client.keys().all(|id| id.len() == 26), "{of_client:?}");
     assert_eq!(attempts(&rows, RL_LOGIN_GLOBAL), of_client, "both rows of an attempt share its id");
-    assert_eq!((rows[CLIENT_KEY], rows[RL_LOGIN_GLOBAL]), ((3, START), (3, START)));
-    assert_eq!(rows.len(), 8);
+    assert_eq!(rows.len(), 6);
 }
 
 #[test]
 fn audit_41_a_login_leaves_every_row_of_other_clients() {
     let db = Db::new();
-    // One client that only an earlier build counted, and two with rows of their own.
-    db.write("login:ip:198.51.100.200", 5, START - MINUTE);
-    db.write(RL_LOGIN_GLOBAL, 5, START - MINUTE);
     for (i, other) in ["203.0.113.70", "203.0.113.8"].iter().enumerate() {
         db.fail(other, START + i as i64);
     }
@@ -290,10 +253,9 @@ fn audit_41_a_login_leaves_every_row_of_other_clients() {
     let mut expected = db.rows();
     assert_eq!(db.login(CLIENT, START + MINUTE, &password()), Login::Accepted);
     // Its earlier failures stay in the global limit; only the attempt itself is taken back.
-    expected.retain(|key, _| key != CLIENT_KEY && !key.starts_with(&format!("{CLIENT_KEY}#")));
+    expected.retain(|key, _| !key.starts_with(&format!("{CLIENT_KEY}#")));
     assert_eq!(db.rows(), expected);
     assert_eq!(attempts(&expected, RL_LOGIN_GLOBAL).len(), 5);
-    assert_eq!(expected[RL_LOGIN_GLOBAL], (10, START - MINUTE));
 
     for i in 0..5 {
         db.fail(CLIENT, START + 2 * MINUTE + i);
@@ -313,7 +275,6 @@ fn audit_41_an_attempt_whose_session_cannot_be_stored_keeps_its_rows() {
     let rows = db.rows();
     for limit in [CLIENT_KEY, RL_LOGIN_GLOBAL] {
         assert_eq!(attempts(&rows, limit).into_values().collect::<Vec<_>>(), [START], "{limit}");
-        assert_eq!(rows[limit], (1, START), "{limit}");
     }
 }
 
@@ -425,151 +386,8 @@ fn audit_41_generated_logins_match_a_model_of_the_limits() {
     assert!(reached.iter().all(|n| *n >= 20), "{reached:?}");
 }
 
-/// The longest wait of the two fixed-window counters, the only limits an earlier build knows.
-fn wait_of_counters(
-    r: &dyn MetaRead,
-    client_key: &str,
-    now: i64,
-) -> anyhow::Result<Option<i64>> {
-    let client = check_rate_limit(r, client_key, now, CLIENT_WINDOW, CLIENT_MAX as i64)?;
-    let all = check_rate_limit(r, RL_LOGIN_GLOBAL, now, HOUR, GLOBAL_MAX as i64)?;
-    Ok(client.max(all))
-}
-
-/// One login as the build that stored only counters handles it. Returns whether it was checked.
-fn login_by_earlier_build(meta: &RusqliteMeta, client_key: &str, now: i64, correct: bool) -> bool {
-    meta.tx(|tx| {
-        if wait_of_counters(tx, client_key, now)?.is_some() {
-            return Ok(false);
-        }
-        prune_rate_limits_with_prefix(tx, "login:ip:%", now - CLIENT_WINDOW)?;
-        record_rate_limit_hit(tx, client_key, now, CLIENT_WINDOW)?;
-        let global = record_rate_limit_hit(tx, RL_LOGIN_GLOBAL, now, HOUR)?;
-        if correct {
-            delete_rate_limit(tx, client_key)?;
-            refund_rate_limit_hit(tx, RL_LOGIN_GLOBAL, global.window_start_ms)?;
-        }
-        Ok(true)
-    })
-    .unwrap()
-}
-
 fn window_of(limit: &str) -> i64 {
     if limit == RL_LOGIN_GLOBAL { HOUR } else { CLIENT_WINDOW }
-}
-
-/// How long the stored attempts, as `(limit, time)`, refuse for `limit`.
-fn wait_of_attempts(stored: &[(String, i64)], limit: &str, max: usize, now: i64) -> Option<i64> {
-    let mut waits: Vec<i64> = stored
-        .iter()
-        .filter(|(of, _)| of == limit)
-        .map(|(_, time)| time + window_of(limit) - now)
-        .filter(|wait| *wait > 0)
-        .collect();
-    waits.sort_unstable();
-    // One guess is allowed as soon as fewer than `max` attempts are left.
-    waits.len().checked_sub(max).map(|surplus| waits[surplus])
-}
-
-/// Two builds share a database, and the clock jumps both ways. The attempts have to match the rules
-/// row for row, and the counters those of a second database that only the earlier build writes.
-#[test]
-fn audit_41_two_builds_and_a_jumping_clock_leave_exactly_the_expected_rows() {
-    let (mut accepted, mut only_attempts, mut only_counters, mut both, mut back) = (0, 0, 0, 0, 0);
-    for seed in [1, 2] {
-        let (db, earlier, mut random) = (Db::new(), Db::new(), Random(seed));
-        let mut stored: Vec<(String, i64)> = Vec::new();
-        let mut now = START;
-        for step in 0..1_200 {
-            now += match random.below(80) {
-                0 => {
-                    back += 1;
-                    -random.millis(20 * MINUTE)
-                }
-                // To the millisecond in which an attempt leaves its limit, or the one before.
-                1..=4 => {
-                    let of_client = random.below(2) == 0;
-                    let next = stored.iter().find(|(limit, time)| {
-                        (limit != RL_LOGIN_GLOBAL) == of_client && time + window_of(limit) > now
-                    });
-                    let left = next.map_or(0, |(limit, time)| time + window_of(limit) - now);
-                    (left - random.millis(2)).max(0)
-                }
-                5..=8 => random.millis(5 * MINUTE),
-                9..=28 => random.millis(MINUTE),
-                29..=50 => random.millis(2 * SECOND),
-                _ => 0,
-            };
-            let client = client(random.below(16).min(random.below(16)) as usize);
-            let client_key = format!("login:ip:{client}");
-            let correct = random.below(8) == 0;
-            let at = format!("seed {seed}, step {step}, {client} at {}", now - START);
-
-            if random.below(4) == 0 {
-                let checked = login_by_earlier_build(&earlier.meta, &client_key, now, correct);
-                assert_eq!(
-                    login_by_earlier_build(&db.meta, &client_key, now, correct),
-                    checked,
-                    "{at}"
-                );
-                if checked {
-                    // Its pattern for the clients' counters also matches their attempts.
-                    stored.retain(|(limit, time)| {
-                        limit == RL_LOGIN_GLOBAL || now - time < CLIENT_WINDOW
-                    });
-                }
-            } else {
-                let by_attempts = wait_of_attempts(&stored, &client_key, CLIENT_MAX, now)
-                    .max(wait_of_attempts(&stored, RL_LOGIN_GLOBAL, GLOBAL_MAX, now));
-                let by_counters =
-                    earlier.meta.read(|r| wait_of_counters(r, &client_key, now)).unwrap();
-                let expected = match by_attempts.max(by_counters) {
-                    Some(ms) => Login::Refused((ms as u64).div_ceil(1_000)),
-                    None if correct => Login::Accepted,
-                    None => Login::Wrong,
-                };
-                let guess = if correct { password() } else { "wrong".to_owned() };
-                assert_eq!(db.login(&client, now, &guess), expected, "{at}");
-
-                match (by_attempts, by_counters) {
-                    (Some(_), None) => only_attempts += 1,
-                    (None, Some(_)) => only_counters += 1,
-                    (Some(_), Some(_)) => both += 1,
-                    (None, None) => {
-                        assert!(login_by_earlier_build(&earlier.meta, &client_key, now, correct));
-                        stored.retain(|(limit, time)| now - time < window_of(limit));
-                        if correct {
-                            stored.retain(|(limit, _)| *limit != client_key);
-                            accepted += 1;
-                        } else {
-                            stored.push((client_key, now));
-                            stored.push((RL_LOGIN_GLOBAL.to_owned(), now));
-                        }
-                    }
-                }
-            }
-
-            let mut counters = db.rows();
-            let mut found = Vec::new();
-            for (key, (count, time)) in &counters {
-                if let Some((limit, id)) = key.split_once('#') {
-                    assert_eq!(*count, 1, "{at}: {key}");
-                    let global = counters.get(&format!("{RL_LOGIN_GLOBAL}#{id}"));
-                    assert_eq!(global, Some(&(1, *time)), "{at}: {key}");
-                    found.push((limit.to_owned(), *time));
-                }
-            }
-            counters.retain(|key, _| !key.contains('#'));
-            let mut expected = stored.clone();
-            expected.sort_unstable();
-            found.sort_unstable();
-            assert_eq!(found, expected, "{at}");
-            assert_eq!(counters, earlier.rows(), "{at}");
-            assert!(found.len() <= 2 * GLOBAL_MAX, "{at}: {} attempts", found.len());
-        }
-    }
-    let reached = [accepted, only_attempts, only_counters, both, back];
-    assert!(reached.iter().all(|n| *n >= 20), "{reached:?}");
 }
 
 #[test]
@@ -638,8 +456,6 @@ fn audit_41_overlapping_logins_take_back_only_their_own_attempts() {
     assert_eq!(times(CLIENT_KEY), BTreeSet::new());
     assert_eq!(times("login:ip:203.0.113.70"), BTreeSet::from([START + 5]));
     assert_eq!(times(RL_LOGIN_GLOBAL), BTreeSet::from([START, START + 2, START + 4, START + 5]));
-    assert_eq!(rows.get(CLIENT_KEY), None);
-    assert_eq!(rows[RL_LOGIN_GLOBAL], (4, START));
 }
 
 /// Draws the same random part for every id.
@@ -698,31 +514,18 @@ fn audit_41_the_longest_wait_is_reported() {
     let global_ages = [(0, 0), (MINUTE, 3_540), (50 * MINUTE, 600), (59 * MINUTE, 60)];
     let db = Db::new();
     for client_rows in client_ages {
-        for client_counter in client_ages {
-            for global_rows in global_ages {
-                for global_counter in global_ages {
-                    db.execute("DELETE FROM rate_limits");
-                    for (limit, max, (age, secs)) in [
-                        (CLIENT_KEY, CLIENT_MAX, client_rows),
-                        (RL_LOGIN_GLOBAL, GLOBAL_MAX, global_rows),
-                    ] {
-                        db.write_attempts(limit, if secs > 0 { max } else { 0 }, START - age);
-                    }
-                    for (limit, max, (age, secs)) in [
-                        (CLIENT_KEY, CLIENT_MAX, client_counter),
-                        (RL_LOGIN_GLOBAL, GLOBAL_MAX, global_counter),
-                    ] {
-                        if secs > 0 {
-                            db.write(limit, max as i64, START - age);
-                        }
-                    }
-                    let waits = [client_rows, client_counter, global_rows, global_counter];
-                    let longest = waits.iter().map(|(_, secs)| *secs).max().unwrap();
-                    let expected =
-                        if longest > 0 { Login::Refused(longest) } else { Login::Wrong };
-                    assert_eq!(db.guess(CLIENT, START), expected, "{waits:?}");
-                }
+        for global_rows in global_ages {
+            db.execute("DELETE FROM rate_limits");
+            for (limit, max, (age, secs)) in [
+                (CLIENT_KEY, CLIENT_MAX, client_rows),
+                (RL_LOGIN_GLOBAL, GLOBAL_MAX, global_rows),
+            ] {
+                db.write_attempts(limit, if secs > 0 { max } else { 0 }, START - age);
             }
+            let waits = [client_rows, global_rows];
+            let longest = waits.iter().map(|(_, secs)| *secs).max().unwrap();
+            let expected = if longest > 0 { Login::Refused(longest) } else { Login::Wrong };
+            assert_eq!(db.guess(CLIENT, START), expected, "{waits:?}");
         }
     }
 }
@@ -784,7 +587,7 @@ fn audit_41_an_attempt_prunes_only_rows_that_no_longer_count() {
         assert_eq!(after.get(key), stays.then_some(&(1, START - age)), "{key}");
     }
     let kept = rows.iter().filter(|(_, _, stays)| *stays).count();
-    assert_eq!(after.len(), kept + 4, "the attempt adds two rows and two counters: {after:?}");
+    assert_eq!(after.len(), kept + 2, "the attempt adds two rows: {after:?}");
 }
 
 #[test]
@@ -795,8 +598,6 @@ fn audit_41_a_clock_that_goes_back_does_not_open_the_limits() {
     }
     let back = START - 10 * MINUTE;
     assert_eq!(db.guess(CLIENT, back), Login::Refused(1_500));
-    db.drop_counters();
-    assert_eq!(db.guess(CLIENT, back), Login::Refused(1_500), "by the rows alone");
     db.write_attempts(RL_LOGIN_GLOBAL, 95, START);
     assert_eq!(db.guess("203.0.113.8", back), Login::Refused(4_200), "by the global rows alone");
     db.fail(CLIENT, START + HOUR);
@@ -815,7 +616,6 @@ fn audit_41_clients_are_told_apart_by_their_whole_address() {
         for i in 0..5 {
             db.fail(if i % 2 == 0 { full } else { same }, START);
         }
-        db.drop_counters();
         for address in [full, same] {
             assert_eq!(db.guess(address, START), Login::Refused(900), "{address}");
         }
@@ -823,7 +623,6 @@ fn audit_41_clients_are_told_apart_by_their_whole_address() {
             db.fail(other, START);
             assert_eq!(db.login(other, START, &password()), Login::Accepted, "{other}");
         }
-        db.drop_counters();
         assert_eq!(db.guess(full, START), Login::Refused(900), "{full} after other logins");
     }
 }
@@ -867,7 +666,6 @@ async fn audit_41_a_correct_login_dropped_during_its_check_keeps_its_rows() {
     let of_client = attempts(&rows, CLIENT_KEY);
     assert_eq!(of_client.len(), 1);
     assert_eq!(attempts(&rows, RL_LOGIN_GLOBAL), of_client);
-    assert_eq!((rows[CLIENT_KEY].0, rows[RL_LOGIN_GLOBAL].0), (1, 1));
     rt.shutdown().await;
 }
 

@@ -1184,9 +1184,7 @@ pub fn redact_entries_batch_private(
         for item in &mut items {
             scope.content(&mut item.raw);
         }
-        // Page-scoped: an overflowing page fails closed (`503 scope_limit_exceeded`), never
-        // emitting partially scrubbed entries.
-        scope.finish()?;
+        scope.finish();
         for item in &mut items {
             truncate_strings(&mut item.raw);
         }
@@ -1196,9 +1194,6 @@ pub fn redact_entries_batch_private(
 }
 
 /// Redacts one raw JSONL line using the unified zero-DOM streaming scanner (`RFC-007` §3.2.2).
-///
-/// Line-scoped and fail-closed (`RFC-009` §3.3): a discovery overflow
-/// ([`CoreError::ScopeLimitExceeded`]) or scrub failure propagates instead of collapsing to `""`.
 pub fn redact_raw_line(line: &str, memory_calls: &BTreeSet<String>) -> CoreResult<String> {
     redact_raw_line_private(line, memory_calls, &BTreeSet::new())
 }
@@ -1210,7 +1205,7 @@ pub fn redact_raw_line_private(
     arena_calls: &BTreeSet<String>,
 ) -> CoreResult<String> {
     let mut scope = PikaScope::new();
-    scope.discover(line)?;
+    scope.discover(line);
     scope.scrub_line_private(line, memory_calls, arena_calls)
 }
 
@@ -1232,13 +1227,12 @@ pub fn redact_raw_line_streaming_private<W: std::io::Write>(
     out: &mut W,
 ) -> CoreResult<()> {
     let mut scope = PikaScope::new();
-    scope.discover(line)?;
+    scope.discover(line);
     scope.scrub_line_streaming_private(line, memory_calls, arena_calls, out)
 }
 
 /// Two-pass streaming redaction over an entire [`ReadPin`] (`RFC-007` §3.2.1):
-/// - Pass 1 streams single `.pjl` frames through [`Scope::discover`] (failing closed with
-///   [`CoreError::ScopeLimitExceeded`] if learned secrets exceed `2 MiB`).
+/// - Pass 1 streams single `.pjl` frames through [`Scope::discover`] (collecting up to `2 MiB`).
 /// - Pass 2 streams single `.pjl` frames through [`Scope::scrub_line_streaming`] into `on_line_out`.
 #[allow(clippy::too_many_arguments)]
 pub async fn stream_two_pass_redacted_session<W, F>(
@@ -1272,7 +1266,8 @@ where
         |_seq, _off, bytes| {
             let line = std::str::from_utf8(bytes)
                 .map_err(|e| CoreError::BadRequest(format!("invalid utf8 line: {e}")))?;
-            scope.discover(line)
+            scope.discover(line);
+            Ok(())
         },
     )
     .await?;
@@ -1344,13 +1339,10 @@ fn cut_to_trace(s: &mut String, max: usize) {
 
 /// Scrubs a public/agent `PublicTrace` in one `redact::Scope` (clearing private tool summaries),
 /// then runs `finish_public` (`one_line`, `200`-char `user_text`, and `160`-char summaries).
-///
-/// Session-scoped and fail-closed (`RFC-009` §3.3): returns [`CoreError::ScopeLimitExceeded`]
-/// without touching any string when the learned secret set overflows.
 pub fn redact_and_finish_public_trace(
     trace: &mut PublicTrace,
     memory_calls: &BTreeSet<String>,
-) -> CoreResult<()> {
+) {
     redact_and_finish_public_trace_private(trace, memory_calls, &BTreeSet::new())
 }
 
@@ -1359,7 +1351,7 @@ pub fn redact_and_finish_public_trace_private(
     trace: &mut PublicTrace,
     memory_calls: &BTreeSet<String>,
     arena_calls: &BTreeSet<String>,
-) -> CoreResult<()> {
+) {
     let mut scope = PikaScope::new();
     for t in &mut trace.turns {
         scope.cut_text(&mut t.user_text, USER_TEXT_CHARS);
@@ -1397,7 +1389,7 @@ pub fn redact_and_finish_public_trace_private(
         }
         scope.cut_text(&mut child.title, TITLE_CHARS);
     }
-    scope.finish()?;
+    scope.finish();
 
     // finish_public
     for rec in &mut trace.records {
@@ -1417,7 +1409,6 @@ pub fn redact_and_finish_public_trace_private(
     for t in &mut trace.turns {
         cut_to_trace(&mut t.user_text, PUBLIC_USER_TEXT_CHARS);
     }
-    Ok(())
 }
 
 #[cfg(test)]

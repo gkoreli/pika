@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 use pika_backend::auth::{
-    self, MIN_PASSWORD_CHARS, clear_stored_password, list_nodes, patch_node, set_stored_password,
+    self, MIN_PASSWORD_CHARS, clear_stored_password, list_nodes, patch_node, set_stored_password, NodePatch,
     validate_node_name,
 };
 use pika_backend::platform::IsolateCaps;
@@ -128,6 +128,7 @@ enum NodeAction {
     Revoke { node: String },
     Rename { node: String, name: String },
     ReadAccess { node: String, access: Switch },
+    DocumentAccess { node: String, access: Switch },
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -314,7 +315,13 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     let label = val["name"].as_str().unwrap_or(valid_name);
                     let token = val["token"].as_str().unwrap_or_default();
                     if no_read_access {
-                        let _ = patch_node(&store, id, None, Some(false)).map_err(auth_err)?;
+                        let _ = patch_node(
+                            &store,
+                            id,
+                            NodePatch { read_access: Some(false), ..NodePatch::default() },
+                            SystemClock.now_ms(),
+                        )
+                        .map_err(auth_err)?;
                     }
                     println!("{token}");
                     eprintln!("created node {id} ({label})");
@@ -325,12 +332,13 @@ fn run(cli: Cli) -> Result<ExitCode> {
                         let created = n.created_at.as_str();
                         let host = n.last_host.as_deref().unwrap_or("-");
                         let read = if n.read_access { "read" } else { "-" };
+                        let documents = if n.document_access { "documents" } else { "-" };
                         let fp = n
                             .public_key
                             .as_deref()
                             .and_then(display_node_fingerprint)
                             .unwrap_or_else(|| "-".into());
-                        println!("{}\t{}\t{created}\t{seen}\t{host}\t{read}\t{fp}", n.id, n.name);
+                        println!("{}\t{}\t{created}\t{seen}\t{host}\t{read}\t{fp}\t{documents}", n.id, n.name);
                     }
                 }
                 NodeAction::Revoke { node } => {
@@ -348,7 +356,13 @@ fn run(cli: Cli) -> Result<ExitCode> {
                         bail!("node names use 1-64 characters, without control characters");
                     }
                     let id = resolve_node_id(&store, &node, "rename")?;
-                    match patch_node(&store, &id, Some(&name), None).map_err(auth_err)? {
+                    match patch_node(
+                        &store,
+                        &id,
+                        NodePatch { name: Some(&name), ..NodePatch::default() },
+                        SystemClock.now_ms(),
+                    )
+                    .map_err(auth_err)? {
                         Some(res) => eprintln!("renamed {id} to {}", res.name),
                         None => bail!("no node {node:?}"),
                     }
@@ -356,10 +370,35 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 NodeAction::ReadAccess { node, access } => {
                     let id = resolve_node_id(&store, &node, "read-access")?;
                     let on = matches!(access, Switch::On);
-                    match patch_node(&store, &id, None, Some(on)).map_err(auth_err)? {
+                    match patch_node(
+                        &store,
+                        &id,
+                        NodePatch { read_access: Some(on), ..NodePatch::default() },
+                        SystemClock.now_ms(),
+                    )
+                    .map_err(auth_err)? {
                         Some(res) => eprintln!(
                             "read access {} for {} ({})",
                             if res.read_access { "on" } else { "off" },
+                            res.name,
+                            res.id
+                        ),
+                        None => bail!("no node {node:?}"),
+                    }
+                }
+                NodeAction::DocumentAccess { node, access } => {
+                    let id = resolve_node_id(&store, &node, "document-access")?;
+                    let on = matches!(access, Switch::On);
+                    match patch_node(
+                        &store,
+                        &id,
+                        NodePatch { document_access: Some(on), ..NodePatch::default() },
+                        SystemClock.now_ms(),
+                    )
+                    .map_err(auth_err)? {
+                        Some(res) => eprintln!(
+                            "document access {} for {} ({})",
+                            if res.document_access { "on" } else { "off" },
                             res.name,
                             res.id
                         ),

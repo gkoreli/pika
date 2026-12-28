@@ -331,10 +331,6 @@ pub enum CommitBatchRpcResp {
         #[serde(default)]
         message: String,
     },
-    ConversationSealPending {
-        #[serde(default)]
-        message: String,
-    },
     Forbidden {
         #[serde(default)]
         message: String,
@@ -396,12 +392,6 @@ pub async fn do_commit_batch<M: Meta>(
         }
         Err(CoreError::ConversationSealed(message)) => {
             return Ok((CommitBatchRpcResp::ConversationSealed { message }, effects));
-        }
-        Err(CoreError::ConversationSealPending(message)) => {
-            return Ok((
-                CommitBatchRpcResp::ConversationSealPending { message },
-                effects,
-            ));
         }
         Err(CoreError::Forbidden(message)) => {
             return Ok((CommitBatchRpcResp::Forbidden { message }, effects));

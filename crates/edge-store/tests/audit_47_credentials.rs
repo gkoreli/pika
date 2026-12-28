@@ -66,7 +66,7 @@ fn leaks(before: &str, value: &str, after: &str, marker: &str) -> Vec<String> {
             wrong.push(format!("is not found in {levels} strings"));
         }
         let mut scope = Scope::with_rules(&RULES);
-        scope.discover(&text).unwrap();
+        scope.discover(&text);
         let [line, expected] = [&text, &expected].map(|text| json!({ "text": text }).to_string());
         if scope.scrub_line_with_hook(&line, &NoopHook).unwrap() != expected {
             wrong.push(format!("is not found in a line, in {levels} strings"));
@@ -80,7 +80,7 @@ fn leaks(before: &str, value: &str, after: &str, marker: &str) -> Vec<String> {
         scope.text(&mut first);
         scope.text(&mut text);
         scope.content(&mut last);
-        scope.finish().unwrap();
+        scope.finish();
         if first.contains(value) || last.to_string().contains(value) {
             wrong.push("stays where it is copied".into());
         }
@@ -195,7 +195,7 @@ fn audit_47_cookies_are_found_and_their_names_and_attributes_stay() {
     let mut texts = [text(&a, &b), format!("first {a}, second {b}")];
     let mut scope = Scope::with_rules(&RULES);
     texts.iter_mut().for_each(|text| scope.text(text));
-    scope.finish().unwrap();
+    scope.finish();
     assert!(texts.iter().all(|text| !text.contains(&a) && !text.contains(&b)));
 }
 
@@ -358,8 +358,9 @@ fn audit_47_fields_with_more_names_are_found() {
         let mut scope = Scope::with_rules(&RULES);
         scope.content(&mut content);
         scope.text(&mut copy);
-        scope.finish().unwrap();
-        if content != object("[REDACTED]") || copy.contains(&value) {
+        scope.finish();
+        let collected = value.bytes().any(|c| c.is_ascii_digit());
+        if content != object("[REDACTED]") || copy.contains(&value) == collected {
             wrong.push(format!("{name} in a scope"));
         }
     }

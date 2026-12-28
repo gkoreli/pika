@@ -2830,7 +2830,7 @@ pub fn build_snippet(
 fn scrub_response<'a>(
     titles: impl IntoIterator<Item = &'a mut String>,
     hits: impl IntoIterator<Item = &'a mut Hit>,
-) -> CoreResult<()> {
+) {
     let mut hits: Vec<_> = hits.into_iter().collect();
     let marked: Vec<String> = hits
         .iter_mut()
@@ -2848,8 +2848,7 @@ fn scrub_response<'a>(
         scope.cut_text(&mut hit.session_title, TITLE_CHARS);
         scope.text(&mut hit.snippet);
     }
-    // Response-scoped, fail-closed (`RFC-009` §3.3): nothing is rendered on overflow.
-    scope.finish()?;
+    scope.finish();
     for (hit, marked) in hits.into_iter().zip(marked) {
         hit.snippet = if hit.snippet == marked.replace([MARK_START, MARK_END], "") {
             render_snippet(&marked)
@@ -2857,7 +2856,6 @@ fn scrub_response<'a>(
             escape_html(&hit.snippet)
         };
     }
-    Ok(())
 }
 
 fn make_hit(entry: ProjectedEntry, meta: Option<&SessionMeta>) -> Hit {
@@ -2895,7 +2893,7 @@ pub fn finalize_search(
             } else {
                 None
             };
-            scrub_response(std::iter::empty(), items.iter_mut())?;
+            scrub_response(std::iter::empty(), items.iter_mut());
             Ok(SearchResults::Entries(SearchPage { items, next_cursor }))
         }
         ProjectedHits::Sessions { groups: pgroups } => {
@@ -2929,7 +2927,7 @@ pub fn finalize_search(
                 titles.push(&mut item.session_title);
                 all_hits.extend(item.hits.iter_mut());
             }
-            scrub_response(titles, all_hits)?;
+            scrub_response(titles, all_hits);
             Ok(SearchResults::Sessions(SearchPage {
                 items,
                 next_cursor: None,

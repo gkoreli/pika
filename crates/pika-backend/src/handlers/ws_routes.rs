@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use crate::auth::{
     AuthMode, CreateJoinTicketRequest, JoinNodeRequest, NodePrincipal, OwnerPrincipal,
     RTC_ICE_TTL_SECS, TurnHttpClient, build_coturn_ice_servers, build_stun_only_ice_servers,
-    check_and_record_rtc_ice_rate_limit, create_join_ticket, patch_node, redeem_join_ticket,
+    check_and_record_rtc_ice_rate_limit, NodePatch, create_join_ticket, patch_node, redeem_join_ticket,
 };
 use crate::query::{
     QueryParams, parse_relay_events_limit, parse_relay_room_detail_query,
@@ -218,9 +218,20 @@ where
             name: Option<String>,
             #[serde(default)]
             read_access: Option<bool>,
+            #[serde(default)]
+            document_access: Option<bool>,
         }
         let body: PatchNodeBody = or_ret_some!(parse_json_body(req));
-        return Some(match patch_node(env.meta, &nid, body.name.as_deref(), body.read_access) {
+        return Some(match patch_node(
+            env.meta,
+            &nid,
+            NodePatch {
+                name: body.name.as_deref(),
+                read_access: body.read_access,
+                document_access: body.document_access,
+            },
+            env.clock.now_ms(),
+        ) {
             Ok(Some(res)) => {
                 broadcast_nodes_to_browsers(env.meta, env.ws_transport);
                 ok_json(&res).with_no_store()

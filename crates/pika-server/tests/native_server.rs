@@ -65,6 +65,82 @@ async fn health_base_path_routing_and_multi_user_isolation() {
 }
 
 #[tokio::test]
+async fn native_start_preserves_document_grants_and_checks_existing_sessions_independently() {
+    use pika_backend::auth::{SETTING_PASSWORD_FINGERPRINT, password_fingerprint};
+    use pika_core::catalog::{delete_setting, node_has_document_access, set_node_document_access};
+    use pika_core::traits::Meta;
+
+    let dir = TempDir::new().unwrap();
+    let start = || {
+        let mut cfg = test_config(&dir);
+        cfg.auth = AuthMode::Password;
+        ServerRuntime::open_with_password(cfg, Some("catalog upgrade test")).unwrap()
+    };
+    let first = start();
+    let app = router(first.app_state());
+    let mut sessions = Vec::new();
+    for uid in ["beforegrants", "beforefingerprints"] {
+        let user = first.users.get_or_open(uid).unwrap();
+        let login = format!("/u/{uid}/api/v1/login");
+        let body = json!({"password": "catalog upgrade test"});
+        let (status, headers, _) = send_json(&app, Method::POST, &login, &[], &body).await;
+        assert_eq!(status, StatusCode::OK);
+        let cookie = headers["set-cookie"]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        sessions.push((uid, cookie));
+        user.meta
+            .tx(|tx| {
+                tx.execute_batch(
+                    "INSERT INTO nodes (id, name, token_hash, created_at) VALUES ('box', 'box', 'test', 1)",
+                )?;
+                if uid == "beforegrants" {
+                    // An existing fingerprint and a version-1 catalog without document grants.
+                    tx.execute_batch("DROP TABLE node_document_access")
+                } else {
+                    // A version-1 catalog with a grant, before native login fingerprints.
+                    set_node_document_access(tx, "box", true, 1)?;
+                    delete_setting(tx, SETTING_PASSWORD_FINGERPRINT)
+                }
+            })
+            .unwrap();
+    }
+    drop(app);
+    first.shutdown().await;
+    drop(first);
+
+    let second = start();
+    let app = router(second.app_state());
+    for (uid, cookie) in sessions {
+        let user = second.users.get_or_open(uid).unwrap();
+        assert!(password_fingerprint(user.meta.as_ref()).unwrap().is_some());
+        let granted = user.meta.read(|r| node_has_document_access(r, "box")).unwrap();
+        assert_eq!(granted, uid == "beforefingerprints");
+        let uri = format!("/u/{uid}/api/v1/sessions");
+        let (status, _, _) = send(&app, Method::GET, &uri, &[("cookie", &cookie)], vec![]).await;
+        assert_eq!(
+            status,
+            if uid == "beforegrants" {
+                StatusCode::OK
+            } else {
+                StatusCode::UNAUTHORIZED
+            }
+        );
+        if status == StatusCode::OK {
+            let docs = format!("/u/{uid}/api/v1/documents");
+            let (status, _, body) = send(&app, Method::GET, &docs, &[("cookie", &cookie)], vec![]).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            assert_eq!(json_body(&body)["error"], "documents_disabled");
+        }
+    }
+    second.shutdown().await;
+}
+
+#[tokio::test]
 async fn password_login_cookies_csrf_and_pkce_owner_token_boundary() {
     let dir = TempDir::new().unwrap();
     let mut cfg = test_config(&dir);

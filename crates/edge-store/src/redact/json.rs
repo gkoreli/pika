@@ -1,7 +1,6 @@
-//! Unified JSON traversal, nested-JSON leaf discovery, and zero-DOM streaming scanner (`RFC-007`).
+//! Unified JSON traversal and zero-DOM streaming scanner (`RFC-007`).
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::sync::LazyLock;
 
@@ -10,8 +9,8 @@ use serde_json::{Map, Value};
 pub use super::guards::{field_reference, secret_field};
 
 use super::guards::{contextual_identifier, data_url, judged_by_value, secret_name};
-use super::rules::{Known, Offsets, RuleSet, find, is_marker, learn_text};
-use super::text::{MAX_TEXT_BYTES, Text, learn_pieces};
+use super::rules::{End, Known, RuleSet, discover, find, floor_char_boundary, is_marker};
+use super::text::{MAX_TEXT_BYTES, Text};
 use crate::{StoreError, StoreResult};
 
 // ---- In-memory Value helpers (for Scope::content / Scope::strings / Scope::apply_value) ----------------------
@@ -63,16 +62,16 @@ fn visit_in(
         Value::Object(map) => {
             let image = image_object(map);
             if content && replace_names {
-                let entries = std::mem::take(map)
+                let entries: Vec<(String, Value)> = std::mem::take(map)
                     .into_iter()
                     .map(|(key, mut item)| {
                         let mut name = key.clone();
                         f("", &mut name, Treat::Text);
                         visit_in(&mut item, &key, image, content, replace_names, f);
-                        (name != key, name, item)
+                        (name, item)
                     })
                     .collect();
-                *map = renamed_map(entries);
+                *map = entries.into_iter().collect();
             } else {
                 for (k, item) in map.iter_mut() {
                     if content {
@@ -84,53 +83,6 @@ fn visit_in(
         }
         _ => {}
     }
-}
-
-/// Keep unchanged names (including literal markers and suffixes) and every associated value. Reserve all
-/// requested names before suffixing collisions; per-name counters keep large sets of collisions cheap.
-fn renamed_map(entries: Vec<(bool, String, Value)>) -> Map<String, Value> {
-    let resolved = resolve_renamed_keys(
-        entries
-            .iter()
-            .map(|(changed, name, _)| (*changed, name.as_str())),
-    );
-    let mut map = Map::new();
-    for ((_, _, value), final_name) in entries.into_iter().zip(resolved) {
-        map.insert(final_name, value);
-    }
-    map
-}
-
-/// Shared collision-free key renaming logic used by both `renamed_map` and the streaming scanner.
-fn resolve_renamed_keys<'a>(entries: impl Iterator<Item = (bool, &'a str)> + Clone) -> Vec<String> {
-    let reserved: BTreeSet<&'a str> = entries.clone().map(|(_, name)| name).collect();
-    let mut taken: BTreeSet<String> = entries
-        .clone()
-        .filter(|(changed, _)| !*changed)
-        .map(|(_, name)| name.to_owned())
-        .collect();
-    let mut suffixes: BTreeMap<&'a str, usize> = BTreeMap::new();
-    let mut out = Vec::new();
-    for (changed, name) in entries {
-        if !changed {
-            out.push(name.to_owned());
-            continue;
-        }
-        let mut candidate = name.to_owned();
-        if taken.contains(&candidate) {
-            let suffix = suffixes.entry(name).or_insert(1);
-            loop {
-                *suffix += 1;
-                candidate = format!("{name}#{suffix}");
-                if !reserved.contains(candidate.as_str()) && !taken.contains(&candidate) {
-                    break;
-                }
-            }
-        }
-        taken.insert(candidate.clone());
-        out.push(candidate);
-    }
-    out
 }
 
 /// An image block: pi's `{"type":"image","data":…,"mimeType":"image/png"}`, a provider's base64 `source`.
@@ -145,57 +97,7 @@ fn image_object(map: &Map<String, Value>) -> bool {
             })
 }
 
-// ---- Nested-JSON-in-string leaf discovery (used by rules::discover) -----------------------------------------
-
-pub(super) struct JsonLeaf {
-    pub(super) start: usize,
-    pub(super) end: usize,
-    pub(super) key: String,
-    pub(super) text: String,
-    pub(super) image: bool,
-    pub(super) complete: bool,
-    /// The containing object's source offset, used while discovering an unfinished image block.
-    pub(super) object: usize,
-}
-
-/// Locate containers and quoted tokens in one pass, retaining children even in invalid outer syntax.
-/// Candidates deeper than 32 levels are skipped, so failed parses inspect each byte at most 32 times;
-/// a shell function or bracketed log cannot hide valid JSON inside it or cause quadratic reparsing.
-pub(super) fn json_candidates(s: &str) -> Vec<(usize, usize, usize)> {
-    let mut candidates: Vec<(usize, usize, usize)> = Vec::new();
-    let mut stack: Vec<usize> = Vec::new();
-    let mut at = 0;
-    while at < s.len() {
-        match s.as_bytes()[at] {
-            b'"' => {
-                let end = json_end(s, at);
-                candidates.push((at, end, 1));
-                at = end;
-                continue;
-            }
-            b'{' | b'[' => {
-                stack.push(candidates.len());
-                candidates.push((at, s.len(), 1));
-            }
-            b'}' | b']' => {
-                if let Some(index) = stack.pop() {
-                    candidates[index].1 = at + 1;
-                    if let Some(&parent) = stack.last() {
-                        candidates[parent].2 = candidates[parent].2.max(candidates[index].2 + 1);
-                    }
-                }
-            }
-            _ => {}
-        }
-        at += 1;
-    }
-    while let Some(index) = stack.pop() {
-        if let Some(&parent) = stack.last() {
-            candidates[parent].2 = candidates[parent].2.max(candidates[index].2 + 1);
-        }
-    }
-    candidates
-}
+// ---- JSON token scanning helpers (used by Walk and streaming helpers) ---------------------------------------
 
 /// The end of a quoted token, or of a balanced object/array, even if its contents are not valid JSON.
 pub fn json_end(s: &str, start: usize) -> usize {
@@ -226,7 +128,7 @@ pub fn json_end(s: &str, start: usize) -> usize {
 }
 
 /// Where the quoted token ends whose content goes on at `at`, before its closing quote.
-pub(super) fn closing_quote(s: &str, mut at: usize) -> Option<usize> {
+fn closing_quote(s: &str, mut at: usize) -> Option<usize> {
     loop {
         match s.as_bytes().get(at)? {
             b'\\' => at += 2,
@@ -240,279 +142,6 @@ pub fn json_blanks(s: &str, at: &mut usize) {
     while s.as_bytes().get(*at).is_some_and(u8::is_ascii_whitespace) {
         *at += 1;
     }
-}
-
-/// Walk validated source in source order (including duplicate keys), retaining the original string spans.
-pub(super) fn json_leaves(
-    s: &str,
-    at: &mut usize,
-    key: &str,
-    image: bool,
-    value: Option<&Value>,
-    out: &mut Vec<JsonLeaf>,
-) {
-    json_blanks(s, at);
-    match s.as_bytes()[*at] {
-        b'"' => {
-            let start = *at;
-            *at = json_end(s, start);
-            let text = serde_json::from_str(&s[start..*at]).unwrap();
-            out.push(JsonLeaf {
-                start,
-                end: *at,
-                key: key.to_owned(),
-                text,
-                image: image && key == "data",
-                complete: true,
-                object: 0,
-            });
-        }
-        b'{' => {
-            let image = value.and_then(Value::as_object).is_some_and(image_object);
-            *at += 1;
-            loop {
-                json_blanks(s, at);
-                if s.as_bytes()[*at] == b'}' {
-                    *at += 1;
-                    break;
-                }
-                let end = json_end(s, *at);
-                let name: String = serde_json::from_str(&s[*at..end]).unwrap();
-                out.push(JsonLeaf {
-                    start: *at,
-                    end,
-                    key: String::new(),
-                    text: name.clone(),
-                    image: false,
-                    complete: true,
-                    object: 0,
-                });
-                *at = end;
-                json_blanks(s, at);
-                *at += 1; // colon
-                json_leaves(s, at, &name, image, value.and_then(|v| v.get(&name)), out);
-                json_blanks(s, at);
-                if s.as_bytes()[*at] == b',' {
-                    *at += 1;
-                }
-            }
-        }
-        b'[' => {
-            *at += 1;
-            let mut index = 0;
-            loop {
-                json_blanks(s, at);
-                if s.as_bytes()[*at] == b']' {
-                    *at += 1;
-                    break;
-                }
-                json_leaves(s, at, key, image, value.and_then(|v| v.get(index)), out);
-                index += 1;
-                json_blanks(s, at);
-                if s.as_bytes()[*at] == b',' {
-                    *at += 1;
-                }
-            }
-        }
-        _ => {
-            while s
-                .as_bytes()
-                .get(*at)
-                .is_some_and(|c| !b",]} \t\r\n".contains(c))
-            {
-                *at += 1;
-            }
-        }
-    }
-}
-
-/// Retains the quoted fields of a valid JSON prefix. Only EOF may interrupt the grammar; arbitrary broken
-/// syntax falls back to the scanner's child candidates. The same depth bound as candidate parsing limits work.
-pub(super) fn json_prefix_leaves(
-    s: &str,
-    at: &mut usize,
-    key: &str,
-    object: usize,
-    depth: usize,
-    out: &mut Vec<JsonLeaf>,
-) -> Result<(), ()> {
-    if depth >= 32 {
-        return Err(());
-    }
-    json_blanks(s, at);
-    let Some(&first) = s.as_bytes().get(*at) else {
-        return Ok(());
-    };
-    match first {
-        b'"' => {
-            let start = *at;
-            *at = json_end(s, start);
-            let raw = &s[start..*at];
-            let (text, complete) = match serde_json::from_str::<String>(raw) {
-                Ok(text) => (text, true),
-                Err(error) if error.is_eof() && *at == s.len() => (json_string_prefix(raw)?, false),
-                Err(_) => return Err(()),
-            };
-            out.push(JsonLeaf {
-                start,
-                end: *at,
-                key: key.to_owned(),
-                text,
-                image: false,
-                complete,
-                object,
-            });
-        }
-        b'{' | b'[' => {
-            let start = *at;
-            let first_leaf = out.len();
-            let is_object = first == b'{';
-            let close = if is_object { b'}' } else { b']' };
-            let mut metadata = Map::new();
-            *at += 1;
-            json_blanks(s, at);
-            if s.as_bytes().get(*at) == Some(&close) {
-                *at += 1;
-                return Ok(());
-            }
-            loop {
-                json_blanks(s, at);
-                if *at == s.len() {
-                    break;
-                }
-                let mut name = key.to_owned();
-                if is_object {
-                    if s.as_bytes()[*at] != b'"' {
-                        return Err(());
-                    }
-                    let index = out.len();
-                    json_prefix_leaves(s, at, "", start, depth + 1, out)?;
-                    let leaf = &out[index];
-                    if !leaf.complete {
-                        break;
-                    }
-                    name = leaf.text.clone();
-                    json_blanks(s, at);
-                    if *at == s.len() {
-                        break;
-                    }
-                    if s.as_bytes()[*at] != b':' {
-                        return Err(());
-                    }
-                    *at += 1;
-                }
-                let index = out.len();
-                json_blanks(s, at);
-                let direct_string = s.as_bytes().get(*at) == Some(&b'"');
-                json_prefix_leaves(
-                    s,
-                    at,
-                    &name,
-                    if is_object { start } else { object },
-                    depth + 1,
-                    out,
-                )?;
-                if is_object
-                    && ["type", "mimeType", "mime_type", "media_type"].contains(&name.as_str())
-                {
-                    if let Some(leaf) = out.get(index).filter(|l| {
-                        direct_string && l.object == start && l.key == name && l.complete
-                    }) {
-                        metadata.insert(name.clone(), Value::String(leaf.text.clone()));
-                    } else {
-                        metadata.remove(&name);
-                    }
-                }
-                json_blanks(s, at);
-                if *at == s.len() {
-                    break;
-                }
-                match s.as_bytes()[*at] {
-                    c if c == close => {
-                        *at += 1;
-                        break;
-                    }
-                    b',' => *at += 1,
-                    _ => return Err(()),
-                }
-            }
-            if is_object && image_object(&metadata) {
-                for leaf in &mut out[first_leaf..] {
-                    if leaf.object == start && leaf.key == "data" {
-                        leaf.image = true;
-                    }
-                }
-            }
-        }
-        _ => {
-            let start = *at;
-            while s
-                .as_bytes()
-                .get(*at)
-                .is_some_and(|c| !b",]} \t\r\n".contains(c))
-            {
-                *at += 1;
-            }
-            let raw = &s[start..*at];
-            if let Err(error) = serde_json::from_str::<Value>(raw) {
-                let prefix =
-                    ["true", "false", "null"].iter().any(|v| v.starts_with(raw)) || error.is_eof();
-                if *at != s.len() || !prefix {
-                    return Err(());
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Decode an unfinished string once, dropping only an unfinished escape at EOF.
-fn json_string_prefix(raw: &str) -> Result<String, ()> {
-    let mut at = 1;
-    while at < raw.len() {
-        if raw.as_bytes()[at] != b'\\' {
-            at += 1;
-            continue;
-        }
-        let mut width = 2;
-        if raw.as_bytes().get(at + 1) == Some(&b'u') {
-            width = 6;
-            if let Some(hex) = raw.get(at + 2..at + 6)
-                && u16::from_str_radix(hex, 16).is_ok_and(|n| (0xD800..=0xDBFF).contains(&n))
-            {
-                width = 12;
-            }
-        }
-        if at + width > raw.len() {
-            break;
-        }
-        at += width;
-    }
-    serde_json::from_str(&format!("{}\"", &raw[..at])).map_err(|_| ())
-}
-
-/// Maps decoded UTF-8 boundaries back to the exact JSON spelling, including surrogate pairs and escaped quotes.
-pub(super) fn json_offsets(raw: &str, decoded: &str, base: usize) -> Offsets {
-    if !raw.contains('\\') {
-        return Offsets::Same(base + 1);
-    }
-    let mut offsets = vec![base as u32 + 1; decoded.len() + 1];
-    let mut source = 1;
-    for (at, c) in decoded.char_indices() {
-        let width = if raw.as_bytes()[source] == b'\\' {
-            if raw.as_bytes()[source + 1] == b'u' {
-                if c.len_utf8() == 4 { 12 } else { 6 }
-            } else {
-                2
-            }
-        } else {
-            c.len_utf8()
-        };
-        offsets[at..at + c.len_utf8()].fill((base + source) as u32);
-        source += width;
-        offsets[at + c.len_utf8()] = (base + source) as u32;
-    }
-    Offsets::Each(offsets)
 }
 
 // ---- Streaming JSON String Codec ----------------------------------------------------------------------------
@@ -650,12 +279,6 @@ pub fn decode_json_string_chunk(
     }
 }
 
-pub(super) fn decoded(raw: &str) -> String {
-    let mut text = String::with_capacity(raw.len());
-    decode_json_string_chunk(raw.as_bytes(), &mut 0, &mut text, usize::MAX);
-    text
-}
-
 /// Counts the exact decoded UTF-8 byte length of a JSON string (inside quotes) in `O(1)` RAM.
 pub fn json_string_decoded_len(raw_inner: &[u8]) -> usize {
     let (mut pos, len, mut total) = (0usize, raw_inner.len(), 0usize);
@@ -683,14 +306,8 @@ pub fn json_string_decoded_len(raw_inner: &[u8]) -> usize {
     total
 }
 
-/// Maximum decoded byte total across all keys of a single JSON object eligible for collision-free
-/// key renaming ([`renamed_names`]). Objects exceeding this cap fail closed with
-/// `ScopeLimitExceeded` before byte 0 is emitted.
-pub const MAX_KEY_RENAME_BYTES: usize = 2 * 1024 * 1024;
-
 const MAX_STACK: usize = 1024;
 const MAX_IMAGE_OBJS: usize = 65_536;
-const MAX_COLLISION_OBJS: usize = 65_536;
 const SMALL_KEY_LIMIT: usize = 4096;
 
 static STANDARD_RULES: LazyLock<RuleSet> = LazyLock::new(RuleSet::standard);
@@ -1365,9 +982,9 @@ pub(super) enum FieldValue {
 
 /// What comes next in a line. Commas are said where they are due after what the hook leaves out.
 pub(super) enum Event {
-    Object { start: usize, content_mode: bool, prefix: Cow<'static, [u8]> },
-    ObjectEnd { end: usize, comma: bool, tail: Cow<'static, [u8]> },
-    Field { start: usize, end: usize, index: usize, comma: bool, content_mode: bool, value: FieldValue },
+    Object { prefix: Cow<'static, [u8]> },
+    ObjectEnd { comma: bool, tail: Cow<'static, [u8]> },
+    Field { start: usize, end: usize, comma: bool, content_mode: bool, value: FieldValue },
     Array,
     ArrayEnd,
     Comma,
@@ -1387,7 +1004,6 @@ struct Pending<S> {
 struct Container<S> {
     is_object: bool,
     first: bool,
-    fields: usize,
     value: Pending<S>,
 }
 
@@ -1425,14 +1041,13 @@ impl<S: Default> Walk<S> {
                 b'{' => {
                     self.pos += 1;
                     let prefix = hook.on_object_start(&value.state).unwrap_or_default();
-                    let content_mode = value.content_mode;
                     let value = Pending { is_image: self.image_objs.binary_search(&start).is_ok(), ..value };
-                    self.stack.push(Container { is_object: true, first: prefix.is_empty(), fields: 0, value });
-                    Event::Object { start, content_mode, prefix }
+                    self.stack.push(Container { is_object: true, first: prefix.is_empty(), value });
+                    Event::Object { prefix }
                 }
                 b'[' => {
                     self.pos += 1;
-                    self.stack.push(Container { is_object: false, first: true, fields: 0, value });
+                    self.stack.push(Container { is_object: false, first: true, value });
                     Event::Array
                 }
                 _ => {
@@ -1452,7 +1067,7 @@ impl<S: Default> Walk<S> {
                     let tail = hook.on_object_end(&container.value.state, container.first).unwrap_or_default();
                     let comma = !container.first && !tail.is_empty() && !tail.starts_with(b",");
                     self.stack.pop();
-                    return Some(Event::ObjectEnd { end: self.pos, comma, tail });
+                    return Some(Event::ObjectEnd { comma, tail });
                 }
                 (b']', false) => {
                     self.pos += 1;
@@ -1467,8 +1082,7 @@ impl<S: Default> Walk<S> {
                     json_blanks(line, &mut self.pos);
                     let mut buffer = String::new();
                     let (name, _) = decode_key_prefix(line, Some((start, end)), &mut buffer);
-                    let (index, content_mode) = (container.fields, container.value.content_mode);
-                    container.fields += 1;
+                    let content_mode = container.value.content_mode;
                     let is_image = container.value.is_image;
                     let value = match hook.on_field(&mut container.value.state, name, line, self.pos) {
                         FieldAction::OmitField => FieldValue::Omitted,
@@ -1483,7 +1097,7 @@ impl<S: Default> Walk<S> {
                     }
                     let comma = !container.first;
                     container.first &= matches!(value, FieldValue::Omitted);
-                    return Some(Event::Field { start, end, index, comma, content_mode, value });
+                    return Some(Event::Field { start, end, comma, content_mode, value });
                 }
                 (_, false) => match hook.on_array_element(&container.value.state, line, start) {
                     ArrayElementAction::Skip => skip_json_value(line, &mut self.pos),
@@ -1526,7 +1140,7 @@ pub(super) fn escaped_data_url(raw: &str) -> bool {
 
 // ---- Pass 1 ---------------------------------------------------------------------------------------------------
 
-pub(super) fn learn_line<H: JsonStreamHook>(line: &str, hook: &H, known: &mut Known) -> StoreResult<()> {
+pub(super) fn learn_line<H: JsonStreamHook>(line: &str, hook: &H, known: &mut Known) {
     let Some(image_objs) = validate_and_collect_image_objs(line) else {
         return learn_plain(line, known);
     };
@@ -1535,74 +1149,72 @@ pub(super) fn learn_line<H: JsonStreamHook>(line: &str, hook: &H, known: &mut Kn
     while let Some(event) = walk.next(line, hook) {
         match event {
             Event::Field { start, end, content_mode: true, value, .. } if !matches!(value, FieldValue::Omitted) => {
-                learn_string(&line[start + 1..end - 1], &mut buffer, known)?;
+                learn_string(&line[start + 1..end - 1], &mut buffer, known);
             }
-            Event::String(value) => learn_value(line, value, &mut buffer, &mut name, known)?,
+            Event::String(value) => learn_value(line, value, &mut buffer, &mut name, known),
             _ => {}
         }
     }
-    Ok(())
 }
 
-/// Learns from a text of any length.
-pub(super) fn learn_plain(s: &str, known: &mut Known) -> StoreResult<()> {
-    if s.len() <= MAX_TEXT_BYTES {
-        learn_text(s, known);
-        return known.check_limit();
-    }
+/// Learns from the shown part of `s` (at most [`MAX_TEXT_BYTES`]).
+pub(super) fn learn_plain(s: &str, known: &mut Known) {
     if data_url(s) {
-        return Ok(());
+        return;
     }
-    let mut pos = 0;
-    learn_pieces(&mut String::with_capacity(MAX_TEXT_BYTES + 8), known, |out, len| {
-        let end = super::rules::floor_char_boundary(s, pos + (len + 3).saturating_sub(out.len()));
-        out.push_str(&s[pos..end]);
-        std::mem::replace(&mut pos, end) < end
-    })
+    if s.len() <= MAX_TEXT_BYTES {
+        find(s, known);
+    } else {
+        let cut = floor_char_boundary(s, MAX_TEXT_BYTES);
+        discover(&s[..cut], known, End::Head { key_ends: false });
+    }
 }
 
-/// [`learn_plain`] for the content of a JSON string.
-fn learn_string(raw: &str, buffer: &mut String, known: &mut Known) -> StoreResult<()> {
+/// [`learn_plain`] for the content of a JSON string (decodes at most [`MAX_TEXT_BYTES`] + 1 bytes).
+fn learn_string(raw: &str, buffer: &mut String, known: &mut Known) {
     if !raw.contains('\\') {
         return learn_plain(raw, known);
     }
     buffer.clear();
     buffer.reserve_exact(raw.len().min(MAX_TEXT_BYTES + 8));
-    let mut pos = 0;
-    learn_pieces(buffer, known, |out, len| fill_from_json(raw, &mut pos, out, len))
+    decode_json_string_chunk(raw.as_bytes(), &mut 0, buffer, MAX_TEXT_BYTES + 1);
+    learn_plain(buffer, known);
 }
 
-fn learn_value(line: &str, value: StringValue, buffer: &mut String, name: &mut String, known: &mut Known) -> StoreResult<()> {
+fn learn_value(line: &str, value: StringValue, buffer: &mut String, name: &mut String, known: &mut Known) {
     let raw = &line[value.start + 1..value.end - 1];
     let name = value.field(line, name);
     if value.is_image && name == "data" || data_url(raw) {
-        return Ok(());
-    }
-    if raw.len() > MAX_TEXT_BYTES {
-        return if escaped_data_url(raw) { Ok(()) } else { learn_string(raw, buffer, known) };
+        return;
     }
     let text = if raw.contains('\\') {
+        if raw.len() > MAX_TEXT_BYTES && escaped_data_url(raw) {
+            return;
+        }
         buffer.clear();
-        decode_json_string_chunk(raw.as_bytes(), &mut 0, buffer, usize::MAX);
+        buffer.reserve_exact(raw.len().min(MAX_TEXT_BYTES + 8));
+        decode_json_string_chunk(raw.as_bytes(), &mut 0, buffer, MAX_TEXT_BYTES + 1);
         buffer.as_str()
     } else {
         raw
     };
+    if text.len() > MAX_TEXT_BYTES {
+        return learn_plain(text, known);
+    }
     if data_url(text) || is_marker(text) || value.content_mode && contextual_identifier(name, text) {
-        return Ok(());
+        return;
     }
     if value.content_mode && secret_field(name, text) {
         let kept = field_reference(text) && !find(text, known).redacts();
         if !field_reference(text) {
-            learn_text(text, known);
+            find(text, known);
         }
         if !kept {
             known.learn_field(name, text);
         }
     } else {
-        learn_text(text, known);
+        find(text, known);
     }
-    known.check_limit()
 }
 
 // ---- Pass 2 ---------------------------------------------------------------------------------------------------
@@ -1652,96 +1264,6 @@ pub(super) fn json_text(raw: &str, mut buffer: String) -> Text<'_> {
     Text::from_pieces(buffer, |out, len| fill_from_json(raw, &mut pos, out, len))
 }
 
-/// Which names of a line are written in another way.
-#[derive(Default)]
-pub(super) struct Names {
-    pub(super) any_redacted: bool,
-    /// The objects with more than one field and such a name, in the order of the line.
-    pub(super) collision_objs: Vec<usize>,
-}
-
-/// Single-pass iterative `O(N)` key pre-scan executed BEFORE Pass 2 emits byte 0.
-/// Enforces `MAX_KEY_RENAME_BYTES (2 MiB)`, `MAX_COLLISION_OBJS (65_536)`, and
-/// `planned_rename_scan <= 8 * s.len() + 1 MiB` up front so bombs fail closed before byte 0.
-pub(super) fn scan_names<H: JsonStreamHook>(line: &str, hook: &H, known: &Known) -> StoreResult<Names> {
-    struct Object {
-        start: usize,
-        content_mode: bool,
-        fields: usize,
-        bytes: usize,
-        redacted: bool,
-    }
-    let too_much = |what: &str, n: usize, cap: usize| {
-        Err(StoreError::ScopeLimitExceeded(format!("redacted JSON {what} ({n}) exceeded cap ({cap})")))
-    };
-    let most_scan = line.len().saturating_mul(8).saturating_add(1_048_576);
-    let mut planned_scan = 0usize;
-    let mut names = Names::default();
-    let mut objects: Vec<Object> = Vec::new();
-    let mut walk = Walk::new(line, hook, Vec::new());
-    while let Some(event) = walk.next(line, hook) {
-        match event {
-            Event::Object { start, content_mode, .. } => {
-                objects.push(Object { start, content_mode, fields: 0, bytes: 0, redacted: false });
-            }
-            Event::Field { start, end, value, .. } => {
-                let object = objects.last_mut().expect("a field is in an object");
-                if object.content_mode {
-                    let raw = &line[start + 1..end - 1];
-                    object.fields += 1;
-                    object.bytes = object.bytes.saturating_add(json_string_decoded_len(raw.as_bytes()));
-                    object.redacted |= !matches!(value, FieldValue::Omitted) && scrub_name(raw, known).is_some();
-                }
-            }
-            Event::ObjectEnd { end, .. } => {
-                let object = objects.pop().expect("an object that ends has started");
-                names.any_redacted |= object.redacted;
-                if !object.redacted || object.fields < 2 {
-                    continue;
-                }
-                if object.bytes > MAX_KEY_RENAME_BYTES {
-                    return too_much("names of an object", object.bytes, MAX_KEY_RENAME_BYTES);
-                }
-                if names.collision_objs.len() >= MAX_COLLISION_OBJS {
-                    return too_much("objects", names.collision_objs.len(), MAX_COLLISION_OBJS);
-                }
-                planned_scan = planned_scan.saturating_add(end - object.start);
-                if planned_scan > most_scan {
-                    return too_much("names to read again", planned_scan, most_scan);
-                }
-                names.collision_objs.push(object.start);
-            }
-            _ => {}
-        }
-    }
-    names.collision_objs.sort_unstable();
-    Ok(names)
-}
-
-/// The names of all fields of the object at `obj_start`, without two that became the same.
-pub(super) fn renamed_names(line: &str, obj_start: usize, known: &Known) -> Vec<String> {
-    let mut names: Vec<(bool, String)> = Vec::new();
-    let mut at = obj_start + 1;
-    loop {
-        while line.as_bytes()[at] == b',' || line.as_bytes()[at].is_ascii_whitespace() {
-            at += 1;
-        }
-        if line.as_bytes()[at] != b'"' {
-            return resolve_renamed_keys(names.iter().map(|(changed, name)| (*changed, name.as_str())));
-        }
-        let end = json_end(line, at);
-        let raw = &line[at + 1..end - 1];
-        names.push(match scrub_name(raw, known) {
-            Some(name) => (true, name),
-            None => (false, json_text(raw, String::new()).read.into_owned()),
-        });
-        at = end;
-        json_blanks(line, &mut at);
-        at += 1; // colon
-        skip_json_value(line, &mut at);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1783,7 +1305,7 @@ mod tests {
             r#"{{"meta":{{"type":"image","data":"{secret}"}},"type":"image","data":"{secret}","other":"{secret}"}}"#
         );
         let mut scope = std_scope();
-        scope.discover(&line).unwrap();
+        scope.discover(&line);
         let out = scope.scrub_line_with_hook(&line, &NoopHook).unwrap();
         let v: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["meta"]["data"], secret);
@@ -1797,7 +1319,7 @@ mod tests {
         let single_secret = "sk-ant-api03-AAAABBBBCCCCDDDDEEEE11112222";
         let single_line = format!(r#"{{"{single_secret}":"v"}}"#);
         let mut scope = std_scope();
-        scope.discover(&single_line).unwrap();
+        scope.discover(&single_line);
         let out = scope.scrub_line_with_hook(&single_line, &NoopHook).unwrap();
         assert!(!out.contains(single_secret), "single key leaked: {out}");
         assert_eq!(out, r#"{"[REDACTED:API_KEY]":"v"}"#);
@@ -1807,7 +1329,7 @@ mod tests {
         let k_secret = "sk-proj-PAST4KSECRET0123456789ABCDEF";
         let single_big_key = format!(r#"{{"{pad} {k_secret}":1}}"#);
         let mut scope2 = std_scope();
-        scope2.discover(&single_big_key).unwrap();
+        scope2.discover(&single_big_key);
         let out2 = scope2.scrub_line_with_hook(&single_big_key, &NoopHook).unwrap();
         assert!(!out2.contains(k_secret), "single >4KiB key leaked");
         assert!(out2.contains("[REDACTED:API_KEY]"));
@@ -1815,7 +1337,7 @@ mod tests {
         // Echo of secret discovered from >4KiB key must be redacted in a sibling value
         let multi_big_key = format!(r#"{{"{pad} {k_secret}":1,"echo":"saw {k_secret}"}}"#);
         let mut scope3 = std_scope();
-        scope3.discover(&multi_big_key).unwrap();
+        scope3.discover(&multi_big_key);
         let out3 = scope3.scrub_line_with_hook(&multi_big_key, &NoopHook).unwrap();
         assert!(!out3.contains(k_secret), "multi >4KiB key or echo leaked");
         let v3: Value = serde_json::from_str(&out3).unwrap();
@@ -1823,28 +1345,29 @@ mod tests {
     }
 
     #[test]
-    fn benign_3_level_100kib_redacted_key_object_passes_and_over_2mib_fails_before_byte0() {
+    fn nested_and_large_redacted_key_objects_stream_cleanly() {
         let sec = "sk-proj-NESTEDKEY0123456789ABCDEFGHIJ";
         let pad = "x".repeat(33 * 1024);
-        // 3-level nested ~100 KiB object with redacted keys at every level passes under 8*len + 1 MiB
         let benign = format!(
             r#"{{"{sec}":{{"{sec}":{{"{sec}":"{pad}","p":"{pad}"}},"p":"{pad}"}},"p":"ok"}}"#
         );
         let mut scope = std_scope();
-        scope.discover(&benign).unwrap();
+        scope.discover(&benign);
         let out = scope.scrub_line_with_hook(&benign, &NoopHook).unwrap();
         assert!(!out.contains(sec));
         let _: Value = serde_json::from_str(&out).unwrap();
 
-        // 2-key object whose keys total > MAX_KEY_RENAME_BYTES (2 MiB) fails closed BEFORE byte 0
-        let huge_key = "k".repeat(MAX_KEY_RENAME_BYTES + 1024);
+        // 2-key object with a > 2 MiB key streams cleanly without collision numbering
+        let huge_key = "k".repeat(2 * 1024 * 1024 + 1024);
         let over_cap = format!(r#"{{"{sec}":1,"{huge_key}":2}}"#);
         let mut out_buf = Vec::new();
-        let err = scope
+        scope
             .scrub_line_streaming_with_hook(&over_cap, &NoopHook, &mut out_buf)
-            .expect_err("expected ScopeLimitExceeded on >2MiB collision object");
-        assert!(matches!(err, StoreError::ScopeLimitExceeded(_)));
-        assert!(out_buf.is_empty(), "must fail closed BEFORE emitting byte 0");
+            .unwrap();
+        let out_str = String::from_utf8(out_buf).unwrap();
+        assert!(!out_str.contains(sec));
+        assert!(out_str.contains("[REDACTED:API_KEY]"));
+        let _: Value = serde_json::from_str(&out_str).unwrap();
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1887,7 +1410,7 @@ mod tests {
         }
         assert!(deep.len() >= 30 * 1024 * 1024);
         let mut scope2 = std_scope();
-        scope2.discover(&deep).unwrap();
+        scope2.discover(&deep);
         let mut out2 = Vec::with_capacity(deep.len());
         scope2
             .scrub_line_streaming_with_hook(&deep, &NoopHook, &mut out2)
@@ -1898,7 +1421,7 @@ mod tests {
         drop(out2_str);
         drop(deep);
 
-        // 3. Adversarial 1,000-level colliding-secret-key bomb fails closed BEFORE byte 0!
+        // 3. 1,000-level nested redacted-key object streams cleanly in O(N) without collision numbering
         let mut bomb = String::with_capacity(128 * 1024);
         for _ in 0..depth {
             bomb.push_str(&format!(r#"{{"{sec}":1,"c":"#));
@@ -1908,14 +1431,12 @@ mod tests {
             bomb.push('}');
         }
         let mut out_bomb = Vec::new();
-        let err = scope2
+        scope2
             .scrub_line_streaming_with_hook(&bomb, &NoopHook, &mut out_bomb)
-            .expect_err("expected ScopeLimitExceeded on 1000-level colliding-key bomb");
-        assert!(matches!(err, StoreError::ScopeLimitExceeded(_)));
-        assert!(
-            out_bomb.is_empty(),
-            "colliding-key bomb must fail closed BEFORE byte 0"
-        );
+            .unwrap();
+        let out_bomb_str = String::from_utf8(out_bomb).unwrap();
+        assert!(!out_bomb_str.contains(sec));
+        assert!(out_bomb_str.contains("[REDACTED:API_KEY]"));
     }
 
     struct ReplaceSubTestHook {
@@ -1969,7 +1490,7 @@ mod tests {
             repl,
         };
         let mut scope = std_scope();
-        scope.discover(&line).unwrap();
+        scope.discover(&line);
         let out = scope.scrub_line_with_hook(&line, &hook).unwrap();
         let v: Value = serde_json::from_str(&out).unwrap();
         v["content"].as_str().unwrap().to_owned()
@@ -2074,7 +1595,7 @@ mod tests {
             r#"{{"password":"PlainPass99!","{sec}":"ok","data":{{"password":"InsideSecret99!","{sec}":1}}}}"#
         );
         let mut scope = std_scope();
-        scope.discover_with_hook(&line, &StringsModeHook).unwrap();
+        scope.discover_with_hook(&line, &StringsModeHook);
         let out = scope.scrub_line_with_hook(&line, &StringsModeHook).unwrap();
         let v: Value = serde_json::from_str(&out).unwrap();
         // Top-level (content_mode = false): password kept, key NOT renamed
@@ -2085,117 +1606,12 @@ mod tests {
         assert_eq!(v["data"]["[REDACTED:API_KEY]"], 1);
     }
 
-    /// Where a string starts and ends, its key, what it says, and whether it is the data of an image.
-    type Leaf = (usize, usize, String, String, bool);
-
-    /// The strings of the JSON in `s` that are read by themselves, and the other quoted words, as a `Value` tells them.
-    fn parsed(s: &str) -> [Vec<Leaf>; 2] {
-        let mut out = [Vec::new(), Vec::new()];
-        let mut consumed = 0;
-        for (at, end, height) in json_candidates(s) {
-            if at < consumed || height > super::super::rules::MAX_JSON_HEIGHT {
-                continue;
-            }
-            if let Ok(value) = serde_json::from_str::<Value>(&s[at..end]) {
-                let word = value.as_str().is_some_and(|v| !v.contains(['{', '[']));
-                let mut leaves = Vec::new();
-                json_leaves(s, &mut at.clone(), "", false, Some(&value), &mut leaves);
-                out[usize::from(word)].extend(leaves.into_iter().map(|l| (l.start, l.end, l.key, l.text, l.image)));
-                consumed = end;
-            }
-        }
-        out
-    }
-
-    #[test]
-    fn audit_43_strings_are_found_where_a_value_parses_and_nowhere_else() {
-        use super::super::strings::Strings;
-        let read = |s: &str| {
-            let mut strings = Strings::new(s);
-            strings.run(s.len()).then(|| {
-                let (leaves, words): (Vec<_>, Vec<_>) = strings.found().iter().partition(|l| strings.is_leaf(l));
-                [leaves, words].map(|list| {
-                    let place = |l: &super::super::strings::JsonString| {
-                        (l.start, l.end, strings.key(l).into_owned(), strings.text(l).into_owned(), strings.is_image(l))
-                    };
-                    list.into_iter().map(place).collect::<Vec<_>>()
-                })
-            })
-        };
-        let long = "9".repeat(400);
-        let values = [
-            "0", "-0", "7", "-12", "123456789012345678", "1234567890123456789", "12345678901234567890", "0.5", "1.25e3", "1E+5", "1e-9",
-            "1e308", "1e309", "-1e999", "0e999", "1e99999999999", &long, "01", "-", "-01", "+1", ".5", "1.", "1e", "1e+", "0x1", "1_0",
-            "true", "false", "null", "tru", "truex", "nulll", "True", "NaN", "Infinity", "1 2", "1\u{a0}", "1\u{b}", "1\u{c}",
-            r#""a""#, r#""""#, r#""\"\\\/\b\f\n\r\t""#, r#""\u00e9""#, r#""\u00E9\ud83d\ude00""#, r#""\ud83d""#, r#""\ude00""#,
-            r#""\ud83dx""#, r#""\ud83d\n""#, r#""\ud83d\u0041""#, r#""\ud83d\ud83d""#, r#""\u12""#, r#""\u12g4""#, r#""\u+123""#,
-            r#""\x""#, r#""\""#, "\"a\nb\"", "\"\t\"", "\"\u{7f}\"", "\"\u{0}\"", r#""[""#, r#""\u007b""#, r#""{\"a\":[\"b\"]}""#, "'a'",
-            "[]", "{}", "[ ]", "{ }", "[,]", "[1,]", "[1 ,2]", "[1]]", "[[1]", "{\"a\"}", "{\"a\":}", "{\"a\":1,}", "{,}", "{1:2}", "{\"a\" : 1 }",
-            "{\"a\"::1}", "{\"a\":1 \"b\":2}", "[}", "{]", "{\"a\":[}]}", "", "\\", "[\"a\" \"b\"]", "{\"a\":\"b\":\"c\"}", "\u{feff}1",
-        ];
-        for value in values {
-            for (before, after) in [
-                ("", ""), ("[", "]"), ("[\"x\",", ",\"y\"]"), ("{\"k\":", "}"), ("{\"k\":\"v\",\"l\":", ",\"m\":[\"n\",{\"o\":\"p\"}]} \"q\""),
-                ("say \"", "\" {\"r\":\"s\"}"), ("{\"t\":[\"u\",", ",[\"w\"]]"), ("[[\"z\"],", ""), ("{\"k\":{\"a\\u0062\":", "},\"c\":\"d\"}]"),
-            ] {
-                let text = [before, value, after].concat();
-                assert_eq!(read(&text), Some(parsed(&text)), "{text:?}");
-            }
-        }
-        for height in 29..36 {
-            for (open, close) in [("[", "]"), ("{\"a\":", "}"), ("[\"b\",", ",\"c\"]")] {
-                for text in [
-                    format!("{}\"d\"{}", open.repeat(height), close.repeat(height)),
-                    format!("{}\"d\"{} {{\"e\":\"f\"}}", open.repeat(height), close.repeat(height - 1)),
-                    format!("[{}\"d\"{},{{\"e\":\"f\"}}]", open.repeat(height), close.repeat(height)),
-                ] {
-                    assert_eq!(read(&text), Some(parsed(&text)), "{height} containers of {open:?}");
-                }
-            }
-        }
-        let high = format!("{}{}{}", "[".repeat(31), r#"{"type":"image","data":"x"}"#, "]".repeat(31));
-        let too_high = format!("[{high}]");
-        for (text, images) in [
-            (r#"{"type":"image","data":"x"}"#, 1),
-            (r#"{"data":"x","t\u0079pe":"\u0069mage"}"#, 1),
-            (r#"{"data":"x","type":"\u0069\u006d\u0061\u0067\u0065"}"#, 1),
-            (r#"[{"n":{"media_type":"image/png","data":["x",["y"],{"data":"z"}]}}]"#, 2),
-            (r#"{"mimeType":"image\/png","data":"x"} {"mime_type":"image/","d\u0061ta":"y"}"#, 2),
-            (r#"{"type":["image"],"kind":"image","mimeType":"text/plain","image":"type","data":"x"}"#, 0),
-            (r#"{"type":"image_uploaded","data":"x"} {"type":"image/png","data":"x"} {"mimeType":"image","data":"x"}"#, 0),
-            // of a name that comes twice the last value counts, in the object and around it
-            (r#"{"type":"image","data":"x","type":"text"}"#, 0),
-            (r#"{"type":"text","data":"x","type":"image","data":"y"}"#, 2),
-            (r#"{"a":{"data":"x"},"a":{"type":"image"}}"#, 1),
-            (r#"{"a":{"type":"image","data":"x"},"a":{"type":"text","data":"y"}}"#, 0),
-            (r#"{"a":[1,{"data":"x"}],"a":[{"type":"image","data":"y"},{"type":"image"}]}"#, 2),
-            // what is around it is no JSON, or too high, or never ends
-            (r#"[{"type":"image","data":"x"},] {"data":"y"}"#, 1),
-            (r#"{"a":{"data":"x"},"a":{"type":"image"},"#, 0),
-            (r#"{"b":{"type":"image","data":"x"},"a":[{"type":"image","data":"x"}"#, 2),
-            (r#"{"type":"image","data":"x""#, 0),
-            (&high, 1),
-            (&too_high, 1),
-        ] {
-            let read = read(text);
-            assert_eq!(read, Some(parsed(text)), "{text}");
-            assert_eq!(read.unwrap().iter().flatten().filter(|leaf| leaf.4).count(), images, "{text}");
-        }
-        // serde_json reads a name of its own in its own way
-        for text in [
-            r#"{"$serde_json::private::RawValue":"[1]"}"#,
-            r#"{"a":1,"\u0024serde_json::private::Number":"1"}"#,
-        ] {
-            assert_eq!(read(text), None, "{text}");
-        }
-    }
-
     #[test]
     fn invalid_json_over_256kib_shows_its_head_escaped_and_redacted() {
         let secret = "sk-proj-INVALIDJSON0123456789ABCDEF";
         let line = format!("not json \"quoted\"\n{secret} {} {secret}", "a".repeat(270 * 1024));
         let mut scope = std_scope();
-        scope.discover(&line).unwrap();
+        scope.discover(&line);
         let out = scope.scrub_line_with_hook(&line, &NoopHook).unwrap();
         let v: Value = serde_json::from_str(&out).unwrap();
         let s = v.as_str().unwrap();

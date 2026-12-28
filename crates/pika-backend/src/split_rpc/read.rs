@@ -1862,8 +1862,8 @@ pub async fn worker_stream_session_ndjson<M: ReadPinMeta, O: Objects, Z: ZstdCod
     footers: Option<&HashMap<String, PjlFooter>>,
     out: &mut W,
 ) -> CoreResult<usize> {
-    // Every non-Owner scope (Public AND Agent) is session-scoped two-pass redacted, failing
-    // closed with `ScopeLimitExceeded` (`RFC-009` §3.3); only Owner streams verbatim lines.
+    // Every non-Owner scope (Public AND Agent) is session-scoped two-pass redacted;
+    // only Owner streams verbatim lines.
     let redact = pin.scope != ReadScope::Owner;
     let mut permit = acquire_export_permit(caps, pin)?;
     if redact {
@@ -2351,8 +2351,7 @@ pub fn assemble_paginated_herder_run_plan<M: Meta>(
 /// `RFC-009` §6.1 `4A.5`):
 /// - Pre-reserves `MemPermit` BEFORE HTTP `200` using uncompressed spans (`48 MiB` Owner /
 ///   `72 MiB` non-Owner when `max(end_off - start_off) > 4 MiB`).
-/// - For non-Owner scopes, runs Pass 1 (`PikaScope::discover`) to completion BEFORE returning `Ok`
-///   (preserving `503 scope_limit_exceeded` BEFORE HTTP `200`!).
+/// - For non-Owner scopes, runs Pass 1 (`PikaScope::discover`) to completion BEFORE returning `Ok`.
 /// - Yields `<= 256 KiB` Owner slices (NEVER an entire `32 MiB` `Vec`) or `<= 64 KiB` non-Owner
 ///   pull-redacted chunks from `JsonScrubCursor<OwnedPikaOmitMemoryHook>`.
 /// - Holds `MemPermit` until EOF or stream drop/cancel.
@@ -2445,8 +2444,7 @@ where
     C: Clock,
 {
     /// Pre-reserves `MemPermit` using uncompressed spans and (for non-Owner) runs Pass 1 discovery
-    /// to completion BEFORE returning `Ok` (so `503 mem_pool_busy` / `503 scope_limit_exceeded`
-    /// always fire BEFORE HTTP `200` headers are sent!).
+    /// to completion BEFORE returning `Ok` (so `503 mem_pool_busy` fires BEFORE HTTP `200`).
     pub async fn prepare(
         pin: ReadPin,
         meta: M,
@@ -2475,11 +2473,11 @@ where
                     max_line_len = max_line_len.max(bytes.len());
                     let line = std::str::from_utf8(bytes)
                         .map_err(|e| CoreError::BadRequest(format!("invalid utf8 line: {e}")))?;
-                    scope.discover(line)
+                    scope.discover(line);
+                    Ok(())
                 },
             )
             .await?;
-            scope.check_limit()?;
             if max_line_len > 4 * 1024 * 1024 {
                 permit.try_upgrade_to(72 * 1024 * 1024)?;
             }
@@ -2595,9 +2593,7 @@ where
                 let line_str = std::str::from_utf8(slice)
                     .map_err(|e| CoreError::BadRequest(format!("invalid utf8 line: {e}")))?;
                 if line_cursor.is_none() {
-                    let cur = self
-                        .scope
-                        .new_json_scrub_cursor(line_str, &self.hook, true)?;
+                    let cur = self.scope.new_json_scrub_cursor(line_str, &self.hook, true);
                     *line_cursor = Some(cur);
                 }
                 let cur = line_cursor.as_mut().unwrap();
@@ -2606,7 +2602,7 @@ where
                     line_str,
                     &self.hook,
                     EXPORT_REDACTED_CHUNK_BYTES,
-                )? {
+                ) {
                     Some(mut chunk) => {
                         if chunk.len() < EXPORT_REDACTED_CHUNK_BYTES {
                             // Try peeking whether cursor finished cleanly to coalesce `\n`?
@@ -2650,7 +2646,7 @@ where
                     &al.line,
                     &self.hook,
                     EXPORT_REDACTED_CHUNK_BYTES,
-                )? {
+                ) {
                     Some(chunk) => return Ok(Some(chunk)),
                     None => {
                         al.need_newline = true;
@@ -2670,7 +2666,7 @@ where
             let line = std::str::from_utf8(line_bytes)
                 .map_err(|e| CoreError::BadRequest(format!("invalid utf8 line: {e}")))?
                 .to_owned();
-            let cursor = self.scope.new_json_scrub_cursor(&line, &self.hook, true)?;
+            let cursor = self.scope.new_json_scrub_cursor(&line, &self.hook, true);
             *active_line = Some(ActiveInlineLine {
                 line,
                 cursor,

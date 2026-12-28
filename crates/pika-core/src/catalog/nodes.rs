@@ -203,31 +203,6 @@ pub fn consume_rate_limit(
     Ok(None)
 }
 
-/// Gives back one hit of `key` that was recorded in the window starting at `window_start_ms`.
-/// A window that started at another time never held that hit and stays as it is. Giving back the
-/// only hit removes the row, so it does not keep an empty window open.
-pub fn refund_rate_limit_hit(
-    tx: &mut dyn MetaTx,
-    key: &str,
-    window_start_ms: i64,
-) -> Result<()> {
-    let Some(row) = get_rate_limit(tx, key)? else {
-        return Ok(());
-    };
-    if row.window_start_ms != window_start_ms {
-        return Ok(());
-    }
-    if row.count <= 1 {
-        delete_rate_limit(tx, key)?;
-    } else {
-        tx.execute(
-            "UPDATE rate_limits SET count = count - 1 WHERE key = ?1",
-            sql_params!(key),
-        )?;
-    }
-    Ok(())
-}
-
 pub fn delete_rate_limit(tx: &mut dyn MetaTx, key: &str) -> Result<usize> {
     tx.execute("DELETE FROM rate_limits WHERE key = ?1", sql_params!(key))
 }
@@ -497,6 +472,35 @@ pub fn get_node_by_token_hash(r: &dyn MetaRead, token_hash: &str) -> Result<Opti
         sql_params!(token_hash),
         NodeRow::from_row,
     )
+}
+
+/// Whether the agents of a node may read and edit documents. Independent of `nodes.read_access`; off without a row.
+pub fn node_has_document_access(r: &dyn MetaRead, node_id: &str) -> Result<bool> {
+    let row: Option<i64> = r.query_scalar(
+        "SELECT 1 FROM node_document_access WHERE node_id = ?1",
+        sql_params!(node_id),
+    )?;
+    Ok(row.is_some())
+}
+
+pub fn set_node_document_access(
+    tx: &mut dyn MetaTx,
+    node_id: &str,
+    allowed: bool,
+    now_ms: i64,
+) -> Result<()> {
+    if allowed {
+        tx.execute(
+            "INSERT OR IGNORE INTO node_document_access (node_id, granted_at) VALUES (?1, ?2)",
+            sql_params!(node_id, now_ms),
+        )?;
+    } else {
+        tx.execute(
+            "DELETE FROM node_document_access WHERE node_id = ?1",
+            sql_params!(node_id),
+        )?;
+    }
+    Ok(())
 }
 
 /// Retry window after a redemption in which the same `(ticket, nodePublicKey)` gets the stored

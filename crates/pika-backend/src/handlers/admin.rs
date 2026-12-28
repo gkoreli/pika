@@ -68,7 +68,7 @@ where
     Z: ZstdCodec,
     T: TurnHttpClient,
 {
-    let mut features = vec!["inline_timing_v1", "model_catalog", "bots"];
+    let mut features = vec!["inline_timing_v1", "model_catalog", "bots", "agent_reads"];
     for (enabled, flag) in [
         (env.worker_cfg.relay_enabled, "relay"),
         (env.worker_cfg.agent_enabled, "agent"),
@@ -84,6 +84,9 @@ where
         || env.worker_cfg.cloud_conv_pause_exec;
     if cloud_mode_visible {
         features.push("cloud_conversations");
+    }
+    if env.worker_cfg.documents_enabled {
+        features.push("documents");
     }
     let mount_base = user_mount_base(&env.worker_cfg.base_path, env.uid, req.explicit_user_mount);
     let base_path = if mount_base.is_empty() {

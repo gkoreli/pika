@@ -16,7 +16,7 @@ use super::sessions::{
 };
 use super::{
     ReadError, is_row_visible_in_scope_fast, load_device_names_tx, load_hidden_session_ids_tx,
-    load_published_projects_tx, map_mem_pool_err,
+    load_published_projects_tx,
 };
 
 const MAX_TREE_NODES: usize = 2000;
@@ -313,11 +313,7 @@ pub fn handle_tree<M: Meta>(
                         s.content(link);
                     }
                 }
-                // Response-scoped, fail-closed (`RFC-009` §3.3): lifted out of `meta.read` as a
-                // `ReadError` so overflow is `503 scope_limit_exceeded`, never `500`.
-                if let Err(e) = s.finish() {
-                    return Ok(Some(Err(map_mem_pool_err(e))));
-                }
+                s.finish();
                 for node in &mut nodes {
                     if let Some(ref pid) = node.summary.parent_session_id
                         && !visible_ids.contains(pid)

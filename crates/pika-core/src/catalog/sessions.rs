@@ -529,53 +529,6 @@ pub fn get_stream_tool_call(
     )
 }
 
-/// Looks up a `stream_tool_calls` row by canonical `<= 256`-byte `call_id`, falling back to:
-/// 1. Exact `legacy_call_id` (when `v0.4.1` stored a `257..=259`-byte Unicode overshoot ID), or
-/// 2. Bounded PK range scan for `253..=255`-byte canonical prefixes when `legacy_call_id` is absent
-///    (e.g., older `tail_chunks.facts` or nested call IDs) (`Astra P1-05`).
-pub fn get_stream_tool_call_compat(
-    r: &dyn MetaRead,
-    sid: i64,
-    call_id: &str,
-    legacy_call_id: Option<&str>,
-) -> Result<Option<StreamToolCallRow>> {
-    if let Some(row) = get_stream_tool_call(r, sid, call_id)? {
-        return Ok(Some(row));
-    }
-    if let Some(leg) = legacy_call_id
-        && leg != call_id
-        && let Some(row) = get_stream_tool_call(r, sid, leg)?
-    {
-        return Ok(Some(row));
-    }
-    let min_boundary = crate::redact::TOOL_CALL_ID_MAX_BYTES.saturating_sub(3);
-    if legacy_call_id.is_none()
-        && call_id.len() >= min_boundary
-        && call_id.len() < crate::redact::TOOL_CALL_ID_MAX_BYTES
-    {
-        let lo = format!("{call_id}\u{0080}");
-        let hi = format!("{call_id}\u{10FFFF}");
-        let rows = r.query_map(
-            &format!(
-                "SELECT {} FROM {} \
-                 WHERE sid = ?1 AND call_id >= ?2 AND call_id <= ?3 \
-                 ORDER BY is_memory DESC, call_id ASC LIMIT 16",
-                StreamToolCallRow::COLS,
-                StreamToolCallRow::TABLE,
-            ),
-            sql_params!(sid, &lo, &hi),
-            StreamToolCallRow::from_row,
-        )?;
-        if let Some(found) = rows
-            .into_iter()
-            .find(|row| crate::redact::truncate_tool_call_id(&row.call_id) == call_id)
-        {
-            return Ok(Some(found));
-        }
-    }
-    Ok(None)
-}
-
 pub fn list_memory_call_ids(r: &dyn MetaRead, sid: i64) -> Result<BTreeSet<String>> {
     Ok(r.query_col::<String>(
         "SELECT call_id FROM stream_tool_calls WHERE sid = ?1 AND is_memory = 1",
@@ -602,48 +555,11 @@ pub fn upsert_stream_arena_call(
     Ok(())
 }
 
-pub fn is_stream_arena_call_compat(
-    r: &dyn MetaRead,
-    sid: i64,
-    call_id: &str,
-    legacy_call_id: Option<&str>,
-) -> Result<bool> {
-    if r.exists(
+pub fn is_stream_arena_call(r: &dyn MetaRead, sid: i64, call_id: &str) -> Result<bool> {
+    r.exists(
         "SELECT 1 FROM stream_arena_calls WHERE sid = ?1 AND call_id = ?2 LIMIT 1",
         sql_params!(sid, call_id),
-    )? {
-        return Ok(true);
-    }
-    if let Some(leg) = legacy_call_id
-        && leg != call_id
-        && r.exists(
-            "SELECT 1 FROM stream_arena_calls WHERE sid = ?1 AND call_id = ?2 LIMIT 1",
-            sql_params!(sid, leg),
-        )?
-    {
-        return Ok(true);
-    }
-    let min_boundary = crate::redact::TOOL_CALL_ID_MAX_BYTES.saturating_sub(3);
-    if legacy_call_id.is_none()
-        && call_id.len() >= min_boundary
-        && call_id.len() < crate::redact::TOOL_CALL_ID_MAX_BYTES
-    {
-        let lo = format!("{call_id}\u{0080}");
-        let hi = format!("{call_id}\u{10FFFF}");
-        let ids = r.query_col::<String>(
-            "SELECT call_id FROM stream_arena_calls
-             WHERE sid = ?1 AND call_id >= ?2 AND call_id <= ?3
-             ORDER BY call_id ASC LIMIT 16",
-            sql_params!(sid, &lo, &hi),
-        )?;
-        if ids
-            .into_iter()
-            .any(|existing| crate::redact::truncate_tool_call_id(&existing) == call_id)
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    )
 }
 
 pub fn list_arena_call_ids(r: &dyn MetaRead, sid: i64) -> Result<BTreeSet<String>> {

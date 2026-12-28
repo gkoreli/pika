@@ -237,18 +237,16 @@ pub fn handle_herder_runs<M: Meta>(
         Ok(page_res)
     })
     .map_err(ReadError::from_err)
-    .and_then(|mut page_res| {
-        // Response-scoped, fail-closed (`RFC-009` §3.3), outside `meta.read` so overflow is
-        // `503 scope_limit_exceeded`, never `500`.
+    .map(|mut page_res| {
         if scope != ReadScope::Owner {
             let mut sc = PikaScope::new();
             for run in &mut page_res.items {
                 sc.text(&mut run.title);
                 sc.text(&mut run.repo);
             }
-            sc.finish().map_err(map_mem_pool_err)?;
+            sc.finish();
         }
-        Ok(page_res)
+        page_res
     })
 }
 
@@ -327,15 +325,12 @@ fn serialize_herder_event_line(
                     || (t.starts_with('[') && t.ends_with(']'))
             };
             if looks_valid_json {
-                let mut cursor = sc
-                    .new_json_scrub_cursor(text, &HerderEventHook, true)
-                    .map_err(map_mem_pool_err)?;
+                let mut cursor = sc.new_json_scrub_cursor(text, &HerderEventHook, true);
                 let mut preview: Vec<u8> = Vec::with_capacity(MAX_ENTRY_PREVIEW_BYTES.min(text.len()));
                 while preview.len() < MAX_ENTRY_PREVIEW_BYTES {
                     let want = (MAX_ENTRY_PREVIEW_BYTES - preview.len()).max(4096);
-                    let Some(chunk) = sc
-                        .next_json_scrub_chunk(&mut cursor, text, &HerderEventHook, want)
-                        .map_err(map_mem_pool_err)?
+                    let Some(chunk) =
+                        sc.next_json_scrub_chunk(&mut cursor, text, &HerderEventHook, want)
                     else {
                         break;
                     };
@@ -348,9 +343,8 @@ fn serialize_herder_event_line(
                 };
                 write_json_quoted(s, out).map_err(|_| ReadError::new(500, "internal_error"))?;
             } else {
-                let scrubbed = sc
-                    .scrub_text_windowed_prefix(text, MAX_ENTRY_PREVIEW_BYTES, None, false)
-                    .map_err(map_mem_pool_err)?;
+                let scrubbed =
+                    sc.scrub_text_windowed_prefix(text, MAX_ENTRY_PREVIEW_BYTES, None, false);
                 write_json_quoted(cut_bytes(&scrubbed, MAX_ENTRY_PREVIEW_BYTES), out)
                     .map_err(|_| ReadError::new(500, "internal_error"))?;
             }
@@ -403,26 +397,26 @@ pub async fn handle_herder_run_detail_bytes_with_pin<M: ReadPinMeta, O: Objects>
 
     let mut redact_scope = PikaScope::new();
     if redact {
-        redact_scope.discover_text(&run.title).map_err(map_mem_pool_err)?;
-        redact_scope.discover_text(&run.repo).map_err(map_mem_pool_err)?;
+        redact_scope.discover_text(&run.title);
+        redact_scope.discover_text(&run.repo);
         if let Some(ref g) = goal {
-            redact_scope.discover_text(g).map_err(map_mem_pool_err)?;
+            redact_scope.discover_text(g);
         }
         if let Some(ref p) = plan {
-            redact_scope.discover_text(p).map_err(map_mem_pool_err)?;
+            redact_scope.discover_text(p);
         }
         for step in &steps {
-            redact_scope.discover_text(&step.key).map_err(map_mem_pool_err)?;
-            redact_scope.discover_text(&step.id).map_err(map_mem_pool_err)?;
-            redact_scope.discover_text(&step.role).map_err(map_mem_pool_err)?;
+            redact_scope.discover_text(&step.key);
+            redact_scope.discover_text(&step.id);
+            redact_scope.discover_text(&step.role);
             if let Some(ref t) = step.task {
-                redact_scope.discover_text(t).map_err(map_mem_pool_err)?;
+                redact_scope.discover_text(t);
             }
             if let Some(ref l) = step.label {
-                redact_scope.discover_text(l).map_err(map_mem_pool_err)?;
+                redact_scope.discover_text(l);
             }
             if let Some(ref ph) = step.phase {
-                redact_scope.discover_text(ph).map_err(map_mem_pool_err)?;
+                redact_scope.discover_text(ph);
             }
         }
     }
@@ -527,7 +521,7 @@ pub async fn handle_herder_run_detail_bytes_with_pin<M: ReadPinMeta, O: Objects>
                         pass1_truncated = true;
                         return Err(CoreError::BadRequest(HERDER_BUDGET_STOP_SENTINEL.into()));
                     }
-                    redact_scope.discover_with_hook(text, &HerderEventHook)?;
+                    redact_scope.discover_with_hook(text, &HerderEventHook);
                     pass1_count += 1;
                     pass1_est = pass1_est.saturating_add(est);
                     page_end_seq = Some(seq);
@@ -542,7 +536,6 @@ pub async fn handle_herder_run_detail_bytes_with_pin<M: ReadPinMeta, O: Objects>
             {
                 return Err(map_mem_pool_err(e));
             }
-            redact_scope.check_limit().map_err(map_mem_pool_err)?;
 
             if let Some(end_seq) = page_end_seq {
                 let mut ev_buf = Vec::with_capacity(2048);
@@ -609,57 +602,26 @@ pub async fn handle_herder_run_detail_bytes_with_pin<M: ReadPinMeta, O: Objects>
     }
 
     if redact {
-        redact_scope.check_limit().map_err(map_mem_pool_err)?;
-        run.title = redact_scope
-            .apply_text(&run.title)
-            .map_err(map_mem_pool_err)?
-            .into_owned();
-        run.repo = redact_scope
-            .apply_text(&run.repo)
-            .map_err(map_mem_pool_err)?
-            .into_owned();
+        run.title = redact_scope.apply_text(&run.title).into_owned();
+        run.repo = redact_scope.apply_text(&run.repo).into_owned();
         if let Some(ref mut g) = goal {
-            *g = redact_scope
-                .apply_text(g)
-                .map_err(map_mem_pool_err)?
-                .into_owned();
+            *g = redact_scope.apply_text(g).into_owned();
         }
         if let Some(ref mut p) = plan {
-            *p = redact_scope
-                .apply_text(p)
-                .map_err(map_mem_pool_err)?
-                .into_owned();
+            *p = redact_scope.apply_text(p).into_owned();
         }
         for step in &mut steps {
-            step.key = redact_scope
-                .apply_text(&step.key)
-                .map_err(map_mem_pool_err)?
-                .into_owned();
-            step.id = redact_scope
-                .apply_text(&step.id)
-                .map_err(map_mem_pool_err)?
-                .into_owned();
-            step.role = redact_scope
-                .apply_text(&step.role)
-                .map_err(map_mem_pool_err)?
-                .into_owned();
+            step.key = redact_scope.apply_text(&step.key).into_owned();
+            step.id = redact_scope.apply_text(&step.id).into_owned();
+            step.role = redact_scope.apply_text(&step.role).into_owned();
             if let Some(ref mut t) = step.task {
-                *t = redact_scope
-                    .apply_text(t)
-                    .map_err(map_mem_pool_err)?
-                    .into_owned();
+                *t = redact_scope.apply_text(t).into_owned();
             }
             if let Some(ref mut l) = step.label {
-                *l = redact_scope
-                    .apply_text(l)
-                    .map_err(map_mem_pool_err)?
-                    .into_owned();
+                *l = redact_scope.apply_text(l).into_owned();
             }
             if let Some(ref mut ph) = step.phase {
-                *ph = redact_scope
-                    .apply_text(ph)
-                    .map_err(map_mem_pool_err)?
-                    .into_owned();
+                *ph = redact_scope.apply_text(ph).into_owned();
             }
         }
     }

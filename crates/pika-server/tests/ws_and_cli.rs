@@ -209,6 +209,22 @@ fn cli_binary_contracts() {
     pika_cli_ok(bin, data, &["node", "read-access", "prod-box", "on"]);
     assert!(String::from_utf8_lossy(&pika_cli_ok(bin, data, &["node", "list"]).stdout).contains("\tread\t"));
     pika_cli_ok(bin, data, &["node", "read-access", "prod-box", "off"]);
+    let access = |line: &str| {
+        let out = pika_cli_ok(bin, data, &["node", "list"]).stdout;
+        let list = String::from_utf8_lossy(&out).trim_end().to_owned();
+        assert!(list.ends_with(line), "{list}");
+    };
+    // Reading sessions and using documents are separate permissions.
+    access("\t-\t-\t-");
+    pika_cli_ok(bin, data, &["node", "read-access", "prod-box", "on"]);
+    access("\tread\t-\t-");
+    let on = pika_cli_ok(bin, data, &["node", "document-access", "prod-box", "on"]);
+    assert!(String::from_utf8_lossy(&on.stderr).starts_with("document access on for prod-box ("));
+    access("\tread\t-\tdocuments");
+    pika_cli_ok(bin, data, &["node", "read-access", "prod-box", "off"]);
+    access("\t-\t-\tdocuments");
+    pika_cli_ok(bin, data, &["node", "document-access", "prod-box", "off"]);
+    access("\t-\t-\t-");
     pika_cli_ok(bin, data, &["node", "revoke", "prod-box"]);
 
     let reidx = pika_cli_ok(bin, data, &["reindex"]);

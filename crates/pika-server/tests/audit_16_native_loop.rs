@@ -273,20 +273,23 @@ async fn audit_16_loop_does_not_spin_for_work_that_cannot_be_done() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn audit_16_step_that_found_the_pool_busy_runs_after_the_job() {
+async fn audit_16_step_that_found_the_pool_busy_runs_at_the_next_tick() {
     let server = Server::start().await;
     server.sessions(1).await;
     server.exec("UPDATE streams SET seal_due_ms = NULL", &[]);
     let held = server.user.job_caps.try_acquire(MemOpClass::QueueCompactSplits).unwrap();
     server.request_at(now_ms());
     assert_eq!(server.ticks_during(Duration::from_secs(1)).await.len(), 1);
-    // The loop waits for the end of a job and does not look again by itself.
+    // The loop does not spin while the pool is busy; it waits for the next periodic tick.
     assert_eq!(server.ticks_during(Duration::from_secs(2)).await, NO_TICK);
     assert_eq!(server.unsealed(), 1);
 
     drop(held);
-    server.rt.jobs.enqueue(JobMessage::SweepGc { uid: UID.to_owned(), req_id: None });
-    server.wait_until("seal after the job", Duration::from_secs(1), || server.unsealed() == 0).await;
+    server
+        .wait_until("seal at the next tick", INTERVAL + Duration::from_secs(5), || {
+            server.unsealed() == 0
+        })
+        .await;
     server.rt.shutdown().await;
 }
 

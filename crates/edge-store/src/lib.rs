@@ -50,8 +50,6 @@ pub enum StoreError {
     Unavailable(String),
     /// Bounded-memory pool could not grant a permit in time.
     MemPoolBusy(String),
-    /// Fail-closed redaction scope limit exceeded.
-    ScopeLimitExceeded(String),
     /// Any other I/O or codec failure.
     Io(anyhow::Error),
 }
@@ -68,7 +66,6 @@ impl fmt::Display for StoreError {
             Self::InvalidInput(msg) => write!(f, "bad request: {msg}"),
             Self::Unavailable(msg) => write!(f, "service unavailable: {msg}"),
             Self::MemPoolBusy(msg) => write!(f, "memory pool busy: {msg}"),
-            Self::ScopeLimitExceeded(msg) => write!(f, "redaction scope limit exceeded: {msg}"),
             Self::Io(err) => write!(f, "{err:#}"),
         }
     }

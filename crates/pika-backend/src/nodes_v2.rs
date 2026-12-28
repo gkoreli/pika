@@ -3,7 +3,8 @@
 
 use pika_core::catalog::{
     JOIN_IDEMPOTENCY_MS, JoinTicketRow, NodeRow, claim_join_ticket, consume_rate_limit,
-    get_join_ticket, get_node_by_id, insert_join_ticket, insert_node, prune_expired_join_tickets,
+    get_join_ticket, get_node_by_id, insert_join_ticket, insert_node, node_has_document_access,
+    prune_expired_join_tickets, set_node_document_access,
 };
 use pika_core::traits::{Clock, IdGen, Meta, SqlVal};
 use pika_core::util::{base64_decode, base64url_encode, format_iso_ms, sha256_hex};
@@ -97,6 +98,7 @@ pub struct NodeSummary {
     pub id: String,
     pub name: String,
     pub read_access: bool,
+    pub document_access: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub public_key: Option<String>,
     pub created_at: String,
@@ -110,7 +112,8 @@ pub fn list_nodes<M: Meta>(meta: &M) -> Result<Vec<NodeSummary>, AuthError> {
     let mut nodes = meta
         .read(|r| {
             let rows = r.query(
-                "SELECT id, name, read_access, public_key, created_at, last_seen_at, last_host
+                "SELECT id, name, read_access, public_key, created_at, last_seen_at, last_host,
+                        EXISTS (SELECT 1 FROM node_document_access d WHERE d.node_id = nodes.id)
                  FROM nodes
                  ORDER BY name ASC, id ASC
                  LIMIT 500",
@@ -122,6 +125,7 @@ pub fn list_nodes<M: Meta>(meta: &M) -> Result<Vec<NodeSummary>, AuthError> {
                     id: row.get_str(0)?.to_owned(),
                     name: row.get_str(1)?.to_owned(),
                     read_access: row.get_bool(2)?,
+                    document_access: row.get_bool(7)?,
                     public_key: row.get_opt_str(3)?.map(str::to_owned),
                     created_at: format_iso_ms(row.get_i64(4)?),
                     last_seen_at: row.get_opt_i64(5)?.map(format_iso_ms),
@@ -146,19 +150,29 @@ pub struct NodePatchResult {
     pub id: String,
     pub name: String,
     pub read_access: bool,
+    pub document_access: bool,
+}
+
+/// What `PATCH /api/v1/nodes/:id` and `pika node` change; `None` leaves a field as it is.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NodePatch<'a> {
+    pub name: Option<&'a str>,
+    pub read_access: Option<bool>,
+    pub document_access: Option<bool>,
 }
 
 pub fn patch_node<M: Meta>(
     meta: &M,
     node_id: &str,
-    name: Option<&str>,
-    read_access: Option<bool>,
+    patch: NodePatch<'_>,
+    now_ms: i64,
 ) -> Result<Option<NodePatchResult>, AuthError> {
+    let NodePatch { name, read_access, document_access } = patch;
     let valid_name = match name {
         Some(n) => Some(validate_node_name(n).ok_or_else(|| AuthError::new(400, "invalid_name"))?),
         None => None,
     };
-    if valid_name.is_none() && read_access.is_none() {
+    if valid_name.is_none() && read_access.is_none() && document_access.is_none() {
         return Err(AuthError::new(400, "nothing_to_update"));
     }
     let nid = node_id.to_owned();
@@ -177,10 +191,15 @@ pub fn patch_node<M: Meta>(
                 SqlVal::Text(nid.clone()),
             ],
         )?;
+        if let Some(allowed) = document_access {
+            set_node_document_access(tx, &nid, allowed, now_ms)?;
+        }
+        let document_access = node_has_document_access(tx, &nid)?;
         Ok(Some(NodePatchResult {
             id: nid,
             name: next_name,
             read_access: next_read,
+            document_access,
         }))
     })
     .map_err(|_| AuthError::new(500, "internal_error"))

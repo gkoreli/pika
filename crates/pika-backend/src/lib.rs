@@ -9,6 +9,7 @@ pub mod bots;
 pub mod client_addr;
 pub mod cloud_auth;
 pub mod crypto;
+pub mod docs_auth;
 pub mod handlers;
 pub mod jobs;
 pub mod maintenance;

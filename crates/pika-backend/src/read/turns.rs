@@ -267,7 +267,7 @@ enum TurnEmitStage {
 
 /// Owned lazy chunked streaming state for `/turns` and `/updates` (`RFC-009` §6.1 `4A.5`):
 /// - Phase 1 (pre-`200`) already ran window assembly, incremental spill hydration up to `8 MiB`,
-///   and fail-closed page-scoped `PikaScope` discovery (`503 scope_limit_exceeded` BEFORE `200`).
+///   and page-scoped `PikaScope` discovery BEFORE HTTP `200`.
 /// - Phase 2 holds `MemPermit` until EOF and streams one turn & one field at a time through
 ///   `PlainTextJsonEscapeCursor` (`<= 64 KiB` pulls on Edge `wasm32`)!
 pub struct PreparedTurnsStream<M, O, Z, C> {
@@ -330,9 +330,9 @@ where
 
         if self.redact {
             // Post-redaction `USER_TEXT_CHARS = 65_536` cap (`O(1)` RAM, zero pre-cut leak!).
-            self.scope
-                .scrub_text_windowed_prefix(&raw, USER_TEXT_CHARS, None, false)
-                .map_err(map_mem_pool_err)
+            Ok(self
+                .scope
+                .scrub_text_windowed_prefix(&raw, USER_TEXT_CHARS, None, false))
         } else {
             Ok(cut_chars(&raw, USER_TEXT_CHARS).to_owned())
         }
@@ -393,8 +393,7 @@ where
             return if self.redact && rew.len() > MAX_SPOKESMAN_FIELD_BYTES {
                 let scrubbed = self
                     .scope
-                    .scrub_text_windowed_prefix(&rew, MAX_SPOKESMAN_FIELD_BYTES, None, false)
-                    .map_err(map_mem_pool_err)?;
+                    .scrub_text_windowed_prefix(&rew, MAX_SPOKESMAN_FIELD_BYTES, None, false);
                 Ok((scrubbed, true))
             } else {
                 Ok((rew, false))
@@ -450,8 +449,7 @@ where
         if self.redact && raw.len() > MAX_SPOKESMAN_FIELD_BYTES {
             let scrubbed = self
                 .scope
-                .scrub_text_windowed_prefix(&raw, MAX_SPOKESMAN_FIELD_BYTES, None, false)
-                .map_err(map_mem_pool_err)?;
+                .scrub_text_windowed_prefix(&raw, MAX_SPOKESMAN_FIELD_BYTES, None, false);
             Ok((scrubbed, true))
         } else {
             Ok((raw, false))
@@ -548,7 +546,6 @@ where
                     match self
                         .scope
                         .next_plain_text_escape_chunk(&mut cursor, &buf, cap)
-                        .map_err(map_mem_pool_err)?
                     {
                         Some(chunk) => {
                             self.stage = TurnEmitStage::UserText { idx, buf, cursor };
@@ -588,10 +585,7 @@ where
                         pt.tokens[3],
                     );
                     let final_text = self.load_final_text(idx).await?;
-                    let cursor = self
-                        .scope
-                        .new_plain_text_escape_cursor(self.redact)
-                        .map_err(map_mem_pool_err)?;
+                    let cursor = self.scope.new_plain_text_escape_cursor(self.redact);
                     self.stage = TurnEmitStage::FinalText {
                         idx,
                         buf: final_text,
@@ -608,7 +602,6 @@ where
                     match self
                         .scope
                         .next_plain_text_escape_chunk(&mut cursor, &buf, cap)
-                        .map_err(map_mem_pool_err)?
                     {
                         Some(chunk) => {
                             self.stage = TurnEmitStage::FinalText { idx, buf, cursor };
@@ -642,10 +635,7 @@ where
                     );
                     let (orig, already_scrubbed) = self.load_spokesman_field(idx, false).await?;
                     let need_scrub = self.redact && !already_scrubbed;
-                    let cursor = self
-                        .scope
-                        .new_plain_text_escape_cursor(need_scrub)
-                        .map_err(map_mem_pool_err)?;
+                    let cursor = self.scope.new_plain_text_escape_cursor(need_scrub);
                     self.stage = TurnEmitStage::SpokesmanOrig {
                         idx,
                         buf: orig,
@@ -662,7 +652,6 @@ where
                     match self
                         .scope
                         .next_plain_text_escape_chunk(&mut cursor, &buf, cap)
-                        .map_err(map_mem_pool_err)?
                     {
                         Some(chunk) => {
                             self.stage = TurnEmitStage::SpokesmanOrig { idx, buf, cursor };
@@ -680,10 +669,7 @@ where
                     let out = br#","rewrittenText":"#.to_vec();
                     let (rew, already_scrubbed) = self.load_spokesman_field(idx, true).await?;
                     let need_scrub = self.redact && !already_scrubbed;
-                    let cursor = self
-                        .scope
-                        .new_plain_text_escape_cursor(need_scrub)
-                        .map_err(map_mem_pool_err)?;
+                    let cursor = self.scope.new_plain_text_escape_cursor(need_scrub);
                     self.stage = TurnEmitStage::SpokesmanRew {
                         idx,
                         buf: rew,
@@ -700,7 +686,6 @@ where
                     match self
                         .scope
                         .next_plain_text_escape_chunk(&mut cursor, &buf, cap)
-                        .map_err(map_mem_pool_err)?
                     {
                         Some(chunk) => {
                             self.stage = TurnEmitStage::SpokesmanRew { idx, buf, cursor };
@@ -1073,15 +1058,11 @@ where
 
             // Turn admitted! Feed FULL verbatim fields into page-scoped `PikaScope` (non-Owner).
             if redact {
-                redact_scope
-                    .discover_text(&user_full)
-                    .map_err(map_mem_pool_err)?;
-                redact_scope
-                    .discover_text(&final_full)
-                    .map_err(map_mem_pool_err)?;
+                redact_scope.discover_text(&user_full);
+                redact_scope.discover_text(&final_full);
                 if let Some((ref orig, ref rew)) = sp_texts {
-                    redact_scope.discover_text(orig).map_err(map_mem_pool_err)?;
-                    redact_scope.discover_text(rew).map_err(map_mem_pool_err)?;
+                    redact_scope.discover_text(orig);
+                    redact_scope.discover_text(rew);
                 }
             }
 
@@ -1124,10 +1105,6 @@ where
                 has_valid_spokesman,
             });
         }
-    }
-
-    if redact {
-        redact_scope.check_limit().map_err(map_mem_pool_err)?;
     }
 
     if is_updates {

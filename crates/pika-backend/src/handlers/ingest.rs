@@ -184,7 +184,6 @@ pub fn map_ingest_core_error(err: &CoreError) -> (u16, &'static str) {
         CoreError::Conflict(_) => (409, "reprepare"),
         CoreError::StaleArchiveEpoch(_) => (409, "stale_archive_epoch"),
         CoreError::ConversationSealed(_) => (409, "conversation_sealed"),
-        CoreError::ConversationSealPending(_) => (409, "conversation_seal_pending"),
         CoreError::CloudSessionActive { .. } => (409, "cloud_session_active"),
         CoreError::Forbidden(_) => (403, "forbidden"),
         CoreError::StorageInconsistency(_) => (409, "storage_inconsistency"),
@@ -196,7 +195,6 @@ pub fn map_ingest_core_error(err: &CoreError) -> (u16, &'static str) {
         CoreError::BusySearch(_) => (503, "search_busy"),
         CoreError::CatalogRevConflict(_) => (503, "service_unavailable"),
         CoreError::MemPoolBusy(_) => (503, "mem_pool_busy"),
-        CoreError::ScopeLimitExceeded(_) => (503, "scope_limit_exceeded"),
         CoreError::BadRequest(m) if m.starts_with("batch_too_many_streams") => {
             (400, "batch_too_many_streams")
         }
@@ -804,11 +802,6 @@ mod error_mapping_tests {
                 CoreError::MemPoolBusy("busy".into()),
                 503,
                 "mem_pool_busy",
-            ),
-            (
-                CoreError::ScopeLimitExceeded("scope".into()),
-                503,
-                "scope_limit_exceeded",
             ),
             (
                 CoreError::Internal(anyhow::anyhow!("boom")),

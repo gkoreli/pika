@@ -12,8 +12,8 @@ use std::io::Write;
 
 use super::guards::data_url;
 use super::json::{
-    Event, FieldValue, JsonStreamHook, Names, StringValue, Walk, Written, decode_json_string_chunk, escaped_data_url,
-    fill_from_json, has_lone_surrogate, json_blanks, json_text, renamed_names, scan_names, scrub_name, scrub_value,
+    Event, FieldValue, JsonStreamHook, StringValue, Walk, Written, decode_json_string_chunk, escaped_data_url,
+    fill_from_json, has_lone_surrogate, json_blanks, json_text, scrub_name, scrub_value,
     validate_and_collect_image_objs, write_bytes, write_json_escaped, write_json_quoted,
 };
 use super::replace::Replaced;
@@ -132,32 +132,26 @@ impl PlainTextJsonEscapeCursor {
         Self::new(scrub_secrets)
     }
 
-    /// Pulls the next `<= max_bytes` chunk of UTF-8 JSON bytes, or `Ok(None)` when exhausted.
-    ///
-    /// When `scrub_secrets == true`, validates `scope.known.check_limit()?` before emitting byte 0.
+    /// Pulls the next `<= max_bytes` chunk of UTF-8 JSON bytes, or `None` when exhausted.
     pub fn next_chunk(
         &mut self,
         input: &str,
         scope: &Scope<'_>,
         max_bytes: usize,
-    ) -> StoreResult<Option<Vec<u8>>> {
+    ) -> Option<Vec<u8>> {
         if self.done {
-            return Ok(None);
+            return None;
         }
         if self.stream.is_none() {
-            // nothing more comes after an error
-            self.done = true;
             let known = self.scrub_secrets.then_some(&scope.known);
-            known.map_or(Ok(()), Known::check_limit)?;
             self.stream = Some(plain_text(input, known, self.wrap_quotes));
-            self.done = false;
         }
         let mut out = Vec::with_capacity(max_bytes.min(input.len().saturating_add(64)));
         self.done = self.stream.as_mut().is_some_and(|stream| stream.pull(input, &mut out, max_bytes.max(1)));
         if self.done {
             self.stream = None;
         }
-        Ok(Some(out).filter(|out| !out.is_empty()))
+        Some(out).filter(|out| !out.is_empty())
     }
 }
 
@@ -187,9 +181,6 @@ pub struct JsonScrubCursor<H: JsonStreamHook> {
     scrub_secrets: bool,
     /// None once all of the line is read.
     walk: Option<Box<Walk<H::ObjState>>>,
-    names: Names,
-    /// For each object around, the names of its fields if two of them would become the same.
-    renamed: Vec<Option<Vec<String>>>,
     ready: Vec<u8>,
     ready_at: usize,
     then: VecDeque<Piece>,
@@ -198,34 +189,24 @@ pub struct JsonScrubCursor<H: JsonStreamHook> {
 
 impl<H: JsonStreamHook> JsonScrubCursor<H> {
     /// Initializes a pull-based JSON scrub cursor for `line`.
-    ///
-    /// When `scrub_secrets == true`:
-    /// - Validates `scope.known.check_limit()?` immediately.
-    /// - Runs single-pass JSON validation + `image_objs` collection (`MAX_STACK = 1024`).
-    /// - Runs [`scan_names`] enforcing `MAX_KEY_RENAME_BYTES (2 MiB)`,
-    ///   `collision_objs.len() <= 65_536`, and `planned_rename_scan <= 8 * line.len() + 1 MiB`
-    ///   **before byte 0 is emitted**, failing closed with [`StoreError::ScopeLimitExceeded`].
     pub fn new(
         line: &str,
         scope: &Scope<'_>,
         hook: &H,
         scrub_secrets: bool,
-    ) -> StoreResult<Self> {
+    ) -> Self {
         Self::start(line, scrub_secrets.then_some(&scope.known), hook)
     }
 
     /// Initializes a `hook_only` (`scrub_secrets = false`) cursor requiring no [`Scope`].
-    pub fn new_hook_only(line: &str, hook: &H) -> StoreResult<Self> {
+    pub fn new_hook_only(line: &str, hook: &H) -> Self {
         Self::start(line, None, hook)
     }
 
-    fn start(line: &str, known: Option<&Known>, hook: &H) -> StoreResult<Self> {
-        known.map_or(Ok(()), Known::check_limit)?;
+    fn start(line: &str, known: Option<&Known>, hook: &H) -> Self {
         let mut cursor = Self {
             scrub_secrets: known.is_some(),
             walk: None,
-            names: Names::default(),
-            renamed: Vec::new(),
             ready: Vec::new(),
             ready_at: 0,
             then: VecDeque::new(),
@@ -241,24 +222,21 @@ impl<H: JsonStreamHook> JsonScrubCursor<H> {
             Some(image_objs) => match hook.on_non_object_root(line).filter(|_| line.as_bytes().get(pos) != Some(&b'{')) {
                 Some(replacement) => cursor.ready = replacement.into_owned(),
                 None => {
-                    if let Some(known) = known {
-                        cursor.names = scan_names(line, hook, known)?;
-                    }
                     cursor.walk = Some(Box::new(Walk::new(line, hook, image_objs)));
                 }
             },
         }
-        Ok(cursor)
+        cursor
     }
 
-    /// Pulls the next `<= max_bytes` chunk of redacted JSON bytes, or `Ok(None)` once exhausted.
+    /// Pulls the next `<= max_bytes` chunk of redacted JSON bytes, or `None` once exhausted.
     pub fn next_chunk(
         &mut self,
         line: &str,
         scope: &Scope<'_>,
         hook: &H,
         max_bytes: usize,
-    ) -> StoreResult<Option<Vec<u8>>> {
+    ) -> Option<Vec<u8>> {
         self.chunk(line, self.scrub_secrets.then_some(&scope.known), hook, max_bytes)
     }
 
@@ -274,13 +252,13 @@ impl<H: JsonStreamHook> JsonScrubCursor<H> {
                 "JsonScrubCursor requires Scope when scrub_secrets is true".into(),
             ));
         }
-        self.chunk(line, None, hook, max_bytes)
+        Ok(self.chunk(line, None, hook, max_bytes))
     }
 
-    fn chunk(&mut self, line: &str, known: Option<&Known>, hook: &H, max_bytes: usize) -> StoreResult<Option<Vec<u8>>> {
+    fn chunk(&mut self, line: &str, known: Option<&Known>, hook: &H, max_bytes: usize) -> Option<Vec<u8>> {
         let mut out = Vec::with_capacity(max_bytes.min(line.len().saturating_add(64)));
         self.fill(line, known, hook, &mut out, max_bytes.max(1));
-        Ok(Some(out).filter(|out| !out.is_empty()))
+        Some(out).filter(|out| !out.is_empty())
     }
 
     /// Writes on until `out` has `max_bytes` or all of the line.
@@ -326,24 +304,20 @@ impl<H: JsonStreamHook> JsonScrubCursor<H> {
 
     fn write(&mut self, event: Event, line: &str, known: Option<&Known>) {
         match event {
-            Event::Object { start, content_mode, prefix } => {
-                let collides = content_mode && self.names.collision_objs.binary_search(&start).is_ok();
-                self.renamed.push(known.filter(|_| collides).map(|known| renamed_names(line, start, known)));
+            Event::Object { prefix } => {
                 self.put(b"{");
                 self.put(&prefix);
             }
-            Event::ObjectEnd { comma, tail, .. } => {
-                self.renamed.pop();
+            Event::ObjectEnd { comma, tail } => {
                 self.put(if comma { b"," } else { b"" });
                 self.put(&tail);
                 self.put(b"}");
             }
             Event::Field { value: FieldValue::Omitted, .. } => {}
-            Event::Field { start, end, index, comma, content_mode, value } => {
+            Event::Field { start, end, comma, content_mode, value } => {
                 self.put(if comma { b"," } else { b"" });
-                let renamed = self.renamed.last_mut().and_then(Option::as_mut).map(|names| std::mem::take(&mut names[index]));
-                let known = known.filter(|_| self.names.any_redacted && content_mode);
-                match renamed.or_else(|| scrub_name(&line[start + 1..end - 1], known?)) {
+                let known = known.filter(|_| content_mode);
+                match known.and_then(|known| scrub_name(&line[start + 1..end - 1], known)) {
                     Some(name) => self.put_string(name),
                     None => self.put_same(line, start, end),
                 }
@@ -454,7 +428,7 @@ pub(super) fn write_line<H: JsonStreamHook>(
     known: Option<&Known>,
     out: &mut impl Write,
 ) -> StoreResult<()> {
-    let mut cursor = JsonScrubCursor::start(line, known, hook)?;
+    let mut cursor = JsonScrubCursor::start(line, known, hook);
     let most = STREAM_PIECE_BYTES.min(line.len() + 64);
     let mut chunk = Vec::with_capacity(most);
     loop {
@@ -485,9 +459,9 @@ mod tests {
         input: &str,
         scope: &Scope<'_>,
         max_bytes: usize,
-    ) -> StoreResult<Vec<u8>> {
+    ) -> Vec<u8> {
         let mut out = Vec::new();
-        while let Some(chunk) = cursor.next_chunk(input, scope, max_bytes)? {
+        while let Some(chunk) = cursor.next_chunk(input, scope, max_bytes) {
             assert!(!chunk.is_empty(), "cursor must never yield an empty chunk");
             assert!(
                 chunk.len() <= max_bytes,
@@ -496,8 +470,8 @@ mod tests {
             );
             out.extend_from_slice(&chunk);
         }
-        assert!(cursor.next_chunk(input, scope, max_bytes)?.is_none());
-        Ok(out)
+        assert!(cursor.next_chunk(input, scope, max_bytes).is_none());
+        out
     }
 
     fn drain_json<H: JsonStreamHook>(
@@ -506,10 +480,10 @@ mod tests {
         hook: &H,
         scrub_secrets: bool,
         max_bytes: usize,
-    ) -> StoreResult<Vec<u8>> {
-        let mut cursor = JsonScrubCursor::new(line, scope, hook, scrub_secrets)?;
+    ) -> Vec<u8> {
+        let mut cursor = JsonScrubCursor::new(line, scope, hook, scrub_secrets);
         let mut out = Vec::new();
-        while let Some(chunk) = cursor.next_chunk(line, scope, hook, max_bytes)? {
+        while let Some(chunk) = cursor.next_chunk(line, scope, hook, max_bytes) {
             assert!(!chunk.is_empty(), "cursor must never yield an empty chunk");
             assert!(
                 chunk.len() <= max_bytes,
@@ -518,22 +492,18 @@ mod tests {
             );
             out.extend_from_slice(&chunk);
         }
-        assert!(cursor.next_chunk(line, scope, hook, max_bytes)?.is_none());
-        Ok(out)
+        assert!(cursor.next_chunk(line, scope, hook, max_bytes).is_none());
+        out
     }
 
-    fn overflow_scope() -> Scope<'static> {
+    fn saturated_scope() -> Scope<'static> {
         let mut scope = std_scope();
-        let mut i = 0usize;
-        while scope.known_bytes() <= MAX_SCOPE_BYTES {
+        for i in 0..30_000usize {
             let secret = format!("sk-proj-OVERFLOW{i:06}ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789");
             let line = format!(r#"{{"msg":"{secret}"}}"#);
-            let _ = scope.discover(&line);
-            i += 1;
-            if i > 60_000 {
-                break;
-            }
+            scope.discover(&line);
         }
+        assert!(scope.known_bytes() <= MAX_SCOPE_BYTES);
         scope
     }
 
@@ -617,7 +587,7 @@ mod tests {
     fn plain_text_escape_cursor_parity_and_chunk_boundaries() {
         let mut scope = std_scope();
         let secret = "sk-proj-ABCDEF0123456789ABCDEF0123456789";
-        scope.discover_text(secret).unwrap();
+        scope.discover_text(secret);
 
         let input = format!("hello \"world\" \\ \x00\x01\n\t\r 🦀 {secret} end");
         let expected_owner = serde_json::to_string(&input).unwrap();
@@ -626,15 +596,15 @@ mod tests {
 
         for max_bytes in [1usize, 3, 17, 256, 64 * 1024] {
             let mut c_owner = PlainTextJsonEscapeCursor::new(false);
-            let out_owner = drain_plain(&mut c_owner, &input, &scope, max_bytes).unwrap();
+            let out_owner = drain_plain(&mut c_owner, &input, &scope, max_bytes);
             assert_eq!(String::from_utf8(out_owner).unwrap(), expected_owner);
 
             let mut c_scrub = PlainTextJsonEscapeCursor::new(true);
-            let out_scrub = drain_plain(&mut c_scrub, &input, &scope, max_bytes).unwrap();
+            let out_scrub = drain_plain(&mut c_scrub, &input, &scope, max_bytes);
             assert_eq!(String::from_utf8(out_scrub).unwrap(), expected_redacted);
 
             let mut c_inner = PlainTextJsonEscapeCursor::for_json_string_inner(true);
-            let out_inner = drain_plain(&mut c_inner, &input, &scope, max_bytes).unwrap();
+            let out_inner = drain_plain(&mut c_inner, &input, &scope, max_bytes);
             assert_eq!(
                 String::from_utf8(out_inner).unwrap(),
                 expected_redacted[1..expected_redacted.len() - 1]
@@ -644,21 +614,18 @@ mod tests {
         // Empty string
         for max_bytes in [1usize, 17] {
             let mut c = PlainTextJsonEscapeCursor::new(true);
-            let out = drain_plain(&mut c, "", &scope, max_bytes).unwrap();
+            let out = drain_plain(&mut c, "", &scope, max_bytes);
             assert_eq!(out, b"\"\"");
 
             let mut c_inner = PlainTextJsonEscapeCursor::for_json_string_inner(true);
-            assert!(c_inner.next_chunk("", &scope, max_bytes).unwrap().is_none());
+            assert!(c_inner.next_chunk("", &scope, max_bytes).is_none());
         }
 
-        // Overflowed scope fails closed BEFORE byte 0 (even opening quote)
-        let bad_scope = overflow_scope();
+        // Saturated scope stops collecting at MAX_SCOPE_BYTES and still serves output
+        let full_scope = saturated_scope();
         let mut c = PlainTextJsonEscapeCursor::new(true);
-        let err = c
-            .next_chunk("safe text", &bad_scope, 64)
-            .expect_err("overflowed scope must fail closed before byte 0");
-        assert!(matches!(err, StoreError::ScopeLimitExceeded(_)));
-        assert!(c.next_chunk("safe text", &bad_scope, 64).unwrap().is_none());
+        let out = drain_plain(&mut c, "safe text", &full_scope, 64);
+        assert_eq!(out, b"\"safe text\"");
     }
 
     #[test]
@@ -687,7 +654,7 @@ mod tests {
 
         for line in &cases {
             let mut scope = std_scope();
-            scope.discover(line).unwrap();
+            scope.discover(line);
 
             let mut expected_scrub = Vec::new();
             scope
@@ -698,13 +665,13 @@ mod tests {
             apply_json_hook_only_streaming(line, &NoopHook, &mut expected_hook_only).unwrap();
 
             for max_bytes in [17usize, 256, 64 * 1024] {
-                let got_scrub = drain_json(line, &scope, &NoopHook, true, max_bytes).unwrap();
+                let got_scrub = drain_json(line, &scope, &NoopHook, true, max_bytes);
                 assert_eq!(
                     got_scrub, expected_scrub,
                     "scrub parity mismatch at max_bytes={max_bytes} on {line:?}"
                 );
 
-                let got_hook_only = drain_json(line, &scope, &NoopHook, false, max_bytes).unwrap();
+                let got_hook_only = drain_json(line, &scope, &NoopHook, false, max_bytes);
                 assert_eq!(
                     got_hook_only, expected_hook_only,
                     "hook_only parity mismatch at max_bytes={max_bytes} on {line:?}"
@@ -720,7 +687,7 @@ mod tests {
         // while "data" and "args" DO apply full content_mode rules.
         let line = r#"{"key":"step_identifier_01234567","meta":{"password":"notContentMode!99","sk-ant-api03-ROOTKEYSECRET0123456789AB":"v"},"data":{"password":"realData!Secret99","nested":{"api_key":"realNested!Key99"}},"args":{"token":"realArgs!Token99"}}"#;
         let mut scope = std_scope();
-        scope.discover_with_hook(line, &SelectiveContentHook).unwrap();
+        scope.discover_with_hook(line, &SelectiveContentHook);
 
         let mut expected = Vec::new();
         scope
@@ -734,30 +701,24 @@ mod tests {
         assert!(expected_str.contains(r#""token":"[REDACTED]""#));
 
         for max_bytes in [17usize, 256, 64 * 1024] {
-            let got = drain_json(line, &scope, &SelectiveContentHook, true, max_bytes).unwrap();
+            let got = drain_json(line, &scope, &SelectiveContentHook, true, max_bytes);
             assert_eq!(got, expected, "SelectiveContentHook parity at max_bytes={max_bytes}");
         }
     }
 
     #[test]
-    fn json_scrub_cursor_colliding_key_bomb_fails_closed_before_byte_0() {
-        // Construct a single object whose total decoded key bytes exceed MAX_KEY_RENAME_BYTES (2 MiB)
-        // with >= 2 keys and at least one redacted key.
+    fn json_scrub_cursor_large_key_with_sibling_streams_without_numbering() {
         let secret = "sk-ant-api03-BOMBKEYSECRET0123456789AB";
         let big_key = "k".repeat(2 * 1024 * 1024 + 128);
         let line = format!(r#"{{"{secret}":1,"{big_key}":2}}"#);
 
         let mut scope = std_scope();
-        scope.discover(&line).unwrap();
+        scope.discover(&line);
 
-        let err = match JsonScrubCursor::new(&line, &scope, &NoopHook, true) {
-            Ok(_) => panic!("> 2 MiB colliding-key bomb must fail closed in JsonScrubCursor::new BEFORE byte 0"),
-            Err(err) => err,
-        };
-        assert!(
-            matches!(err, StoreError::ScopeLimitExceeded(_)),
-            "expected ScopeLimitExceeded, got {err:?}"
-        );
+        let out = drain_json(&line, &scope, &NoopHook, true, 64 * 1024);
+        let out_str = String::from_utf8(out).unwrap();
+        assert!(!out_str.contains(secret));
+        assert!(out_str.contains("[REDACTED:API_KEY]"));
     }
 
     #[test]
@@ -766,7 +727,7 @@ mod tests {
         let key = format!("{} {secret} end", "a".repeat(5_000));
         let line = format!(r#"{{"{key}":"val"}}"#);
         let mut scope = std_scope();
-        scope.discover(&line).unwrap();
+        scope.discover(&line);
 
         let mut expected = Vec::new();
         scope
@@ -777,7 +738,7 @@ mod tests {
         assert!(expected_str.contains("[REDACTED:API_KEY]"));
 
         for max_bytes in [17usize, 256, 64 * 1024] {
-            let got = drain_json(&line, &scope, &NoopHook, true, max_bytes).unwrap();
+            let got = drain_json(&line, &scope, &NoopHook, true, max_bytes);
             assert_eq!(got, expected);
         }
     }
@@ -824,8 +785,7 @@ mod tests {
         assert_eq!(&full[2_000..42_960], secret_40k);
 
         let prefix = scope
-            .scrub_text_windowed_prefix(&full, 160, None, false)
-            .unwrap();
+            .scrub_text_windowed_prefix(&full, 160, None, false);
         assert_eq!(prefix.chars().count(), 160);
         assert!(
             prefix.starts_with("[REDACTED:PRIVATE_KEY][REDACTED:SECRET]|VISIBLE_AFTER|"),
@@ -839,8 +799,7 @@ mod tests {
         scope2.known.learn_field("api_secret", secret_24);
         let utf8_input = format!("{}|{secret_24}|after", "🦀".repeat(190));
         let p2 = scope2
-            .scrub_text_windowed_prefix(&utf8_input, 200, None, false)
-            .unwrap();
+            .scrub_text_windowed_prefix(&utf8_input, 200, None, false);
         assert_eq!(p2.chars().count(), 200);
         assert!(p2.starts_with(&format!("{}|[REDAC", "🦀".repeat(190))));
         assert!(!p2.contains("MyLearned"));
@@ -849,23 +808,22 @@ mod tests {
         let marker = "<!-- rewritten -->\n";
         let body = format!("{marker}   \n\t  hello\tworld\n{}", "a".repeat(300));
         let p3 = scope2
-            .scrub_text_windowed_prefix(&body, 160, Some(marker), true)
-            .unwrap();
+            .scrub_text_windowed_prefix(&body, 160, Some(marker), true);
         assert_eq!(p3.chars().count(), 160);
         assert!(p3.starts_with("hello world aaaa"));
 
         // Trailing blanks dropped when EOF arrives before max_chars
         let p3_short = scope2
-            .scrub_text_windowed_prefix("<!-- rewritten -->\n  hi\tthere   \n ", 160, Some(marker), true)
-            .unwrap();
+            .scrub_text_windowed_prefix("<!-- rewritten -->\n  hi\tthere   \n ", 160, Some(marker), true);
         assert_eq!(p3_short, "hi there");
 
-        // 4. Overflowed scope fails closed with ScopeLimitExceeded
-        let bad_scope = overflow_scope();
-        let err = bad_scope
-            .scrub_text_windowed_prefix("plain text", 160, None, true)
-            .expect_err("overflowed scope must fail closed");
-        assert!(matches!(err, StoreError::ScopeLimitExceeded(_)));
+        // 4. Saturated scope stops collecting at MAX_SCOPE_BYTES and still serves output
+        let full_scope = saturated_scope();
+        assert_eq!(
+            full_scope
+                .scrub_text_windowed_prefix("plain text", 160, None, true),
+            "plain text"
+        );
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -905,13 +863,13 @@ mod tests {
         let expected_plain = format!(
             "{pad_pre}[REDACTED:SECRET]|mid\n[REDACTED:PRIVATE_KEY]\n![img]({data_url_120k})\nAPI_KEY=[REDACTED:API_KEY]\ndone"
         );
-        let expected = scope.apply_text(&input).unwrap().into_owned();
+        let expected = scope.apply_text(&input).into_owned();
         assert_shown(&expected, &input, &expected_plain, "apply_text");
         let expected_json = serde_json::to_string(&expected).unwrap();
 
         for max_bytes in [256usize, 64 * 1024] {
             let mut cursor = PlainTextJsonEscapeCursor::for_raw_line(true);
-            let out = drain_plain(&mut cursor, &input, &scope, max_bytes).unwrap();
+            let out = drain_plain(&mut cursor, &input, &scope, max_bytes);
             assert_eq!(
                 String::from_utf8(out).unwrap(),
                 expected_json,
@@ -920,12 +878,12 @@ mod tests {
         }
 
         // 2. A value that nearly is there at every place costs time, but nothing is refused
-        let bomb_secret = format!("{}B", "!A".repeat(20_000));
+        let bomb_secret = format!("{}B", "!1A".repeat(20_000));
         let mut bomb_scope = std_scope();
         bomb_scope.known.learn_field("secret_blob", &bomb_secret);
-        let haystack = "!A".repeat(150_000);
+        let haystack = "!1A".repeat(150_000);
         let mut bomb_cursor = PlainTextJsonEscapeCursor::for_raw_line(true);
-        let out = drain_plain(&mut bomb_cursor, &haystack, &bomb_scope, 64 * 1024).unwrap();
+        let out = drain_plain(&mut bomb_cursor, &haystack, &bomb_scope, 64 * 1024);
         assert_shown(&serde_json::from_slice::<String>(&out).unwrap(), &haystack, &haystack, "a repeated value");
     }
 
@@ -939,7 +897,7 @@ mod tests {
         let mut chunks = 0usize;
         let mut first_byte = None;
         let mut last_byte = None;
-        while let Some(chunk) = cursor.next_chunk(&input, &scope, 64 * 1024).unwrap() {
+        while let Some(chunk) = cursor.next_chunk(&input, &scope, 64 * 1024) {
             assert!(chunk.len() <= 64 * 1024);
             if first_byte.is_none() {
                 first_byte = chunk.first().copied();
@@ -960,13 +918,13 @@ mod tests {
         let b64 = "A".repeat(24 * 1024 * 1024);
         let line = format!(r#"{{"type":"image","mimeType":"image/png","data":"{b64}"}}"#);
         let mut scope = std_scope();
-        scope.discover(&line).unwrap();
+        scope.discover(&line);
 
-        let mut cursor = JsonScrubCursor::new(&line, &scope, &NoopHook, true).unwrap();
+        let mut cursor = JsonScrubCursor::new(&line, &scope, &NoopHook, true);
         let mut total_bytes = 0usize;
         let mut max_chunk = 0usize;
         let mut chunks = 0usize;
-        while let Some(chunk) = cursor.next_chunk(&line, &scope, &NoopHook, 64 * 1024).unwrap() {
+        while let Some(chunk) = cursor.next_chunk(&line, &scope, &NoopHook, 64 * 1024) {
             assert!(!chunk.is_empty());
             assert!(chunk.len() <= 64 * 1024);
             max_chunk = max_chunk.max(chunk.len());
@@ -1049,7 +1007,7 @@ mod tests {
 
             // 2. Pull cursor across tiny and large chunk sizes
             for max_bytes in [1usize, 7, 17, 64 * 1024] {
-                let mut cur_hook = JsonScrubCursor::new_hook_only(sample, &FailClosedHook).unwrap();
+                let mut cur_hook = JsonScrubCursor::new_hook_only(sample, &FailClosedHook);
                 let mut out_hook = Vec::new();
                 while let Some(ch) = cur_hook
                     .next_chunk_hook_only(sample, &FailClosedHook, max_bytes)
@@ -1061,11 +1019,10 @@ mod tests {
                 assert_eq!(out_hook, br#"{"omitted":"memory"}"#);
 
                 let mut cur_scrub =
-                    JsonScrubCursor::new(sample, &scope, &FailClosedHook, true).unwrap();
+                    JsonScrubCursor::new(sample, &scope, &FailClosedHook, true);
                 let mut out_scrub = Vec::new();
                 while let Some(ch) = cur_scrub
                     .next_chunk(sample, &scope, &FailClosedHook, max_bytes)
-                    .unwrap()
                 {
                     assert!(!ch.is_empty() && ch.len() <= max_bytes);
                     out_scrub.extend_from_slice(&ch);
@@ -1076,7 +1033,7 @@ mod tests {
 
         // 3. NoopHook preserves domain-blind plain-text fallback on invalid JSON
         let bad = format!("plain invalid {marker}");
-        let mut noop_cur = JsonScrubCursor::new_hook_only(&bad, &NoopHook).unwrap();
+        let mut noop_cur = JsonScrubCursor::new_hook_only(&bad, &NoopHook);
         let mut noop_out = Vec::new();
         while let Some(ch) = noop_cur.next_chunk_hook_only(&bad, &NoopHook, 64).unwrap() {
             noop_out.extend_from_slice(&ch);

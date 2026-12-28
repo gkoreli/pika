@@ -5,23 +5,22 @@
 //! `EdgeWorker` translates to `503 cloud_conv_disabled`).
 
 use pika_core::catalog::{
-    self, ActivateCloudConversationOutcome, BeginArchiveRepairOutcome,
-    BeginSealCloudConversationOutcome, CLOUD_INIT_DEADLINE_MS, CLOUD_MEMORY_MAX_SAVES_PER_HOUR,
-    CLOUD_MEMORY_RATE_WINDOW_MS, CloudArchiveState, CloudConversationRow, CloudConversationStatus,
-    CloudDataAccessMode, CloudDisabledDeferOutcome, CloudFreezeStatus, CloudLifecycleState,
-    CloudListCursor, CloudListOptions, CloudListOrder, CloudMaintenanceBegin,
+    self, ActivateCloudConversationOutcome, BeginArchiveRepairOutcome, CLOUD_INIT_DEADLINE_MS,
+    CLOUD_MEMORY_MAX_SAVES_PER_HOUR, CLOUD_MEMORY_RATE_WINDOW_MS, CloudArchiveState,
+    CloudConversationRow, CloudConversationStatus, CloudDataAccessMode, CloudDisabledDeferOutcome,
+    CloudLifecycleState, CloudListCursor, CloudListOptions, CloudListOrder, CloudMaintenanceBegin,
     CloudMaintenanceCommitOutcome, CloudMemorySaveRow, CloudMetaCallback, CloudMetaUpdateOutcome,
     CloudNameSource, CloudPurgeResult, CloudRepairResult, CloudRepairState, CloudSealManifest,
-    CloudSealReconcileResult, CreateCloudConversationOutcome, CreateCloudConversationParams,
-    DeleteCloudConversationOutcome, ExpectedSealedCondition, LatchDataAccessOutcome,
-    MAX_CLOUD_ARCHIVAL_NOTES, NormalizeToolsModeError, PatchCloudConversation,
-    PatchCloudConversationOutcome, SealCloudConversationOutcome, StoredCloudModelMetaHints,
+    CreateCloudConversationOutcome, CreateCloudConversationParams, DeleteCloudConversationOutcome,
+    ExpectedSealedCondition, LatchDataAccessOutcome, MAX_CLOUD_ARCHIVAL_NOTES,
+    NormalizeToolsModeError, PatchCloudConversation, PatchCloudConversationOutcome,
+    SealCloudConversationOutcome, StoredCloudModelMetaHints,
 };
 pub use pika_core::catalog::CloudToolsConfig;
 use pika_core::model_catalog::ModelCatalogResponse;
 use pika_core::telemetry::{AnomalyDetail, AnomalyKind, insert_telemetry_anomaly};
 use pika_core::traits::{
-    Clock, IdGen, Meta, MetaReadExt, MetaTx, QueryTag, SqlReadTagExt, SqlTxTagExt,
+    Clock, IdGen, Meta, MetaTx, QueryTag, SqlReadTagExt, SqlTxTagExt,
 };
 use pika_core::util::{format_iso_ms, parse_iso_ms, sha256_hex};
 use pika_core::{EngineConfig, sql_params};
@@ -107,13 +106,6 @@ pub fn check_config_sync_upstream_result(
         )),
         Err(api) => Err(api),
     }
-}
-
-/// Returns `true` when an upstream `POST /__internal/config-sync` error status represents a
-/// non-retryable `4xx` rejection (`400`, `403`, `409`, `413`, `415`, `422`) requiring a
-/// compensating `PikaDO` rollback (`Astra P1-04`, `Opus P2-7`).
-pub const fn should_rollback_config_sync_error(status: u16) -> bool {
-    matches!(status, 400 | 403 | 409 | 413 | 415 | 422)
 }
 
 /// Strictly verifies `ConversationDO POST /__internal/purge` completion (`Astra P2-03`):
@@ -257,91 +249,6 @@ pub fn parse_conv_status_active_context_tokens(
                     .to_owned(),
             )
         })
-}
-
-/// Result of inspecting `ConversationDO GET /status` during `CloudMaintenance` reconciliation of a
-/// `seal_pending` intent (`Astra P0-01`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SealReconcileProbeOutcome {
-    /// `ConversationDO` authoritatively reported `sealed: true` with a complete valid manifest.
-    ConfirmedSealed(CloudSealManifest),
-    /// `ConversationDO` reported `sealed: true` without all 4 manifest fields; caller should invoke
-    /// idempotent `POST /__internal/seal` to retrieve the full manifest.
-    NeedsSealFallback,
-    /// `ConversationDO` authoritatively reported `sealed: false` for the matching conversation.
-    ConfirmedNotSealed,
-    /// Probe failed, returned non-2xx, mismatched `conversationId`, or omitted `sealed` boolean.
-    Ambiguous(String),
-}
-
-/// Classifies `ConversationDO GET /status` strictly fail-closed when reconciling `seal_pending`
-/// (`Astra P0-01`): ONLY an explicit `2xx` JSON response with matching `conversationId` and
-/// `"sealed": false` permits rolling back `seal_pending`!
-pub fn classify_conv_status_for_seal_reconcile(
-    expected_conv_id: &str,
-    res: Result<(u16, &[u8]), ApiError>,
-) -> SealReconcileProbeOutcome {
-    let (st, bytes) = match res {
-        Ok(pair) => pair,
-        Err(api) => {
-            return SealReconcileProbeOutcome::Ambiguous(format!("{}: {}", api.code, api.message));
-        }
-    };
-    if !(200..300).contains(&st) {
-        return SealReconcileProbeOutcome::Ambiguous(format!(
-            "ConversationDO /status returned HTTP {st}"
-        ));
-    }
-    let Ok(val) = serde_json::from_slice::<Value>(bytes) else {
-        return SealReconcileProbeOutcome::Ambiguous(
-            "ConversationDO /status returned invalid JSON".to_owned(),
-        );
-    };
-    let Some(obj) = val.as_object() else {
-        return SealReconcileProbeOutcome::Ambiguous(
-            "ConversationDO /status returned non-object JSON".to_owned(),
-        );
-    };
-    if obj.get("conversationId").and_then(Value::as_str) != Some(expected_conv_id) {
-        return SealReconcileProbeOutcome::Ambiguous(
-            "ConversationDO /status conversationId mismatch".to_owned(),
-        );
-    }
-    match obj.get("sealed").and_then(Value::as_bool) {
-        Some(true) => {
-            let entry_id = obj.get("sealedEntryId").and_then(Value::as_i64);
-            let entry_count = obj.get("sealedEntryCount").and_then(Value::as_i64);
-            let inbox_count = obj.get("sealedInboxCount").and_then(Value::as_i64);
-            let sha256 = obj
-                .get("sealedSha256")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            match (entry_id, entry_count, inbox_count, sha256) {
-                (Some(eid), Some(ec), Some(ic), Some(sha)) if eid >= 0 && ec >= 0 && ic >= 0 => {
-                    SealReconcileProbeOutcome::ConfirmedSealed(CloudSealManifest {
-                        sealed_entry_id: eid,
-                        sealed_entry_count: ec,
-                        sealed_inbox_count: ic,
-                        sealed_sha256: sha.to_owned(),
-                    })
-                }
-                _ => SealReconcileProbeOutcome::NeedsSealFallback,
-            }
-        }
-        Some(false) => {
-            if obj.get("sealInProgress").and_then(Value::as_bool) == Some(true) {
-                SealReconcileProbeOutcome::Ambiguous(
-                    "ConversationDO /status reports sealInProgress".to_owned(),
-                )
-            } else {
-                SealReconcileProbeOutcome::ConfirmedNotSealed
-            }
-        }
-        None => SealReconcileProbeOutcome::Ambiguous(
-            "ConversationDO /status omitted sealed boolean".to_owned(),
-        ),
-    }
 }
 
 // ============================================================================
@@ -720,11 +627,6 @@ impl CloudConversationSummary {
             updated_at: row.updated_at,
             last_turn_at: row.last_turn_at,
         }
-    }
-
-    pub fn with_seal_pending(mut self, seal_pending: bool) -> Self {
-        self.seal_pending = seal_pending;
-        self
     }
 }
 
@@ -2359,10 +2261,6 @@ pub fn do_cloud_conv_create<M: Meta>(
                 conversation: CloudConversationSummary::from_row(&row),
             })
         }
-        CreateCloudConversationOutcome::Frozen { .. } => CloudDoRpcResult::err(
-            CloudDoRpcError::new(503, "cloud_conv_frozen")
-                .with_message("cloud conversation creation is frozen for maintenance"),
-        ),
         CreateCloudConversationOutcome::IdempotencyConflict => CloudDoRpcResult::err(
             CloudDoRpcError::new(409, "idempotency_conflict")
                 .with_message("Idempotency-Key was previously used with different parameters"),
@@ -2504,15 +2402,15 @@ pub fn do_cloud_conv_get<M: Meta>(
     let lookup = meta.read(|r| {
         let rt = r.tagged(QueryTag::TraceMeta);
         let row = catalog::get_cloud_conversation(&rt, &req.id)?;
-        let (del, seal_pending) = if row.is_some() {
-            (None, catalog::is_cloud_seal_pending(&rt, &req.id)?)
+        let del = if row.is_some() {
+            None
         } else {
-            (catalog::get_deleted_cloud_conversation(&rt, &req.id)?, false)
+            catalog::get_deleted_cloud_conversation(&rt, &req.id)?
         };
-        Ok((row, del, seal_pending))
+        Ok((row, del))
     });
     match lookup {
-        Ok((Some(row), _, seal_pending)) => {
+        Ok((Some(row), _)) => {
             if row.lifecycle_state == CloudLifecycleState::Deleting {
                 return CloudDoRpcResult::err(
                     CloudDoRpcError::new(410, "conversation_deleted").with_details(json!({
@@ -2523,17 +2421,16 @@ pub fn do_cloud_conv_get<M: Meta>(
             }
             CloudDoRpcResult::ok(CloudConvAccessRpcResp {
                 init_nonce: row.init_nonce.clone(),
-                conversation: CloudConversationSummary::from_row(&row)
-                    .with_seal_pending(seal_pending),
+                conversation: CloudConversationSummary::from_row(&row),
             })
         }
-        Ok((None, Some(del), _)) => CloudDoRpcResult::err(
+        Ok((None, Some(del))) => CloudDoRpcResult::err(
             CloudDoRpcError::new(410, "conversation_deleted").with_details(json!({
                 "conversationId": del.conversation_id,
                 "initNonce": del.init_nonce,
             })),
         ),
-        Ok((None, None, _)) => CloudDoRpcResult::err(CloudDoRpcError::new(404, "not_found")),
+        Ok((None, None)) => CloudDoRpcResult::err(CloudDoRpcError::new(404, "not_found")),
         Err(e) => CloudDoRpcResult::err(
             CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()),
         ),
@@ -2614,11 +2511,9 @@ pub fn do_cloud_conv_list<M: Meta>(
         limit: req.limit.clamp(1, catalog::MAX_CLOUD_LIST_LIMIT),
         cursor,
     };
-    let (page, seal_pending_ids) = match meta.read(|r| {
+    let page = match meta.read(|r| {
         let rt = r.tagged(QueryTag::TraceMeta);
-        let page = catalog::list_cloud_conversations(&rt, &opts)?;
-        let seal_pending_ids = catalog::list_cloud_seal_pending_ids(&rt)?;
-        Ok((page, seal_pending_ids))
+        catalog::list_cloud_conversations(&rt, &opts)
     }) {
         Ok(p) => p,
         Err(e) => {
@@ -2636,8 +2531,7 @@ pub fn do_cloud_conv_list<M: Meta>(
     let mut running_bytes = r#"{"items":[]}"#.len();
 
     for row in &page.items {
-        let summary = CloudConversationSummary::from_row(row)
-            .with_seal_pending(seal_pending_ids.contains(&row.id));
+        let summary = CloudConversationSummary::from_row(row);
         let item_len = json_serialized_len(&summary);
         let sep = usize::from(!out_items.is_empty());
         if !out_items.is_empty()
@@ -2769,59 +2663,6 @@ fn default_true_bool() -> bool {
     true
 }
 
-/// Pre-PATCH authoritative config & metadata snapshot captured inside the `PikaDO` PATCH
-/// transaction so `EdgeWorker` can execute a CAS-fenced compensating rollback if `ConversationDO`
-/// rejects `POST /__internal/config-sync` with a non-retryable `4xx` (`Astra P1-04`, `Opus P2-7`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CloudConvRollbackSnapshot {
-    pub expected_config_revision: i64,
-    pub committed_data_access_mode: CloudDataAccessMode,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_double_option"
-    )]
-    pub name: Option<Option<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name_source: Option<CloudNameSource>,
-    /// Value of `name` committed by the failing PATCH, used for per-field CAS so rollback NEVER
-    /// clobbers a concurrent metadata PATCH (`Astra P1-01`).
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_double_option"
-    )]
-    pub committed_name: Option<Option<String>>,
-    /// Value of `name_source` committed by the failing PATCH (`Astra P1-01`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub committed_name_source: Option<CloudNameSource>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pinned: Option<bool>,
-    /// Value of `pinned` committed by the failing PATCH (`Astra P1-01`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub committed_pinned: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub archived: Option<bool>,
-    /// Value of `archived` committed by the failing PATCH (`Astra P1-01`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub committed_archived: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thinking: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub service_tier: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub language: Option<String>,
-    pub tools_json: String,
-    pub data_access_mode: CloudDataAccessMode,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_meta_hints: Option<StoredCloudModelMetaHints>,
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudConvPatchRpcResp {
@@ -2829,26 +2670,6 @@ pub struct CloudConvPatchRpcResp {
     pub config_sync: Value,
     #[serde(default = "default_true_bool")]
     pub needs_config_sync: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub previous_config: Option<CloudConvRollbackSnapshot>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CloudConvPatchRollbackRpcReq {
-    pub uid: String,
-    pub id: String,
-    pub snapshot: CloudConvRollbackSnapshot,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CloudConvPatchRollbackRpcResp {
-    pub rolled_back: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub conversation: Option<CloudConversationSummary>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub config_sync: Option<Value>,
 }
 
 pub fn do_cloud_conv_patch<M: Meta>(
@@ -2960,10 +2781,6 @@ pub fn do_cloud_conv_patch<M: Meta>(
                 409,
                 "conversation_initializing",
             )));
-        }
-        if catalog::is_cloud_seal_pending(&t, &req.id)? {
-            return Ok(Err(CloudDoRpcError::new(409, "conversation_seal_pending")
-                .with_message("conversation has a pending seal; configuration cannot be modified")));
         }
 
         // Normalize effective provider (`None`/empty -> `"magpie"`) and validate routability
@@ -3151,39 +2968,10 @@ pub fn do_cloud_conv_patch<M: Meta>(
                     "tools": CloudToolsConfig::parse_json(&row.tools_json),
                     "modelMeta": model_meta,
                 });
-                let previous_config = if needs_config_sync {
-                    let name_changed = patch.name.is_some()
-                        && (cur.name != row.name || cur.name_source != row.name_source);
-                    let pinned_changed = patch.pinned.is_some() && cur.pinned != row.pinned;
-                    let archived_changed = patch.archived.is_some() && cur.archived != row.archived;
-                    Some(CloudConvRollbackSnapshot {
-                        expected_config_revision: row.config_revision,
-                        committed_data_access_mode: row.data_access_mode,
-                        name: name_changed.then_some(cur.name),
-                        name_source: name_changed.then_some(cur.name_source),
-                        committed_name: name_changed.then_some(row.name.clone()),
-                        committed_name_source: name_changed.then_some(row.name_source),
-                        pinned: pinned_changed.then_some(cur.pinned),
-                        committed_pinned: pinned_changed.then_some(row.pinned),
-                        archived: archived_changed.then_some(cur.archived),
-                        committed_archived: archived_changed.then_some(row.archived),
-                        provider: cur.provider,
-                        model: cur.model,
-                        thinking: cur.thinking,
-                        service_tier: cur.service_tier,
-                        language: cur.language,
-                        tools_json: cur.tools_json,
-                        data_access_mode: cur.data_access_mode,
-                        model_meta_hints: cur_hints,
-                    })
-                } else {
-                    None
-                };
                 Ok(Ok(CloudConvPatchRpcResp {
                     conversation: CloudConversationSummary::from_row(&row),
                     config_sync,
                     needs_config_sync,
-                    previous_config,
                 }))
             }
             PatchCloudConversationOutcome::NotFound => {
@@ -3199,10 +2987,6 @@ pub fn do_cloud_conv_patch<M: Meta>(
                 })))),
             PatchCloudConversationOutcome::Sealed => {
                 Ok(Err(CloudDoRpcError::new(409, "conversation_sealed")))
-            }
-            PatchCloudConversationOutcome::SealPending => {
-                Ok(Err(CloudDoRpcError::new(409, "conversation_seal_pending")
-                    .with_message("conversation has a pending seal; configuration cannot be modified")))
             }
             PatchCloudConversationOutcome::NotActive(_) => Ok(Err(CloudDoRpcError::new(
                 409,
@@ -3243,259 +3027,9 @@ pub fn do_cloud_conv_patch<M: Meta>(
     }
 }
 
-/// CAS-fenced compensating rollback invoked by `EdgeWorker` when `ConversationDO` rejects
-/// `POST /__internal/config-sync` with a non-retryable `409` after `PikaDO` committed (`P1-02`
-/// Bug 1a). Restores `(provider, model, thinking, service_tier, language, tools_json,
-/// data_access_mode)` strictly iff `lifecycle_state = 'active'` and `config_revision ==
-/// expected_config_revision`, bumps `config_revision += 1` monotonically, and preserves any
-/// concurrent out-of-band `data_access_mode` latch (e.g., `private_memory`).
-pub fn do_cloud_conv_patch_rollback<M: Meta>(
-    meta: &M,
-    worker_cfg: &WorkerConfig,
-    clock: &dyn Clock,
-    catalog: Option<&ModelCatalogResponse>,
-    req: &CloudConvPatchRollbackRpcReq,
-) -> CloudDoRpcResult<CloudConvPatchRollbackRpcResp> {
-    if !validate_conversation_id(&req.id) {
-        return CloudDoRpcResult::err(CloudDoRpcError::new(400, "invalid_conversation_id"));
-    }
-    let magpie_base_url = resolve_magpie_cloud_credentials(meta, worker_cfg, &req.uid)
-        .ok()
-        .map(|c| c.base_url);
-    let direct_providers =
-        resolve_cloud_direct_providers(meta, worker_cfg, &req.uid, None).unwrap_or_default();
-    let now_ms = clock.now_ms();
-    let snap = &req.snapshot;
-
-    let tx_res = meta.tx(|tx| {
-        let mut t = tx.tagged_tx(QueryTag::IngestCommit);
-        let Some(cur) = catalog::get_cloud_conversation(&t, &req.id)? else {
-            return Ok(None);
-        };
-        if cur.lifecycle_state != CloudLifecycleState::Active
-            || cur.config_revision != snap.expected_config_revision
-            || catalog::is_cloud_seal_pending(&t, &req.id)?
-        {
-            return Ok(None);
-        }
-        let restored_mode = if cur.data_access_mode == snap.committed_data_access_mode {
-            snap.data_access_mode
-        } else {
-            cur.data_access_mode
-        };
-        let mut restored_tools = CloudToolsConfig::parse_json(&snap.tools_json);
-        restored_tools.browser = false;
-        if restored_mode == CloudDataAccessMode::ExternalTools {
-            restored_tools.memory = false;
-        } else if restored_mode == CloudDataAccessMode::PrivateMemory {
-            restored_tools.web = false;
-            restored_tools.mcp = false;
-        }
-        let restored_tools_json = restored_tools.to_json_string();
-        // Astra P1-01: Per-field CAS for metadata columns (`name`, `name_source`, `pinned`,
-        // `archived`): NEVER overwrite a metadata column unless the failing PATCH actually changed
-        // it AND the row still holds the exact value written by that PATCH (preserving concurrent
-        // metadata PATCHes & auto-name updates even though they do not bump `config_revision`).
-        let (has_name_cas, written_name, written_name_source, prev_name, prev_name_source) =
-            match (
-                &snap.name,
-                snap.name_source,
-                &snap.committed_name,
-                snap.committed_name_source,
-            ) {
-                (Some(pn), Some(pns), Some(wn), Some(wns)) => {
-                    (1i64, wn.as_deref(), wns.as_str(), pn.as_deref(), pns.as_str())
-                }
-                _ => (0i64, None, "", None, ""),
-            };
-        let (has_pinned_cas, written_pinned, prev_pinned) =
-            match (snap.pinned, snap.committed_pinned) {
-                (Some(pp), Some(wp)) => (1i64, wp, pp),
-                _ => (0i64, false, false),
-            };
-        let (has_archived_cas, written_archived, prev_archived) =
-            match (snap.archived, snap.committed_archived) {
-                (Some(pa), Some(wa)) => (1i64, wa, pa),
-                _ => (0i64, false, false),
-            };
-        let next_rev = cur.config_revision.saturating_add(1);
-        let changed = t.execute(
-            "UPDATE cloud_conversations \
-             SET config_revision = ?2, \
-                 data_access_mode = ?3, \
-                 name = CASE WHEN ?4 = 1 AND name IS ?5 AND name_source = ?6 THEN ?7 ELSE name END, \
-                 name_source = CASE WHEN ?4 = 1 AND name IS ?5 AND name_source = ?6 THEN ?8 ELSE name_source END, \
-                 pinned = CASE WHEN ?9 = 1 AND pinned = ?10 THEN ?11 ELSE pinned END, \
-                 archived = CASE WHEN ?12 = 1 AND archived = ?13 THEN ?14 ELSE archived END, \
-                 provider = ?15, \
-                 model = ?16, \
-                 thinking = ?17, \
-                 service_tier = ?18, \
-                 language = ?19, \
-                 tools_json = ?20, \
-                 updated_at = ?21 \
-             WHERE id = ?1 AND lifecycle_state = 'active' AND config_revision = ?22",
-            sql_params!(
-                &req.id,
-                next_rev,
-                restored_mode.as_str(),
-                has_name_cas,
-                written_name,
-                written_name_source,
-                prev_name,
-                prev_name_source,
-                has_pinned_cas,
-                written_pinned,
-                prev_pinned,
-                has_archived_cas,
-                written_archived,
-                prev_archived,
-                snap.provider.as_deref(),
-                snap.model.as_deref(),
-                snap.thinking.as_deref(),
-                snap.service_tier.as_deref(),
-                snap.language.as_deref(),
-                &restored_tools_json,
-                now_ms,
-                snap.expected_config_revision,
-            ),
-        )?;
-        if changed != 1 {
-            return Ok(None);
-        }
-        catalog::set_cloud_model_meta_hints(&mut t, &req.id, snap.model_meta_hints.as_ref())?;
-        let updated = catalog::get_cloud_conversation(&t, &req.id)?;
-        Ok(updated)
-    });
-
-    match tx_res {
-        Ok(Some(row)) => {
-            let model_meta = resolve_cloud_model_meta_with_hints(
-                row.provider.as_deref(),
-                row.model.as_deref(),
-                magpie_base_url.as_deref(),
-                &direct_providers,
-                catalog,
-                snap.model_meta_hints
-                    .as_ref()
-                    .map_or_else(CloudModelMetaHints::default, |h| CloudModelMetaHints {
-                        context_window: h.context_window,
-                        max_tokens: h.max_tokens,
-                        api: h.api.as_deref(),
-                    }),
-            );
-            let sync_provider = normalize_cloud_provider_id(row.provider.as_deref());
-            let config_sync = json!({
-                "configRevision": row.config_revision,
-                "dataAccessMode": row.data_access_mode.as_str(),
-                "provider": sync_provider,
-                "model": row.model,
-                "thinking": row.thinking,
-                "serviceTier": row.service_tier,
-                "language": row.language,
-                "tools": CloudToolsConfig::parse_json(&row.tools_json),
-                "modelMeta": model_meta,
-            });
-            CloudDoRpcResult::ok(CloudConvPatchRollbackRpcResp {
-                rolled_back: true,
-                conversation: Some(CloudConversationSummary::from_row(&row)),
-                config_sync: Some(config_sync),
-            })
-        }
-        Ok(None) => CloudDoRpcResult::ok(CloudConvPatchRollbackRpcResp {
-            rolled_back: false,
-            conversation: None,
-            config_sync: None,
-        }),
-        Err(e) => CloudDoRpcResult::err(
-            CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()),
-        ),
-    }
-}
-
 // ============================================================================
-// 5. Pre-Intent Seal Begin & Irreversible Seal (`active -> sealed`) RPCs
+// 5. Irreversible Seal (`active -> sealed`) RPC
 // ============================================================================
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CloudConvSealBeginRpcReq {
-    pub id: String,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum CloudConvSealBeginRpcResp {
-    Pending {
-        conversation_id: String,
-        generation: u64,
-        next_reconcile_at: i64,
-    },
-    AlreadySealed {
-        sealed: CloudConvSealRpcResp,
-    },
-}
-
-/// Atomically persists the recoverable `seal_pending` protection intent in `PikaDO` BEFORE
-/// `EdgeWorker` calls `ConversationDO POST /__internal/seal` (`Astra P0-01`).
-pub fn do_cloud_conv_seal_begin<M: Meta>(
-    meta: &M,
-    clock: &dyn Clock,
-    req: &CloudConvSealBeginRpcReq,
-) -> CloudDoRpcResult<CloudConvSealBeginRpcResp> {
-    if !validate_conversation_id(&req.id) {
-        return CloudDoRpcResult::err(CloudDoRpcError::new(400, "invalid_conversation_id"));
-    }
-    let now_ms = clock.now_ms();
-    let outcome = match meta.tx(|tx| {
-        let mut t = tx.tagged_tx(QueryTag::IngestCommit);
-        catalog::begin_cloud_seal_tx(&mut t, &req.id, now_ms)
-    }) {
-        Ok(o) => o,
-        Err(e) => {
-            return CloudDoRpcResult::err(
-                CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()),
-            );
-        }
-    };
-
-    match outcome {
-        BeginSealCloudConversationOutcome::Pending { entry, .. } => {
-            CloudDoRpcResult::ok(CloudConvSealBeginRpcResp::Pending {
-                conversation_id: entry.conversation_id,
-                generation: entry.generation,
-                next_reconcile_at: entry.next_reconcile_at,
-            })
-        }
-        BeginSealCloudConversationOutcome::AlreadySealed(row) => {
-            CloudDoRpcResult::ok(CloudConvSealBeginRpcResp::AlreadySealed {
-                sealed: CloudConvSealRpcResp {
-                    id: row.id,
-                    lifecycle_state: CloudLifecycleState::Sealed,
-                    sealed_entry_id: row.sealed_entry_id.unwrap_or(0),
-                    sealed_entry_count: row.sealed_entry_count.unwrap_or(0),
-                    sealed_inbox_count: row.sealed_inbox_count.unwrap_or(0),
-                    sealed_sha256: row.sealed_sha256.unwrap_or_default(),
-                },
-            })
-        }
-        BeginSealCloudConversationOutcome::InvalidLifecycle(_) => {
-            CloudDoRpcResult::err(CloudDoRpcError::new(409, "conversation_initializing"))
-        }
-        BeginSealCloudConversationOutcome::Deleted {
-            conversation_id,
-            init_nonce,
-        } => CloudDoRpcResult::err(
-            CloudDoRpcError::new(410, "conversation_deleted").with_details(json!({
-                "conversationId": conversation_id,
-                "initNonce": init_nonce,
-            })),
-        ),
-        BeginSealCloudConversationOutcome::NotFound => {
-            CloudDoRpcResult::err(CloudDoRpcError::new(404, "not_found"))
-        }
-    }
-}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -3644,10 +3178,6 @@ pub fn do_cloud_conv_repair_begin<M: Meta>(
         }
         BeginArchiveRepairOutcome::Sealed => {
             CloudDoRpcResult::err(CloudDoRpcError::new(409, "conversation_sealed"))
-        }
-        BeginArchiveRepairOutcome::SealPending => {
-            CloudDoRpcResult::err(CloudDoRpcError::new(409, "conversation_seal_pending")
-                .with_message("conversation has a pending seal; archive repair is blocked"))
         }
         BeginArchiveRepairOutcome::InvalidLifecycle(_) => {
             CloudDoRpcResult::err(CloudDoRpcError::new(409, "conversation_initializing"))
@@ -3819,11 +3349,6 @@ pub fn do_cloud_conv_delete<M: Meta>(
                 followup_alarm_ms: None,
             })
         }
-        DeleteCloudConversationOutcome::SealPending => CloudDoRpcResult::err(
-            CloudDoRpcError::new(409, "conversation_seal_pending").with_message(
-                "conversation has a pending seal; complete seal registration and retry delete with verified expectedSealedEntryId and expectedSealedSha256",
-            ),
-        ),
         DeleteCloudConversationOutcome::SealedConditionMismatch => CloudDoRpcResult::err(
             CloudDoRpcError::new(409, "sealed_condition_mismatch").with_message(
                 "sealed or drain-mode delete requires matching expectedSealedEntryId and expectedSealedSha256",
@@ -3869,7 +3394,6 @@ pub fn do_cloud_conv_sync_purge_done<M: Meta>(
                 sql_params!(&req.id),
             )?;
             catalog::delete_cloud_model_meta_hints(&mut t, &req.id)?;
-            catalog::delete_cloud_seal_pending(&mut t, &req.id)?;
         }
         let tenant_cloud_empty = catalog::is_tenant_cloud_empty(&t)?;
         Ok(CloudConvSyncPurgeDoneRpcResp {
@@ -4197,7 +3721,6 @@ fn latch_private_memory_tx(
         && row
             .data_access_mode
             .can_transition_to(CloudDataAccessMode::PrivateMemory)
-        && !catalog::is_cloud_seal_pending(tx, &row.id)?
     {
         return Err(refuse_cloud_memory(
             CloudDoRpcError::new(403, "cloud_memory_disabled")
@@ -4229,9 +3752,6 @@ fn latch_private_memory_tx(
             "initNonce": init_nonce,
         })),
         LatchDataAccessOutcome::Sealed => CloudDoRpcError::new(409, "conversation_sealed"),
-        LatchDataAccessOutcome::SealPending => {
-            CloudDoRpcError::new(409, "conversation_seal_pending")
-        }
         LatchDataAccessOutcome::NotActive(_) => {
             CloudDoRpcError::new(409, "conversation_initializing")
         }
@@ -4498,8 +4018,6 @@ pub struct CloudMaintCommitRpcReq {
     pub repairs: Vec<CloudRepairResult>,
     #[serde(default)]
     pub purges: Vec<CloudPurgeResult>,
-    #[serde(default)]
-    pub seal_reconciles: Vec<CloudSealReconcileResult>,
 }
 
 pub fn do_cloud_maint_commit<M: Meta>(
@@ -4510,13 +4028,8 @@ pub fn do_cloud_maint_commit<M: Meta>(
     let now_ms = clock.now_ms();
     let res = meta.tx(|tx| {
         let mut t = tx.tagged_tx(QueryTag::GcSweep);
-        let outcome = catalog::cloud_maintenance_commit_tx(
-            &mut t,
-            &req.repairs,
-            &req.purges,
-            &req.seal_reconciles,
-            now_ms,
-        )?;
+        let outcome =
+            catalog::cloud_maintenance_commit_tx(&mut t, &req.repairs, &req.purges, now_ms)?;
         for conv_id in &outcome.alert_purge_conversation_ids {
             let _ = insert_telemetry_anomaly(
                 &mut t,
@@ -4565,92 +4078,8 @@ pub fn do_cloud_maint_defer_disabled<M: Meta>(
 }
 
 // ============================================================================
-// 12. Decommissioning Freeze & Live Stage 1 Capability RPCs (P1-10 & P0-05)
+// 12. Alarm Reconcile RPC
 // ============================================================================
-
-/// Reads tenant `cloud:freeze_gen` and per-lifecycle audit counts (`GET /api/v1/cloud/freeze`).
-pub fn do_cloud_freeze_status<M: Meta>(meta: &M) -> CloudDoRpcResult<CloudFreezeStatus> {
-    let res = meta.read(|r| {
-        let rt = r.tagged(QueryTag::TraceMeta);
-        catalog::get_cloud_freeze_status(&rt)
-    });
-    match res {
-        Ok(status) => CloudDoRpcResult::ok(status),
-        Err(e) => CloudDoRpcResult::err(
-            CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()),
-        ),
-    }
-}
-
-/// Atomically bumps `cloud:freeze_gen += 1` and returns the live freeze/audit snapshot
-/// (`POST /api/v1/cloud/freeze`).
-pub fn do_cloud_freeze_bump<M: Meta>(meta: &M) -> CloudDoRpcResult<CloudFreezeStatus> {
-    let res = meta.tx(|tx| {
-        let mut t = tx.tagged_tx(QueryTag::IngestCommit);
-        let _ = catalog::bump_cloud_freeze_gen(&mut t)?;
-        catalog::get_cloud_freeze_status(&t)
-    });
-    match res {
-        Ok(status) => CloudDoRpcResult::ok(status),
-        Err(e) => CloudDoRpcResult::err(
-            CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()),
-        ),
-    }
-}
-
-/// Read-only live `PikaDO` Stage 1 capability probe response (`/__internal/cloud-stage1-capability`,
-/// surfaced inside `GET /__internal/cloud-conv/auth-status` so `scripts/deploy-edge.sh` can gate
-/// `ACCEPT_NEW=true` on live `PikaDO` Stage 1 readiness; `P0-05`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CloudStage1CapabilityResp {
-    pub stage1_capable: bool,
-    pub pika_do_schema_version: u32,
-}
-
-const STAGE1_REQUIRED_CLOUD_TABLES: [&str; 6] = [
-    "cloud_conversations",
-    "deleted_cloud_conversations",
-    "withdrawn_cloud_sessions",
-    "pending_cloud_purges",
-    "cloud_idempotency_keys",
-    "cloud_memory_saves",
-];
-
-/// Verifies `PikaDO` SQLite schema version (`>= 1`) and presence of all 6 Stage 1 Cloud tables.
-pub fn do_cloud_stage1_capability<M: Meta>(meta: &M) -> CloudDoRpcResult<CloudStage1CapabilityResp> {
-    let res = meta.read(|r| {
-        let rt = r.tagged(QueryTag::TraceMeta);
-        let schema_v = catalog::get_u64_setting(&rt, catalog::SETTING_SCHEMA_VERSION)?.unwrap_or(0);
-        let found: Vec<String> = rt.query_col(
-            "SELECT name FROM sqlite_master \
-             WHERE type = 'table' \
-               AND name IN ( \
-                 'cloud_conversations', \
-                 'deleted_cloud_conversations', \
-                 'withdrawn_cloud_sessions', \
-                 'pending_cloud_purges', \
-                 'cloud_idempotency_keys', \
-                 'cloud_memory_saves' \
-               ) \
-             LIMIT 10",
-            &[],
-        )?;
-        let all_tables = STAGE1_REQUIRED_CLOUD_TABLES
-            .iter()
-            .all(|tbl| found.iter().any(|f| f == tbl));
-        Ok(CloudStage1CapabilityResp {
-            stage1_capable: schema_v >= 1 && all_tables,
-            pika_do_schema_version: u32::try_from(schema_v).unwrap_or(u32::MAX),
-        })
-    });
-    match res {
-        Ok(resp) => CloudDoRpcResult::ok(resp),
-        Err(e) => CloudDoRpcResult::err(
-            CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()),
-        ),
-    }
-}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -4693,466 +4122,4 @@ pub fn do_reconcile_alarm_inspect<M: Meta>(
             CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()),
         ),
     }
-}
-
-// ============================================================================
-// 13. Rolling 15-Min Cron Cursor & Race-Safe Active-Tenant Markers (P1-09)
-// ============================================================================
-
-/// R2 prefix tracking active cloud tenants for 15-min Cron `/__internal/reconcile-alarm`.
-pub const CLOUD_ACTIVE_TENANTS_PREFIX: &str = "cloud-active-tenants/";
-
-/// Permanent R2 audit prefix recording EVERY tenant that has ever created a Cloud conversation
-/// (`Astra P0-03`). NEVER deleted when a tenant empties.
-pub const CLOUD_HISTORICAL_TENANTS_PREFIX: &str = "cloud-historical-tenants/";
-
-/// R2 key persisting the rolling pagination cursor for 15-min Cron (`P1-09`).
-/// Skipped when iterating tenant markers under [`CLOUD_ACTIVE_TENANTS_PREFIX`].
-pub const CLOUD_ACTIVE_TENANTS_CURSOR_KEY: &str = "cloud-active-tenants/_cursor.json";
-
-/// Hard ceiling on tenants reconciled per 15-min Cron invocation.
-pub const CLOUD_CRON_MAX_TENANTS: usize = 64;
-
-/// Deterministic R2 active-tenant marker key (`cloud-active-tenants/<sha256(uid)>.json`).
-pub fn cloud_active_tenant_key(uid: &str) -> String {
-    format!(
-        "{CLOUD_ACTIVE_TENANTS_PREFIX}{}.json",
-        sha256_hex(uid.as_bytes())
-    )
-}
-
-/// Deterministic permanent R2 historical-tenant audit key
-/// (`cloud-historical-tenants/<sha256(uid)>.json`, `Astra P0-03`).
-pub fn cloud_historical_tenant_key(uid: &str) -> String {
-    format!(
-        "{CLOUD_HISTORICAL_TENANTS_PREFIX}{}.json",
-        sha256_hex(uid.as_bytes())
-    )
-}
-
-/// Persisted rolling pagination cursor state stored at [`CLOUD_ACTIVE_TENANTS_CURSOR_KEY`].
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CloudCronCursorState {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cursor: Option<String>,
-    #[serde(default)]
-    pub updated_at: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_wrap_at: Option<i64>,
-}
-
-/// Telemetry counters returned & logged by each 15-min Cron tick (`P1-09`).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CloudCronReconcileStats {
-    pub processed: usize,
-    pub skipped: usize,
-    pub failed: usize,
-    pub wrapped: bool,
-    pub markers_deleted: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub next_cursor: Option<String>,
-}
-
-/// Single R2 listing page for the Cron active-tenant scanner.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct CloudCronListPage {
-    pub keys: Vec<String>,
-    pub truncated: bool,
-    pub cursor: Option<String>,
-}
-
-/// Runtime-neutral backend abstraction for 15-min Cron rolling pagination & race-safe marker
-/// deletion (`workers/pika-edge` R2+DO implementation and host unit tests share identical logic).
-#[allow(async_fn_in_trait)]
-pub trait CloudCronBackend {
-    async fn get_text(&self, key: &str) -> Result<Option<String>, String>;
-    async fn put_text(&self, key: &str, body: String) -> Result<(), String>;
-    async fn delete_key(&self, key: &str) -> Result<(), String>;
-    async fn list_page(
-        &self,
-        prefix: &str,
-        cursor: Option<&str>,
-        limit: usize,
-    ) -> Result<CloudCronListPage, String>;
-    async fn reconcile_tenant(&self, uid: &str) -> Result<ReconcileAlarmResp, String>;
-    fn now_ms(&self) -> i64;
-}
-
-/// Fail-closed tenant registration executed BEFORE `initializing -> active` activation CAS
-/// (`Astra P0-03`): writes BOTH the permanent `cloud-historical-tenants/<sha256(uid)>.json`
-/// (`{ uid, firstSeenAt }`) record AND the active `cloud-active-tenants/<sha256(uid)>.json`
-/// (`{ uid, updatedAt }`) marker, failing closed with `503 cloud_tenant_registry_unavailable` if
-/// either R2 write fails!
-pub async fn register_cloud_tenant_markers<B: CloudCronBackend>(
-    backend: &B,
-    uid: &str,
-) -> Result<(), ApiError> {
-    let now_ms = backend.now_ms();
-    let hist_key = cloud_historical_tenant_key(uid);
-    let already_recorded = match backend.get_text(&hist_key).await {
-        Ok(Some(existing)) => serde_json::from_str::<Value>(&existing)
-            .ok()
-            .and_then(|v| v.get("uid").and_then(Value::as_str).map(|u| u == uid))
-            .unwrap_or(false),
-        Ok(None) => false,
-        Err(err) => {
-            return Err(ApiError::new(503, "cloud_tenant_registry_unavailable")
-                .with_message(format!("failed to read historical tenant registry: {err}"))
-                .with_no_store());
-        }
-    };
-    if !already_recorded {
-        let hist_payload = json!({
-            "uid": uid,
-            "firstSeenAt": now_ms,
-        })
-        .to_string();
-        backend
-            .put_text(&hist_key, hist_payload)
-            .await
-            .map_err(|err| {
-                ApiError::new(503, "cloud_tenant_registry_unavailable")
-                    .with_message(format!("failed to write historical tenant marker: {err}"))
-                    .with_no_store()
-            })?;
-    }
-
-    let active_key = cloud_active_tenant_key(uid);
-    let active_payload = json!({
-        "uid": uid,
-        "updatedAt": now_ms,
-    })
-    .to_string();
-    backend
-        .put_text(&active_key, active_payload)
-        .await
-        .map_err(|err| {
-            ApiError::new(503, "cloud_tenant_registry_unavailable")
-                .with_message(format!("failed to write active tenant marker: {err}"))
-                .with_no_store()
-        })?;
-    Ok(())
-}
-
-/// Race-safe R2 active-tenant marker deletion (`P1-09`, `Astra P0-03`):
-/// 1. NEVER deletes `cloud-historical-tenants/*`.
-/// 2. Re-checks `is_tenant_cloud_empty` on `PikaDO` BEFORE deleting `cloud-active-tenants/*`.
-/// 3. If non-empty (e.g., concurrent conversation creation), aborts deletion and ensures the
-///    active marker is present.
-/// 4. After deleting `cloud-active-tenants/*`, performs a post-delete `is_tenant_cloud_empty`
-///    barrier check: ONLY `Ok(post)` with `post.tenant_cloud_empty == true` returns `true`! On
-///    `Ok(non-empty)` OR `Err(_)` (unreachable/erroring DO), CONSERVATIVELY re-PUTs
-///    `cloud-active-tenants/<sha256(uid)>.json` and returns `false`!
-pub async fn delete_cloud_active_tenant_marker_guarded<B: CloudCronBackend>(
-    backend: &B,
-    uid: &str,
-) -> bool {
-    let key = cloud_active_tenant_key(uid);
-    let Ok(pre) = backend.reconcile_tenant(uid).await else {
-        return false;
-    };
-    if !pre.tenant_cloud_empty {
-        let _ = backend
-            .put_text(
-                &key,
-                json!({ "uid": uid, "updatedAt": backend.now_ms() }).to_string(),
-            )
-            .await;
-        return false;
-    }
-    if backend.delete_key(&key).await.is_err() {
-        return false;
-    }
-    match backend.reconcile_tenant(uid).await {
-        Ok(post) if post.tenant_cloud_empty => true,
-        Ok(_) | Err(_) => {
-            let _ = backend
-                .put_text(
-                    &key,
-                    json!({ "uid": uid, "updatedAt": backend.now_ms() }).to_string(),
-                )
-                .await;
-            false
-        }
-    }
-}
-
-/// Single tenant entry returned by `GET /__internal/cloud-conv/tenants` (`Astra P0-03`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CloudTenantInventoryEntry {
-    pub uid: String,
-    pub key: String,
-}
-
-/// Paginated global tenant inventory response for `GET /__internal/cloud-conv/tenants` (`Astra P0-03`).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CloudTenantsInventoryResp {
-    pub historical_tenants: Vec<CloudTenantInventoryEntry>,
-    pub active_tenants: Vec<CloudTenantInventoryEntry>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub next_cursor: Option<String>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CloudTenantsCursorToken {
-    phase: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    r2_cursor: Option<String>,
-}
-
-fn encode_tenants_cursor(phase: &str, r2_cursor: Option<String>) -> String {
-    let raw = serde_json::to_vec(&CloudTenantsCursorToken {
-        phase: phase.to_owned(),
-        r2_cursor,
-    })
-    .unwrap_or_default();
-    hex::encode(raw)
-}
-
-fn decode_tenants_cursor(raw: &str) -> Result<CloudTenantsCursorToken, ApiError> {
-    let bytes = hex::decode(raw.trim())
-        .map_err(|_| ApiError::bad_request("invalid tenants inventory cursor"))?;
-    let tok: CloudTenantsCursorToken = serde_json::from_slice(&bytes)
-        .map_err(|_| ApiError::bad_request("invalid tenants inventory cursor"))?;
-    if !matches!(tok.phase.as_str(), "historical" | "active") {
-        return Err(ApiError::bad_request("invalid tenants inventory cursor phase"));
-    }
-    Ok(tok)
-}
-
-async fn hydrate_tenant_entries<B: CloudCronBackend>(
-    backend: &B,
-    keys: Vec<String>,
-    skip_cursor_key: bool,
-    allow_missing_object: bool,
-) -> Result<Vec<CloudTenantInventoryEntry>, ApiError> {
-    let mut out = Vec::with_capacity(keys.len());
-    for key in keys {
-        if skip_cursor_key && key == CLOUD_ACTIVE_TENANTS_CURSOR_KEY {
-            continue;
-        }
-        let text = match backend.get_text(&key).await {
-            Ok(Some(t)) => t,
-            Ok(None) if allow_missing_object => continue,
-            Ok(None) => {
-                return Err(ApiError::new(503, "cloud_tenant_registry_unavailable")
-                    .with_message(format!("historical tenant marker vanished during read: {key}"))
-                    .with_no_store());
-            }
-            Err(err) => {
-                return Err(ApiError::new(503, "cloud_tenant_registry_unavailable")
-                    .with_message(format!("failed to read tenant marker {key}: {err}"))
-                    .with_no_store());
-            }
-        };
-        let parsed: Value = serde_json::from_str(&text).map_err(|_| {
-            ApiError::new(500, "cloud_tenant_registry_corrupt")
-                .with_message(format!("tenant marker {key} contains invalid JSON"))
-                .with_no_store()
-        })?;
-        let Some(uid) = parsed.get("uid").and_then(Value::as_str) else {
-            return Err(ApiError::new(500, "cloud_tenant_registry_corrupt")
-                .with_message(format!("tenant marker {key} is missing uid"))
-                .with_no_store());
-        };
-        if !validate_cloud_uid(uid) {
-            return Err(ApiError::new(500, "cloud_tenant_registry_corrupt")
-                .with_message(format!("tenant marker {key} contains invalid uid"))
-                .with_no_store());
-        }
-        out.push(CloudTenantInventoryEntry {
-            uid: uid.to_owned(),
-            key,
-        });
-    }
-    Ok(out)
-}
-
-/// Lists paginated global Cloud tenants across BOTH permanent `cloud-historical-tenants/` and
-/// active `cloud-active-tenants/` R2 registries for `GET /__internal/cloud-conv/tenants`
-/// (`Astra P0-03`). Fails closed on R2 listing/read errors or corrupt markers.
-pub async fn list_cloud_tenants_page<B: CloudCronBackend>(
-    backend: &B,
-    cursor: Option<&str>,
-    limit: usize,
-) -> Result<CloudTenantsInventoryResp, ApiError> {
-    let page_limit = limit.clamp(1, 200);
-    let tok = match cursor {
-        Some(raw) => decode_tenants_cursor(raw)?,
-        None => CloudTenantsCursorToken {
-            phase: "historical".to_owned(),
-            r2_cursor: None,
-        },
-    };
-
-    if tok.phase == "historical" {
-        let hist_page = backend
-            .list_page(
-                CLOUD_HISTORICAL_TENANTS_PREFIX,
-                tok.r2_cursor.as_deref(),
-                page_limit,
-            )
-            .await
-            .map_err(|err| {
-                ApiError::new(503, "cloud_tenant_registry_unavailable")
-                    .with_message(format!("failed to list historical tenants: {err}"))
-                    .with_no_store()
-            })?;
-        let historical_tenants =
-            hydrate_tenant_entries(backend, hist_page.keys, false, false).await?;
-        if hist_page.truncated && hist_page.cursor.is_some() {
-            return Ok(CloudTenantsInventoryResp {
-                historical_tenants,
-                active_tenants: Vec::new(),
-                next_cursor: Some(encode_tenants_cursor("historical", hist_page.cursor)),
-            });
-        }
-        // Historical prefix finished: include the first page of active tenants in the same response.
-        let active_page = backend
-            .list_page(CLOUD_ACTIVE_TENANTS_PREFIX, None, page_limit)
-            .await
-            .map_err(|err| {
-                ApiError::new(503, "cloud_tenant_registry_unavailable")
-                    .with_message(format!("failed to list active tenants: {err}"))
-                    .with_no_store()
-            })?;
-        let active_tenants =
-            hydrate_tenant_entries(backend, active_page.keys, true, true).await?;
-        let next_cursor = if active_page.truncated && active_page.cursor.is_some() {
-            Some(encode_tenants_cursor("active", active_page.cursor))
-        } else {
-            None
-        };
-        return Ok(CloudTenantsInventoryResp {
-            historical_tenants,
-            active_tenants,
-            next_cursor,
-        });
-    }
-
-    let active_page = backend
-        .list_page(
-            CLOUD_ACTIVE_TENANTS_PREFIX,
-            tok.r2_cursor.as_deref(),
-            page_limit,
-        )
-        .await
-        .map_err(|err| {
-            ApiError::new(503, "cloud_tenant_registry_unavailable")
-                .with_message(format!("failed to list active tenants: {err}"))
-                .with_no_store()
-        })?;
-    let active_tenants = hydrate_tenant_entries(backend, active_page.keys, true, true).await?;
-    let next_cursor = if active_page.truncated && active_page.cursor.is_some() {
-        Some(encode_tenants_cursor("active", active_page.cursor))
-    } else {
-        None
-    };
-    Ok(CloudTenantsInventoryResp {
-        historical_tenants: Vec::new(),
-        active_tenants,
-        next_cursor,
-    })
-}
-
-/// Runs one bounded 15-min Cron reconciliation tick with a persisted rolling cursor in R2
-/// (`cloud-active-tenants/_cursor.json`) so tenants #65 / #128 / #129+ are never starved (`P1-09`).
-pub async fn run_cloud_reconcile_cron_step<B: CloudCronBackend>(
-    backend: &B,
-) -> Result<CloudCronReconcileStats, String> {
-    let prev_state = backend
-        .get_text(CLOUD_ACTIVE_TENANTS_CURSOR_KEY)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|raw| serde_json::from_str::<CloudCronCursorState>(&raw).ok())
-        .unwrap_or_default();
-
-    let page = match backend
-        .list_page(
-            CLOUD_ACTIVE_TENANTS_PREFIX,
-            prev_state.cursor.as_deref(),
-            CLOUD_CRON_MAX_TENANTS,
-        )
-        .await
-    {
-        Ok(p) => p,
-        Err(_) if prev_state.cursor.is_some() => {
-            // Stale/expired R2 cursor: fall back cleanly to the start of the prefix.
-            backend
-                .list_page(CLOUD_ACTIVE_TENANTS_PREFIX, None, CLOUD_CRON_MAX_TENANTS)
-                .await?
-        }
-        Err(err) => return Err(err),
-    };
-
-    let mut stats = CloudCronReconcileStats::default();
-    for key in page.keys {
-        if key == CLOUD_ACTIVE_TENANTS_CURSOR_KEY {
-            continue;
-        }
-        let text = match backend.get_text(&key).await {
-            Ok(Some(t)) => t,
-            Ok(None) => {
-                stats.skipped += 1;
-                continue;
-            }
-            Err(_) => {
-                stats.failed += 1;
-                continue;
-            }
-        };
-        let Ok(parsed) = serde_json::from_str::<Value>(&text) else {
-            stats.skipped += 1;
-            continue;
-        };
-        let Some(uid) = parsed.get("uid").and_then(Value::as_str) else {
-            stats.skipped += 1;
-            continue;
-        };
-        if !validate_cloud_uid(uid) {
-            stats.skipped += 1;
-            continue;
-        }
-        match backend.reconcile_tenant(uid).await {
-            Ok(resp) => {
-                stats.processed += 1;
-                if resp.tenant_cloud_empty
-                    && delete_cloud_active_tenant_marker_guarded(backend, uid).await
-                {
-                    stats.markers_deleted += 1;
-                }
-            }
-            Err(_) => {
-                stats.failed += 1;
-            }
-        }
-    }
-
-    let now_ms = backend.now_ms();
-    let wrapped = !page.truncated || page.cursor.is_none();
-    let next_cursor = if wrapped { None } else { page.cursor };
-    let next_state = CloudCronCursorState {
-        cursor: next_cursor.clone(),
-        updated_at: now_ms,
-        last_wrap_at: if wrapped {
-            Some(now_ms)
-        } else {
-            prev_state.last_wrap_at
-        },
-    };
-    if let Ok(serialized) = serde_json::to_string(&next_state) {
-        let _ = backend
-            .put_text(CLOUD_ACTIVE_TENANTS_CURSOR_KEY, serialized)
-            .await;
-    }
-
-    stats.wrapped = wrapped;
-    stats.next_cursor = next_cursor;
-    Ok(stats)
 }

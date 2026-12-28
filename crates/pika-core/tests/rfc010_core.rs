@@ -106,7 +106,7 @@ fn user_msg(id: &str, text: &str) -> String {
 #[test]
 fn ddl_manifest_and_lifecycle_check_constraints() {
     let meta = RusqliteMeta::in_memory_initialized().unwrap();
-    assert_eq!(NON_DERIVED_TABLES.len(), 43);
+    assert_eq!(NON_DERIVED_TABLES.len(), 45);
     let non_derived: BTreeSet<&str> = NON_DERIVED_TABLES.iter().copied().collect();
     let derived: BTreeSet<&str> = REINDEX_CLEAR_TABLES.iter().copied().collect();
     assert!(non_derived.is_disjoint(&derived));
@@ -233,15 +233,6 @@ fn cloud_lifecycle_create_idempotency_quota_activate_cas_and_late_init() {
     let cfg = EngineConfig::default();
     let uid = "u1";
 
-    // Freeze barrier blocks create & activation CAS.
-    assert_eq!(meta.read(catalog::get_cloud_freeze_gen).unwrap(), 0);
-    assert_eq!(meta.tx(catalog::bump_cloud_freeze_gen).unwrap(), 1);
-    let frozen = meta
-        .tx(|tx| catalog::create_cloud_conversation(tx, &make_create_params("cc_f", "s_f", 50_000), 10_000))
-        .unwrap();
-    assert_eq!(frozen, CreateCloudConversationOutcome::Frozen { freeze_gen: 1 });
-    meta.tx(|tx| catalog::set_cloud_freeze_gen(tx, 0)).unwrap();
-
     // Idempotent create + conflict + activation deadline truth table (deadline - 1, deadline, deadline + 1).
     let mut p1 = make_create_params("cc_1", "s_1", 40_000);
     p1.idempotency_key = Some("idem-1".into());
@@ -334,21 +325,7 @@ fn cloud_lifecycle_create_idempotency_quota_activate_cas_and_late_init() {
     assert!(eq_purge_after.claim_token.is_none(), "late-init UPSERT must clear claim_token");
     assert_eq!(eq_purge_after.next_retry_at, 45_000);
 
-    // Activate while frozen (`cloud:freeze_gen > 0`) BEFORE deadline -> STILL rejected & folded!
-    let p_frz = make_create_params("cc_frz", "s_frz", 100_000);
-    meta.tx(|tx| catalog::create_cloud_conversation(tx, &p_frz, 10_000))
-        .unwrap();
-    meta.tx(catalog::bump_cloud_freeze_gen).unwrap();
-    let act_frz = meta
-        .tx(|tx| Ok(catalog::activate_cloud_conversation_tx(tx, &cfg, uid, "cc_frz", "nonce_cc_frz", 20_000)?))
-        .unwrap();
-    assert!(matches!(
-        act_frz,
-        ActivateCloudConversationOutcome::RejectedAndPurgeQueued { frozen: true, .. }
-    ));
-    meta.tx(|tx| catalog::set_cloud_freeze_gen(tx, 0)).unwrap();
-
-    // Fill up to MAX_CLOUD_CONVERSATIONS (500): already have 1 active (`cc_1`), 3 deleting rows excluded!
+    // Fill up to MAX_CLOUD_CONVERSATIONS (500): already have 1 active (`cc_1`), 2 deleting rows excluded!
     let mut all_sids = vec!["s_1".to_owned()];
     meta.tx(|tx| {
         for i in 2..=MAX_CLOUD_CONVERSATIONS {
@@ -833,7 +810,6 @@ async fn cloud_maintenance_memory_saves_and_bounded_sweeps() {
                         claim_token: "stale-wrong-token".into(),
                     },
                 ],
-                &[],
                 now + 500,
             )
         })
@@ -1563,7 +1539,6 @@ async fn deletion_closure_and_non_cascading_cloud_withdrawal() {
                     conversation_id: "cc_del".into(),
                     claim_token: "tok_del".into(),
                 }],
-                &[],
                 16_500,
             )
         })
@@ -1785,9 +1760,9 @@ async fn uniform_omit_memory_golden_secret_marker_fixtures() {
         // 5. Pull cursor `JsonScrubCursor<OwnedPikaOmitMemoryHook>` (both hook_only AND scrubbed)
         let owned_hook = OwnedPikaOmitMemoryHook::new(Arc::new(mem_calls.clone()));
         let mut scope = PikaScope::new();
-        scope.discover(line).unwrap();
+        scope.discover(line);
         for chunk_sz in [7usize, 64 * 1024] {
-            let mut cur_owner = JsonScrubCursor::new_hook_only(line, &owned_hook).unwrap();
+            let mut cur_owner = JsonScrubCursor::new_hook_only(line, &owned_hook);
             let mut buf_owner = Vec::new();
             while let Some(ch) = cur_owner
                 .next_chunk_hook_only(line, &owned_hook, chunk_sz)
@@ -1801,11 +1776,10 @@ async fn uniform_omit_memory_golden_secret_marker_fixtures() {
                 "fixture {name} leaked MARKER in hook_only JsonScrubCursor (chunk={chunk_sz}): {s_owner}"
             );
 
-            let mut cur_pub = scope.new_json_scrub_cursor(line, &owned_hook, true).unwrap();
+            let mut cur_pub = scope.new_json_scrub_cursor(line, &owned_hook, true);
             let mut buf_pub = Vec::new();
             while let Some(ch) = scope
                 .next_json_scrub_chunk(&mut cur_pub, line, &owned_hook, chunk_sz)
-                .unwrap()
             {
                 buf_pub.extend_from_slice(&ch);
             }
@@ -2438,7 +2412,7 @@ async fn opus_p2_14_long_tool_call_id_truncation_parity_across_extract_redact_an
             }],
             children: vec![],
         };
-        pika_core::read_pin::redact_and_finish_public_trace(&mut trace, &pin.memory_calls).unwrap();
+        pika_core::read_pin::redact_and_finish_public_trace(&mut trace, &pin.memory_calls);
         let pika_core::read_pin::PublicTraceRecord::Tool { summary, .. } = &trace.records[0] else {
             panic!("expected Tool record");
         };
@@ -2844,7 +2818,6 @@ fn verifier3_persisted_model_meta_hints_cleanup_on_delete_and_expiry() {
                 conversation_id: purge.conversation_id.clone(),
                 claim_token: purge.claim_token.clone(),
             }],
-            &[],
             130_100,
         )?;
         assert_eq!(commit.purges_completed, 1);
@@ -2859,443 +2832,12 @@ fn verifier3_persisted_model_meta_hints_cleanup_on_delete_and_expiry() {
 }
 
 // ============================================================================
-// 15. Astra P0-01: Pre-Intent `seal_pending` Protection & Recovery (Core)
+// 16. Astra P1-05: Missing-`toolName` Memory `toolResult` Search Suppression
 // ============================================================================
 
 #[tokio::test]
-async fn astra_p0_01_seal_pending_pre_intent_blocks_delete_and_reconciles_core() {
-    use pika_core::catalog::{
-        BeginSealCloudConversationOutcome, CLOUD_SEAL_RECONCILE_LEASE_MS,
-        CloudSealReconcileResult,
-    };
-
-    let h = CoreHarness::new();
-    let uid = "u1";
-    let prices = empty_prices();
-    let t0 = 100_000i64;
-
-    h.meta
-        .tx(|tx| {
-            catalog::create_cloud_conversation(
-                tx,
-                &make_create_params("cc_sp1", "s_sp1", t0 + 30_000),
-                t0,
-            )?;
-            catalog::activate_cloud_conversation_tx(
-                tx,
-                &h.cfg,
-                uid,
-                "cc_sp1",
-                "nonce_cc_sp1",
-                t0 + 1_000,
-            )?;
-            Ok(())
-        })
-        .unwrap();
-
-    // 1. Persist `seal_pending` pre-intent BEFORE calling ConversationDO /seal.
-    let begin_seal = h
-        .meta
-        .tx(|tx| catalog::begin_cloud_seal_tx(tx, "cc_sp1", t0 + 2_000))
-        .unwrap();
-    let BeginSealCloudConversationOutcome::Pending { entry, .. } = begin_seal else {
-        panic!("expected Pending, got {begin_seal:?}");
-    };
-    assert_eq!(entry.generation, 1);
-    assert_eq!(entry.next_reconcile_at, t0 + 2_000 + CLOUD_SEAL_RECONCILE_LEASE_MS);
-    assert!(h.meta.read(|r| catalog::is_cloud_seal_pending(r, "cc_sp1")).unwrap());
-    let freeze_st = h.meta.read(catalog::get_cloud_freeze_status).unwrap();
-    assert_eq!(freeze_st.seal_pending_count, 1);
-
-    // 2. Unconditionally reject plain DELETE (even with require_sealed_match=false / drain_mode=OFF!)
-    //    AND reject PATCH, memory latch, archive-repair, and archive ingest while `seal_pending`!
-    let del_plain = h
-        .meta
-        .tx(|tx| {
-            Ok(catalog::delete_cloud_conversation_tx(
-                tx,
-                &h.cfg,
-                uid,
-                "cc_sp1",
-                None,
-                false,
-                t0 + 3_000,
-            )?)
-        })
-        .unwrap();
-    assert_eq!(del_plain, DeleteCloudConversationOutcome::SealPending);
-
-    let sha = "b".repeat(64);
-    let del_with_manifest = h
-        .meta
-        .tx(|tx| {
-            Ok(catalog::delete_cloud_conversation_tx(
-                tx,
-                &h.cfg,
-                uid,
-                "cc_sp1",
-                Some(ExpectedSealedCondition {
-                    entry_id: 5,
-                    sha256: &sha,
-                }),
-                true,
-                t0 + 3_000,
-            )?)
-        })
-        .unwrap();
-    assert_eq!(del_with_manifest, DeleteCloudConversationOutcome::SealPending);
-
-    let patch_res = h
-        .meta
-        .tx(|tx| {
-            catalog::patch_cloud_conversation(
-                tx,
-                "cc_sp1",
-                &PatchCloudConversation {
-                    name: Some(Some("blocked".into())),
-                    ..Default::default()
-                },
-                t0 + 3_000,
-            )
-        })
-        .unwrap();
-    assert_eq!(patch_res, PatchCloudConversationOutcome::SealPending);
-
-    let latch_res = h
-        .meta
-        .tx(|tx| {
-            catalog::latch_cloud_data_access_mode(
-                tx,
-                "cc_sp1",
-                CloudDataAccessMode::PrivateMemory,
-                t0 + 3_000,
-            )
-        })
-        .unwrap();
-    assert_eq!(latch_res, LatchDataAccessOutcome::SealPending);
-
-    let repair_res = h
-        .meta
-        .tx(|tx| {
-            Ok(catalog::begin_cloud_archive_repair_tx(
-                tx,
-                &h.cfg,
-                uid,
-                "cc_sp1",
-                "s_sp1_r2",
-                t0 + 3_000,
-            )?)
-        })
-        .unwrap();
-    assert_eq!(repair_res, BeginArchiveRepairOutcome::SealPending);
-
-    // Cloud archive ingest fails closed with DISTINCT ConversationSealPending while `seal_pending`
-    // (NEVER ConversationSealed, so ConversationDO outbox retries instead of persisting sealed=1 without manifest — Astra R4 P0-01 / Opus R4 P1-1)!
-    let batch = Batch {
-        client: None,
-        streams: vec![stream_batch(
-            "session:s_sp1",
-            0,
-            vec![hdr_line("s_sp1", "/cloud", None, TS0)],
-            None,
-        )],
-    };
-    let caller = IngestCaller::CloudConv(CloudIngestCaller {
-        conversation_id: "cc_sp1".into(),
-        session_id: "s_sp1".into(),
-        archive_epoch: 1,
-    });
-    let PrepareOutcome::Prepared(prep_sp) = prepare_batch_for_caller(
-        &h.cfg,
-        uid,
-        &caller,
-        &h.meta,
-        &h.objs,
-        &h.codec,
-        &h.clock,
-        &h.ids,
-        batch,
-        None,
-    )
-    .await
-    .unwrap() else {
-        panic!("expected cloud batch prepared");
-    };
-    let ingest_err = commit_batch_tx_for_caller(
-        &h.meta,
-        &h.cfg,
-        uid,
-        CLOUD_NODE_ID,
-        &caller,
-        t0 + 3_000,
-        &prices,
-        &h.codec,
-        &prep_sp,
-    )
-    .unwrap_err();
-    assert!(matches!(ingest_err, CoreError::ConversationSealPending(_)));
-
-    // 3. Disabled deferral pushes due `seal_pending` forward by +300s WITHOUT dropping protection!
-    let due_t = t0 + 2_000 + CLOUD_SEAL_RECONCILE_LEASE_MS + 1;
-    let deferred = h
-        .meta
-        .tx(|tx| Ok(catalog::defer_due_cloud_maintenance_disabled_tx(tx, &h.cfg, uid, due_t)?))
-        .unwrap();
-    assert_eq!(deferred.deferred_seal_reconciles, 1);
-    assert!(h.meta.read(|r| catalog::is_cloud_seal_pending(r, "cc_sp1")).unwrap());
-
-    // 4. Stale generation ConfirmedNotSealed MUST NOT clear a newer `seal_pending` generation!
-    let begin_retry = h
-        .meta
-        .tx(|tx| catalog::begin_cloud_seal_tx(tx, "cc_sp1", due_t + 1_000))
-        .unwrap();
-    let BeginSealCloudConversationOutcome::Pending { entry: entry2, .. } = begin_retry else {
-        panic!("expected Pending retry");
-    };
-    assert_eq!(entry2.generation, 2);
-
-    let stale_rb = h
-        .meta
-        .tx(|tx| {
-            catalog::cloud_maintenance_commit_tx(
-                tx,
-                &[],
-                &[],
-                &[CloudSealReconcileResult::ConfirmedNotSealed {
-                    conversation_id: "cc_sp1".into(),
-                    generation: 1,
-                }],
-                due_t + 2_000,
-            )
-        })
-        .unwrap();
-    assert_eq!(stale_rb.seals_rolled_back, 0);
-    assert!(h.meta.read(|r| catalog::is_cloud_seal_pending(r, "cc_sp1")).unwrap());
-
-    // 5. Reconcile claims due `seal_pending` -> Ambiguous failure keeps protection -> ConfirmedSealed
-    //    completes registration and clears `cloud:seal_pending:<id>` -> verified DELETE succeeds!
-    let reconcile_t = entry2.next_reconcile_at + 10;
-    let maint_begin = h
-        .meta
-        .tx(|tx| {
-            Ok(catalog::cloud_maintenance_begin_tx(
-                tx,
-                &h.cfg,
-                uid,
-                reconcile_t,
-                || "tok_sp".into(),
-            )?)
-        })
-        .unwrap();
-    assert_eq!(maint_begin.seal_reconciles.len(), 1);
-    assert_eq!(maint_begin.seal_reconciles[0].conversation_id, "cc_sp1");
-    assert_eq!(maint_begin.seal_reconciles[0].generation, 2);
-
-    let failed_commit = h
-        .meta
-        .tx(|tx| {
-            catalog::cloud_maintenance_commit_tx(
-                tx,
-                &[],
-                &[],
-                &[CloudSealReconcileResult::Failed {
-                    conversation_id: "cc_sp1".into(),
-                    generation: 2,
-                    error: "timeout".into(),
-                }],
-                reconcile_t + 100,
-            )
-        })
-        .unwrap();
-    assert_eq!(failed_commit.seals_completed, 0);
-    assert_eq!(failed_commit.seals_rolled_back, 0);
-    assert!(h.meta.read(|r| catalog::is_cloud_seal_pending(r, "cc_sp1")).unwrap());
-
-    let sealed_commit = h
-        .meta
-        .tx(|tx| {
-            catalog::cloud_maintenance_commit_tx(
-                tx,
-                &[],
-                &[],
-                &[CloudSealReconcileResult::ConfirmedSealed {
-                    conversation_id: "cc_sp1".into(),
-                    manifest: CloudSealManifest {
-                        sealed_entry_id: 5,
-                        sealed_entry_count: 5,
-                        sealed_inbox_count: 1,
-                        sealed_sha256: sha.clone(),
-                    },
-                }],
-                reconcile_t + 200,
-            )
-        })
-        .unwrap();
-    assert_eq!(sealed_commit.seals_completed, 1);
-    assert!(!h.meta.read(|r| catalog::is_cloud_seal_pending(r, "cc_sp1")).unwrap());
-    let row = h
-        .meta
-        .read(|r| catalog::get_cloud_conversation(r, "cc_sp1"))
-        .unwrap()
-        .unwrap();
-    assert_eq!(row.lifecycle_state, CloudLifecycleState::Sealed);
-
-    // Verified DELETE with matching manifest now succeeds!
-    let del_ok = h
-        .meta
-        .tx(|tx| {
-            Ok(catalog::delete_cloud_conversation_tx(
-                tx,
-                &h.cfg,
-                uid,
-                "cc_sp1",
-                Some(ExpectedSealedCondition {
-                    entry_id: 5,
-                    sha256: &sha,
-                }),
-                true,
-                reconcile_t + 300,
-            )?)
-        })
-        .unwrap();
-    assert!(matches!(del_ok, DeleteCloudConversationOutcome::Deleting { .. }));
-    assert!(!h.meta.read(|r| catalog::is_cloud_seal_pending(r, "cc_sp1")).unwrap());
-
-    // 6. Matching-generation ConfirmedNotSealed cleanly rolls back `seal_pending` to active!
-    h.meta
-        .tx(|tx| {
-            catalog::create_cloud_conversation(
-                tx,
-                &make_create_params("cc_sp2", "s_sp2", reconcile_t + 30_000),
-                reconcile_t,
-            )?;
-            catalog::activate_cloud_conversation_tx(
-                tx,
-                &h.cfg,
-                uid,
-                "cc_sp2",
-                "nonce_cc_sp2",
-                reconcile_t + 500,
-            )?;
-            catalog::begin_cloud_seal_tx(tx, "cc_sp2", reconcile_t + 600)?;
-            Ok(())
-        })
-        .unwrap();
-    let rb_ok = h
-        .meta
-        .tx(|tx| {
-            catalog::cloud_maintenance_commit_tx(
-                tx,
-                &[],
-                &[],
-                &[CloudSealReconcileResult::ConfirmedNotSealed {
-                    conversation_id: "cc_sp2".into(),
-                    generation: 1,
-                }],
-                reconcile_t + 700,
-            )
-        })
-        .unwrap();
-    assert_eq!(rb_ok.seals_rolled_back, 1);
-    assert!(!h.meta.read(|r| catalog::is_cloud_seal_pending(r, "cc_sp2")).unwrap());
-    let del_sp2 = h
-        .meta
-        .tx(|tx| {
-            Ok(catalog::delete_cloud_conversation_tx(
-                tx,
-                &h.cfg,
-                uid,
-                "cc_sp2",
-                None,
-                false,
-                reconcile_t + 800,
-            )?)
-        })
-        .unwrap();
-    assert!(matches!(del_sp2, DeleteCloudConversationOutcome::Deleting { .. }));
-
-    // 5. Astra R4 P1-08 / Opus R4 P2-2: 17 due repairs where the earliest 16 are blocked by `seal_pending`
-    //    MUST NOT starve repair #17 AND `inspect_cloud_maintenance_deadlines` MUST NOT report `has_due`
-    //    when all remaining due repairs are blocked by a future-deadline `seal_pending`!
-    let base_t = reconcile_t + 10_000;
-    for i in 0..17usize {
-        let cid = format!("cc_starve_{i:02}");
-        let sid = format!("s_starve_{i:02}");
-        let nonce = format!("nonce_{cid}");
-        h.meta
-            .tx(|tx| {
-                catalog::create_cloud_conversation(
-                    tx,
-                    &make_create_params(&cid, &sid, base_t + 30_000),
-                    base_t,
-                )?;
-                let _ = catalog::activate_cloud_conversation_tx(
-                    tx,
-                    &h.cfg,
-                    uid,
-                    &cid,
-                    &nonce,
-                    base_t + 100,
-                )?;
-                let _ = catalog::begin_cloud_archive_repair_tx(
-                    tx,
-                    &h.cfg,
-                    uid,
-                    &cid,
-                    &format!("s_starve_rep_{i:02}"),
-                    base_t + 200,
-                )?;
-                // Make every repair already due at `base_t + 500`
-                tx.execute(
-                    "UPDATE cloud_conversations SET repair_deadline_ms = ?2 WHERE id = ?1",
-                    pika_core::sql_params!(&cid, base_t + 300 + (i as i64)),
-                )?;
-                if i < 16 {
-                    // Block the earliest 16 with `seal_pending` whose reconcile deadline is in the future!
-                    let _ = catalog::begin_cloud_seal_tx(tx, &cid, base_t + 500)?;
-                }
-                Ok(())
-            })
-            .unwrap();
-    }
-
-    // At `base_t + 500`: repair #16 (the 17th row, unblocked) MUST be claimed immediately!
-    let maint_unstarved = h
-        .meta
-        .tx(|tx| {
-            let mut n = 0usize;
-            Ok(catalog::cloud_maintenance_begin_tx(tx, &h.cfg, uid, base_t + 500, || {
-                n += 1;
-                format!("tok-starve-{n}")
-            })?)
-        })
-        .unwrap();
-    assert_eq!(maint_unstarved.repairs.len(), 1);
-    assert_eq!(maint_unstarved.repairs[0].conversation_id, "cc_starve_16");
-
-    // Now that #16 was leased into the future and the remaining 16 due repairs are blocked by future
-    // `seal_pending` markers, `inspect_cloud_maintenance_deadlines` MUST report `has_due == false` (no 5s spin!).
-    let deadlines_no_spin = h
-        .meta
-        .read(|r| catalog::inspect_cloud_maintenance_deadlines(r, base_t + 500))
-        .unwrap();
-    assert!(
-        !deadlines_no_spin.has_due,
-        "blocked seal_pending repairs must not trigger 5s has_due spin loop: {deadlines_no_spin:?}"
-    );
-}
-
-// ============================================================================
-// 16. Astra P1-05: Missing-`toolName` Memory `toolResult` Search Suppression &
-//     Legacy `v0.4.1` Unicode `toolCallId` Truncation Compatibility
-// ============================================================================
-
-#[tokio::test]
-async fn astra_p1_05_memory_tool_result_search_consistency_and_v041_unicode_compat() {
-    use pika_core::redact::{
-        TOOL_CALL_ID_MAX_BYTES, memory_calls_contains_id, omit_memory_line_streaming,
-        truncate_tool_call_id, truncate_tool_call_id_legacy_v041,
-    };
+async fn astra_p1_05_memory_tool_result_search_consistency() {
+    use pika_core::redact::{TOOL_CALL_ID_MAX_BYTES, omit_memory_line_streaming};
     use pika_core::search_index::{ReadScope as SearchScope, pipeline::SearchRequestParams};
 
     let h = CoreHarness::new();
@@ -3305,7 +2847,6 @@ async fn astra_p1_05_memory_tool_result_search_consistency_and_v041_unicode_comp
 
     let secret_missing_name = "SECRET_MEM_MISSING_TOOLNAME_ALPHA_9182";
     let secret_nested_id = "SECRET_MEM_NESTED_CALL_ID_BETA_7364";
-    let secret_v041_unicode = "SECRET_V041_UNICODE_CALL_ID_GAMMA_5521";
     let public_bash = "PUBLIC_BASH_OUTPUT_DELTA_4409";
 
     // Batch 1: assistant issues a `memory_read` call + a normal `bash` call.
@@ -3346,34 +2887,6 @@ async fn astra_p1_05_memory_tool_result_search_consistency_and_v041_unicode_comp
         })
         .unwrap();
 
-    // Simulate a legacy `v0.4.1` persisted `stream_tool_calls` row with 258-byte Unicode overshoot
-    // (`"a"*255 + "中"`, whereas current UTF-8 boundary truncation yields 255-byte `"a"*255`).
-    let long_unicode_3b = format!("{}中tail_after_boundary", "a".repeat(255));
-    let v041_258 = truncate_tool_call_id_legacy_v041(&long_unicode_3b).to_owned();
-    let head_255 = truncate_tool_call_id(&long_unicode_3b).to_owned();
-    assert_eq!(v041_258.len(), 258);
-    assert_eq!(head_255.len(), 255);
-
-    let long_unicode_4b = format!("{}😀tail_after_emoji", "b".repeat(255));
-    let v041_259 = truncate_tool_call_id_legacy_v041(&long_unicode_4b).to_owned();
-    assert_eq!(v041_259.len(), 259);
-    assert_eq!(truncate_tool_call_id(&long_unicode_4b).len(), 255);
-
-    let stream_id = h
-        .meta
-        .read(|r| Ok(catalog::get_stream_by_key(r, &skey)?.unwrap().id))
-        .unwrap();
-    h.meta
-        .tx(|tx| {
-            tx.execute(
-                "INSERT INTO stream_tool_calls (sid, call_id, call_seq, turn_idx, name, started_at, part, is_memory) \
-                 VALUES (?1, ?2, 1, 0, 'memory_search', 1000, 3, 1)",
-                sql_params!(stream_id, &v041_258),
-            )?;
-            Ok(())
-        })
-        .unwrap();
-
     // Batch 2 (cross-batch!):
     // 1. Missing-`toolName` toolResult linked ONLY via `mem-call-1`
     let tr_missing_name = json!({
@@ -3405,19 +2918,7 @@ async fn astra_p1_05_memory_tool_result_search_consistency_and_v041_unicode_comp
         }
     })
     .to_string();
-    // 3. Missing-`toolName` toolResult referencing the legacy `v0.4.1` 258-byte Unicode `call_id`
-    let tr_v041_unicode = json!({
-        "type": "message",
-        "id": "tr_v041",
-        "timestamp": TS1,
-        "message": {
-            "role": "toolResult",
-            "toolCallId": long_unicode_3b,
-            "content": [{ "type": "text", "text": secret_v041_unicode }]
-        }
-    })
-    .to_string();
-    // 4. Normal bash toolResult (MUST still be indexed!)
+    // 3. Normal bash toolResult (MUST still be indexed!)
     let tr_bash = json!({
         "type": "message",
         "id": "tr_bash",
@@ -3438,17 +2939,16 @@ async fn astra_p1_05_memory_tool_result_search_consistency_and_v041_unicode_comp
         vec![
             tr_missing_name.clone(),
             tr_nested_id.clone(),
-            tr_v041_unicode.clone(),
             tr_bash.clone(),
         ],
         None,
     )
     .await;
 
-    // 1. Verify search_hot & run_search across Owner, Agent, and Public scopes suppress ALL three
+    // 1. Verify search_hot & run_search across Owner, Agent, and Public scopes suppress both
     //    memory toolResults while still indexing the normal bash toolResult!
     for scope in [SearchScope::Owner, SearchScope::Agent, SearchScope::Public] {
-        for forbidden in [secret_missing_name, secret_nested_id, secret_v041_unicode] {
+        for forbidden in [secret_missing_name, secret_nested_id] {
             let res = h
                 .search_entries(&SearchRequestParams {
                     q: Some(forbidden),
@@ -3477,14 +2977,12 @@ async fn astra_p1_05_memory_tool_result_search_consistency_and_v041_unicode_comp
         );
     }
 
-    // 2. Verify `list_memory_call_ids` / `acquire_read_pin` normalizes legacy 258-byte IDs to <=256B
-    //    AND read paths (streaming + DOM) omit ALL three memory results consistently!
+    // 2. Verify read paths (streaming + DOM) omit both memory results consistently!
     let pin = h
         .meta
         .read(|r| Ok(acquire_read_pin(r, &h.cfg, &skey, ReadScope::Owner, h.clock.now_ms())?))
         .unwrap();
     assert!(pin.memory_calls.contains("mem-call-1"));
-    assert!(pin.memory_calls.contains(&head_255));
     assert!(
         pin.memory_calls
             .iter()
@@ -3494,7 +2992,6 @@ async fn astra_p1_05_memory_tool_result_search_consistency_and_v041_unicode_comp
     for (raw, marker) in [
         (&tr_missing_name, secret_missing_name),
         (&tr_nested_id, secret_nested_id),
-        (&tr_v041_unicode, secret_v041_unicode),
     ] {
         let mut s_out = Vec::new();
         omit_memory_line_streaming(raw, &pin.memory_calls, &mut s_out).unwrap();
@@ -3504,20 +3001,4 @@ async fn astra_p1_05_memory_tool_result_search_consistency_and_v041_unicode_comp
         omit_memory(&mut dom, &pin.memory_calls);
         assert!(!dom.to_string().contains(marker));
     }
-
-    // 3. Direct hand-constructed `BTreeSet` containing ONLY legacy v0.4.1 258-byte & 259-byte IDs
-    //    (without DB normalization) MUST STILL omit both streaming and DOM!
-    let mut legacy_only_set = BTreeSet::new();
-    legacy_only_set.insert(v041_258.clone());
-    legacy_only_set.insert(v041_259.clone());
-    assert!(memory_calls_contains_id(&legacy_only_set, &long_unicode_3b));
-    assert!(memory_calls_contains_id(&legacy_only_set, &long_unicode_4b));
-
-    let mut legacy_stream = Vec::new();
-    omit_memory_line_streaming(&tr_v041_unicode, &legacy_only_set, &mut legacy_stream).unwrap();
-    assert!(!String::from_utf8(legacy_stream).unwrap().contains(secret_v041_unicode));
-
-    let mut legacy_dom: Value = serde_json::from_str(&tr_v041_unicode).unwrap();
-    omit_memory(&mut legacy_dom, &legacy_only_set);
-    assert!(!legacy_dom.to_string().contains(secret_v041_unicode));
 }

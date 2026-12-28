@@ -59,8 +59,6 @@ pub fn parse_empty_or_empty_json_object_body(
 pub enum RouteId {
     // Internal & health
     InternalTailIngest,
-    InternalCloudConvAuthStatus,
-    InternalCloudConvTenants,
     InternalCloudConvConfig,
     InternalCloudConvMeta,
     InternalCloudConvIngestStageLine,
@@ -105,6 +103,8 @@ pub enum RouteId {
     AgentMemoryDreamRenew,
     AgentMemoryDreamCommit,
     AgentMemoryDreamRelease,
+    AgentDocuments,
+    AgentDocument,
 
     // Namespace 2: /api/public/*
     PublicWebhook,
@@ -142,6 +142,7 @@ pub enum RouteId {
     OwnerAuthClientsSelf,
     OwnerAuthClient,
     OwnerTelemetry,
+    OwnerAgentReads,
     OwnerRtcIceServers,
     OwnerNodes,
     OwnerNodesJoinTickets,
@@ -174,7 +175,6 @@ pub enum RouteId {
     OwnerSettingsPublishing,
     OwnerCloudModels,
     OwnerCloudQuota,
-    OwnerCloudFreeze,
     OwnerCloudConversations,
     OwnerCloudConversation,
     OwnerCloudConversationSeal,
@@ -183,6 +183,10 @@ pub enum RouteId {
     OwnerCloudConversationMessages,
     OwnerCloudConversationCommands,
     OwnerCloudConversationEvents,
+    OwnerDocuments,
+    OwnerDocument,
+    OwnerDocumentLive,
+    OwnerDocumentCsvPreview,
     OwnerProjects,
     OwnerProjectsDeletion,
     OwnerProjectsAdoptCandidates,
@@ -256,14 +260,6 @@ fn build_router() -> matchit::Router<RouteId> {
     let entries: &[(&str, RouteId)] = &[
         // Internal & health
         ("/__internal/tail-ingest", RouteId::InternalTailIngest),
-        (
-            "/__internal/cloud-conv/auth-status",
-            RouteId::InternalCloudConvAuthStatus,
-        ),
-        (
-            "/__internal/cloud-conv/tenants",
-            RouteId::InternalCloudConvTenants,
-        ),
         (
             "/__internal/cloud-conv/config",
             RouteId::InternalCloudConvConfig,
@@ -422,6 +418,7 @@ fn build_router() -> matchit::Router<RouteId> {
         ("/api/v1/auth/clients/self", RouteId::OwnerAuthClientsSelf),
         ("/api/v1/auth/clients/:id", RouteId::OwnerAuthClient),
         ("/api/v1/telemetry", RouteId::OwnerTelemetry),
+        ("/api/v1/agent-reads", RouteId::OwnerAgentReads),
         ("/api/v1/rtc/ice-servers", RouteId::OwnerRtcIceServers),
         ("/api/v1/nodes", RouteId::OwnerNodes),
         ("/api/v1/nodes/join-tickets", RouteId::OwnerNodesJoinTickets),
@@ -478,7 +475,6 @@ fn build_router() -> matchit::Router<RouteId> {
         ),
         ("/api/v1/cloud/models", RouteId::OwnerCloudModels),
         ("/api/v1/cloud/quota", RouteId::OwnerCloudQuota),
-        ("/api/v1/cloud/freeze", RouteId::OwnerCloudFreeze),
         (
             "/api/v1/cloud/conversations",
             RouteId::OwnerCloudConversations,
@@ -580,6 +576,27 @@ fn build_router() -> matchit::Router<RouteId> {
             RouteId::OwnerWorkspaceAssignAgent,
         ),
         ("/api/v1/agents", RouteId::OwnerAgents),
+        ("/api/v1/documents", RouteId::OwnerDocuments),
+        ("/api/v1/documents/:id", RouteId::OwnerDocument),
+        ("/api/v1/documents/:id/live", RouteId::OwnerDocumentLive),
+        ("/api/v1/documents/:id/commands", RouteId::OwnerDocument),
+        ("/api/v1/documents/:id/export", RouteId::OwnerDocument),
+        ("/api/v1/documents/:id/versions", RouteId::OwnerDocument),
+        (
+            "/api/v1/documents/:id/versions/:version/state",
+            RouteId::OwnerDocument,
+        ),
+        ("/api/v1/documents/:id/assets/:asset", RouteId::OwnerDocument),
+        ("/api/v1/documents/:id/csv/preview", RouteId::OwnerDocumentCsvPreview),
+        ("/api/v1/documents/:id/csv/export", RouteId::OwnerDocument),
+        ("/api/v1/documents/:id/csv/imports/:import", RouteId::OwnerDocument),
+        ("/api/v1/documents/:id/csv/imports/:import/commit", RouteId::OwnerDocument),
+        ("/api/v1/documents/:id/csv/imports/:import/chunks/:index", RouteId::OwnerDocument),
+        ("/api/node/agent/documents", RouteId::AgentDocuments),
+        (
+            "/api/node/agent/documents/:id/:action",
+            RouteId::AgentDocument,
+        ),
         (
             "/api/v1/workspace/project-keys",
             RouteId::OwnerDeckProjectKeys,
@@ -662,6 +679,7 @@ impl RouteId {
             | Self::OwnerLogin
             | Self::OwnerLogout
             | Self::OwnerAuthSessionsRevokeAll
+            | Self::OwnerAgentReads
             | Self::OwnerRtcIceServers
             | Self::OwnerNodesJoinTickets
             | Self::OwnerProjectsAdoptLocal
@@ -689,8 +707,6 @@ impl RouteId {
             | Self::OwnerMemoryNote => "DELETE",
 
             Self::Health
-            | Self::InternalCloudConvAuthStatus
-            | Self::InternalCloudConvTenants
             | Self::InternalCloudConvConfig
             | Self::NodeWs
             | Self::NodeSyncMagpie
@@ -772,7 +788,6 @@ impl RouteId {
             Self::PublicStatistics | Self::PublicUsage => "GET, OPTIONS",
             Self::AuthClientAuthorize
             | Self::InternalCloudConvMemory
-            | Self::OwnerCloudFreeze
             | Self::OwnerAuthClients
             | Self::OwnerNodes
             | Self::OwnerMemoryNotes
@@ -782,7 +797,13 @@ impl RouteId {
             | Self::OwnerRelayRooms
             | Self::OwnerRelayRoomMembers
             | Self::OwnerWorkspaces
+            | Self::OwnerDocuments
+            | Self::AgentDocuments
             | Self::OwnerDeckProjects => "GET, POST",
+            Self::AgentDocument => "GET, POST",
+            Self::OwnerDocumentLive => "GET",
+            Self::OwnerDocumentCsvPreview => "POST",
+            Self::OwnerDocument => "GET, POST, PUT, PATCH, DELETE",
             Self::OwnerSettingsPublishing => "GET, PATCH",
             Self::OwnerRelayRoom => "GET, DELETE",
             Self::OwnerNode
@@ -820,7 +841,6 @@ impl RouteId {
                 | Self::OwnerSettingsCloudMcp
                 | Self::OwnerCloudModels
                 | Self::OwnerCloudQuota
-                | Self::OwnerCloudFreeze
                 | Self::OwnerCloudConversations
                 | Self::OwnerCloudConversation
                 | Self::OwnerCloudConversationSeal
@@ -832,12 +852,35 @@ impl RouteId {
         )
     }
 
+    /// Requests after which a browser session or an owner token no longer counts.
+    pub fn revokes_owner_credentials(self, method: &str) -> bool {
+        matches!(
+            (self, method),
+            (Self::OwnerLogout | Self::OwnerAuthSessionsRevokeAll, "POST")
+                | (
+                    Self::OwnerAuthSession | Self::OwnerAuthClient | Self::OwnerAuthClientsSelf,
+                    "DELETE"
+                )
+        )
+    }
+
+    /// Routes served by `workers/pika-docs` through the Cloudflare edge.
+    pub const fn is_document_route(self) -> bool {
+        matches!(
+            self,
+            Self::OwnerDocuments
+                | Self::OwnerDocument
+                | Self::OwnerDocumentLive
+                | Self::OwnerDocumentCsvPreview
+                | Self::AgentDocuments
+                | Self::AgentDocument
+        )
+    }
+
     pub const fn is_cloud_internal_route(self) -> bool {
         matches!(
             self,
-            Self::InternalCloudConvAuthStatus
-                | Self::InternalCloudConvTenants
-                | Self::InternalCloudConvConfig
+            Self::InternalCloudConvConfig
                 | Self::InternalCloudConvMeta
                 | Self::InternalCloudConvIngestStageLine
                 | Self::InternalCloudConvIngestBatch
@@ -860,6 +903,7 @@ impl RouteId {
             | Self::OwnerAuthClientsSelf
             | Self::OwnerAuthClient
             | Self::OwnerTelemetry
+            | Self::OwnerAgentReads
             | Self::OwnerRtcIceServers
             | Self::OwnerNodes
             | Self::OwnerNodesJoinTickets
@@ -892,7 +936,6 @@ impl RouteId {
             | Self::OwnerSettingsPublishing
             | Self::OwnerCloudModels
             | Self::OwnerCloudQuota
-            | Self::OwnerCloudFreeze
             | Self::OwnerCloudConversations
             | Self::OwnerCloudConversation
             | Self::OwnerCloudConversationSeal
@@ -901,6 +944,10 @@ impl RouteId {
             | Self::OwnerCloudConversationMessages
             | Self::OwnerCloudConversationCommands
             | Self::OwnerCloudConversationEvents
+            | Self::OwnerDocuments
+            | Self::OwnerDocument
+            | Self::OwnerDocumentLive
+            | Self::OwnerDocumentCsvPreview
             | Self::OwnerProjects
             | Self::OwnerProjectsDeletion
             | Self::OwnerProjectsAdoptCandidates
@@ -942,8 +989,6 @@ impl RouteId {
             | Self::OwnerDeckProject => true,
 
             Self::InternalTailIngest
-            | Self::InternalCloudConvAuthStatus
-            | Self::InternalCloudConvTenants
             | Self::InternalCloudConvConfig
             | Self::InternalCloudConvMeta
             | Self::InternalCloudConvIngestStageLine
@@ -986,6 +1031,8 @@ impl RouteId {
             | Self::AgentMemoryDreamRenew
             | Self::AgentMemoryDreamCommit
             | Self::AgentMemoryDreamRelease
+            | Self::AgentDocuments
+            | Self::AgentDocument
             | Self::PublicWebhook
             | Self::PublicStatistics
             | Self::PublicUsage
@@ -1016,8 +1063,6 @@ impl RouteId {
     pub const fn is_no_store_error(self) -> bool {
         match self {
             Self::InternalTailIngest
-            | Self::InternalCloudConvAuthStatus
-            | Self::InternalCloudConvTenants
             | Self::InternalCloudConvConfig
             | Self::InternalCloudConvMeta
             | Self::InternalCloudConvIngestStageLine
@@ -1079,7 +1124,6 @@ impl RouteId {
             | Self::OwnerSettingsCloudMcp
             | Self::OwnerCloudModels
             | Self::OwnerCloudQuota
-            | Self::OwnerCloudFreeze
             | Self::OwnerCloudConversations
             | Self::OwnerCloudConversation
             | Self::OwnerCloudConversationSeal
@@ -1088,6 +1132,12 @@ impl RouteId {
             | Self::OwnerCloudConversationMessages
             | Self::OwnerCloudConversationCommands
             | Self::OwnerCloudConversationEvents
+            | Self::OwnerDocuments
+            | Self::OwnerDocument
+            | Self::OwnerDocumentLive
+            | Self::OwnerDocumentCsvPreview
+            | Self::AgentDocuments
+            | Self::AgentDocument
             | Self::OwnerBots
             | Self::OwnerBot
             | Self::OwnerBotMove
@@ -1101,6 +1151,7 @@ impl RouteId {
             | Self::OwnerBotRuns
             | Self::OwnerBotNeeds
             | Self::OwnerBotNeedResolve
+            | Self::OwnerAgentReads
             | Self::OwnerArenaMatches => true,
 
             Self::Health
@@ -1297,7 +1348,6 @@ impl RouteId {
             self,
             Self::OwnerCloudConversationSeal
                 | Self::OwnerCloudConversationArchiveRepair
-                | Self::OwnerCloudFreeze
         ) && method == "POST"
         {
             if let Some(ct) = content_type {
@@ -1306,6 +1356,12 @@ impl RouteId {
                     check_json_content_type(Some(trimmed))
                         .map_err(|e| wrap(ApiError::from(e).into_http_response()))?;
                 }
+            }
+        } else if self == Self::OwnerDocumentCsvPreview {
+            // The start of a file. As with JSON, a page of another site cannot send this type without a CORS preflight.
+            let media_type = content_type.and_then(|ct| ct.split(';').next()).unwrap_or("").trim();
+            if !media_type.eq_ignore_ascii_case("text/csv") {
+                return Err(wrap(ApiError::unsupported_media_type().into_http_response()));
             }
         } else if (self.is_api_v1() && matches!(method, "POST" | "PATCH"))
             || (matches!(
@@ -1495,6 +1551,72 @@ mod tests {
         assert_eq!(match_route("/auth/unknown"), RouteMatch::NotFound);
         assert_eq!(match_route("/__internal/unknown"), RouteMatch::NotFound);
         assert_eq!(match_route("/api/unknown"), RouteMatch::NotFound);
+
+        // Documents are owner and agent routes only, and are never public.
+        for (path, id) in [
+            ("/api/v1/documents", RouteId::OwnerDocuments),
+            ("/api/v1/documents/doc_1", RouteId::OwnerDocument),
+            ("/api/v1/documents/doc_1/live", RouteId::OwnerDocumentLive),
+            ("/api/v1/documents/doc_1/assets/copy", RouteId::OwnerDocument),
+            ("/api/v1/documents/doc_1/versions/v/state", RouteId::OwnerDocument),
+            ("/api/v1/documents/doc_1/csv/preview", RouteId::OwnerDocumentCsvPreview),
+            ("/api/v1/documents/doc_1/csv/export", RouteId::OwnerDocument),
+            ("/api/v1/documents/doc_1/csv/imports/imp_1", RouteId::OwnerDocument),
+            ("/api/v1/documents/doc_1/csv/imports/imp_1/commit", RouteId::OwnerDocument),
+            ("/api/v1/documents/doc_1/csv/imports/imp_1/chunks/63", RouteId::OwnerDocument),
+            ("/api/node/agent/documents/doc_1/edit", RouteId::AgentDocument),
+        ] {
+            assert!(matches!(match_route(path), RouteMatch::Matched(m) if m.id == id && id.is_document_route()), "{path}");
+        }
+        for path in [
+            "/api/public/documents",
+            "/api/public/documents/doc_1",
+            "/api/v1/documents/doc_1/unknown",
+            "/api/node/documents",
+            "/api/v1/documents/doc_1/csv",
+            "/api/v1/documents/doc_1/csv/imports/imp_1/chunks",
+            // An agent has no files of its own here.
+            "/api/node/agent/documents/doc_1/csv/export",
+            "/api/node/agent/documents/doc_1/csv/imports/imp_1/commit",
+        ] {
+            assert_eq!(match_route(path), RouteMatch::NotFound, "{path}");
+        }
+
+        // Only the preview takes a file by POST, and nothing but a file.
+        let csv = |path: &str, content_type: Option<&str>| {
+            let RouteMatch::Matched(m) = match_route(path) else { panic!("{path}") };
+            m.id.validate_stage3("POST", &m, "", content_type, &WorkerConfig::default()).map(|_| ()).map_err(|resp| resp.status)
+        };
+        let preview = "/api/v1/documents/doc_1/csv/preview";
+        assert_eq!(csv(preview, Some("text/csv")), Ok(()));
+        assert_eq!(csv(preview, Some("Text/CSV; charset=utf-8")), Ok(()));
+        for refused in [None, Some("text/plain"), Some("application/x-www-form-urlencoded"), Some("application/json"), Some("text/csvx")] {
+            assert_eq!(csv(preview, refused), Err(415), "{refused:?}");
+        }
+        assert_eq!(csv("/api/v1/documents/doc_1/csv/export", Some("text/csv")), Err(415));
+        assert_eq!(csv("/api/v1/documents/doc_1/csv/export", Some("application/json")), Ok(()));
+
+        // An agent reads a picture with GET and does everything else with POST.
+        assert_eq!(RouteId::AgentDocument.allow_header(), "GET, POST");
+        assert!(matches!(
+            match_route("/api/node/agent/documents/doc_1/picture"),
+            RouteMatch::Matched(m) if m.id == RouteId::AgentDocument && m.id.allows_method("GET")
+        ));
+
+        // Each of these ends live documents too.
+        for (method, path, ends) in [
+            ("POST", "/api/v1/logout", true),
+            ("POST", "/api/v1/auth/sessions/revoke-all", true),
+            ("DELETE", "/api/v1/auth/sessions/s1", true),
+            ("DELETE", "/api/v1/auth/clients/self", true),
+            ("DELETE", "/api/v1/auth/clients/c1", true),
+            ("GET", "/api/v1/auth/clients", false),
+            ("POST", "/api/v1/auth/clients", false),
+            ("POST", "/api/v1/login", false),
+        ] {
+            let RouteMatch::Matched(m) = match_route(path) else { panic!("{path}") };
+            assert_eq!(m.id.revokes_owner_credentials(method), ends, "{method} {path}");
+        }
 
         // SPA paths fall back to UI
         assert_eq!(match_route("/"), RouteMatch::UiFallback);

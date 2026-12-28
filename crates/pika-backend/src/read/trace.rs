@@ -793,7 +793,7 @@ fn finish_tool_summary_text(scrubbed: &str, want_first_line: bool) -> String {
 /// - Pass 1 streams ALL pinned lines (`NoopHook`) + `children` + untruncated `.pdx` `user_text`,
 ///   evaluating `secret_field + field_reference` on tool-summary args and caching ONLY complete
 ///   untruncated `<= 4 KiB` candidates across all 4 `.pjl` fields up to `4 MiB`.
-/// - Pass 2 checks `known.check_limit()?`, applies `apply_maybe_cut_text` on BOTH `child.title`
+/// - Pass 2 applies `apply_maybe_cut_text` on BOTH `child.title`
 ///   and `child.description`, and streams `scrub_text_windowed_prefix` (+ `secret_field`/`field_reference`
 ///   on uncached tool args) for any uncached / spilled / `was_truncated_in_decode` items!
 #[allow(clippy::too_many_arguments)]
@@ -1042,18 +1042,18 @@ async fn build_trace_payload_dto<'a, M: ReadPinMeta, O: Objects>(
     let mut scope = PikaScope::new();
     for c in &children {
         if let Some(ref d) = c.description {
-            scope.discover_text(d).map_err(map_mem_pool_err)?;
+            scope.discover_text(d);
         }
-        scope.discover_text(&c.title).map_err(map_mem_pool_err)?;
+        scope.discover_text(&c.title);
     }
 
     // Index which seqs need `.pjl` candidate extraction.
     let mut need_user_text_seqs: HashSet<u32> = HashSet::new();
     for t in &asm.turns {
-        if t.user_text_spill.is_some() || t.was_truncated_in_decode {
+        if t.user_text_spill.is_some() {
             need_user_text_seqs.insert(t.start_seq);
         } else {
-            scope.discover_text(&t.user_text).map_err(map_mem_pool_err)?;
+            scope.discover_text(&t.user_text);
         }
     }
     let llm_seq_set: HashSet<u32> = asm.model_calls.iter().map(|mc| mc.seq).collect();
@@ -1099,7 +1099,7 @@ async fn build_trace_payload_dto<'a, M: ReadPinMeta, O: Objects>(
         Some(&mut asm.permit),
         |seq, _off, bytes| {
             let line = String::from_utf8_lossy(bytes);
-            scope.discover(&line)?;
+            scope.discover(&line);
 
             if need_user_text_seqs.contains(&seq) {
                 let full = extract_full_user_text(&line);
@@ -1174,9 +1174,6 @@ async fn build_trace_payload_dto<'a, M: ReadPinMeta, O: Objects>(
         return Err(map_mem_pool_err(e));
     }
 
-    // Pass 2: fail closed on `scope.check_limit()` BEFORE scrubbing any string!
-    scope.check_limit().map_err(map_mem_pool_err)?;
-
     let mut final_user_text: HashMap<u32, String> = HashMap::new();
     let mut final_llm_text: HashMap<u32, String> = HashMap::new();
     let mut final_llm_error: HashMap<u32, String> = HashMap::new();
@@ -1185,13 +1182,13 @@ async fn build_trace_payload_dto<'a, M: ReadPinMeta, O: Objects>(
     // Scrub cached complete untruncated candidates (`<= 4 KiB`) and untruncated `.pdx` `user_text`.
     for t in &asm.turns {
         if !need_user_text_seqs.contains(&t.start_seq) {
-            let scrubbed = scope.apply_text(&t.user_text).map_err(map_mem_pool_err)?;
+            let scrubbed = scope.apply_text(&t.user_text);
             final_user_text.insert(
                 t.start_seq,
                 cut_chars(&scrubbed, PUBLIC_USER_TEXT_CHARS).to_owned(),
             );
         } else if let Some(full) = cached_user_text.remove(&t.start_seq) {
-            let scrubbed = scope.apply_text(&full).map_err(map_mem_pool_err)?;
+            let scrubbed = scope.apply_text(&full);
             final_user_text.insert(
                 t.start_seq,
                 cut_chars(&scrubbed, PUBLIC_USER_TEXT_CHARS).to_owned(),
@@ -1199,7 +1196,7 @@ async fn build_trace_payload_dto<'a, M: ReadPinMeta, O: Objects>(
         }
     }
     for (seq, full) in cached_llm_text.drain() {
-        let scrubbed = scope.apply_text(&full).map_err(map_mem_pool_err)?;
+        let scrubbed = scope.apply_text(&full);
         let stripped = scrubbed.strip_prefix(SPOKESMAN_MARKER).unwrap_or(&scrubbed);
         final_llm_text.insert(
             seq,
@@ -1207,11 +1204,11 @@ async fn build_trace_payload_dto<'a, M: ReadPinMeta, O: Objects>(
         );
     }
     for (seq, full) in cached_llm_error.drain() {
-        let scrubbed = scope.apply_text(&full).map_err(map_mem_pool_err)?;
+        let scrubbed = scope.apply_text(&full);
         final_llm_error.insert(seq, cut_chars(&scrubbed, MAX_TRACE_ERROR_CHARS).to_owned());
     }
     for (cid, (cand, want_first)) in cached_tool_summary.drain() {
-        let scrubbed = scope.apply_text(&cand).map_err(map_mem_pool_err)?;
+        let scrubbed = scope.apply_text(&cand);
         final_tool_summary.insert(cid, finish_tool_summary_text(&scrubbed, want_first));
     }
 
@@ -1247,7 +1244,7 @@ async fn build_trace_payload_dto<'a, M: ReadPinMeta, O: Objects>(
                         PUBLIC_USER_TEXT_CHARS,
                         None,
                         false,
-                    )?;
+                    );
                     final_user_text.insert(seq, scrubbed);
                 }
                 if pass2_llm_text_seqs.contains(&seq) || pass2_llm_err_seqs.contains(&seq) {
@@ -1260,7 +1257,7 @@ async fn build_trace_payload_dto<'a, M: ReadPinMeta, O: Objects>(
                             PUBLIC_SUMMARY_CHARS,
                             Some(SPOKESMAN_MARKER),
                             true,
-                        )?;
+                        );
                         final_llm_text.insert(seq, scrubbed);
                     }
                     if pass2_llm_err_seqs.contains(&seq)
@@ -1271,36 +1268,28 @@ async fn build_trace_payload_dto<'a, M: ReadPinMeta, O: Objects>(
                             MAX_TRACE_ERROR_CHARS,
                             None,
                             false,
-                        )?;
+                        );
                         final_llm_error.insert(seq, scrubbed);
                     }
                 }
                 if pass2_tool_seqs.contains(&seq) {
-                    let mut tool_err: Option<pika_core::CoreError> = None;
                     for_each_assistant_tool_call_in_line(&line, |cid, tname, raw_args| {
-                        if tool_err.is_some() || !pass2_tool_ids.contains(cid) {
+                        if !pass2_tool_ids.contains(cid) {
                             return;
                         }
                         let (cand, want_first) =
                             extract_tool_summary_candidate_redacting_secret_fields(tname, raw_args);
-                        match scope.scrub_text_windowed_prefix(
+                        let scrubbed = scope.scrub_text_windowed_prefix(
                             &cand,
                             PUBLIC_SUMMARY_CHARS,
                             None,
                             !want_first,
-                        ) {
-                            Ok(scrubbed) => {
-                                final_tool_summary.insert(
-                                    cid.to_owned(),
-                                    finish_tool_summary_text(&scrubbed, want_first),
-                                );
-                            }
-                            Err(e) => tool_err = Some(e),
-                        }
+                        );
+                        final_tool_summary.insert(
+                            cid.to_owned(),
+                            finish_tool_summary_text(&scrubbed, want_first),
+                        );
                     });
-                    if let Some(e) = tool_err {
-                        return Err(e);
-                    }
                 }
                 Ok(())
             },
@@ -1460,19 +1449,12 @@ async fn build_trace_payload_dto<'a, M: ReadPinMeta, O: Objects>(
     let mut children_dto: Vec<TraceChildDto> = Vec::with_capacity(children.len());
     for c in children {
         let title_cut = c.title.chars().count() >= TITLE_CHARS;
-        let title_scrubbed = scope
-            .apply_maybe_cut_text(&c.title, title_cut)
-            .map_err(map_mem_pool_err)?;
+        let title_scrubbed = scope.apply_maybe_cut_text(&c.title, title_cut);
         let desc_scrubbed = match c.description.as_deref() {
             Some(d) => {
                 let d_cut = d.len() >= CHILD_DESCRIPTION_CAP_BYTES
                     || d.chars().count() >= CHILD_DESCRIPTION_CAP_BYTES;
-                Some(
-                    scope
-                        .apply_maybe_cut_text(d, d_cut)
-                        .map_err(map_mem_pool_err)?
-                        .into_owned(),
-                )
+                Some(scope.apply_maybe_cut_text(d, d_cut).into_owned())
             }
             None => None,
         };

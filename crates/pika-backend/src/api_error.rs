@@ -142,9 +142,6 @@ impl ApiError {
                 .with_details(json!({ "retryable": true }))
                 .with_retry_after(1),
             CoreError::MemPoolBusy(msg) => Self::mem_pool_busy(Some(msg)),
-            CoreError::ScopeLimitExceeded(msg) => {
-                Self::new(503, "scope_limit_exceeded").with_message(msg.clone())
-            }
             CoreError::StorageInconsistency(msg) => Self::new(503, "storage_inconsistency")
                 .with_message(msg.clone())
                 .with_details(json!({ "retryable": false, "scope": "storage" })),
@@ -159,9 +156,6 @@ impl ApiError {
             }
             CoreError::ConversationSealed(msg) => {
                 Self::new(409, "conversation_sealed").with_message(msg.clone())
-            }
-            CoreError::ConversationSealPending(msg) => {
-                Self::new(409, "conversation_seal_pending").with_message(msg.clone())
             }
             CoreError::CloudSessionActive { conversation_id } => {
                 Self::new(409, "cloud_session_active")
@@ -400,11 +394,9 @@ impl DoRpcError {
                     (_, "search_busy") => CoreError::BusySearch(msg),
                     (_, "catalog_rev_conflict") => CoreError::CatalogRevConflict(msg),
                     (_, "mem_pool_busy") => CoreError::MemPoolBusy(msg),
-                    (_, "scope_limit_exceeded") => CoreError::ScopeLimitExceeded(msg),
                     (_, "storage_inconsistency") => CoreError::StorageInconsistency(msg),
                     (_, "stale_archive_epoch") => CoreError::StaleArchiveEpoch(msg),
                     (_, "conversation_sealed") => CoreError::ConversationSealed(msg),
-                    (_, "conversation_seal_pending") => CoreError::ConversationSealPending(msg),
                     (_, "cloud_session_active") => {
                         let cid = api
                             .details

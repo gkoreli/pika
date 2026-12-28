@@ -9,13 +9,10 @@ use pika_core::fold::{
 };
 use pika_core::mem_cap::MemPermit;
 use pika_core::pdx::{
-    PDX_HEADER_LEN, PdxAssistantFact, PdxFoldCheckpoint, PdxHeader, PdxModelCall, PdxSection,
-    PdxSpillRef, PdxSpokesmanRewrite, PdxStreamKind, PdxToolCall, PdxTurn, RewriteDecodeAction,
-    SectionTag, SessionFoldCheckpoint, ToolArgsMode, TurnDecodeAction, decode_pdx_header,
-    decode_pdx_section_from_bytes, read_pdx_section, read_pdx_spokesman_rewrites_streaming,
-    read_pdx_tool_calls_streaming, read_pdx_turns_streaming, should_stream_pdx_section,
-    stream_decode_pdx_spokesman_rewrites_slice, stream_decode_pdx_tool_calls_slice,
-    stream_decode_pdx_turns_slice,
+    MAX_PDX_SECTION_RAW_BYTES, PDX_HEADER_LEN, PdxAssistantFact, PdxFoldCheckpoint, PdxHeader,
+    PdxModelCall, PdxSection, PdxSpillRef, PdxSpokesmanRewrite, PdxStreamKind, PdxToolCall,
+    PdxTurn, SectionTag, SessionFoldCheckpoint, decode_pdx_header, decode_pdx_section_from_bytes,
+    read_pdx_section,
 };
 use pika_core::pjl::{
     PjlFooter, decode_single_frame, fetch_pjl_footer, plan_pjl_frames,
@@ -465,7 +462,17 @@ pub(super) async fn load_pdx_section<O: Objects>(
     codec: &dyn ZstdCodec,
     objs: &O,
     tag: SectionTag,
+    permit: &mut MemPermit,
 ) -> Result<Option<PdxSection>, ReadError> {
+    if let Some(entry) = src.header.section(tag) {
+        let raw_len = entry.raw_len as usize;
+        if raw_len > 2 * 1024 * 1024 && raw_len <= MAX_PDX_SECTION_RAW_BYTES {
+            let need = raw_len.saturating_mul(3).max(permit.bytes());
+            permit
+                .try_upgrade_to(need)
+                .map_err(|e| map_mem_pool_err(CoreError::from(e)))?;
+        }
+    }
     if let Some(ref bytes) = src.bytes {
         decode_pdx_section_from_bytes(codec, &src.header, tag, bytes).map_err(map_mem_pool_err)
     } else {
@@ -473,17 +480,6 @@ pub(super) async fn load_pdx_section<O: Objects>(
             .await
             .map_err(map_mem_pool_err)
     }
-}
-
-fn pdx_section_slice(
-    src: &PdxSource,
-    tag: SectionTag,
-) -> Option<(&pika_core::pdx::PdxSectionDirEntry, &[u8])> {
-    let entry = src.header.section(tag)?;
-    let bytes = src.bytes.as_deref()?;
-    let start = usize::try_from(entry.comp_off).ok()?;
-    let end = start.checked_add(usize::try_from(entry.comp_len).ok()?)?;
-    Some((entry, bytes.get(start..end)?))
 }
 
 fn decode_priced_costs(
@@ -683,77 +679,24 @@ pub(super) async fn assemble_turns_window<M: ReadPinMeta, O: Objects>(
         // Fast path for trailing segments once `/turns` has closed `max_turns + 1` turns:
         // decode ONLY `SectionTag::SpokesmanRewrites`!
         if page_window_closed {
-            if let Some(entry) = src.header.section(SectionTag::SpokesmanRewrites) {
-                if should_stream_pdx_section(entry) {
-                    if let Some((_, slice)) = pdx_section_slice(&src, SectionTag::SpokesmanRewrites) {
-                        stream_decode_pdx_spokesman_rewrites_slice(
-                            env.codec,
-                            entry,
-                            slice,
-                            |_, target_id| {
-                                if assistant_entry_targets.contains_key(target_id) {
-                                    RewriteDecodeAction::MetadataOnly
-                                } else {
-                                    RewriteDecodeAction::Skip
-                                }
-                            },
-                            |srw| {
-                                if srw.is_empty_sentinel || srw.has_non_whitespace_rewritten {
-                                    push_spokesman_slot(
-                                        &mut spokesman_by_target_id,
-                                        &mut inline_spokesman_bytes,
-                                        srw.rewrite,
-                                        None,
-                                        true,
-                                    );
-                                }
-                                Ok(())
-                            },
-                        )
-                        .map_err(map_mem_pool_err)?;
-                    } else {
-                        let targets_ref = &assistant_entry_targets;
-                        read_pdx_spokesman_rewrites_streaming(
-                            env.codec,
-                            env.objs,
-                            &src.key,
-                            &src.header,
-                            |_, target_id| {
-                                if targets_ref.contains_key(target_id) {
-                                    RewriteDecodeAction::MetadataOnly
-                                } else {
-                                    RewriteDecodeAction::Skip
-                                }
-                            },
-                            |srw| {
-                                if srw.is_empty_sentinel || srw.has_non_whitespace_rewritten {
-                                    push_spokesman_slot(
-                                        &mut spokesman_by_target_id,
-                                        &mut inline_spokesman_bytes,
-                                        srw.rewrite,
-                                        None,
-                                        true,
-                                    );
-                                }
-                                Ok(())
-                            },
-                        )
-                        .await
-                        .map_err(map_mem_pool_err)?;
-                    }
-                } else if let Some(PdxSection::SpokesmanRewrites(rws)) =
-                    load_pdx_section(&src, env.codec, env.objs, SectionTag::SpokesmanRewrites).await?
-                {
-                    for rw in rws {
-                        if assistant_entry_targets.contains_key(&rw.target_entry_id) {
-                            push_spokesman_slot(
-                                &mut spokesman_by_target_id,
-                                &mut inline_spokesman_bytes,
-                                rw,
-                                None,
-                                false,
-                            );
-                        }
+            if let Some(PdxSection::SpokesmanRewrites(rws)) = load_pdx_section(
+                &src,
+                env.codec,
+                env.objs,
+                SectionTag::SpokesmanRewrites,
+                &mut permit,
+            )
+            .await?
+            {
+                for rw in rws {
+                    if assistant_entry_targets.contains_key(&rw.target_entry_id) {
+                        push_spokesman_slot(
+                            &mut spokesman_by_target_id,
+                            &mut inline_spokesman_bytes,
+                            rw,
+                            None,
+                            false,
+                        );
                     }
                 }
             }
@@ -762,8 +705,14 @@ pub(super) async fn assemble_turns_window<M: ReadPinMeta, O: Objects>(
 
         // 1. Decode `OwnerTraceSummaries` -> retain ONLY `nonempty_assistant_seqs` (`HashSet<u32>`).
         let mut seg_nonempty_assistant_seqs: HashSet<u32> = HashSet::new();
-        if let Some(PdxSection::OwnerTraceSummaries(ot)) =
-            load_pdx_section(&src, env.codec, env.objs, SectionTag::OwnerTraceSummaries).await?
+        if let Some(PdxSection::OwnerTraceSummaries(ot)) = load_pdx_section(
+            &src,
+            env.codec,
+            env.objs,
+            SectionTag::OwnerTraceSummaries,
+            &mut permit,
+        )
+        .await?
         {
             for af in ot.assistant_facts {
                 if af.summary_160.is_some() {
@@ -772,14 +721,16 @@ pub(super) async fn assemble_turns_window<M: ReadPinMeta, O: Objects>(
             }
         }
 
-        // 2. Decode `Turns` (streaming if `entry.raw_len > 2 MiB`).
+        // 2. Decode `Turns` whole (sections above `MAX_PDX_SECTION_RAW_BYTES` return a plain error).
         let mut seg_turn_ranges: Vec<(u32, u32, u32)> = Vec::new();
-        if let Some(entry) = src.header.section(SectionTag::Turns) {
-            let mut handle_turn = |pt_raw: PdxTurn| {
+        if let Some(PdxSection::Turns(turns)) =
+            load_pdx_section(&src, env.codec, env.objs, SectionTag::Turns, &mut permit).await?
+        {
+            for pt_raw in turns {
                 let pt = cap_legacy_turn_inline_text(pt_raw);
                 seg_turn_ranges.push((pt.idx, pt.start_seq, pt.end_seq));
                 if !is_in_page_window(pt.idx) {
-                    return;
+                    continue;
                 }
                 let mut t = pt;
                 let mut evicted = false;
@@ -811,72 +762,6 @@ pub(super) async fn assemble_turns_window<M: ReadPinMeta, O: Objects>(
                 entry_slot.turn = t;
                 entry_slot.owner_seg_idx = Some(seg_idx);
                 entry_slot.inline_text_evicted = evicted;
-            };
-
-            if should_stream_pdx_section(entry) {
-                let page_mode = mode;
-                let select_action = move |idx: u32, _s: u32, _e: u32| -> TurnDecodeAction {
-                    match page_mode {
-                        TurnsAssemblyMode::Page { after_idx, .. }
-                            if after_idx.is_some_and(|a| i64::from(idx) <= a) =>
-                        {
-                            TurnDecodeAction::Skip
-                        }
-                        _ => TurnDecodeAction::Bounded {
-                            max_user_text_chars: Some(FOLD_TEXT_INLINE_LIMIT),
-                            drop_final_text: false,
-                        },
-                    }
-                };
-                if let Some((_, slice)) = pdx_section_slice(&src, SectionTag::Turns) {
-                    stream_decode_pdx_turns_slice(
-                        env.codec,
-                        entry,
-                        slice,
-                        select_action,
-                        |st| {
-                            let mut pt = st.turn;
-                            if st.was_truncated_in_decode && pt.user_text_spill.is_none() {
-                                pt.user_text_spill = Some(PdxSpillRef {
-                                    seq: pt.start_seq,
-                                    offset: 0,
-                                    len: 0,
-                                });
-                            }
-                            handle_turn(pt);
-                            Ok(())
-                        },
-                    )
-                    .map_err(map_mem_pool_err)?;
-                } else {
-                    read_pdx_turns_streaming(
-                        env.codec,
-                        env.objs,
-                        &src.key,
-                        &src.header,
-                        select_action,
-                        |st| {
-                            let mut pt = st.turn;
-                            if st.was_truncated_in_decode && pt.user_text_spill.is_none() {
-                                pt.user_text_spill = Some(PdxSpillRef {
-                                    seq: pt.start_seq,
-                                    offset: 0,
-                                    len: 0,
-                                });
-                            }
-                            handle_turn(pt);
-                            Ok(())
-                        },
-                    )
-                    .await
-                    .map_err(map_mem_pool_err)?;
-                }
-            } else if let Some(PdxSection::Turns(turns)) =
-                load_pdx_section(&src, env.codec, env.objs, SectionTag::Turns).await?
-            {
-                for pt in turns {
-                    handle_turn(pt);
-                }
             }
         }
 
@@ -891,7 +776,7 @@ pub(super) async fn assemble_turns_window<M: ReadPinMeta, O: Objects>(
             TurnsAssemblyMode::Updates { .. } => None,
         };
         if let Some(PdxSection::Entries(entries)) =
-            load_pdx_section(&src, env.codec, env.objs, SectionTag::Entries).await?
+            load_pdx_section(&src, env.codec, env.objs, SectionTag::Entries, &mut permit).await?
         {
             for e in entries {
                 if e.entry_type == "message"
@@ -932,7 +817,7 @@ pub(super) async fn assemble_turns_window<M: ReadPinMeta, O: Objects>(
                 .map(|c| c.turn.idx)
         };
         if let Some(PdxSection::ModelCalls(mcs)) =
-            load_pdx_section(&src, env.codec, env.objs, SectionTag::ModelCalls).await?
+            load_pdx_section(&src, env.codec, env.objs, SectionTag::ModelCalls, &mut permit).await?
         {
             for mc in mcs {
                 seg_mc_seqs.insert(mc.seq);
@@ -951,7 +836,8 @@ pub(super) async fn assemble_turns_window<M: ReadPinMeta, O: Objects>(
             }
         }
         if let Some(PdxSection::UsageEvents(ues)) =
-            load_pdx_section(&src, env.codec, env.objs, SectionTag::UsageEvents).await?
+            load_pdx_section(&src, env.codec, env.objs, SectionTag::UsageEvents, &mut permit)
+                .await?
         {
             for ue in ues {
                 if seg_mc_seqs.contains(&ue.seq) {
@@ -965,64 +851,24 @@ pub(super) async fn assemble_turns_window<M: ReadPinMeta, O: Objects>(
             }
         }
 
-        // 5. Decode `SpokesmanRewrites` (streaming if `entry.raw_len > 2 MiB`).
-        if let Some(entry) = src.header.section(SectionTag::SpokesmanRewrites) {
-            if should_stream_pdx_section(entry) {
-                if let Some((_, slice)) = pdx_section_slice(&src, SectionTag::SpokesmanRewrites) {
-                    stream_decode_pdx_spokesman_rewrites_slice(
-                        env.codec,
-                        entry,
-                        slice,
-                        |_, _| RewriteDecodeAction::MetadataOnly,
-                        |srw| {
-                            if srw.is_empty_sentinel || srw.has_non_whitespace_rewritten {
-                                push_spokesman_slot(
-                                    &mut spokesman_by_target_id,
-                                    &mut inline_spokesman_bytes,
-                                    srw.rewrite,
-                                    None,
-                                    true,
-                                );
-                            }
-                            Ok(())
-                        },
-                    )
-                    .map_err(map_mem_pool_err)?;
-                } else {
-                    read_pdx_spokesman_rewrites_streaming(
-                        env.codec,
-                        env.objs,
-                        &src.key,
-                        &src.header,
-                        |_, _| RewriteDecodeAction::MetadataOnly,
-                        |srw| {
-                            if srw.is_empty_sentinel || srw.has_non_whitespace_rewritten {
-                                push_spokesman_slot(
-                                    &mut spokesman_by_target_id,
-                                    &mut inline_spokesman_bytes,
-                                    srw.rewrite,
-                                    None,
-                                    true,
-                                );
-                            }
-                            Ok(())
-                        },
-                    )
-                    .await
-                    .map_err(map_mem_pool_err)?;
-                }
-            } else if let Some(PdxSection::SpokesmanRewrites(rws)) =
-                load_pdx_section(&src, env.codec, env.objs, SectionTag::SpokesmanRewrites).await?
-            {
-                for rw in rws {
-                    push_spokesman_slot(
-                        &mut spokesman_by_target_id,
-                        &mut inline_spokesman_bytes,
-                        rw,
-                        None,
-                        false,
-                    );
-                }
+        // 5. Decode `SpokesmanRewrites` whole.
+        if let Some(PdxSection::SpokesmanRewrites(rws)) = load_pdx_section(
+            &src,
+            env.codec,
+            env.objs,
+            SectionTag::SpokesmanRewrites,
+            &mut permit,
+        )
+        .await?
+        {
+            for rw in rws {
+                push_spokesman_slot(
+                    &mut spokesman_by_target_id,
+                    &mut inline_spokesman_bytes,
+                    rw,
+                    None,
+                    false,
+                );
             }
         }
 
@@ -1044,7 +890,14 @@ pub(super) async fn assemble_turns_window<M: ReadPinMeta, O: Objects>(
             && seg_idx + 1 == seg_count
             && pin.snapshot_end_off > pin.sealed_len
             && let Some(PdxSection::FoldCheckpoint(PdxFoldCheckpoint::Session(cp))) =
-                load_pdx_section(&src, env.codec, env.objs, SectionTag::FoldCheckpoint).await?
+                load_pdx_section(
+                    &src,
+                    env.codec,
+                    env.objs,
+                    SectionTag::FoldCheckpoint,
+                    &mut permit,
+                )
+                .await?
         {
             last_checkpoint = Some(cp);
         }
@@ -1280,8 +1133,14 @@ pub(super) async fn assemble_turns_window<M: ReadPinMeta, O: Objects>(
                 let sources = open_pdx_window(env.objs, segs).await;
                 for (src, (_, want_idxs)) in sources.into_iter().zip(wave) {
                     let src = src?;
-                    if let Some(PdxSection::Turns(turns)) =
-                        load_pdx_section(&src, env.codec, env.objs, SectionTag::Turns).await?
+                    if let Some(PdxSection::Turns(turns)) = load_pdx_section(
+                        &src,
+                        env.codec,
+                        env.objs,
+                        SectionTag::Turns,
+                        &mut permit,
+                    )
+                    .await?
                     {
                         for pt in turns {
                             if want_idxs.contains(&pt.idx)
@@ -1322,8 +1181,6 @@ pub(super) struct TraceTurnStub {
     pub duration_ms: i64,
     pub user_text: String,
     pub user_text_spill: Option<PdxSpillRef>,
-    /// Set `true` when `user_text` was trimmed during streaming `.pdx` decode (legacy `v0.3.0`).
-    pub was_truncated_in_decode: bool,
     pub model_calls: u32,
     pub tool_calls: u32,
     pub tool_errors: u32,
@@ -1432,8 +1289,14 @@ pub(super) async fn assemble_trace_data<M: ReadPinMeta, O: Objects>(
         // 1. `OwnerTraceSummaries`: load `assistant_facts`, `compaction_tokens`, `tool_summaries`.
         let mut seg_compaction_tokens: HashMap<u32, Option<i64>> = HashMap::new();
         if !records_truncated
-            && let Some(PdxSection::OwnerTraceSummaries(ot)) =
-                load_pdx_section(&src, env.codec, env.objs, SectionTag::OwnerTraceSummaries).await?
+            && let Some(PdxSection::OwnerTraceSummaries(ot)) = load_pdx_section(
+                &src,
+                env.codec,
+                env.objs,
+                SectionTag::OwnerTraceSummaries,
+                &mut permit,
+            )
+            .await?
         {
             for af in ot.assistant_facts {
                 assistant_facts.insert(af.seq, af);
@@ -1446,25 +1309,24 @@ pub(super) async fn assemble_trace_data<M: ReadPinMeta, O: Objects>(
             }
         }
 
-        // 2. `Turns` (streaming if `entry.raw_len > 2 MiB`; drop `final_text` completely; cap `user_text`
-        //    to `200` chars when `!redact` or when streaming large legacy `.pdx`!).
+        // 2. `Turns` (decode whole; drop `final_text`; cap `user_text` to `200` chars when `!redact`).
         let mut seg_turn_ranges: Vec<(u32, u32, u32)> = Vec::new();
         if !turns_truncated
-            && let Some(entry) = src.header.section(SectionTag::Turns)
+            && let Some(PdxSection::Turns(turns)) =
+                load_pdx_section(&src, env.codec, env.objs, SectionTag::Turns, &mut permit).await?
         {
-            let mut push_turn = |pt: PdxTurn, was_trunc: bool| {
+            for pt in turns {
                 seg_turn_ranges.push((pt.idx, pt.start_seq, pt.end_seq));
                 let already_present = turns_map.contains_key(&pt.idx);
                 if !already_present && est_turns_bytes >= MAX_TRACE_PAYLOAD_BYTES {
                     turns_truncated = true;
                     records_truncated = true;
-                    return;
+                    continue;
                 }
-                let (user_text, trunc_flag) = if !redact {
-                    let cut = cut_chars(&pt.user_text, PUBLIC_USER_TEXT_CHARS).to_owned();
-                    (cut, was_trunc)
+                let user_text = if !redact {
+                    cut_chars(&pt.user_text, PUBLIC_USER_TEXT_CHARS).to_owned()
                 } else {
-                    (pt.user_text, was_trunc)
+                    pt.user_text
                 };
                 if !already_present {
                     est_turns_bytes = est_turns_bytes
@@ -1480,7 +1342,6 @@ pub(super) async fn assemble_trace_data<M: ReadPinMeta, O: Objects>(
                         duration_ms: pt.duration_ms,
                         user_text,
                         user_text_spill: pt.user_text_spill,
-                        was_truncated_in_decode: trunc_flag,
                         model_calls: pt.model_calls,
                         tool_calls: pt.tool_calls,
                         tool_errors: pt.tool_errors,
@@ -1489,53 +1350,13 @@ pub(super) async fn assemble_trace_data<M: ReadPinMeta, O: Objects>(
                         start_custom_type: pt.start_custom_type,
                     },
                 );
-            };
-
-            if should_stream_pdx_section(entry) {
-                let action = TurnDecodeAction::Bounded {
-                    max_user_text_chars: Some(PUBLIC_USER_TEXT_CHARS),
-                    drop_final_text: true,
-                };
-                if let Some((_, slice)) = pdx_section_slice(&src, SectionTag::Turns) {
-                    stream_decode_pdx_turns_slice(
-                        env.codec,
-                        entry,
-                        slice,
-                        |_, _, _| action,
-                        |st| {
-                            push_turn(st.turn, st.was_truncated_in_decode);
-                            Ok(())
-                        },
-                    )
-                    .map_err(map_mem_pool_err)?;
-                } else {
-                    read_pdx_turns_streaming(
-                        env.codec,
-                        env.objs,
-                        &src.key,
-                        &src.header,
-                        |_, _, _| action,
-                        |st| {
-                            push_turn(st.turn, st.was_truncated_in_decode);
-                            Ok(())
-                        },
-                    )
-                    .await
-                    .map_err(map_mem_pool_err)?;
-                }
-            } else if let Some(PdxSection::Turns(turns)) =
-                load_pdx_section(&src, env.codec, env.objs, SectionTag::Turns).await?
-            {
-                for pt in turns {
-                    push_turn(pt, false);
-                }
             }
         }
 
         // 3. `Entries`: extract compact `assistant_entry_targets`, `tool_positions`, `sealed_timing_seqs`,
         //    `compactions`, `branch_summaries`, then drop `Vec<PdxEntryMeta>` immediately!
         if let Some(PdxSection::Entries(entries)) =
-            load_pdx_section(&src, env.codec, env.objs, SectionTag::Entries).await?
+            load_pdx_section(&src, env.codec, env.objs, SectionTag::Entries, &mut permit).await?
         {
             for e in entries {
                 if e.entry_type == "message"
@@ -1602,7 +1423,7 @@ pub(super) async fn assemble_trace_data<M: ReadPinMeta, O: Objects>(
             None
         };
         if let Some(PdxSection::ModelCalls(mcs)) =
-            load_pdx_section(&src, env.codec, env.objs, SectionTag::ModelCalls).await?
+            load_pdx_section(&src, env.codec, env.objs, SectionTag::ModelCalls, &mut permit).await?
         {
             for mc in mcs {
                 seg_mc_seqs.insert(mc.seq);
@@ -1633,7 +1454,8 @@ pub(super) async fn assemble_trace_data<M: ReadPinMeta, O: Objects>(
             }
         }
         if let Some(PdxSection::UsageEvents(ues)) =
-            load_pdx_section(&src, env.codec, env.objs, SectionTag::UsageEvents).await?
+            load_pdx_section(&src, env.codec, env.objs, SectionTag::UsageEvents, &mut permit)
+                .await?
         {
             for ue in ues {
                 if seg_mc_seqs.contains(&ue.seq) {
@@ -1645,21 +1467,19 @@ pub(super) async fn assemble_trace_data<M: ReadPinMeta, O: Objects>(
             }
         }
 
-        // 5. `ToolCalls`: stream whenever `entry.raw_len > 2 MiB`; summarize-if-missing and ALWAYS drop
-        //    `arguments = None` incrementally per segment!
+        // 5. `ToolCalls`: decode whole, summarize-if-missing, and drop `arguments = None` per segment.
         if !records_truncated
-            && let Some(entry) = src.header.section(SectionTag::ToolCalls)
+            && let Some(PdxSection::ToolCalls(tcs)) =
+                load_pdx_section(&src, env.codec, env.objs, SectionTag::ToolCalls, &mut permit)
+                    .await?
         {
-            let mut merge_tc = |mut tc: PdxToolCall, streamed_summary: Option<String>| {
-                if !redact {
-                    if let Some(s) = streamed_summary {
-                        tool_summaries.entry(tc.call_id.clone()).or_insert(s);
-                    } else if !tool_summaries.contains_key(&tc.call_id)
-                        && let Some(args) = tc.arguments.as_deref()
-                    {
-                        let s = tool_summary_from_json(tc.name.as_deref().unwrap_or(""), args);
-                        tool_summaries.insert(tc.call_id.clone(), s);
-                    }
+            for mut tc in tcs {
+                if !redact
+                    && !tool_summaries.contains_key(&tc.call_id)
+                    && let Some(args) = tc.arguments.as_deref()
+                {
+                    let s = tool_summary_from_json(tc.name.as_deref().unwrap_or(""), args);
+                    tool_summaries.insert(tc.call_id.clone(), s);
                 }
                 tc.arguments = None;
                 if let Some(&idx) = tool_calls_map.get(&tc.call_id) {
@@ -1677,97 +1497,25 @@ pub(super) async fn assemble_trace_data<M: ReadPinMeta, O: Objects>(
                         est_records_bytes = est_records_bytes.saturating_add(item_est);
                     }
                 }
-            };
-
-            if should_stream_pdx_section(entry) {
-                if let Some((_, slice)) = pdx_section_slice(&src, SectionTag::ToolCalls) {
-                    stream_decode_pdx_tool_calls_slice(
-                        env.codec,
-                        entry,
-                        slice,
-                        ToolArgsMode::DropAndSummarize,
-                        |_| !redact,
-                        |stc| {
-                            merge_tc(stc.tool_call, stc.summary_160);
-                            Ok(())
-                        },
-                    )
-                    .map_err(map_mem_pool_err)?;
-                } else {
-                    let mut staged_items = Vec::new();
-                    read_pdx_tool_calls_streaming(
-                        env.codec,
-                        env.objs,
-                        &src.key,
-                        &src.header,
-                        ToolArgsMode::DropAndSummarize,
-                        |_| !redact,
-                        |stc| {
-                            staged_items.push(stc);
-                            Ok(())
-                        },
-                    )
-                    .await
-                    .map_err(map_mem_pool_err)?;
-                    for stc in staged_items {
-                        merge_tc(stc.tool_call, stc.summary_160);
-                    }
-                }
-            } else if let Some(PdxSection::ToolCalls(tcs)) =
-                load_pdx_section(&src, env.codec, env.objs, SectionTag::ToolCalls).await?
-            {
-                for tc in tcs {
-                    merge_tc(tc, None);
-                }
             }
         }
 
         // 6. `SpokesmanRewrites`: collapse to `(seq, target_entry_id)` (admitting `""` empty sentinels,
         //    rejecting ONLY non-empty whitespace-only strings!).
-        if let Some(entry) = src.header.section(SectionTag::SpokesmanRewrites) {
-            if should_stream_pdx_section(entry) {
-                if let Some((_, slice)) = pdx_section_slice(&src, SectionTag::SpokesmanRewrites) {
-                    stream_decode_pdx_spokesman_rewrites_slice(
-                        env.codec,
-                        entry,
-                        slice,
-                        |_, _| RewriteDecodeAction::MetadataOnly,
-                        |srw| {
-                            if srw.is_empty_sentinel || srw.has_non_whitespace_rewritten {
-                                spokesman_pairs.push((srw.rewrite.seq, srw.rewrite.target_entry_id));
-                            }
-                            Ok(())
-                        },
-                    )
-                    .map_err(map_mem_pool_err)?;
-                } else {
-                    read_pdx_spokesman_rewrites_streaming(
-                        env.codec,
-                        env.objs,
-                        &src.key,
-                        &src.header,
-                        |_, _| RewriteDecodeAction::MetadataOnly,
-                        |srw| {
-                            if srw.is_empty_sentinel || srw.has_non_whitespace_rewritten {
-                                spokesman_pairs.push((srw.rewrite.seq, srw.rewrite.target_entry_id));
-                            }
-                            Ok(())
-                        },
-                    )
-                    .await
-                    .map_err(map_mem_pool_err)?;
-                }
-            } else if let Some(PdxSection::SpokesmanRewrites(rws)) =
-                load_pdx_section(&src, env.codec, env.objs, SectionTag::SpokesmanRewrites).await?
-            {
-                for rw in rws {
-                    let bad_orig =
-                        !rw.original_text.is_empty() && rw.original_text.trim().is_empty();
-                    let bad_rew =
-                        !rw.rewritten_text.is_empty() && rw.rewritten_text.trim().is_empty();
-                    if !bad_orig && !bad_rew {
-                        spokesman_pairs.push((rw.seq, rw.target_entry_id));
-                    }
+        if let Some(PdxSection::SpokesmanRewrites(rws)) = load_pdx_section(
+            &src,
+            env.codec,
+            env.objs,
+            SectionTag::SpokesmanRewrites,
+            &mut permit,
+        )
+        .await?
+        {
+            for rw in rws {
+                let bad_orig = !rw.original_text.is_empty() && rw.original_text.trim().is_empty();
+                let bad_rew = !rw.rewritten_text.is_empty() && rw.rewritten_text.trim().is_empty();
+                if !bad_orig && !bad_rew {
+                    spokesman_pairs.push((rw.seq, rw.target_entry_id));
                 }
             }
         }
@@ -1775,7 +1523,14 @@ pub(super) async fn assemble_trace_data<M: ReadPinMeta, O: Objects>(
         if seg_idx + 1 == seg_count
             && pin.snapshot_end_off > pin.sealed_len
             && let Some(PdxSection::FoldCheckpoint(PdxFoldCheckpoint::Session(cp))) =
-                load_pdx_section(&src, env.codec, env.objs, SectionTag::FoldCheckpoint).await?
+                load_pdx_section(
+                    &src,
+                    env.codec,
+                    env.objs,
+                    SectionTag::FoldCheckpoint,
+                    &mut permit,
+                )
+                .await?
         {
             last_checkpoint = Some(cp);
         }
@@ -1992,7 +1747,6 @@ pub(super) async fn assemble_trace_data<M: ReadPinMeta, O: Objects>(
                                     duration_ms: pt.duration_ms,
                                     user_text,
                                     user_text_spill: pt.user_text_spill,
-                                    was_truncated_in_decode: false,
                                     model_calls: pt.model_calls,
                                     tool_calls: pt.tool_calls,
                                     tool_errors: pt.tool_errors,
@@ -2114,7 +1868,6 @@ pub(super) async fn assemble_trace_data<M: ReadPinMeta, O: Objects>(
                     duration_ms: open_pt.duration_ms,
                     user_text,
                     user_text_spill: open_pt.user_text_spill,
-                    was_truncated_in_decode: false,
                     model_calls: open_pt.model_calls,
                     tool_calls: open_pt.tool_calls,
                     tool_errors: open_pt.tool_errors,
@@ -2271,4 +2024,167 @@ pub(super) fn stream_content_text_chunks(
         return Err(e);
     }
     Ok(())
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use std::sync::Arc;
+
+    use pika_core::mem_cap::IsolateMemoryPool;
+    use pika_core::pdx::{
+        HerderFoldCheckpoint, PdxFile, PdxOwnerTraceSummaries, encode_pdx,
+    };
+    use pika_core::traits::{ZstdStreamDecoder, ZstdStreamEncoder};
+
+    use super::*;
+    use crate::split_rpc::NoObjects;
+
+    struct IdentityEncoder;
+    impl ZstdStreamEncoder for IdentityEncoder {
+        fn write_chunk(
+            &mut self,
+            raw: &[u8],
+            out: &mut dyn FnMut(&[u8]) -> anyhow::Result<()>,
+        ) -> anyhow::Result<()> {
+            out(raw)
+        }
+        fn finish_into(
+            self: Box<Self>,
+            _out: &mut dyn FnMut(&[u8]) -> anyhow::Result<()>,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct IdentityDecoder;
+    impl ZstdStreamDecoder for IdentityDecoder {
+        fn feed(
+            &mut self,
+            comp: &[u8],
+            out: &mut dyn FnMut(&[u8]) -> anyhow::Result<()>,
+        ) -> anyhow::Result<()> {
+            out(comp)
+        }
+        fn finish(
+            self: Box<Self>,
+            _out: &mut dyn FnMut(&[u8]) -> anyhow::Result<()>,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct IdentityCodec;
+    impl ZstdCodec for IdentityCodec {
+        fn compress(&self, raw: &[u8], _level: i32) -> anyhow::Result<Vec<u8>> {
+            Ok(raw.to_vec())
+        }
+        fn decompress(&self, frame: &[u8]) -> anyhow::Result<Vec<u8>> {
+            Ok(frame.to_vec())
+        }
+        fn new_stream_encoder(&self, _level: i32) -> anyhow::Result<Box<dyn ZstdStreamEncoder>> {
+            Ok(Box::new(IdentityEncoder))
+        }
+        fn new_stream_decoder(&self) -> anyhow::Result<Box<dyn ZstdStreamDecoder>> {
+            Ok(Box::new(IdentityDecoder))
+        }
+    }
+
+    fn pdx_source_with_turn_text(text: String) -> PdxSource {
+        let pdx = PdxFile {
+            stream_kind: PdxStreamKind::Session,
+            start_off: 0,
+            end_off: 10,
+            start_seq: 0,
+            end_seq: 1,
+            entries: Vec::new(),
+            turns: vec![PdxTurn {
+                idx: 0,
+                start_seq: 0,
+                end_seq: 1,
+                user_text: text,
+                user_text_spill: None,
+                at: None,
+                duration_ms: 0,
+                model_calls: 0,
+                tool_calls: 0,
+                tool_errors: 0,
+                tokens: [0; 4],
+                recorded_cost: 0.0,
+                final_text: None,
+                final_text_spill: None,
+                start_custom_type: None,
+            }],
+            model_calls: Vec::new(),
+            tool_calls: Vec::new(),
+            usage_events: Vec::new(),
+            herder_events: Vec::new(),
+            spokesman_rewrites: Vec::new(),
+            owner_trace_summaries: PdxOwnerTraceSummaries::default(),
+            fold_checkpoint: PdxFoldCheckpoint::Herder(HerderFoldCheckpoint {
+                run_id: String::new(),
+                device: String::new(),
+                repo: None,
+                project_key: None,
+                repo_path: None,
+                title: None,
+                base: None,
+                session_id: None,
+                status: String::new(),
+                verdict: None,
+                goal_sha256: None,
+                plan_sha256: None,
+                goal_approved: false,
+                delivered: false,
+                finished_status: None,
+                started_at: None,
+                last_at: 0,
+                event_count: 0,
+                step_count: 0,
+                open_steps: Vec::new(),
+            }),
+        };
+        let bytes = encode_pdx(&IdentityCodec, &pdx).unwrap();
+        let header = decode_pdx_header(&bytes).unwrap();
+        PdxSource {
+            key: "test.pdx".to_owned(),
+            header,
+            bytes: Some(bytes),
+        }
+    }
+
+    #[tokio::test]
+    async fn load_pdx_section_upgrades_permit_only_above_2_mib() {
+        let small = pdx_source_with_turn_text("hello".to_owned());
+        let large = pdx_source_with_turn_text("a".repeat(3 * 1024 * 1024));
+        let large_raw = large.header.section(SectionTag::Turns).unwrap().raw_len as usize;
+        assert!(large_raw > 2 * 1024 * 1024);
+
+        let pool = Arc::new(IsolateMemoryPool::new(48 * 1024 * 1024));
+        let base = 8 * 1024 * 1024;
+        let mut permit = pool.try_acquire(base).unwrap();
+
+        let _ = load_pdx_section(&small, &IdentityCodec, &NoObjects, SectionTag::Turns, &mut permit)
+            .await
+            .unwrap();
+        assert_eq!(permit.bytes(), base, "small section must not grow the permit");
+
+        let _ = load_pdx_section(&large, &IdentityCodec, &NoObjects, SectionTag::Turns, &mut permit)
+            .await
+            .unwrap();
+        assert_eq!(permit.bytes(), large_raw * 3, "large section must upgrade permit to 3x raw_len");
+
+        let tight_pool = Arc::new(IsolateMemoryPool::new(base + 1024));
+        let mut tight_permit = tight_pool.try_acquire(base).unwrap();
+        let err = load_pdx_section(
+            &large,
+            &IdentityCodec,
+            &NoObjects,
+            SectionTag::Turns,
+            &mut tight_permit,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status, 503);
+        assert_eq!(tight_permit.bytes(), base);
+    }
 }

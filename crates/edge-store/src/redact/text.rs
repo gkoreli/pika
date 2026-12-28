@@ -7,23 +7,19 @@
 use std::borrow::Cow;
 
 use super::guards::data_url;
-use super::json::{closing_quote, decoded};
 use super::rules::{
-    Discovery, End, KEEP_SPAN, KEY_END, KEY_HEADER, Known, MAX_JSON_DEPTH, Part, all_spans, discover, floor_char_boundary, learn_part, learn_text,
+    Discovery, End, KEEP_SPAN, KEY_END, Known, all_spans, discover, floor_char_boundary,
     render_redacted_spans,
 };
-use crate::StoreResult;
 
 /// The longest text that is read whole, and shown whole to those who do not get everything.
 pub const MAX_TEXT_BYTES: usize = 256 * 1024;
-/// How much of the head of a longer text is read but not shown, and by how much the pieces overlap that are learned from.
+/// How much of the head of a longer text is read but not shown.
 pub(super) const LOOK_AHEAD_BYTES: usize = 64 * 1024;
 /// How much is read at a time of what is only searched.
 const PIECE_BYTES: usize = 16 * 1024;
 /// More than the END line of a private key has in any spelling, so that one is found where two pieces meet.
 const KEY_END_BYTES: usize = 128;
-/// How much more is read each time when a prefix is not long enough.
-const GROWTH: usize = 8;
 
 /// What is read of a text.
 pub(super) struct Text<'a> {
@@ -85,28 +81,27 @@ impl<'a> Text<'a> {
     }
 
     pub(super) fn discover(&self, known: &mut Known) -> Discovery {
-        discover(&self.read, known, 0, self.end, false, usize::MAX)
+        discover(&self.read, known, self.end)
     }
 
     /// The text with what was `found` in it and every known value replaced, or `None` when that changes nothing.
     pub(super) fn redacted(mut self, found: &Discovery, known: &Known) -> Option<String> {
-        self.redacted_until(found, known, usize::MAX)
+        self.redacted_mut(found, known)
     }
 
     /// What the rules and the known values make of the text by itself.
     pub(super) fn scrubbed(&mut self, known: &Known) -> Option<String> {
         let found = self.discover(&mut known.scratch());
-        self.redacted_until(&found, known, usize::MAX)
+        self.redacted_mut(&found, known)
     }
 
-    fn redacted_until(&mut self, found: &Discovery, known: &Known, until: usize) -> Option<String> {
-        let (spans, sure) = all_spans(&self.read, found, known, !self.is_whole());
-        let until = until.min(sure);
-        if self.is_whole() && until == self.read.len() && spans.iter().all(|f| f.kind == KEEP_SPAN) {
+    fn redacted_mut(&mut self, found: &Discovery, known: &Known) -> Option<String> {
+        let spans = all_spans(&self.read, found, known, !self.is_whole());
+        if self.is_whole() && spans.iter().all(|f| f.kind == KEEP_SPAN) {
             return None;
         }
-        if self.is_whole() || until < self.read.len() - LOOK_AHEAD_BYTES {
-            return Some(render_redacted_spans(&self.read, until, &spans).0);
+        if self.is_whole() {
+            return Some(render_redacted_spans(&self.read, self.read.len(), &spans).0);
         }
         // The look-ahead has done its part, and with the text that is written this is when most memory is taken.
         let len = self.read.len() + self.rest;
@@ -127,89 +122,16 @@ impl<'a> Text<'a> {
     /// The first `max_chars` characters of [`Text::scrubbed`]. For `one_line` the blanks at both ends are dropped first,
     /// and control characters are spaces.
     pub(super) fn prefix(mut self, known: &Known, max_chars: usize, one_line: bool) -> String {
-        // no character has more than four bytes, so this is enough unless much is blank or redacted
-        let mut until = max_chars.saturating_mul(4).saturating_add(256);
-        loop {
-            let read = self.read.len();
-            let found = discover(&self.read, &mut known.scratch(), 0, self.end, false, until);
-            let shown = self.redacted_until(&found, known, until);
-            // all there is, or the head up to where it is cut
-            let all = until >= read || self.read.len() < read;
-            let shown = shown.as_deref().unwrap_or(&self.read);
-            if let Some(chars) = first_chars(shown, all, max_chars, one_line) {
-                return chars;
-            }
-            until = until.saturating_mul(GROWTH);
-        }
+        let shown = self.scrubbed(known);
+        let shown = shown.as_deref().unwrap_or(&self.read);
+        first_chars(shown, max_chars, one_line)
     }
 }
 
-/// The first `max` characters of a text that starts with `start`, if that is enough or `all` of it.
-fn first_chars(start: &str, all: bool, max: usize, one_line: bool) -> Option<String> {
+/// The first `max` characters of a text.
+fn first_chars(start: &str, max: usize, one_line: bool) -> String {
     let start = if one_line { start.trim_matches(|c: char| c.is_whitespace() || c.is_control()) } else { start };
-    let end = start.char_indices().nth(max).map(|(end, _)| end);
-    if end.is_none() && !all {
-        return None;
-    }
-    let start = &start[..end.unwrap_or(start.len())];
-    Some(if one_line { start.replace(char::is_control, " ") } else { start.to_owned() })
-}
-
-/// Learns from a text of any length what is replaced wherever else it occurs. `fill` is that of [`Text::from_pieces`].
-/// Nothing is written from what is read here, so a long text is read in pieces that overlap. Of the text before it a piece
-/// only knows in how many strings it starts.
-pub(super) fn learn_pieces(buffer: &mut String, known: &mut Known, mut fill: impl FnMut(&mut String, usize) -> bool) -> StoreResult<()> {
-    buffer.clear();
-    let mut within = None;
-    loop {
-        while buffer.len() <= MAX_TEXT_BYTES && fill(buffer, MAX_TEXT_BYTES + 1) {}
-        let goes_on = buffer.len() > MAX_TEXT_BYTES;
-        if within.is_none() && !goes_on {
-            learn_text(buffer, known);
-        } else {
-            // An END line may be in another string than the header before it, and then what is between the two is no key.
-            // The rules find a key wherever it occurs, so none has to be learned. A blank leaves JSON what it is.
-            learn_part(&KEY_HEADER.replace_all(buffer, " "), Part { within, goes_on }, known);
-        }
-        known.check_limit()?;
-        if !goes_on {
-            return Ok(());
-        }
-        let at = outside_escapes(buffer, floor_char_boundary(buffer, buffer.len() - LOOK_AHEAD_BYTES));
-        assert!(at >= MAX_TEXT_BYTES / 2, "a piece of a text has to go on by half its length at least, not by {at} bytes");
-        within = Some(strings_around_end(&buffer[..at], within.unwrap_or(0)));
-        buffer.drain(..at);
-    }
-}
-
-/// The last place in `s` up to `at` that is in no escape, neither of the text nor of the strings inside it: an escape of the
-/// n-th of these has a run of 2^n - 1 backslashes.
-fn outside_escapes(s: &str, at: usize) -> usize {
-    const RUN: usize = 1 << 8;
-    let b = &s.as_bytes()[..at];
-    // `\u00e9` without its end
-    let digits = b.iter().rev().take(3).take_while(|c| c.is_ascii_hexdigit()).count();
-    let at = if b[..at - digits].ends_with(b"\\u") { at - digits - 1 } else { at };
-    at - b[..at].iter().rev().take_while(|&&c| c == b'\\').count() % RUN
-}
-
-/// In how many strings, one inside the other, `text` ends that starts in so many `around` it.
-fn strings_around_end(text: &str, mut around: usize) -> usize {
-    let mut text = Cow::Borrowed(text);
-    for n in 0..MAX_JSON_DEPTH {
-        // where the content of the string starts that is open at the end
-        let mut at = 0;
-        let mut open = around > 0;
-        loop {
-            if !open {
-                let Some(quote) = text[at..].find('"') else { return n };
-                at += quote + 1;
-            }
-            let Some(end) = closing_quote(&text, at) else { break };
-            (at, open, around) = (end + 1, false, 0);
-        }
-        around = around.saturating_sub(1);
-        text = Cow::Owned(decoded(&text[at..]));
-    }
-    MAX_JSON_DEPTH
+    let end = start.char_indices().nth(max).map(|(end, _)| end).unwrap_or(start.len());
+    let start = &start[..end];
+    if one_line { start.replace(char::is_control, " ") } else { start.to_owned() }
 }

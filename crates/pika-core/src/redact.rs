@@ -274,7 +274,7 @@ fn omitted_result_field_json(kind: PrivateTool) -> &'static [u8] {
 }
 
 /// Scrubs one text on its own with [`PIKA_RULES`]: borrowed back unchanged, with nothing allocated, when nothing is
-/// found; [`REDACTED`] whole when its own learned values overflow [`MAX_SCOPE_BYTES`].
+/// found.
 pub fn scrub_text(s: &str) -> Cow<'_, str> {
     scrub_text_with(&PIKA_RULES, s)
 }
@@ -285,10 +285,10 @@ pub fn scrub_cut_text(s: &str) -> Cow<'_, str> {
 }
 
 /// Scrubs one piece of session content (an entry's raw line, a tool call's arguments) in a scope of its own.
-pub fn scrub_content(value: &mut Value) -> CoreResult<()> {
+pub fn scrub_content(value: &mut Value) {
     let mut scope = PikaScope::new();
     scope.content(value);
-    scope.finish()
+    scope.finish();
 }
 
 // ---- Pure zero-Write `PikaOmitMemoryHook` -------------------------------------------------------------------
@@ -1187,15 +1187,15 @@ pub fn omit_private_preview_bounded(
         None => PikaOmitMemoryHook::new(memory_calls),
     };
     let mut cursor = match scope {
-        Some(sc) => sc.new_json_scrub_cursor(text, &hook, true)?,
-        None => JsonScrubCursor::new_hook_only(text, &hook).map_err(CoreError::from)?,
+        Some(sc) => sc.new_json_scrub_cursor(text, &hook, true),
+        None => JsonScrubCursor::new_hook_only(text, &hook),
     };
     let mut preview_bytes =
         Vec::with_capacity(max_bytes.min(text.len().max(OMITTED_MEMORY_LINE_JSON.len())));
     while preview_bytes.len() < max_bytes {
         let want = (max_bytes - preview_bytes.len()).max(4096);
         let chunk_opt = match scope {
-            Some(sc) => sc.next_json_scrub_chunk(&mut cursor, text, &hook, want)?,
+            Some(sc) => sc.next_json_scrub_chunk(&mut cursor, text, &hook, want),
             None => cursor
                 .next_chunk_hook_only(text, &hook, want)
                 .map_err(CoreError::from)?,
@@ -1265,9 +1265,9 @@ impl<'a> PikaScope<'a> {
         self.0.strings(value)
     }
 
-    /// See [`Scope::finish`]: fails closed with [`CoreError::ScopeLimitExceeded`] before changing any string.
-    pub fn finish(self) -> CoreResult<()> {
-        self.0.finish().map_err(CoreError::from)
+    /// See [`Scope::finish`].
+    pub fn finish(self) {
+        self.0.finish()
     }
 
     /// See [`Scope::known_bytes`].
@@ -1275,41 +1275,36 @@ impl<'a> PikaScope<'a> {
         self.0.known_bytes()
     }
 
-    /// See [`Scope::check_limit`].
-    pub fn check_limit(&self) -> CoreResult<()> {
-        self.0.check_limit().map_err(CoreError::from)
-    }
-
     /// See [`Scope::discover_text`].
-    pub fn discover_text(&mut self, s: &str) -> CoreResult<()> {
-        self.0.discover_text(s).map_err(CoreError::from)
+    pub fn discover_text(&mut self, s: &str) {
+        self.0.discover_text(s)
     }
 
     /// Pass-1 discovery over one raw JSONL line using [`NoopHook`]. Memory blocks are read like
     /// everything else, so a secret inside an omitted block that is echoed elsewhere is still
     /// learned and replaced in Pass 2.
-    pub fn discover(&mut self, line: &str) -> CoreResult<()> {
-        self.0.discover_with_hook(line, &NoopHook).map_err(CoreError::from)
+    pub fn discover(&mut self, line: &str) {
+        self.0.discover_with_hook(line, &NoopHook)
     }
 
     /// Pass-1 discovery over one raw JSONL line with a custom [`JsonStreamHook`].
-    pub fn discover_with_hook<H: JsonStreamHook>(&mut self, line: &str, hook: &H) -> CoreResult<()> {
-        self.0.discover_with_hook(line, hook).map_err(CoreError::from)
+    pub fn discover_with_hook<H: JsonStreamHook>(&mut self, line: &str, hook: &H) {
+        self.0.discover_with_hook(line, hook)
     }
 
     /// See [`Scope::apply_text`].
-    pub fn apply_text<'b>(&self, s: &'b str) -> CoreResult<Cow<'b, str>> {
-        self.0.apply_text(s).map_err(CoreError::from)
+    pub fn apply_text<'b>(&self, s: &'b str) -> Cow<'b, str> {
+        self.0.apply_text(s)
     }
 
     /// See [`Scope::apply_maybe_cut_text`].
-    pub fn apply_maybe_cut_text<'b>(&self, s: &'b str, cut: bool) -> CoreResult<Cow<'b, str>> {
-        self.0.apply_maybe_cut_text(s, cut).map_err(CoreError::from)
+    pub fn apply_maybe_cut_text<'b>(&self, s: &'b str, cut: bool) -> Cow<'b, str> {
+        self.0.apply_maybe_cut_text(s, cut)
     }
 
     /// See [`Scope::apply_value`].
-    pub fn apply_value(&self, value: &mut Value) -> CoreResult<()> {
-        self.0.apply_value(value).map_err(CoreError::from)
+    pub fn apply_value(&self, value: &mut Value) {
+        self.0.apply_value(value)
     }
 
     /// Zero-DOM Pass-2 streaming redaction of one raw JSONL line into `out` with a custom hook.
@@ -1383,20 +1378,14 @@ impl<'a> PikaScope<'a> {
         max_chars: usize,
         strip_marker: Option<&str>,
         one_line: bool,
-    ) -> CoreResult<String> {
+    ) -> String {
         self.0
             .scrub_text_windowed_prefix(full, max_chars, strip_marker, one_line)
-            .map_err(CoreError::from)
     }
 
     /// See [`Scope::new_plain_text_escape_cursor`].
-    pub fn new_plain_text_escape_cursor(
-        &self,
-        scrub_secrets: bool,
-    ) -> CoreResult<PlainTextJsonEscapeCursor> {
-        self.0
-            .new_plain_text_escape_cursor(scrub_secrets)
-            .map_err(CoreError::from)
+    pub fn new_plain_text_escape_cursor(&self, scrub_secrets: bool) -> PlainTextJsonEscapeCursor {
+        self.0.new_plain_text_escape_cursor(scrub_secrets)
     }
 
     /// Polls [`PlainTextJsonEscapeCursor::next_chunk`] against this [`PikaScope`].
@@ -1405,10 +1394,8 @@ impl<'a> PikaScope<'a> {
         cursor: &mut PlainTextJsonEscapeCursor,
         input: &str,
         max_bytes: usize,
-    ) -> CoreResult<Option<Vec<u8>>> {
-        cursor
-            .next_chunk(input, &self.0, max_bytes)
-            .map_err(CoreError::from)
+    ) -> Option<Vec<u8>> {
+        cursor.next_chunk(input, &self.0, max_bytes)
     }
 
     /// See [`Scope::new_json_scrub_cursor`].
@@ -1417,10 +1404,8 @@ impl<'a> PikaScope<'a> {
         line: &str,
         hook: &H,
         scrub_secrets: bool,
-    ) -> CoreResult<JsonScrubCursor<H>> {
-        self.0
-            .new_json_scrub_cursor(line, hook, scrub_secrets)
-            .map_err(CoreError::from)
+    ) -> JsonScrubCursor<H> {
+        self.0.new_json_scrub_cursor(line, hook, scrub_secrets)
     }
 
     /// Polls [`JsonScrubCursor::next_chunk`] against this [`PikaScope`].
@@ -1430,10 +1415,8 @@ impl<'a> PikaScope<'a> {
         line: &str,
         hook: &H,
         max_bytes: usize,
-    ) -> CoreResult<Option<Vec<u8>>> {
-        cursor
-            .next_chunk(line, &self.0, hook, max_bytes)
-            .map_err(CoreError::from)
+    ) -> Option<Vec<u8>> {
+        cursor.next_chunk(line, &self.0, hook, max_bytes)
     }
 }
 
@@ -1463,12 +1446,12 @@ mod tests {
         // System message with array content: [{"type":"text","text":"..."}]
         let sys_arr = r#"{"type":"message","message":{"role":"system","sections":{"memory":"SECRET_MEM_BLOCK"},"content":[{"type":"text","text":"before SECRET_MEM_BLOCK after"},{"type":"text","text":"unchanged"}]}}"#;
         let mut scope = PikaScope::new();
-        scope.discover(sys_arr).unwrap();
+        scope.discover(sys_arr);
         let streamed = scope.scrub_line(sys_arr, &mem_calls).unwrap();
         let streamed_val: Value = serde_json::from_str(&streamed).unwrap();
         let mut expected_val: Value = serde_json::from_str(sys_arr).unwrap();
         crate::read_pin::omit_memory(&mut expected_val, &mem_calls);
-        scope.apply_value(&mut expected_val).unwrap();
+        scope.apply_value(&mut expected_val);
         assert_eq!(streamed_val, expected_val);
         assert!(streamed.contains(OMITTED_SECTION));
         assert!(!streamed.contains("SECRET_MEM_BLOCK"));
@@ -1476,7 +1459,7 @@ mod tests {
         // Assistant toolCall with duplicate kept keys exercises OmitCallObj 4-bit seen_mask
         let dup_call = r#"{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"tc-mem-1","name":"bash","id":"tc-dup","name":"other","arguments":{"cmd":"secret"},"extra":42}]}}"#;
         let mut scope2 = PikaScope::new();
-        scope2.discover(dup_call).unwrap();
+        scope2.discover(dup_call);
         let out_dup = scope2.scrub_line(dup_call, &mem_calls).unwrap();
         // Kept keys appear only once (first-wins) and extra/arguments are omitted/replaced
         assert_eq!(out_dup.matches(r#""id":"#).count(), 1, "out={out_dup}");
@@ -1488,12 +1471,12 @@ mod tests {
         // Details with ONLY nestedCalls (had_other = false) vs with extra keys (had_other = true)
         let nc_only = r#"{"type":"message","message":{"role":"toolResult","toolName":"bash","content":"secret","details":{"nestedCalls":{"calls":[{"id":"c1","name":"memory_read","status":"ok","durationMs":12,"arguments":{"q":"priv"},"extra":1},{"id":"c2","name":"read","status":"ok","arguments":{"p":"a.rs"}}]}}}}"#;
         let mut scope3 = PikaScope::new();
-        scope3.discover(nc_only).unwrap();
+        scope3.discover(nc_only);
         let out_nc = scope3.scrub_line(nc_only, &mem_calls).unwrap();
         let v_nc: Value = serde_json::from_str(&out_nc).unwrap();
         let mut exp_nc: Value = serde_json::from_str(nc_only).unwrap();
         crate::read_pin::omit_memory(&mut exp_nc, &mem_calls);
-        scope3.apply_value(&mut exp_nc).unwrap();
+        scope3.apply_value(&mut exp_nc);
         assert_eq!(v_nc, exp_nc);
     }
 
@@ -1538,8 +1521,8 @@ mod tests {
             r#"{{"type":"message","message":{{"role":"assistant","content":[{{"type":"text","text":"echoed {secret} here"}}]}}}}"#
         );
         let mut scope = PikaScope::new();
-        scope.discover(&mem_line).unwrap();
-        scope.discover(&echo_line).unwrap();
+        scope.discover(&mem_line);
+        scope.discover(&echo_line);
         let out_mem = scope.scrub_line(&mem_line, &mem_calls).unwrap();
         assert!(out_mem.contains(r#""data":{"omitted":"memory"}"#));
         let out_echo = scope.scrub_line(&echo_line, &mem_calls).unwrap();
@@ -1548,29 +1531,38 @@ mod tests {
     }
 
     #[test]
-    fn scrub_text_overflow_fails_closed_to_redacted_and_scope_finish_leaves_targets_untouched() {
-        // Build enough distinct secrets to overflow MAX_SCOPE_BYTES (2 MiB)
-        let mut huge = String::with_capacity(MAX_SCOPE_BYTES + 256 * 1024);
-        for i in 0..36_000u32 {
-            use std::fmt::Write;
-            let _ = writeln!(&mut huge, "sk-proj-{i:08}ABCDEFGHIJKLMNOPQRSTUV");
-        }
-        assert_eq!(scrub_text(&huge), REDACTED);
-
-        // Scope::finish(self) fails closed BEFORE mutating registered targets
+    fn scrub_text_and_scope_cap_collected_values_without_failing() {
+        // Build enough distinct secrets across multiple strings to reach MAX_SCOPE_BYTES (2 MiB)
         let mut scope = PikaScope::new();
-        let mut target = "echo sk-proj-00000001ABCDEFGHIJKLMNOPQRSTUV".to_owned();
+        let first = "sk-proj-00000001ABCDEFGHIJKLMNOPQRSTUV";
+        let mut target = format!("echo {first}");
+        let mut first_src = format!("secret={first}");
         scope.text(&mut target);
-        let mut buf = huge;
-        scope.text(&mut buf);
-        let err = scope.finish().expect_err("expected ScopeLimitExceeded");
-        assert!(matches!(err, CoreError::ScopeLimitExceeded(_)));
-        assert_eq!(target, "echo sk-proj-00000001ABCDEFGHIJKLMNOPQRSTUV");
+        scope.text(&mut first_src);
+        let mut bufs: Vec<String> = (0..16u32)
+            .map(|chunk| {
+                let mut s = String::with_capacity(200 * 1024);
+                for j in 0..3_000u32 {
+                    use std::fmt::Write;
+                    let i = chunk * 3_000 + j + 2;
+                    let _ = writeln!(&mut s, "sk-proj-{i:08}ABCDEFGHIJKLMNOPQRSTUV");
+                }
+                s
+            })
+            .collect();
+        for buf in &mut bufs {
+            scope.text(buf);
+        }
+        assert!(scope.known_bytes() <= MAX_SCOPE_BYTES);
+        scope.finish();
+        assert_eq!(target, "echo [REDACTED:API_KEY]");
+        assert!(!bufs[0].contains("sk-proj-"));
+        assert!(!scrub_text(&format!("key={first}")).contains(first));
     }
 
     #[test]
     fn pko_owner_tokens_full_cut_echo_and_negatives() {
-        const { assert!(RULES_VERSION == 19) };
+        const { assert!(RULES_VERSION == 21) };
 
         let token = format!("pko_{}", "AbCdEf0123_-".repeat(3) + "XyZ9876");
         assert_eq!(token.len(), 47);
@@ -1586,7 +1578,7 @@ mod tests {
         let mut scope = PikaScope::new();
         scope.content(&mut json_val);
         scope.text(&mut echo_text);
-        scope.finish().unwrap();
+        scope.finish();
         assert!(!json_val.to_string().contains(&token));
         assert_eq!(echo_text, "seen [REDACTED:API_KEY] earlier");
 
@@ -1618,20 +1610,20 @@ mod tests {
         let mut cut_scope = PikaScope::new();
         cut_scope.cut_text(&mut cut_str, 18);
         cut_scope.text(&mut sibling);
-        cut_scope.finish().unwrap();
+        cut_scope.finish();
         assert_eq!(cut_str, "prefix [REDACTED:API_KEY]");
         assert_eq!(sibling, "later pko_AbCd012345 in prose");
 
         let mut uncut = "prefix pko_AbCd012345".to_owned();
         let mut s_uncut = PikaScope::new();
         s_uncut.maybe_cut_text(&mut uncut, false);
-        s_uncut.finish().unwrap();
+        s_uncut.finish();
         assert_eq!(uncut, "prefix pko_AbCd012345");
 
         let mut is_cut = "prefix pko_AbCd012345".to_owned();
         let mut s_cut = PikaScope::new();
         s_cut.maybe_cut_text(&mut is_cut, true);
-        s_cut.finish().unwrap();
+        s_cut.finish();
         assert_eq!(is_cut, "prefix [REDACTED:API_KEY]");
     }
 
@@ -1658,21 +1650,13 @@ mod tests {
         assert_eq!(scrub_text(&prefixed), prefixed);
 
         let mut scope = PikaScope::new();
-        let mut hit_limit = false;
         for i in 0..35_000u32 {
             let line = format!(r#"{{"text":"token sk-proj-{i:08}ABCDEFGHIJKLMNOPQRSTUV"}}"#);
-            match scope.discover(&line) {
-                Ok(()) => {}
-                Err(CoreError::ScopeLimitExceeded(_)) => {
-                    hit_limit = true;
-                    break;
-                }
-                Err(other) => panic!("unexpected error: {other:?}"),
-            }
+            scope.discover(&line);
         }
         assert!(
-            hit_limit,
-            "expected Scope::discover to fail closed at MAX_SCOPE_BYTES"
+            scope.known_bytes() <= MAX_SCOPE_BYTES,
+            "expected Scope::discover to cap collected bytes at MAX_SCOPE_BYTES"
         );
     }
 
@@ -1698,7 +1682,7 @@ mod tests {
 
         let mut scope = PikaScope::new();
         for l in &lines {
-            scope.discover(l).unwrap();
+            scope.discover(l);
         }
         for l in &lines {
             let streamed = scope.scrub_line(l, &mem_calls).unwrap();
@@ -1710,7 +1694,7 @@ mod tests {
                 Err(_) => Value::String(l.to_owned()),
             };
             crate::read_pin::omit_memory(&mut expected_val, &mem_calls);
-            scope.apply_value(&mut expected_val).unwrap();
+            scope.apply_value(&mut expected_val);
             assert_eq!(streamed_val, expected_val, "parity mismatch on line: {l}");
         }
     }
@@ -1788,20 +1772,20 @@ mod tests {
         hook: &H,
         scrub_secrets: bool,
         max_bytes: usize,
-    ) -> CoreResult<Vec<u8>> {
-        let mut cursor = scope.new_json_scrub_cursor(line, hook, scrub_secrets)?;
+    ) -> Vec<u8> {
+        let mut cursor = scope.new_json_scrub_cursor(line, hook, scrub_secrets);
         let mut out = Vec::new();
-        while let Some(chunk) = scope.next_json_scrub_chunk(&mut cursor, line, hook, max_bytes)? {
+        while let Some(chunk) = scope.next_json_scrub_chunk(&mut cursor, line, hook, max_bytes) {
             assert!(!chunk.is_empty());
             assert!(chunk.len() <= max_bytes);
             out.extend_from_slice(&chunk);
         }
         assert!(
             scope
-                .next_json_scrub_chunk(&mut cursor, line, hook, max_bytes)?
+                .next_json_scrub_chunk(&mut cursor, line, hook, max_bytes)
                 .is_none()
         );
-        Ok(out)
+        out
     }
 
     #[test]
@@ -1840,7 +1824,7 @@ mod tests {
 
         let mut scope = PikaScope::new();
         for l in &lines {
-            scope.discover(l).unwrap();
+            scope.discover(l);
         }
 
         for l in &lines {
@@ -1853,17 +1837,17 @@ mod tests {
             omit_memory_line_streaming(l, &mem_calls, &mut expected_owner).unwrap();
 
             for max_bytes in [17usize, 256, 64 * 1024] {
-                let got_scrub = drain_pika_cursor(&scope, l, &hook, true, max_bytes).unwrap();
+                let got_scrub = drain_pika_cursor(&scope, l, &hook, true, max_bytes);
                 assert_eq!(got_scrub, expected_scrub, "scrub parity mismatch at max_bytes={max_bytes}");
 
-                let got_owner = drain_pika_cursor(&scope, l, &hook, false, max_bytes).unwrap();
+                let got_owner = drain_pika_cursor(&scope, l, &hook, false, max_bytes);
                 assert_eq!(got_owner, expected_owner, "hook_only parity mismatch at max_bytes={max_bytes}");
             }
         }
 
         // Verify Owner hook_only preserves Owner secrets while still omitting memory
         let owner_sys = &lines[4];
-        let owner_out = drain_pika_cursor(&scope, owner_sys, &hook, false, 256).unwrap();
+        let owner_out = drain_pika_cursor(&scope, owner_sys, &hook, false, 256);
         let owner_str = String::from_utf8(owner_out).unwrap();
         assert!(owner_str.contains(&pko), "Owner hook_only must preserve pko_ token");
         assert!(owner_str.contains(OMITTED_SECTION));
@@ -1874,9 +1858,7 @@ mod tests {
             r#"{{"t":"step","key":"step_key_1234567890","meta":{{"password":"metaPlain!Val99"}},"data":{{"password":"dataSecret!Val99","tok":"{pko}"}},"args":{{"api_key":"argsSecret!Val99"}}}}"#
         );
         let mut h_scope = PikaScope::new();
-        h_scope
-            .discover_with_hook(&herder_line, &MockHerderEventHook)
-            .unwrap();
+        h_scope.discover_with_hook(&herder_line, &MockHerderEventHook);
         let mut expected_herder = Vec::new();
         h_scope
             .scrub_line_streaming_with_hook(&herder_line, &MockHerderEventHook, &mut expected_herder)
@@ -1889,9 +1871,7 @@ mod tests {
         assert!(!expected_h_str.contains(&pko));
 
         for max_bytes in [17usize, 256, 64 * 1024] {
-            let got =
-                drain_pika_cursor(&h_scope, &herder_line, &MockHerderEventHook, true, max_bytes)
-                    .unwrap();
+            let got = drain_pika_cursor(&h_scope, &herder_line, &MockHerderEventHook, true, max_bytes);
             assert_eq!(got, expected_herder);
         }
     }
@@ -1900,16 +1880,14 @@ mod tests {
     fn pika_scope_scrub_text_windowed_prefix_spokesman_marker_and_pko() {
         let pko = format!("pko_{}", "AbCdEf0123_-".repeat(3) + "XyZ9876");
         let mut scope = PikaScope::new();
-        scope.discover_text(&format!("secret={pko}")).unwrap();
+        scope.discover_text(&format!("secret={pko}"));
 
         let spokesman_marker = "<!-- spokesman:rewritten -->\n";
         let full = format!(
             "{spokesman_marker}  \n\t  Summary with {pko} and {}\n",
             "word ".repeat(60)
         );
-        let summary = scope
-            .scrub_text_windowed_prefix(&full, 160, Some(spokesman_marker), true)
-            .unwrap();
+        let summary = scope.scrub_text_windowed_prefix(&full, 160, Some(spokesman_marker), true);
         assert_eq!(summary.chars().count(), 160);
         assert!(summary.starts_with("Summary with [REDACTED:API_KEY] and word "));
         assert!(!summary.contains(&pko));
@@ -1930,7 +1908,7 @@ mod tests {
         }
         let mut scope = PikaScope::new();
         let learn_line = format!(r#"{{"secret_blob":"{secret_40k}"}}"#);
-        scope.discover(&learn_line).unwrap();
+        scope.discover(&learn_line);
 
         // Test BOTH SmallReplacePullSource (<= 32 KiB needle) AND RollingReplacePullSource (> 32 KiB needle)
         // with the 40 KiB learned secret appearing right after the replaced memory section in a > 256 KiB content!
@@ -1958,7 +1936,7 @@ mod tests {
             assert!(!exp_str.contains(&secret_40k[..32]));
 
             for max_bytes in [256usize, 64 * 1024] {
-                let got = drain_pika_cursor(&scope, &line, &hook, true, max_bytes).unwrap();
+                let got = drain_pika_cursor(&scope, &line, &hook, true, max_bytes);
                 assert_eq!(
                     got, expected,
                     "post-replace_sub 40 KiB secret parity mismatch (needle_len={}, max_bytes={max_bytes})",
@@ -1998,8 +1976,8 @@ mod tests {
             assert_eq!(stream_val, dom_val, "streaming vs DOM mismatch for {line}");
 
             let mut scope = PikaScope::new();
-            scope.discover(line).unwrap();
-            let cursor_bytes = drain_pika_cursor(&scope, line, &hook, true, 64).unwrap();
+            scope.discover(line);
+            let cursor_bytes = drain_pika_cursor(&scope, line, &hook, true, 64);
             let cursor_val: serde_json::Value = serde_json::from_slice(&cursor_bytes).unwrap();
             assert_eq!(cursor_val, dom_val, "cursor vs DOM mismatch for {line}");
         }
@@ -2016,7 +1994,7 @@ mod tests {
         let echo = "!s3cr3t!";
         assert_eq!(echo.len(), 8);
         let mut scope = PikaScope::new();
-        scope.discover(r#"{"password":"!s3cr3t!"}"#).unwrap();
+        scope.discover(r#"{"password":"!s3cr3t!"}"#);
 
         // in strings that are each short enough to be read whole
         let text = echo.repeat(256 * 1024 / echo.len());
@@ -2025,15 +2003,12 @@ mod tests {
             r#"{{"type":"message","message":{{"role":"assistant","content":[{{"type":"toolCall","id":"tc-mem-1","name":"bash","arguments":{{"x":1}}}},{texts}]}}}}"#
         );
 
-        let mut cursor = scope.new_json_scrub_cursor(&line, &hook, true).unwrap();
+        let mut cursor = scope.new_json_scrub_cursor(&line, &hook, true);
         let mut total_bytes = 0usize;
         let mut chunks = 0usize;
         let mut head = Vec::new();
         let mut tail = Vec::new();
-        while let Some(chunk) = scope
-            .next_json_scrub_chunk(&mut cursor, &line, &hook, 64 * 1024)
-            .unwrap()
-        {
+        while let Some(chunk) = scope.next_json_scrub_chunk(&mut cursor, &line, &hook, 64 * 1024) {
             assert!(!chunk.is_empty());
             assert!(chunk.len() <= 64 * 1024);
             if head.len() < 256 {
@@ -2118,16 +2093,16 @@ mod tests {
             );
 
             let mut scope = PikaScope::new();
-            scope.discover(line).unwrap();
+            scope.discover(line);
             let streamed = scope
                 .scrub_line_private(line, &mem_calls, &arena_calls)
                 .unwrap();
             let stream_val: serde_json::Value = serde_json::from_str(&streamed).unwrap();
             let mut expected = dom_val.clone();
-            scope.apply_value(&mut expected).unwrap();
+            scope.apply_value(&mut expected);
             assert_eq!(stream_val, expected, "stream vs DOM mismatch on {line}");
 
-            let cursor_bytes = drain_pika_cursor(&scope, line, &hook_priv, true, 31).unwrap();
+            let cursor_bytes = drain_pika_cursor(&scope, line, &hook_priv, true, 31);
             let cursor_val: serde_json::Value = serde_json::from_slice(&cursor_bytes).unwrap();
             assert_eq!(cursor_val, expected, "cursor vs DOM mismatch on {line}");
 
@@ -2135,7 +2110,7 @@ mod tests {
             if !line.contains("memory_") && !line.contains("MEM_SECRET") {
                 let mut owner_dom: serde_json::Value = serde_json::from_str(line).unwrap();
                 crate::read_pin::omit_memory(&mut owner_dom, &mem_calls);
-                let owner_bytes = drain_pika_cursor(&scope, line, &hook_mem_only, false, 31).unwrap();
+                let owner_bytes = drain_pika_cursor(&scope, line, &hook_mem_only, false, 31);
                 let owner_stream: serde_json::Value = serde_json::from_slice(&owner_bytes).unwrap();
                 assert_eq!(
                     owner_stream, owner_dom,

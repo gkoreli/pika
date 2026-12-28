@@ -484,21 +484,11 @@ fn decode_opt_str(raw: Option<&str>, max_bytes: usize) -> Option<String> {
     raw.and_then(|v| raw_str_prefix_str(v, max_bytes).map(|(s, _)| s))
 }
 
-fn decode_opt_tool_call_id_pair(raw: Option<&str>) -> (Option<String>, Option<String>) {
-    let Some(v041) = decode_opt_str(raw, redact::TOOL_CALL_ID_MAX_BYTES) else {
-        return (None, None);
-    };
-    let canon_len = redact::truncate_tool_call_id(&v041).len();
-    if v041.len() > canon_len {
-        let canon = v041[..canon_len].to_owned();
-        (Some(canon), Some(v041))
-    } else {
-        (Some(v041), None)
-    }
-}
-
 fn decode_opt_tool_call_id(raw: Option<&str>) -> Option<String> {
-    decode_opt_tool_call_id_pair(raw).0
+    let mut s = decode_opt_str(raw, redact::TOOL_CALL_ID_MAX_BYTES)?;
+    let canon_len = redact::truncate_tool_call_id(&s).len();
+    s.truncate(canon_len);
+    Some(s)
 }
 
 fn decode_opt_int(raw: Option<&str>) -> Option<i64> {
@@ -1168,7 +1158,6 @@ pub fn extract_line(
                     let mut parsed_tool_doc_bytes = 0usize;
                     let mut tool_doc_inputs: Vec<ToolDocInput> = Vec::new();
                     let mut scope = PikaScope::new();
-                    let mut scope_overflowed = false;
 
                     if let Some(arr_raw) = msg.content.filter(|c| c.starts_with('[')) {
                         let mut tc_ordinal = 0usize;
@@ -1198,7 +1187,7 @@ pub fn extract_line(
                                     None
                                 }
                             };
-                            let (call_id, legacy_call_id) = decode_opt_tool_call_id_pair(bid);
+                            let call_id = decode_opt_tool_call_id(bid);
                             let name = decode_opt_str(bname, 256);
                             let is_mem = name.as_deref().is_some_and(is_memory_tool);
                             let is_arena = name.as_deref().is_some_and(is_arena_tool);
@@ -1210,7 +1199,6 @@ pub fn extract_line(
                             if let Some(cid) = &call_id {
                                 let entry = ExtractedToolCall {
                                     call_id: cid.clone(),
-                                    legacy_call_id: legacy_call_id.clone(),
                                     name: name.clone(),
                                     arguments: None,
                                     part,
@@ -1259,7 +1247,6 @@ pub fn extract_line(
                                         tool_call_ids.push(cid.clone());
                                         tool_calls.push(ExtractedToolCall {
                                             call_id: cid.clone(),
-                                            legacy_call_id: legacy_call_id.clone(),
                                             name: name.clone(),
                                             arguments: args_str,
                                             part,
@@ -1328,89 +1315,74 @@ pub fn extract_line(
                                     }
                                 }
                             } else if !is_priv
-                                && !scope_overflowed
                                 && let Some(a_raw) = bargs
-                                && scope
-                                    .discover_text(cut_bytes(a_raw, TOOL_CALL_BYTES))
-                                    .is_err()
                             {
-                                scope_overflowed = true;
+                                scope.discover_text(cut_bytes(a_raw, TOOL_CALL_BYTES));
                             }
                         });
                     }
 
                     // Single sibling-scope redaction across assistant prose + all admitted tool calls.
-                    // Fail-closed (`RFC-009` §3.3): if the scope overflows `MAX_SCOPE_BYTES`,
-                    // drop all `doc_drafts` for this line so owner ingest succeeds while zero
-                    // unredacted text enters the search index.
-                    let scope_ok = if scope_overflowed {
-                        false
-                    } else {
-                        scope.text(&mut text_for_doc);
-                        for item in &mut tool_doc_inputs {
-                            match item {
-                                ToolDocInput::Parsed { name, args, .. } => {
-                                    scope.text(name);
-                                    scope.content(args);
-                                }
-                                ToolDocInput::RawWindow { buf, .. } => {
-                                    scope.text(buf);
-                                }
+                    scope.text(&mut text_for_doc);
+                    for item in &mut tool_doc_inputs {
+                        match item {
+                            ToolDocInput::Parsed { name, args, .. } => {
+                                scope.text(name);
+                                scope.content(args);
+                            }
+                            ToolDocInput::RawWindow { buf, .. } => {
+                                scope.text(buf);
                             }
                         }
-                        scope.finish().is_ok()
-                    };
+                    }
+                    scope.finish();
 
-                    if scope_ok {
-                        push_doc_draft_bounded(
-                            &mut doc_drafts,
-                            &mut drafts_json_bytes,
-                            0,
-                            None,
-                            SearchKind::Assistant,
-                            entry_id.as_deref(),
-                            ts,
-                            &text_for_doc,
-                        );
-                        for item in tool_doc_inputs {
-                            if drafts_json_bytes >= MAX_ENTRY_DOC_DRAFTS_JSON_BYTES {
-                                break;
-                            }
-                            match item {
-                                ToolDocInput::Parsed {
+                    push_doc_draft_bounded(
+                        &mut doc_drafts,
+                        &mut drafts_json_bytes,
+                        0,
+                        None,
+                        SearchKind::Assistant,
+                        entry_id.as_deref(),
+                        ts,
+                        &text_for_doc,
+                    );
+                    for item in tool_doc_inputs {
+                        if drafts_json_bytes >= MAX_ENTRY_DOC_DRAFTS_JSON_BYTES {
+                            break;
+                        }
+                        match item {
+                            ToolDocInput::Parsed {
+                                part,
+                                call_id,
+                                mut name,
+                                args,
+                            } => {
+                                append_tool_args_doc(&mut name, args);
+                                push_doc_draft_bounded(
+                                    &mut doc_drafts,
+                                    &mut drafts_json_bytes,
                                     part,
                                     call_id,
-                                    mut name,
-                                    args,
-                                } => {
-                                    append_tool_args_doc(&mut name, args);
-                                    push_doc_draft_bounded(
-                                        &mut doc_drafts,
-                                        &mut drafts_json_bytes,
-                                        part,
-                                        call_id,
-                                        SearchKind::ToolCall,
-                                        entry_id.as_deref(),
-                                        ts,
-                                        &name,
-                                    );
-                                }
-                                ToolDocInput::RawWindow { part, call_id, buf } => {
-                                    push_doc_draft_bounded(
-                                        &mut doc_drafts,
-                                        &mut drafts_json_bytes,
-                                        part,
-                                        call_id,
-                                        SearchKind::ToolCall,
-                                        entry_id.as_deref(),
-                                        ts,
-                                        &buf,
-                                    );
-                                }
+                                    SearchKind::ToolCall,
+                                    entry_id.as_deref(),
+                                    ts,
+                                    &name,
+                                );
+                            }
+                            ToolDocInput::RawWindow { part, call_id, buf } => {
+                                push_doc_draft_bounded(
+                                    &mut doc_drafts,
+                                    &mut drafts_json_bytes,
+                                    part,
+                                    call_id,
+                                    SearchKind::ToolCall,
+                                    entry_id.as_deref(),
+                                    ts,
+                                    &buf,
+                                );
                             }
                         }
-                    } else {
-                        doc_drafts.clear();
                     }
 
                     let final_text = (!cscan.text_window.trim().is_empty()).then_some(
@@ -1451,7 +1423,7 @@ pub fn extract_line(
                     }
                 }
                 Some("toolResult") => {
-                    let (call_id, legacy_call_id) = decode_opt_tool_call_id_pair(msg.tool_call_id);
+                    let call_id = decode_opt_tool_call_id(msg.tool_call_id);
                     if let Some(cid) = &call_id {
                         tool_call_ids.push(cid.clone());
                     }
@@ -1483,7 +1455,6 @@ pub fn extract_line(
                     }
                     SessionLineFact::ToolResult {
                         call_id,
-                        legacy_call_id,
                         tool_name,
                         is_error,
                         output_size: cscan.content_size,
@@ -2185,7 +2156,6 @@ pub fn rehydrate_line_facts_for_pdx(
                         rebuilt_ids.push(call_id.clone());
                         rebuilt_calls.push(ExtractedToolCall {
                             call_id,
-                            legacy_call_id: None,
                             name,
                             arguments: args_str,
                             part,

@@ -1,4 +1,5 @@
 mod admin;
+mod agent_reads;
 mod auth_routes;
 mod bot_routes;
 pub mod cloud;
@@ -259,6 +260,14 @@ pub fn preflight_http_request<M: Meta>(
             }
             PreflightAuth::Node(node)
         }
+        // Reached only without the Cloudflare edge, which serves documents before a request gets here.
+        RouteId::AgentDocuments | RouteId::AgentDocument => {
+            return PreflightOutcome::ShortCircuit(
+                ApiError::new(404, "documents_disabled")
+                    .with_no_store()
+                    .into_http_response(),
+            );
+        }
         RouteId::AuthClientAuthorize => {
             if parse_bearer_token(auth_hdr).is_some() {
                 return PreflightOutcome::ShortCircuit(
@@ -444,9 +453,7 @@ pub fn preflight_http_request<M: Meta>(
             }
             PreflightAuth::Owner(principal)
         }
-        RouteId::InternalCloudConvAuthStatus
-        | RouteId::InternalCloudConvTenants
-        | RouteId::InternalCloudConvConfig
+        RouteId::InternalCloudConvConfig
         | RouteId::InternalCloudConvMeta
         | RouteId::InternalCloudConvIngestStageLine
         | RouteId::InternalCloudConvIngestBatch
@@ -928,7 +935,6 @@ where
         RouteId::OwnerSettingsCloudMcp => {
             (cloud::handle_settings_cloud_mcp_route(env, req), effects)
         }
-        RouteId::OwnerCloudFreeze => (cloud::handle_cloud_freeze_route(env, req), effects),
         RouteId::OwnerCloudConversations if matches!(req.method.as_str(), "GET" | "HEAD") => (
             cloud::handle_cloud_conversations_list_route(env, req, qp),
             effects,
@@ -940,6 +946,13 @@ where
                 effects,
             )
         }
+        // Only the Cloudflare edge serves these, before a request gets here.
+        id if id.is_document_route() => (
+            ApiError::new(404, "documents_disabled")
+                .with_no_store()
+                .into_http_response(),
+            effects,
+        ),
         RouteId::OwnerCloudModels
         | RouteId::OwnerCloudQuota
         | RouteId::OwnerCloudConversations
@@ -995,6 +1008,10 @@ where
 
     if let Some(resp) = auth_routes::dispatch_owner_auth_routes(env, principal, req, subpath) {
         return resp;
+    }
+
+    if req.method == "POST" && subpath == "/agent-reads" {
+        return agent_reads::sync(env.meta, env.uid, req);
     }
 
     if req.method == "GET" && subpath == "/telemetry" {

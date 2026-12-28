@@ -176,14 +176,10 @@ fn mem_pool_busy_read_err(msg: String) -> ReadError {
 /// `ServiceUnavailable` (live catalog-referenced object miss via `map_object_miss`, or a
 /// transient store failure) and `Conflict` (optimistic precondition race) both surface as
 /// `503 read_unavailable`; `StorageInconsistency` (structural / checksum corruption) is
-/// `503 storage_inconsistency`; `ScopeLimitExceeded` fails closed with
-/// `503 scope_limit_exceeded`.
+/// `503 storage_inconsistency`.
 pub fn map_read_core_error(err: &CoreError) -> ReadError {
     match err {
         CoreError::MemPoolBusy(msg) => mem_pool_busy_read_err(msg.clone()),
-        CoreError::ScopeLimitExceeded(msg) => {
-            ReadError::with_message(503, "scope_limit_exceeded", msg.clone())
-        }
         CoreError::NotFound(_) => ReadError::not_found(),
         CoreError::PayloadTooLarge(msg) => {
             ReadError::with_message(413, "payload_too_large", msg.clone())
@@ -199,9 +195,6 @@ pub fn map_read_core_error(err: &CoreError) -> ReadError {
         }
         CoreError::ConversationSealed(msg) => {
             ReadError::with_message(409, "conversation_sealed", msg.clone())
-        }
-        CoreError::ConversationSealPending(msg) => {
-            ReadError::with_message(409, "conversation_seal_pending", msg.clone())
         }
         CoreError::CloudSessionActive { conversation_id } => ReadError {
             details: Some(Box::new(
@@ -267,9 +260,6 @@ pub fn map_search_core_error(err: &CoreError) -> ReadError {
             ..ReadError::with_message(503, "service_unavailable", msg.clone())
         },
         CoreError::MemPoolBusy(msg) => mem_pool_busy_read_err(msg.clone()),
-        CoreError::ScopeLimitExceeded(msg) => {
-            ReadError::with_message(503, "scope_limit_exceeded", msg.clone())
-        }
         CoreError::ServiceUnavailable(msg) => {
             ReadError::with_message(503, "service_unavailable", msg.clone())
         }
@@ -295,9 +285,6 @@ pub fn map_search_core_error(err: &CoreError) -> ReadError {
         }
         CoreError::ConversationSealed(msg) => {
             ReadError::with_message(409, "conversation_sealed", msg.clone())
-        }
-        CoreError::ConversationSealPending(msg) => {
-            ReadError::with_message(409, "conversation_seal_pending", msg.clone())
         }
         CoreError::CloudSessionActive { conversation_id } => ReadError {
             details: Some(Box::new(
@@ -598,12 +585,6 @@ mod error_mapping_tests {
                 Some(1),
             ),
             (
-                CoreError::ScopeLimitExceeded("overflow".into()),
-                503,
-                "scope_limit_exceeded",
-                None,
-            ),
-            (
                 CoreError::Internal(anyhow::anyhow!("boom")),
                 500,
                 "internal_error",
@@ -657,13 +638,6 @@ mod error_mapping_tests {
                 503,
                 "mem_pool_busy",
                 Some(1),
-                false,
-            ),
-            (
-                CoreError::ScopeLimitExceeded("overflow".into()),
-                503,
-                "scope_limit_exceeded",
-                None,
                 false,
             ),
             (

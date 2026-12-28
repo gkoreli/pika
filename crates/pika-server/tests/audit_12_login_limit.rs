@@ -24,9 +24,7 @@ use pika_backend::auth::{
     AuthMode as BackendAuthMode, BackendConfig, LOGIN_GLOBAL_WINDOW_MS, LOGIN_IP_WINDOW_MS,
     RL_LOGIN_GLOBAL, SETTING_PASSWORD_HASH, handle_login, hash_password_pbkdf2,
 };
-use pika_core::catalog::{
-    RateLimitRow, get_rate_limit, record_rate_limit_hit, refund_rate_limit_hit, set_blob_setting,
-};
+use pika_core::catalog::set_blob_setting;
 use pika_core::traits::{Clock, Meta};
 use pika_core::util::base64url_encode;
 use serde_json::{Value, json};
@@ -117,8 +115,23 @@ impl LoginServer {
         self.rt.password_checks.available_permits()
     }
 
+    fn count_for(&self, uid: &str, limit: &str) -> i64 {
+        let prefix = format!("{limit}#");
+        self.rows(uid)
+            .iter()
+            .filter(|(k, (c, _))| {
+                if k.starts_with(&prefix) {
+                    assert_eq!(*c, 1, "{k}");
+                    true
+                } else {
+                    false
+                }
+            })
+            .count() as i64
+    }
+
     fn count(&self, key: &str) -> i64 {
-        self.rows("default").get(key).map_or(0, |row| row.0)
+        self.count_for("default", key)
     }
 
     fn write_row(&self, uid: &str, key: &str, count: i64, window_start_ms: i64) {
@@ -129,6 +142,31 @@ impl LoginServer {
                     "INSERT OR REPLACE INTO rate_limits (key, count, window_start_ms) VALUES (?1, ?2, ?3)",
                     (key, count, window_start_ms),
                 )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn write_attempts(&self, uid: &str, limit: &str, n: i64, window_start_ms: i64) {
+        self.user(uid)
+            .meta
+            .with_immediate_tx(|tx| {
+                for i in 0..n {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO rate_limits (key, count, window_start_ms) VALUES (?1, 1, ?2)",
+                        (format!("{limit}#seed-{window_start_ms}-{i}"), window_start_ms),
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn clear_rate_limits(&self, uid: &str) {
+        self.user(uid)
+            .meta
+            .with_immediate_tx(|tx| {
+                tx.execute("DELETE FROM rate_limits", [])?;
                 Ok(())
             })
             .unwrap();
@@ -245,8 +283,8 @@ async fn audit_12_a_guess_counts_while_it_is_being_checked() {
     let dir = TempDir::new().unwrap();
     let srv = LoginServer::start_with_hash(&dir, &unmatched_hash(SLOW));
     let now = SystemClock.now_ms();
-    srv.write_row("default", CLIENT_KEY, 4, now);
-    srv.write_row("default", RL_LOGIN_GLOBAL, 4, now);
+    srv.write_attempts("default", CLIENT_KEY, 4, now);
+    srv.write_attempts("default", RL_LOGIN_GLOBAL, 4, now);
 
     let fifth = srv.spawn_login(CLIENT, "wrong");
     wait_until("the fifth guess is counted", || srv.count(CLIENT_KEY) == 5).await;
@@ -262,7 +300,7 @@ async fn audit_12_a_guess_counts_while_it_is_being_checked() {
 async fn audit_12_parallel_wrong_logins_from_many_addresses_stay_within_the_global_limit() {
     let dir = TempDir::new().unwrap();
     let srv = LoginServer::start_with_hash(&dir, &unmatched_hash(1_000));
-    srv.write_row("default", RL_LOGIN_GLOBAL, 80, SystemClock.now_ms());
+    srv.write_attempts("default", RL_LOGIN_GLOBAL, 80, SystemClock.now_ms());
     let logins = (1..=40)
         .map(|i| srv.spawn_login(&format!("198.51.100.{i}:1000"), "wrong"))
         .collect();
@@ -271,10 +309,9 @@ async fn audit_12_parallel_wrong_logins_from_many_addresses_stay_within_the_glob
     // A login that one limit refuses is counted in neither.
     let mut rows = srv.rows("default");
     let mut attempts = take_attempts(&mut rows);
-    assert_eq!(rows.remove(RL_LOGIN_GLOBAL).unwrap().0, 100);
-    assert_eq!(rows.values().map(|row| row.0).collect::<Vec<_>>(), [1; 20]);
-    assert_eq!(attempts.remove(RL_LOGIN_GLOBAL), Some(20));
-    assert_eq!(attempts, rows.into_keys().map(|key| (key, 1)).collect());
+    assert!(rows.is_empty(), "unexpected non-attempt rows: {rows:?}");
+    assert_eq!(attempts.remove(RL_LOGIN_GLOBAL), Some(100));
+    assert_eq!(attempts.values().copied().collect::<Vec<_>>(), [1; 20]);
     srv.rt.shutdown().await;
 }
 
@@ -290,32 +327,15 @@ async fn audit_12_a_login_takes_back_its_own_attempt_only() {
     }
     assert_eq!(srv.login(OTHER_CLIENT, "wrong").await.status, 401);
     let mut expected = srv.rows("default");
-    assert_eq!((expected[CLIENT_KEY].0, expected[RL_LOGIN_GLOBAL].0), (4, 5));
+    assert_eq!((srv.count(CLIENT_KEY), srv.count(RL_LOGIN_GLOBAL)), (4, 5));
 
     assert_eq!(srv.login(CLIENT, &password()).await.status, 200);
-    expected.remove(CLIENT_KEY);
     expected.retain(|key, _| !key.starts_with(&format!("{CLIENT_KEY}#")));
     assert_eq!(srv.rows("default"), expected);
-    assert_eq!(expected[OTHER_CLIENT_KEY].0, 1);
     // The client's failures stay in the global limit.
     let attempts = [(OTHER_CLIENT_KEY.to_owned(), 1), (RL_LOGIN_GLOBAL.to_owned(), 5)];
     assert_eq!(take_attempts(&mut expected), BTreeMap::from(attempts));
-    srv.rt.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn audit_12_a_login_does_not_lower_a_later_global_window() {
-    let dir = TempDir::new().unwrap();
-    let srv = LoginServer::start_with_hash(&dir, &hash_password_pbkdf2(&password(), &UlidIdGen, SLOW));
-    let login = srv.spawn_login(CLIENT, &password());
-    wait_until("the attempt is counted", || srv.count(RL_LOGIN_GLOBAL) == 1).await;
-    let later = srv.rows("default")[RL_LOGIN_GLOBAL].1 + 1;
-    srv.write_row("default", RL_LOGIN_GLOBAL, 7, later);
-    assert!(!login.is_finished(), "the window must change during the check");
-
-    assert_eq!(login.await.unwrap().status, 200);
-    let expected = Counters::from([(RL_LOGIN_GLOBAL.to_owned(), (7, later))]);
-    assert_eq!(srv.rows("default"), expected);
+    assert!(expected.is_empty());
     srv.rt.shutdown().await;
 }
 
@@ -428,7 +448,7 @@ async fn audit_12_all_users_and_routers_wait_for_the_same_checks() {
     drop(running);
     for (login, uid) in [(first, "default"), (second, "alice")] {
         assert_eq!(login.await.unwrap().status, 401, "{uid}");
-        assert_eq!(srv.rows(uid)[CLIENT_KEY].0, 1, "{uid}");
+        assert_eq!(srv.count_for(uid, CLIENT_KEY), 1, "{uid}");
     }
     srv.rt.shutdown().await;
 }
@@ -446,8 +466,7 @@ async fn audit_12_a_dropped_request_keeps_its_check_until_it_ends() {
     assert_eq!(srv.free_checks(), 0, "a check goes on after its request is dropped");
 
     wait_until("both checks end", || srv.free_checks() == 2).await;
-    let rows = srv.rows("default");
-    let counts = [CLIENT_KEY, OTHER_CLIENT_KEY, RL_LOGIN_GLOBAL].map(|key| rows[key].0);
+    let counts = [CLIENT_KEY, OTHER_CLIENT_KEY, RL_LOGIN_GLOBAL].map(|key| srv.count(key));
     assert_eq!(counts, [1, 1, 2], "a dropped attempt stays counted");
     srv.rt.shutdown().await;
 }
@@ -479,32 +498,6 @@ async fn audit_12_only_password_logins_need_a_free_check() {
         assert_eq!(srv.free_checks(), 0);
         srv.rt.shutdown().await;
     }
-}
-
-#[test]
-fn audit_12_a_refund_gives_back_one_hit_of_its_own_window() {
-    let dir = TempDir::new().unwrap();
-    let rt = ServerRuntime::open(test_config(&dir)).unwrap();
-    let meta = Arc::clone(&rt.users.get_or_open("default").unwrap().meta);
-    let row = |count, window_start_ms| Some(RateLimitRow { count, window_start_ms });
-    let refund = |start| {
-        meta.tx(|tx| {
-            refund_rate_limit_hit(tx, "k", start)?;
-            get_rate_limit(tx, "k")
-        })
-        .unwrap()
-    };
-
-    assert_eq!(refund(100), None, "no row");
-    for now in [100, 150, 200] {
-        meta.tx(|tx| record_rate_limit_hit(tx, "k", now, 1_000)).unwrap();
-    }
-    assert_eq!(refund(99), row(3, 100));
-    assert_eq!(refund(101), row(3, 100));
-    assert_eq!(refund(100), row(2, 100));
-    assert_eq!(refund(100), row(1, 100));
-    assert_eq!(refund(100), None, "an empty window does not stay open");
-    assert_eq!(refund(100), None, "never below zero");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -540,10 +533,10 @@ async fn audit_12_at_most_two_checks_run_and_only_checked_logins_are_counted() {
     let guesses = count_rejected_guesses(logins).await;
     let mut rows = srv.rows("default");
     let mut attempts = take_attempts(&mut rows);
-    assert_eq!(rows.remove(RL_LOGIN_GLOBAL).unwrap().0, guesses as i64);
-    assert_eq!(rows.len(), guesses);
+    assert!(rows.is_empty(), "unexpected non-attempt rows: {rows:?}");
     assert_eq!(attempts.remove(RL_LOGIN_GLOBAL), Some(guesses));
-    assert_eq!(attempts, rows.into_keys().map(|key| (key, 1)).collect());
+    assert_eq!(attempts.len(), guesses);
+    assert!(attempts.values().all(|&n| n == 1));
     assert_eq!(srv.free_checks(), 2);
     srv.rt.shutdown().await;
 }
@@ -613,9 +606,7 @@ async fn audit_12_parallel_correct_and_wrong_logins_leave_only_the_failures() {
 
     let mut rows = srv.rows("default");
     let mut attempts = take_attempts(&mut rows);
-    let mut counts: BTreeMap<_, _> = rows.into_iter().map(|(key, row)| (key, row.0)).collect();
-    assert_eq!(counts.remove(RL_LOGIN_GLOBAL), Some(20));
-    assert_eq!(counts, failed.iter().map(|key| (key.clone(), 1)).collect());
+    assert!(rows.is_empty(), "unexpected non-attempt rows: {rows:?}");
     assert_eq!(attempts.remove(RL_LOGIN_GLOBAL), Some(20));
     assert_eq!(attempts, failed.into_iter().map(|key| (key, 1)).collect());
     srv.rt.shutdown().await;
@@ -631,8 +622,7 @@ async fn audit_12_parallel_wrong_logins_from_one_ipv6_network_get_five_guesses()
     assert_eq!(count_rejected_guesses(logins).await, 5);
     let mut rows = srv.rows("default");
     let attempts: Vec<_> = take_attempts(&mut rows).into_values().collect();
-    let counts: Vec<_> = rows.into_values().map(|row| row.0).collect();
-    assert_eq!(counts, [5, 5], "one client and the global counter");
+    assert!(rows.is_empty(), "unexpected non-attempt rows: {rows:?}");
     assert_eq!(attempts, [5, 5], "one client and the global limit");
     srv.rt.shutdown().await;
 }
@@ -718,8 +708,9 @@ async fn audit_12_each_limit_holds_until_its_window_ends() {
     ] {
         let case = format!("client {client:?}, global {all:?}");
         for guess in [password(), "wrong".to_owned()] {
-            srv.write_row("default", CLIENT_KEY, client.0, NOW - client.1);
-            srv.write_row("default", RL_LOGIN_GLOBAL, all.0, NOW - all.1);
+            srv.clear_rate_limits("default");
+            srv.write_attempts("default", CLIENT_KEY, client.0, NOW - client.1);
+            srv.write_attempts("default", RL_LOGIN_GLOBAL, all.0, NOW - all.1);
             let before = srv.rows("default");
             let answer = login_at(&srv, NOW, &guess);
             let after = srv.rows("default");
@@ -729,18 +720,17 @@ async fn audit_12_each_limit_holds_until_its_window_ends() {
                 assert_eq!(after, before, "{case}: a refused login is not counted");
                 continue;
             }
-            let hit = |(count, age): (i64, i64), window: i64| {
-                if age < window { (count + 1, NOW - age) } else { (1, NOW) }
+            let live = |(count, age): (i64, i64), window: i64| {
+                if age < window { count } else { 0 }
             };
             if guess == "wrong" {
                 assert_eq!(answer, Err((401, None)), "{case}");
-                assert_eq!(after[CLIENT_KEY], hit(client, ip), "{case}");
-                assert_eq!(after[RL_LOGIN_GLOBAL], hit(all, global), "{case}");
+                assert_eq!(srv.count(CLIENT_KEY), live(client, ip) + 1, "{case}");
+                assert_eq!(srv.count(RL_LOGIN_GLOBAL), live(all, global) + 1, "{case}");
             } else {
                 assert_eq!(answer, Ok(()), "{case}");
-                assert_eq!(after.get(CLIENT_KEY), None, "{case}");
-                let left = after.get(RL_LOGIN_GLOBAL).map_or(0, |row| row.0);
-                assert_eq!(left, hit(all, global).0 - 1, "{case}");
+                assert_eq!(srv.count(CLIENT_KEY), 0, "{case}");
+                assert_eq!(srv.count(RL_LOGIN_GLOBAL), live(all, global), "{case}");
             }
         }
     }
@@ -754,22 +744,21 @@ async fn audit_12_an_attempt_prunes_only_ended_client_counters() {
     let srv = LoginServer::start_with_hash(&dir, &unmatched_hash(1_000));
     let ended = NOW - LOGIN_IP_WINDOW_MS;
     for (key, start) in [
-        ("login:ip:198.51.100.1", ended),
-        ("login:ip:198.51.100.2", ended + 1),
-        (RL_LOGIN_GLOBAL, ended),
+        ("login:ip:198.51.100.1#old", ended),
+        ("login:ip:198.51.100.2#live", ended + 1),
+        ("login:global#live", ended),
         ("rtc_ice", ended),
     ] {
-        srv.write_row("default", key, 3, start);
+        srv.write_row("default", key, 1, start);
     }
     assert_eq!(login_at(&srv, NOW, "wrong"), Err((401, None)));
-    let expected = Counters::from([
-        ("login:ip:198.51.100.2".to_owned(), (3, ended + 1)),
-        (CLIENT_KEY.to_owned(), (1, NOW)),
-        (RL_LOGIN_GLOBAL.to_owned(), (4, ended)),
-        ("rtc_ice".to_owned(), (3, ended)),
-    ]);
+    let expected = Counters::from([("rtc_ice".to_owned(), (1, ended))]);
     let mut rows = srv.rows("default");
-    let attempts = [(CLIENT_KEY.to_owned(), 1), (RL_LOGIN_GLOBAL.to_owned(), 1)];
+    let attempts = [
+        ("login:ip:198.51.100.2".to_owned(), 1),
+        (CLIENT_KEY.to_owned(), 1),
+        (RL_LOGIN_GLOBAL.to_owned(), 2),
+    ];
     assert_eq!(take_attempts(&mut rows), BTreeMap::from(attempts));
     assert_eq!(rows, expected);
     srv.rt.shutdown().await;

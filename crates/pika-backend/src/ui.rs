@@ -41,6 +41,13 @@ fn is_non_ui_namespace(rel_path: &str) -> bool {
         || trimmed.starts_with("__internal/")
 }
 
+/// A static page without user data or secrets, in which the app shows untrusted document content. The content reaches it by
+/// `postMessage`. Its policy gives it an opaque origin and no network, and lets only the app itself frame it.
+/// The policy alone leaks through WebRTC, prerendering, and DNS lookups; `connection-allowlist: ()` closes those.
+/// The web page's half is `apps/web/src/documents/modes/web/policy.ts`.
+pub const DOCUMENT_FRAME_PATH: &str = "/doc-frame.html";
+pub const DOCUMENT_FRAME_POLICY: &str = "sandbox allow-scripts allow-forms; default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; worker-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'";
+
 pub fn is_ui_candidate_request(method: &str, rel_path: &str) -> bool {
     if method != "GET" && method != "HEAD" {
         return false;
@@ -62,6 +69,13 @@ pub async fn prefetch_ui_assets<B: AssetFetchBackend + ?Sized>(
     }
     let trimmed = rel_path.trim_start_matches('/');
     if trimmed.starts_with("assets/") {
+        if let Some(asset) = backend.fetch_asset(trimmed).await {
+            map.insert(trimmed, asset.content_type, asset.bytes);
+        }
+        return map;
+    }
+    if rel_path == DOCUMENT_FRAME_PATH {
+        // Without the file, the answer is 404: never the app itself under the policy of the frame.
         if let Some(asset) = backend.fetch_asset(trimmed).await {
             map.insert(trimmed, asset.content_type, asset.bytes);
         }
@@ -335,12 +349,41 @@ pub fn serve_ui(
     csp_enabled: bool,
     assets: Option<&dyn UiAssetStore>,
 ) -> UiResponse {
+    if rel_path == DOCUMENT_FRAME_PATH && matches!(method, "GET" | "HEAD") {
+        return serve_document_frame(method == "HEAD", assets);
+    }
     let mut resp = serve_ui_inner(method, rel_path, mount_base, assets);
     if csp_enabled {
         resp.headers.push((
             "content-security-policy".to_owned(),
             CONTENT_SECURITY_POLICY.to_owned(),
         ));
+    }
+    resp
+}
+
+fn serve_document_frame(is_head: bool, assets: Option<&dyn UiAssetStore>) -> UiResponse {
+    let page = assets.and_then(|s| s.get_asset(DOCUMENT_FRAME_PATH.trim_start_matches('/')));
+    let Some(page) = page else {
+        let mut resp =
+            UiResponse::new(404, "application/json", br#"{"error":"not_found"}"#.to_vec());
+        resp.headers.push((
+            "content-security-policy".to_owned(),
+            CONTENT_SECURITY_POLICY.to_owned(),
+        ));
+        return resp;
+    };
+    let body = if is_head { Vec::new() } else { page.bytes };
+    let mut resp = UiResponse::new(200, "text/html; charset=utf-8", body);
+    for (name, value) in [
+        ("content-security-policy", DOCUMENT_FRAME_POLICY),
+        ("connection-allowlist", "()"),
+        ("x-content-type-options", "nosniff"),
+        ("referrer-policy", "no-referrer"),
+        ("x-dns-prefetch-control", "off"),
+        ("cache-control", "no-cache"),
+    ] {
+        resp.headers.push((name.to_owned(), value.to_owned()));
     }
     resp
 }
@@ -505,6 +548,64 @@ mod tests {
             wasm_asset.body,
             vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
         );
+    }
+
+    #[test]
+    fn only_the_document_frame_has_the_frame_policy() {
+        let mut store = MapUiAssets::new();
+        store.insert("index.html", "text/html", b"<html><head></head></html>".to_vec());
+        store.insert("doc-frame.html", "text/html", b"frame".to_vec());
+        for csp in [true, false] {
+            let frame = serve_ui("GET", "/doc-frame.html", "", csp, Some(&store));
+            assert_eq!((frame.status, frame.body.as_slice()), (200, b"frame".as_slice()));
+            assert_eq!(frame.header("content-security-policy"), Some(DOCUMENT_FRAME_POLICY));
+            let policies = frame.headers.iter().filter(|(k, _)| k == "content-security-policy");
+            assert_eq!(policies.count(), 1);
+            assert_eq!(frame.header("cache-control"), Some("no-cache"));
+            assert_eq!(frame.header("connection-allowlist"), Some("()"));
+        }
+        for path in ["/", "/doc-frame.html/x", "/DOC-FRAME.html", "/x/doc-frame.html"] {
+            let other = serve_ui("GET", path, "", true, Some(&store));
+            assert_eq!(other.header("content-security-policy"), Some(CONTENT_SECURITY_POLICY), "{path}");
+        }
+        assert_eq!(serve_ui("GET", "/doc-frame.html", "", true, None).status, 404);
+        assert!(DOCUMENT_FRAME_POLICY.starts_with("sandbox allow-scripts allow-forms;"));
+        assert!(!DOCUMENT_FRAME_POLICY.contains("allow-same-origin"));
+    }
+
+    /// The page's half of the frame, `policy.ts`, states the headers it must be served with. Both sides must agree.
+    #[test]
+    fn the_document_frame_has_exactly_the_headers_the_web_app_states() {
+        let policy = include_str!("../../../apps/web/src/documents/modes/web/policy.ts");
+        let between = |from: &str, to: &str| {
+            let start = policy.find(from).unwrap_or_else(|| panic!("policy.ts has no {from:?}")) + from.len();
+            let len = policy[start..].find(to).unwrap_or_else(|| panic!("policy.ts has no {to:?} after {from:?}"));
+            &policy[start..start + len]
+        };
+        let sandbox = between("export const FRAME_SANDBOX = \"", "\";");
+        let csp = between("export const FRAME_CSP = [\n", "\n].join(\"; \");")
+            .lines()
+            .map(|line| line.trim().trim_end_matches(',').trim_matches(['"', '`']))
+            .collect::<Vec<_>>()
+            .join("; ")
+            .replace("${FRAME_SANDBOX}", sandbox);
+        let mut stated: Vec<(String, String)> =
+            between("export const FRAME_HEADERS: Readonly<Record<string, string>> = {\n", "\n};")
+                .lines()
+                .map(|line| {
+                    let (name, value) = line.trim().trim_end_matches(',').split_once(": ").expect("name: value");
+                    let value = if value == "FRAME_CSP" { csp.as_str() } else { value.trim_matches('"') };
+                    (name.trim_matches('"').to_owned(), value.to_owned())
+                })
+                .collect();
+        stated.push(("content-type".to_owned(), "text/html; charset=utf-8".to_owned()));
+        stated.sort();
+
+        let mut store = MapUiAssets::new();
+        store.insert("doc-frame.html", "text/html", b"frame".to_vec());
+        let mut served = serve_ui("GET", DOCUMENT_FRAME_PATH, "", true, Some(&store)).headers;
+        served.sort();
+        assert_eq!(served, stated);
     }
 
     #[test]

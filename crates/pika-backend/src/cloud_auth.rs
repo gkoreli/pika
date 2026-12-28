@@ -1,11 +1,10 @@
 //! Dynamic UTF-8-length-prefixed HMAC-SHA256 authentication, origin validation, and identity
 //! helpers shared between `workers/pika-edge` and `workers/pika-conv` (`RFC-010` §4.1.4, §5).
 //!
-//! Matches `workers/pika-conv/src/auth.ts`, `workers/pika-conv/src/origin.ts`, and
-//! `scripts/rotate-cloud-conv-secret.sh` byte-for-byte.
+//! Matches `workers/pika-conv/src/auth.ts` and `workers/pika-conv/src/origin.ts` byte-for-byte.
 
 use pika_core::traits::IdGen;
-use pika_core::util::{base64url_encode, constant_time_eq, hmac_sha256, sha256_hex};
+use pika_core::util::{base64url_encode, constant_time_eq, hmac_sha256};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -13,6 +12,7 @@ use crate::api_error::ApiError;
 use crate::routing::normalize_path;
 
 pub const CLOUD_CONV_PROTO_VERSION: &str = "1";
+pub const CLOUD_CONV_KEY_ID: &str = "primary";
 pub const HMAC_DOMAIN: &str = "pika-cloud-conv/v1";
 pub const HMAC_MAX_SKEW_MS: i64 = 300_000;
 
@@ -59,95 +59,22 @@ impl HmacDirection {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HmacKeyId {
-    #[default]
-    Primary,
-    Next,
-}
-
-impl HmacKeyId {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Primary => "primary",
-            Self::Next => "next",
-        }
-    }
-
-    pub fn parse_strict(raw: &str) -> Option<Self> {
-        match raw.trim() {
-            "primary" => Some(Self::Primary),
-            "next" => Some(Self::Next),
-            _ => None,
-        }
-    }
-
-    pub fn from_env_opt(raw: Option<&str>) -> Self {
-        match raw.map(str::trim) {
-            Some("next") => Self::Next,
-            _ => Self::Primary,
-        }
-    }
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CloudConvSecrets {
     pub primary: Option<String>,
-    pub next: Option<String>,
-    pub send_key: HmacKeyId,
 }
 
 impl CloudConvSecrets {
-    pub fn secret_for(&self, key_id: HmacKeyId) -> Option<&str> {
-        let raw = match key_id {
-            HmacKeyId::Primary => self.primary.as_deref(),
-            HmacKeyId::Next => self.next.as_deref(),
-        };
-        raw.map(str::trim).filter(|s| !s.is_empty())
+    pub fn primary_secret(&self) -> Option<&str> {
+        self.primary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     }
-
-    pub fn has_any_secret(&self) -> bool {
-        self.secret_for(HmacKeyId::Primary).is_some() || self.secret_for(HmacKeyId::Next).is_some()
-    }
-
-    pub fn build_auth_status(&self, worker_version: &str) -> WorkerAuthStatus {
-        WorkerAuthStatus {
-            primary_fp: secret_fingerprint(self.primary.as_deref()),
-            next_fp: secret_fingerprint(self.next.as_deref()),
-            send_key: self.send_key,
-            proto: CLOUD_CONV_PROTO_VERSION.to_owned(),
-            worker_version: worker_version.to_owned(),
-            stage1_capable: None,
-            pika_do_schema_version: None,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorkerAuthStatus {
-    pub primary_fp: Option<String>,
-    pub next_fp: Option<String>,
-    pub send_key: HmacKeyId,
-    pub proto: String,
-    pub worker_version: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stage1_capable: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pika_do_schema_version: Option<u32>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AggregatedAuthStatus {
-    pub edge: WorkerAuthStatus,
-    pub conv: WorkerAuthStatus,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedCloudHmac {
-    pub key_id: HmacKeyId,
     pub timestamp_ms: i64,
     pub scope_extra: String,
 }
@@ -190,23 +117,15 @@ pub fn generate_init_nonce(id_gen: &dyn IdGen) -> String {
     base64url_encode(&raw)
 }
 
-/// Computes the non-secret 12-hex SHA-256 fingerprint of a live HMAC secret.
-pub fn secret_fingerprint(secret: Option<&str>) -> Option<String> {
-    let trimmed = secret.map(str::trim).filter(|s| !s.is_empty())?;
-    let digest = sha256_hex(trimmed.as_bytes());
-    Some(digest[..12].to_owned())
-}
-
 /// Canonical UTF-8-length-prefixed HMAC signing string (`RFC-010` §4.1.4 item 4):
 /// ```text
-/// "pika-cloud-conv/v1\n" + dir + "\n" + keyId + "\n" + timestampMs + "\n"
+/// "pika-cloud-conv/v1\n" + dir + "\nprimary\n" + timestampMs + "\n"
 ///  + utf8_bytes(uid) + ":" + uid + "\n" + utf8_bytes(convId) + ":" + convId + "\n"
 ///  + METHOD + "\n" + normalizedRelPath + "\n" + utf8_bytes(scopeExtra) + ":" + scopeExtra
 /// ```
 #[allow(clippy::too_many_arguments)]
 pub fn build_hmac_signing_input(
     dir: HmacDirection,
-    key_id: HmacKeyId,
     timestamp_ms: i64,
     uid: &str,
     conv_id: &str,
@@ -217,9 +136,8 @@ pub fn build_hmac_signing_input(
     let norm_path = normalize_path(rel_path);
     let upper_method = method.to_ascii_uppercase();
     format!(
-        "{HMAC_DOMAIN}\n{}\n{}\n{timestamp_ms}\n{}:{uid}\n{}:{conv_id}\n{upper_method}\n{norm_path}\n{}:{scope_extra}",
+        "{HMAC_DOMAIN}\n{}\n{CLOUD_CONV_KEY_ID}\n{timestamp_ms}\n{}:{uid}\n{}:{conv_id}\n{upper_method}\n{norm_path}\n{}:{scope_extra}",
         dir.as_str(),
-        key_id.as_str(),
         uid.len(),
         conv_id.len(),
         scope_extra.len(),
@@ -246,7 +164,7 @@ pub fn verify_hmac_token(secret: &str, signing_input: &str, token_hex: &str) -> 
     constant_time_eq(&expected, &provided)
 }
 
-/// Signs outbound `e2c` or `c2e` headers using the active `send_key` in `secrets`.
+/// Signs outbound `e2c` or `c2e` headers using `secrets.primary`.
 #[allow(clippy::too_many_arguments)]
 pub fn sign_cloud_conv_headers(
     secrets: &CloudConvSecrets,
@@ -258,18 +176,13 @@ pub fn sign_cloud_conv_headers(
     scope_extra: &str,
     now_ms: i64,
 ) -> Result<Vec<(String, String)>, ApiError> {
-    let key_id = secrets.send_key;
-    let Some(secret) = secrets.secret_for(key_id) else {
+    let Some(secret) = secrets.primary_secret() else {
         return Err(ApiError::new(503, "cloud_conv_secret_unconfigured")
-            .with_message(format!(
-                "missing HMAC secret for send key \"{}\"",
-                key_id.as_str()
-            ))
+            .with_message("missing HMAC secret for Cloud Conversations")
             .with_no_store());
     };
     let signing_input = build_hmac_signing_input(
         dir,
-        key_id,
         now_ms,
         uid,
         conv_id,
@@ -283,7 +196,7 @@ pub fn sign_cloud_conv_headers(
             HEADER_PROTO_WIRE.to_owned(),
             CLOUD_CONV_PROTO_VERSION.to_owned(),
         ),
-        (HEADER_KEY_ID_WIRE.to_owned(), key_id.as_str().to_owned()),
+        (HEADER_KEY_ID_WIRE.to_owned(), CLOUD_CONV_KEY_ID.to_owned()),
         (HEADER_TIMESTAMP_WIRE.to_owned(), now_ms.to_string()),
         (HEADER_TOKEN_WIRE.to_owned(), token),
     ];
@@ -329,13 +242,13 @@ pub fn verify_cloud_conv_headers(
             .with_no_store());
     }
 
-    let Some(key_id) = find_header(headers, HEADER_KEY_ID).and_then(HmacKeyId::parse_strict) else {
+    if find_header(headers, HEADER_KEY_ID).map(str::trim) != Some(CLOUD_CONV_KEY_ID) {
         return Err(ApiError::new(401, "unauthorized")
             .with_message("invalid or missing HMAC key id")
             .with_no_store());
-    };
+    }
 
-    let Some(secret) = secrets.secret_for(key_id) else {
+    let Some(secret) = secrets.primary_secret() else {
         return Err(ApiError::new(401, "unauthorized")
             .with_message("requested HMAC key is not configured")
             .with_no_store());
@@ -380,7 +293,6 @@ pub fn verify_cloud_conv_headers(
 
     let signing_input = build_hmac_signing_input(
         dir,
-        key_id,
         timestamp_ms,
         uid,
         conv_id,
@@ -395,7 +307,6 @@ pub fn verify_cloud_conv_headers(
     }
 
     Ok(VerifiedCloudHmac {
-        key_id,
         timestamp_ms,
         scope_extra,
     })
@@ -542,7 +453,6 @@ mod tests {
         assert_eq!(uid.len(), 8); // 'é' is 2 UTF-8 bytes
         let input = build_hmac_signing_input(
             HmacDirection::C2e,
-            HmacKeyId::Primary,
             1_700_000_000_000,
             uid,
             "cc_abc12345",
@@ -557,29 +467,9 @@ mod tests {
     }
 
     #[test]
-    fn auth_status_signing_input_matches_rotate_script() {
-        let input = build_hmac_signing_input(
-            HmacDirection::C2e,
-            HmacKeyId::Next,
-            1_700_000_000_123,
-            "",
-            "",
-            "GET",
-            "/__internal/cloud-conv/auth-status",
-            "",
-        );
-        assert_eq!(
-            input,
-            "pika-cloud-conv/v1\nc2e\nnext\n1700000000123\n0:\n0:\nGET\n/__internal/cloud-conv/auth-status\n0:"
-        );
-    }
-
-    #[test]
-    fn sign_and_verify_roundtrip_skew_and_key_rotation() {
+    fn sign_and_verify_roundtrip_and_skew() {
         let secrets = CloudConvSecrets {
             primary: Some("primary-secret-0123456789".to_owned()),
-            next: Some("next-secret-abcdef0123".to_owned()),
-            send_key: HmacKeyId::Next,
         };
         let now = 1_750_000_000_000i64;
         let hdrs = sign_cloud_conv_headers(
@@ -606,7 +496,6 @@ mod tests {
             now + 299_000,
         )
         .unwrap();
-        assert_eq!(verified.key_id, HmacKeyId::Next);
         assert_eq!(verified.scope_extra, "nonce-xyz");
 
         // Skew > 300s rejected with 401
@@ -657,13 +546,6 @@ mod tests {
         .unwrap_err();
         assert_eq!(proto_err.status, 400);
         assert_eq!(proto_err.code, "unsupported_protocol_version");
-
-        // Live 12-hex fingerprints
-        let status = secrets.build_auth_status("0.4.1");
-        assert_eq!(status.primary_fp.as_deref().map(str::len), Some(12));
-        assert_eq!(status.next_fp.as_deref().map(str::len), Some(12));
-        assert_ne!(status.primary_fp, status.next_fp);
-        assert_eq!(status.send_key, HmacKeyId::Next);
     }
 
     #[test]

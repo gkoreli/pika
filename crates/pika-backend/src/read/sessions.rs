@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use super::{
     Page, ReadError, Tokens, bad_read, build_page, is_row_visible_in_scope_fast,
     load_device_names_tx, load_hidden_session_ids_tx, load_published_projects_tx,
-    map_mem_pool_err, parse_cursor_i64_str, verify_session_visible_tx,
+    parse_cursor_i64_str, verify_session_visible_tx,
 };
 
 const LIST_LIMIT: i64 = 50;
@@ -96,15 +96,14 @@ fn scrub_summary_with_scope<'a>(sc: &mut PikaScope<'a>, summary: &'a mut Session
     }
 }
 
-/// Response-scoped, fail-closed summary scrub (`RFC-009` §3.3): an overflowing scope is
-/// `503 scope_limit_exceeded`, never a `500` or an unscrubbed `200`.
-fn scrub_summary_in_scope(summary: &mut SessionSummary, scope: ReadScope) -> Result<(), ReadError> {
+/// Response-scoped summary scrub.
+fn scrub_summary_in_scope(summary: &mut SessionSummary, scope: ReadScope) {
     if scope == ReadScope::Owner {
-        return Ok(());
+        return;
     }
     let mut s = PikaScope::new();
     scrub_summary_with_scope(&mut s, summary);
-    s.finish().map_err(map_mem_pool_err)
+    s.finish();
 }
 
 pub(super) fn summary_from_row_inner(
@@ -505,15 +504,15 @@ pub fn handle_list_sessions<M: Meta>(
         Ok(result)
     })
     .map_err(ReadError::from_err)
-    .and_then(|mut result| {
+    .map(|mut result| {
         if scope != ReadScope::Owner && !result.items.is_empty() {
             let mut sc = PikaScope::new();
             for s in &mut result.items {
                 scrub_summary_with_scope(&mut sc, s);
             }
-            sc.finish().map_err(map_mem_pool_err)?;
+            sc.finish();
         }
-        Ok(result)
+        result
     })
 }
 
@@ -624,7 +623,7 @@ pub fn handle_get_session<M: Meta>(
     })
     .map_err(ReadError::from_err)?
     .ok_or_else(ReadError::not_found)
-    .and_then(|mut detail| {
+    .map(|mut detail| {
         if scope != ReadScope::Owner {
             let SessionDetail { summary, children } = &mut detail;
             let mut sc = PikaScope::new();
@@ -632,9 +631,9 @@ pub fn handle_get_session<M: Meta>(
             for ch in children.iter_mut() {
                 scrub_summary_with_scope(&mut sc, &mut ch.summary);
             }
-            sc.finish().map_err(map_mem_pool_err)?;
+            sc.finish();
         }
-        Ok(detail)
+        detail
     })
 }
 
@@ -796,8 +795,8 @@ pub fn load_session_summary_for_updates<M: Meta>(
         Ok(Ok((last_seq, last_at, summary)))
     })
     .map_err(ReadError::from_err)?
-    .and_then(|(last_seq, last_at, mut summary)| {
-        scrub_summary_in_scope(&mut summary, scope)?;
-        Ok((last_seq, last_at, summary))
+    .map(|(last_seq, last_at, mut summary)| {
+        scrub_summary_in_scope(&mut summary, scope);
+        (last_seq, last_at, summary)
     })
 }

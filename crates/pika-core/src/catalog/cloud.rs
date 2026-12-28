@@ -14,8 +14,8 @@ use crate::util::cut_bytes;
 use crate::{CoreResult, EngineConfig, sql_params};
 
 use super::{
-    BoundedSweepResult, bump_u64_setting, chunk_params, dedup_strs, delete_setting,
-    get_blob_setting, get_u64_setting, placeholders, set_blob_setting, set_u64_setting,
+    BoundedSweepResult, chunk_params, dedup_strs, delete_setting, get_blob_setting, placeholders,
+    set_blob_setting,
 };
 
 /// Reserved `node_id` for Cloud-hosted durable conversations (`RFC-010` §4.1.2).
@@ -31,9 +31,6 @@ pub const MAX_CLOUD_ARCHIVAL_NOTES: usize = 100;
 
 /// Maximum page size for `GET /api/v1/cloud/conversations`.
 pub const MAX_CLOUD_LIST_LIMIT: usize = 100;
-
-/// `settings` key for the monotonic tenant decommissioning freeze generation.
-pub const SETTING_CLOUD_FREEZE_GEN: &str = "cloud:freeze_gen";
 
 /// `settings` key prefix for optional per-conversation validated model metadata hints
 /// (`cloud:model_meta:<convId>`, zero schema change / zero `ALTER TABLE`; `Astra P1-10`).
@@ -95,136 +92,6 @@ pub fn set_cloud_model_meta_hints(
 pub fn delete_cloud_model_meta_hints(tx: &mut dyn MetaTx, conv_id: &str) -> Result<()> {
     let key = cloud_model_meta_setting_key(conv_id);
     delete_setting(tx, &key)
-}
-
-/// `settings` key prefix for pre-intent `seal_pending` protection (`Astra P0-01`):
-/// persisted atomically in `PikaDO` BEFORE calling `ConversationDO POST /__internal/seal`.
-/// Stored in `settings` (`WITHOUT ROWID` PK range scan, preserved across `pika reindex`,
-/// zero breaking DDL/CHECK migration so Stage 1 rollback builds understand it seamlessly).
-pub const CLOUD_SEAL_PENDING_SETTING_PREFIX: &str = "cloud:seal_pending:";
-/// Exclusive upper bound for B-tree prefix range scan (`':'` = 0x3A, `';'` = 0x3B).
-const CLOUD_SEAL_PENDING_SETTING_PREFIX_END: &str = "cloud:seal_pending;";
-
-/// Lease / retry interval for reconciling a pending seal via `CloudMaintenance` (`60 s`).
-pub const CLOUD_SEAL_RECONCILE_LEASE_MS: i64 = 60_000;
-
-/// Maximum `seal_pending` reconciliations claimed per `CloudMaintenance` begin transaction.
-pub const CLOUD_MAINT_MAX_SEAL_RECONCILES: usize = 4;
-
-/// Persisted pre-intent `seal_pending` protection marker stored in `settings` under
-/// `cloud:seal_pending:<convId>` (`Astra P0-01`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StoredCloudSealPending {
-    pub conversation_id: String,
-    pub generation: u64,
-    pub requested_at: i64,
-    pub next_reconcile_at: i64,
-    #[serde(default)]
-    pub attempts: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_error: Option<String>,
-}
-
-pub fn cloud_seal_pending_setting_key(conv_id: &str) -> String {
-    format!("{CLOUD_SEAL_PENDING_SETTING_PREFIX}{conv_id}")
-}
-
-/// Fast primary-key existence check for `cloud:seal_pending:<convId>` (fails closed even if the
-/// stored JSON blob is malformed).
-pub fn is_cloud_seal_pending(r: &dyn MetaRead, conv_id: &str) -> Result<bool> {
-    let key = cloud_seal_pending_setting_key(conv_id);
-    r.exists("SELECT 1 FROM settings WHERE key = ?1 LIMIT 1", sql_params!(&key))
-}
-
-pub fn get_cloud_seal_pending(
-    r: &dyn MetaRead,
-    conv_id: &str,
-) -> Result<Option<StoredCloudSealPending>> {
-    let key = cloud_seal_pending_setting_key(conv_id);
-    let Some(bytes) = get_blob_setting(r, &key)? else {
-        return Ok(None);
-    };
-    let parsed = serde_json::from_slice::<StoredCloudSealPending>(&bytes).unwrap_or_else(|_| {
-        StoredCloudSealPending {
-            conversation_id: conv_id.to_owned(),
-            generation: 0,
-            requested_at: 0,
-            next_reconcile_at: 0,
-            attempts: 0,
-            last_error: Some("corrupt_seal_pending_marker".to_owned()),
-        }
-    });
-    Ok(Some(parsed))
-}
-
-pub fn set_cloud_seal_pending(tx: &mut dyn MetaTx, entry: &StoredCloudSealPending) -> Result<()> {
-    let key = cloud_seal_pending_setting_key(&entry.conversation_id);
-    let bytes = serde_json::to_vec(entry)?;
-    set_blob_setting(tx, &key, &bytes)
-}
-
-pub fn delete_cloud_seal_pending(tx: &mut dyn MetaTx, conv_id: &str) -> Result<()> {
-    let key = cloud_seal_pending_setting_key(conv_id);
-    delete_setting(tx, &key)
-}
-
-pub fn list_cloud_seal_pending_ids(r: &dyn MetaRead) -> Result<BTreeSet<String>> {
-    let keys = r.query_col::<String>(
-        "SELECT key FROM settings WHERE key >= ?1 AND key < ?2 ORDER BY key ASC",
-        sql_params!(
-            CLOUD_SEAL_PENDING_SETTING_PREFIX,
-            CLOUD_SEAL_PENDING_SETTING_PREFIX_END,
-        ),
-    )?;
-    Ok(keys
-        .into_iter()
-        .filter_map(|k| {
-            k.strip_prefix(CLOUD_SEAL_PENDING_SETTING_PREFIX)
-                .filter(|id| !id.is_empty())
-                .map(str::to_owned)
-        })
-        .collect())
-}
-
-pub fn count_cloud_seal_pending(r: &dyn MetaRead) -> Result<usize> {
-    let n = r.query_count(
-        "SELECT COUNT(*) FROM settings WHERE key >= ?1 AND key < ?2",
-        sql_params!(
-            CLOUD_SEAL_PENDING_SETTING_PREFIX,
-            CLOUD_SEAL_PENDING_SETTING_PREFIX_END,
-        ),
-    )?;
-    Ok(usize::try_from(n).unwrap_or(0))
-}
-
-pub fn list_cloud_seal_pending(r: &dyn MetaRead) -> Result<Vec<StoredCloudSealPending>> {
-    r.query_map(
-        "SELECT key, value FROM settings WHERE key >= ?1 AND key < ?2 ORDER BY key ASC",
-        sql_params!(
-            CLOUD_SEAL_PENDING_SETTING_PREFIX,
-            CLOUD_SEAL_PENDING_SETTING_PREFIX_END,
-        ),
-        |row| {
-            let key = row.get_str(0)?.to_owned();
-            let blob = row.get_blob(1)?;
-            let fallback_id = key
-                .strip_prefix(CLOUD_SEAL_PENDING_SETTING_PREFIX)
-                .unwrap_or(&key)
-                .to_owned();
-            let parsed = serde_json::from_slice::<StoredCloudSealPending>(blob).unwrap_or_else(|_| {
-                StoredCloudSealPending {
-                    conversation_id: fallback_id,
-                    generation: 0,
-                    requested_at: 0,
-                    next_reconcile_at: 0,
-                    attempts: 0,
-                    last_error: Some("corrupt_seal_pending_marker".to_owned()),
-                }
-            });
-            Ok(parsed)
-        },
-    )
 }
 
 /// Default `initializing` reservation timeout (`30 s`).
@@ -729,71 +596,6 @@ sql_table_row! {
 }
 
 // ============================================================================
-// Tenant Freeze Generation (`settings` key `'cloud:freeze_gen'`)
-// ============================================================================
-
-pub fn get_cloud_freeze_gen(r: &dyn MetaRead) -> Result<u64> {
-    Ok(get_u64_setting(r, SETTING_CLOUD_FREEZE_GEN)?.unwrap_or(0))
-}
-
-pub fn bump_cloud_freeze_gen(tx: &mut dyn MetaTx) -> Result<u64> {
-    bump_u64_setting(tx, SETTING_CLOUD_FREEZE_GEN)
-}
-
-pub fn set_cloud_freeze_gen(tx: &mut dyn MetaTx, generation: u64) -> Result<()> {
-    set_u64_setting(tx, SETTING_CLOUD_FREEZE_GEN, generation)
-}
-
-/// Decommissioning freeze & audit snapshot (`GET` / `POST /api/v1/cloud/freeze`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CloudFreezeStatus {
-    pub freeze_gen: u64,
-    pub total_conversations: usize,
-    pub initializing_count: usize,
-    pub active_count: usize,
-    pub sealed_count: usize,
-    #[serde(default)]
-    pub seal_pending_count: usize,
-    pub deleting_count: usize,
-    pub pending_purges_count: usize,
-}
-
-/// Reads the tenant's live `cloud:freeze_gen` and per-lifecycle conversation/purge audit counts.
-pub fn get_cloud_freeze_status(r: &dyn MetaRead) -> Result<CloudFreezeStatus> {
-    let freeze_gen = get_cloud_freeze_gen(r)?;
-    let initializing_count = count_initializing_cloud_conversations(r)?;
-    let active_count = usize::try_from(r.query_count(
-        "SELECT COUNT(*) FROM cloud_conversations WHERE lifecycle_state = 'active'",
-        &[],
-    )?)
-    .unwrap_or(0);
-    let sealed_count = usize::try_from(r.query_count(
-        "SELECT COUNT(*) FROM cloud_conversations WHERE lifecycle_state = 'sealed'",
-        &[],
-    )?)
-    .unwrap_or(0);
-    let seal_pending_count = count_cloud_seal_pending(r)?;
-    let deleting_count = usize::try_from(r.query_count(
-        "SELECT COUNT(*) FROM cloud_conversations WHERE lifecycle_state = 'deleting'",
-        &[],
-    )?)
-    .unwrap_or(0);
-    let total_conversations = count_all_cloud_conversations(r)?;
-    let pending_purges_count = count_pending_cloud_purges(r)?;
-    Ok(CloudFreezeStatus {
-        freeze_gen,
-        total_conversations,
-        initializing_count,
-        active_count,
-        sealed_count,
-        seal_pending_count,
-        deleting_count,
-        pending_purges_count,
-    })
-}
-
-// ============================================================================
 // Direct Lookups & Chunked Batch Queries
 // ============================================================================
 
@@ -897,18 +699,9 @@ pub fn count_cloud_conversations(r: &dyn MetaRead) -> Result<usize> {
     Ok(usize::try_from(n).unwrap_or(0))
 }
 
-/// Counts ALL rows in `cloud_conversations` (including `'deleting'`), used for decommissioning checks.
+/// Counts ALL rows in `cloud_conversations` (including `'deleting'`).
 pub fn count_all_cloud_conversations(r: &dyn MetaRead) -> Result<usize> {
     let n = r.query_count("SELECT COUNT(*) FROM cloud_conversations", &[])?;
-    Ok(usize::try_from(n).unwrap_or(0))
-}
-
-/// Counts `'initializing'` rows in `cloud_conversations` (used for decommissioning drain check).
-pub fn count_initializing_cloud_conversations(r: &dyn MetaRead) -> Result<usize> {
-    let n = r.query_count(
-        "SELECT COUNT(*) FROM cloud_conversations WHERE lifecycle_state = 'initializing'",
-        &[],
-    )?;
     Ok(usize::try_from(n).unwrap_or(0))
 }
 
@@ -918,14 +711,11 @@ pub fn count_pending_cloud_purges(r: &dyn MetaRead) -> Result<usize> {
     Ok(usize::try_from(n).unwrap_or(0))
 }
 
-/// Returns `true` iff the tenant has NO cloud conversations, NO pending purges, NO `seal_pending`
-/// intents, AND NO remaining cloud-related GC work (`cloud_idempotency_keys`, `retired_objects`,
-/// `object_intents`) so `cloud-active-tenants/` remains discoverable by the 15-min Cron until
-/// all withdrawn archive R2 objects and idempotency keys are swept (`Astra P2-04`).
+/// Returns `true` iff the tenant has NO cloud conversations, NO pending purges, AND NO remaining
+/// cloud-related GC work (`cloud_idempotency_keys`, `retired_objects`, `object_intents`).
 pub fn is_tenant_cloud_empty(r: &dyn MetaRead) -> Result<bool> {
     Ok(count_all_cloud_conversations(r)? == 0
         && count_pending_cloud_purges(r)? == 0
-        && count_cloud_seal_pending(r)? == 0
         && !r.exists("SELECT 1 FROM cloud_idempotency_keys LIMIT 1", &[])?
         && !r.exists("SELECT 1 FROM retired_objects LIMIT 1", &[])?
         && !r.exists("SELECT 1 FROM object_intents LIMIT 1", &[])?)
@@ -1051,8 +841,6 @@ pub struct CreateCloudConversationParams {
 pub enum CreateCloudConversationOutcome {
     /// Newly inserted row in `lifecycle_state = 'initializing'`.
     Created(Box<CloudConversationRow>),
-    /// Tenant is frozen for decommissioning (`cloud:freeze_gen > 0`).
-    Frozen { freeze_gen: u64 },
     /// Live idempotency key matched an already-`active` conversation.
     IdempotentActive(Box<CloudConversationRow>),
     /// Live idempotency key matched an unexpired `initializing` conversation (`init_deadline_ms > now_ms`).
@@ -1075,19 +863,13 @@ pub enum CreateCloudConversationOutcome {
     QuotaExceeded,
 }
 
-/// Atomically checks `cloud:freeze_gen`, evaluates `cloud_idempotency_keys` (before the 500 quota,
-/// replacing expired keys cleanly), checks `MAX_CLOUD_CONVERSATIONS`, and inserts an
-/// `'initializing'` row in `cloud_conversations`.
+/// Evaluates `cloud_idempotency_keys` (before the 500 quota, replacing expired keys cleanly),
+/// checks `MAX_CLOUD_CONVERSATIONS`, and inserts an `'initializing'` row in `cloud_conversations`.
 pub fn create_cloud_conversation(
     tx: &mut dyn MetaTx,
     params: &CreateCloudConversationParams,
     now_ms: i64,
 ) -> Result<CreateCloudConversationOutcome> {
-    let freeze_gen = get_cloud_freeze_gen(tx)?;
-    if freeze_gen > 0 {
-        return Ok(CreateCloudConversationOutcome::Frozen { freeze_gen });
-    }
-
     if let Some(idem_key) = params.idempotency_key.as_deref() {
         let Some(req_hash) = params.req_hash.as_deref() else {
             bail!("req_hash is required when idempotency_key is provided");
@@ -1265,7 +1047,6 @@ fn transition_row_to_deleting_tx(
     withdraw_cloud_archive_stream_tx(tx, cfg, uid, &row.session_id, now_ms)?;
     upsert_pending_cloud_purge(tx, &row.id, &row.init_nonce, now_ms)?;
     delete_cloud_model_meta_hints(tx, &row.id)?;
-    delete_cloud_seal_pending(tx, &row.id)?;
     Ok(())
 }
 
@@ -1287,10 +1068,10 @@ pub enum ActivateCloudConversationOutcome {
     NotFoundOrNonceMismatch,
 }
 
-/// Activation CAS enforcing `init_deadline_ms > now_ms` and `cloud:freeze_gen == 0`
-/// (`RFC-010` §4.1.1 & §4.2.5). On expiry, freeze, or prior deletion with matching `init_nonce`,
-/// atomically folds an expired `initializing` row into `deleting` and executes the late-init
-/// atomic purge UPSERT (`claim_token = NULL`).
+/// Activation CAS enforcing `init_deadline_ms > now_ms` (`RFC-010` §4.1.1 & §4.2.5).
+/// On expiry or prior deletion with matching `init_nonce`, atomically folds an expired
+/// `initializing` row into `deleting` and executes the late-init atomic purge UPSERT
+/// (`claim_token = NULL`).
 pub fn activate_cloud_conversation_tx(
     tx: &mut dyn MetaTx,
     cfg: &EngineConfig,
@@ -1299,24 +1080,21 @@ pub fn activate_cloud_conversation_tx(
     init_nonce: &str,
     now_ms: i64,
 ) -> CoreResult<ActivateCloudConversationOutcome> {
-    let freeze_gen = get_cloud_freeze_gen(tx)?;
-    if freeze_gen == 0 {
-        let updated = tx.execute(
-            "UPDATE cloud_conversations \
-             SET lifecycle_state = 'active', \
-                 init_deadline_ms = NULL, \
-                 updated_at = ?4 \
-             WHERE id = ?1 \
-               AND init_nonce = ?2 \
-               AND lifecycle_state = 'initializing' \
-               AND init_deadline_ms > ?3",
-            sql_params!(id, init_nonce, now_ms, now_ms),
-        )?;
-        if updated == 1 {
-            let row = get_cloud_conversation(tx, id)?
-                .ok_or_else(|| anyhow::anyhow!("activated cloud conversation {id} vanished"))?;
-            return Ok(ActivateCloudConversationOutcome::Activated(Box::new(row)));
-        }
+    let updated = tx.execute(
+        "UPDATE cloud_conversations \
+         SET lifecycle_state = 'active', \
+             init_deadline_ms = NULL, \
+             updated_at = ?4 \
+         WHERE id = ?1 \
+           AND init_nonce = ?2 \
+           AND lifecycle_state = 'initializing' \
+           AND init_deadline_ms > ?3",
+        sql_params!(id, init_nonce, now_ms, now_ms),
+    )?;
+    if updated == 1 {
+        let row = get_cloud_conversation(tx, id)?
+            .ok_or_else(|| anyhow::anyhow!("activated cloud conversation {id} vanished"))?;
+        return Ok(ActivateCloudConversationOutcome::Activated(Box::new(row)));
     }
 
     if let Some(row) = get_cloud_conversation(tx, id)? {
@@ -1332,7 +1110,7 @@ pub fn activate_cloud_conversation_tx(
                 return Ok(ActivateCloudConversationOutcome::RejectedAndPurgeQueued {
                     conversation_id: row.id,
                     init_nonce: row.init_nonce,
-                    frozen: freeze_gen > 0,
+                    frozen: false,
                 });
             }
             CloudLifecycleState::Deleting => {
@@ -1340,7 +1118,7 @@ pub fn activate_cloud_conversation_tx(
                 return Ok(ActivateCloudConversationOutcome::RejectedAndPurgeQueued {
                     conversation_id: row.id,
                     init_nonce: row.init_nonce,
-                    frozen: freeze_gen > 0,
+                    frozen: false,
                 });
             }
             CloudLifecycleState::Sealed => {
@@ -1356,7 +1134,7 @@ pub fn activate_cloud_conversation_tx(
         return Ok(ActivateCloudConversationOutcome::RejectedAndPurgeQueued {
             conversation_id: del.conversation_id,
             init_nonce: del.init_nonce,
-            frozen: freeze_gen > 0,
+            frozen: false,
         });
     }
 
@@ -1553,7 +1331,6 @@ pub enum PatchCloudConversationOutcome {
         init_nonce: String,
     },
     Sealed,
-    SealPending,
     NotActive(CloudLifecycleState),
     /// Attempted to enable external tools after `private_memory` was already latched (`409`).
     MemoryAlreadyExposed,
@@ -1598,11 +1375,7 @@ pub fn patch_cloud_conversation(
         CloudLifecycleState::Initializing => {
             return Ok(PatchCloudConversationOutcome::NotActive(row.lifecycle_state));
         }
-        CloudLifecycleState::Active => {
-            if is_cloud_seal_pending(tx, &row.id)? {
-                return Ok(PatchCloudConversationOutcome::SealPending);
-            }
-        }
+        CloudLifecycleState::Active => {}
     }
 
     let candidate_tools = match &patch.tools_json {
@@ -1840,7 +1613,6 @@ pub enum LatchDataAccessOutcome {
         init_nonce: String,
     },
     Sealed,
-    SealPending,
     NotActive(CloudLifecycleState),
     NotFound,
 }
@@ -1873,11 +1645,7 @@ pub fn latch_cloud_data_access_mode(
         CloudLifecycleState::Initializing => {
             return Ok(LatchDataAccessOutcome::NotActive(row.lifecycle_state));
         }
-        CloudLifecycleState::Active => {
-            if is_cloud_seal_pending(tx, &row.id)? {
-                return Ok(LatchDataAccessOutcome::SealPending);
-            }
-        }
+        CloudLifecycleState::Active => {}
     }
     if !row.data_access_mode.can_transition_to(target) {
         return Ok(LatchDataAccessOutcome::Tainted {
@@ -1924,82 +1692,8 @@ pub enum SealCloudConversationOutcome {
     NotFound,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum BeginSealCloudConversationOutcome {
-    Pending {
-        row: Box<CloudConversationRow>,
-        entry: StoredCloudSealPending,
-    },
-    AlreadySealed(Box<CloudConversationRow>),
-    InvalidLifecycle(CloudLifecycleState),
-    Deleted {
-        conversation_id: String,
-        init_nonce: String,
-    },
-    NotFound,
-}
-
-/// Atomically persists a recoverable `seal_pending` protection marker in `PikaDO` BEFORE
-/// `EdgeWorker` calls `ConversationDO POST /__internal/seal` (`Astra P0-01`).
-///
-/// While `seal_pending` is set, plain `DELETE` is unconditionally rejected even if `drain_mode`
-/// is disabled, PATCH/messages/repair are blocked, and retries or `CloudMaintenance` reconcile
-/// recover the committed manifest from `ConversationDO`.
-pub fn begin_cloud_seal_tx(
-    tx: &mut dyn MetaTx,
-    id: &str,
-    now_ms: i64,
-) -> Result<BeginSealCloudConversationOutcome> {
-    let Some(row) = get_cloud_conversation(tx, id)? else {
-        if let Some(del) = get_deleted_cloud_conversation(tx, id)? {
-            return Ok(BeginSealCloudConversationOutcome::Deleted {
-                conversation_id: del.conversation_id,
-                init_nonce: del.init_nonce,
-            });
-        }
-        return Ok(BeginSealCloudConversationOutcome::NotFound);
-    };
-
-    match row.lifecycle_state {
-        CloudLifecycleState::Sealed => {
-            delete_cloud_seal_pending(tx, id)?;
-            return Ok(BeginSealCloudConversationOutcome::AlreadySealed(Box::new(row)));
-        }
-        CloudLifecycleState::Deleting => {
-            return Ok(BeginSealCloudConversationOutcome::Deleted {
-                conversation_id: row.id,
-                init_nonce: row.init_nonce,
-            });
-        }
-        CloudLifecycleState::Initializing => {
-            return Ok(BeginSealCloudConversationOutcome::InvalidLifecycle(
-                row.lifecycle_state,
-            ));
-        }
-        CloudLifecycleState::Active => {}
-    }
-
-    let existing = get_cloud_seal_pending(tx, id)?;
-    let entry = StoredCloudSealPending {
-        conversation_id: row.id.clone(),
-        generation: existing
-            .as_ref()
-            .map_or(1, |e| e.generation.saturating_add(1)),
-        requested_at: existing.as_ref().map_or(now_ms, |e| e.requested_at),
-        next_reconcile_at: now_ms.saturating_add(CLOUD_SEAL_RECONCILE_LEASE_MS),
-        attempts: existing.as_ref().map_or(0, |e| e.attempts),
-        last_error: existing.and_then(|e| e.last_error),
-    };
-    set_cloud_seal_pending(tx, &entry)?;
-    Ok(BeginSealCloudConversationOutcome::Pending {
-        row: Box::new(row),
-        entry,
-    })
-}
-
 /// Irreversibly seals an `'active'` conversation with its complete manifest (`RFC-010` §4.1.1,
-/// §4.2.5), clearing `repair_state = 'none'`, `repair_deadline_ms = NULL`, and any pre-intent
-/// `cloud:seal_pending:<id>` marker simultaneously.
+/// §4.2.5), clearing `repair_state = 'none'` and `repair_deadline_ms = NULL` simultaneously.
 pub fn seal_cloud_conversation(
     tx: &mut dyn MetaTx,
     id: &str,
@@ -2026,7 +1720,6 @@ pub fn seal_cloud_conversation(
 
     match row.lifecycle_state {
         CloudLifecycleState::Sealed => {
-            delete_cloud_seal_pending(tx, id)?;
             if row.sealed_entry_id == Some(manifest.sealed_entry_id)
                 && row.sealed_entry_count == Some(manifest.sealed_entry_count)
                 && row.sealed_inbox_count == Some(manifest.sealed_inbox_count)
@@ -2071,7 +1764,6 @@ pub fn seal_cloud_conversation(
     if changed != 1 {
         bail!("seal_cloud_conversation failed to transition active row {id}");
     }
-    delete_cloud_seal_pending(tx, id)?;
     let updated = get_cloud_conversation(tx, id)?
         .ok_or_else(|| anyhow::anyhow!("sealed cloud conversation {id} vanished"))?;
     Ok(SealCloudConversationOutcome::Sealed(Box::new(updated)))
@@ -2088,7 +1780,6 @@ pub enum BeginArchiveRepairOutcome {
         withdrawn_session_id: String,
     },
     Sealed,
-    SealPending,
     InvalidLifecycle(CloudLifecycleState),
     Deleted {
         conversation_id: String,
@@ -2130,11 +1821,7 @@ pub fn begin_cloud_archive_repair_tx(
         CloudLifecycleState::Initializing => {
             return Ok(BeginArchiveRepairOutcome::InvalidLifecycle(row.lifecycle_state));
         }
-        CloudLifecycleState::Active => {
-            if is_cloud_seal_pending(tx, &row.id)? {
-                return Ok(BeginArchiveRepairOutcome::SealPending);
-            }
-        }
+        CloudLifecycleState::Active => {}
     }
 
     let old_session_id = row.session_id.clone();
@@ -2208,7 +1895,6 @@ pub enum DeleteCloudConversationOutcome {
         init_nonce: String,
     },
     AlreadyDeleted(DeletedCloudConversationRow),
-    SealPending,
     SealedConditionMismatch,
     NotFound,
 }
@@ -2217,10 +1903,6 @@ pub enum DeleteCloudConversationOutcome {
 /// `repair_*`, and `sealed_*` columns simultaneously, inserting `deleted_cloud_conversations`,
 /// calling [`withdraw_cloud_archive_stream_tx`], and atomically UPSERTing `pending_cloud_purges`
 /// (`claim_token = NULL`).
-///
-/// Unconditionally rejects any conversation with a persisted `seal_pending` marker (`Astra P0-01`)
-/// regardless of `require_sealed_match` / `drain_mode`, requiring seal completion and manifest
-/// verification first.
 ///
 /// When `require_sealed_match` is `true` (drain mode or sealed row conditional decommissioning),
 /// deletion requires `expected_sealed` to match `(sealed_entry_id, sealed_sha256)` on a `'sealed'`
@@ -2248,15 +1930,10 @@ pub fn delete_cloud_conversation_tx(
             sql_params!(&row.id, &row.init_nonce, now_ms),
         )?;
         upsert_pending_cloud_purge(tx, &row.id, &row.init_nonce, now_ms)?;
-        delete_cloud_seal_pending(tx, &row.id)?;
         return Ok(DeleteCloudConversationOutcome::AlreadyDeleting {
             conversation_id: row.id,
             init_nonce: row.init_nonce,
         });
-    }
-
-    if is_cloud_seal_pending(tx, &row.id)? {
-        return Ok(DeleteCloudConversationOutcome::SealPending);
     }
 
     let must_check_seal = require_sealed_match || expected_sealed.is_some();
@@ -2305,37 +1982,22 @@ pub struct ClaimedCloudPurge {
     pub attempts: i64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ClaimedCloudSealReconcile {
-    pub conversation_id: String,
-    pub init_nonce: String,
-    pub generation: u64,
-    pub attempts: i64,
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudMaintenanceBegin {
     pub expired_init_folded: usize,
     pub repairs: Vec<ClaimedCloudRepair>,
     pub purges: Vec<ClaimedCloudPurge>,
-    #[serde(default)]
-    pub seal_reconciles: Vec<ClaimedCloudSealReconcile>,
     pub lease_alarm_ms: Option<i64>,
 }
 
-/// Atomic `PikaDO` begin transaction for `CloudMaintenance` (`RFC-010` §4.1.3 item 5, `Astra P0-01`):
+/// Atomic `PikaDO` begin transaction for `CloudMaintenance` (`RFC-010` §4.1.3 item 5):
 /// 1. Folds up to `32` expired `initializing` rows (`init_deadline_ms <= now_ms`) into `deleting`
 ///    + `deleted_cloud_conversations` + `withdraw_cloud_archive_stream_tx` + `pending_cloud_purges`.
 /// 2. Claims up to `4` due repairs (`lifecycle_state = 'active' AND repair_state = 'pending'
-///    AND repair_deadline_ms <= now_ms`, excluding `seal_pending` rows), advancing
-///    `repair_deadline_ms = now_ms + 60_000`.
+///    AND repair_deadline_ms <= now_ms`), advancing `repair_deadline_ms = now_ms + 60_000`.
 /// 3. Claims up to `8` due `pending_cloud_purges` (`next_retry_at <= now_ms`), advancing
 ///    `next_retry_at = now_ms + 120_000` with fresh per-purge `claim_token`.
-/// 4. Claims up to `4` due `seal_pending` reconciliations (`next_reconcile_at <= now_ms`),
-///    cleaning up any stale markers on already-sealed/deleting/deleted rows and advancing
-///    `next_reconcile_at = now_ms + 60_000`.
 pub fn cloud_maintenance_begin_tx(
     tx: &mut dyn MetaTx,
     cfg: &EngineConfig,
@@ -2360,10 +2022,7 @@ pub fn cloud_maintenance_begin_tx(
         transition_row_to_deleting_tx(tx, cfg, uid, row, now_ms)?;
     }
 
-    let seal_pending_entries = list_cloud_seal_pending(tx)?;
-
-    // 2. Claim up to 4 due repairs (excluding conversations with a pending seal in SQL BEFORE LIMIT
-    //    so blocked rows never starve later runnable repairs or spin `inspect_cloud_maintenance_deadlines` — Astra P1-08 / Opus P2-2).
+    // 2. Claim up to 4 due repairs.
     let repair_lease = now_ms.saturating_add(CLOUD_REPAIR_LEASE_MS);
     let due_repairs = tx.query(
         "SELECT id, init_nonce, session_id, archive_epoch \
@@ -2371,7 +2030,6 @@ pub fn cloud_maintenance_begin_tx(
          WHERE lifecycle_state = 'active' \
            AND repair_state = 'pending' \
            AND repair_deadline_ms <= ?1 \
-           AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'cloud:seal_pending:' || id LIMIT 1) \
          ORDER BY repair_deadline_ms ASC, id ASC LIMIT ?2",
         sql_params!(now_ms, CLOUD_MAINT_MAX_REPAIRS as i64),
     )?;
@@ -2424,44 +2082,9 @@ pub fn cloud_maintenance_begin_tx(
         });
     }
 
-    // 4. Claim up to 4 due `seal_pending` reconciliations (`Astra P0-01`).
-    let seal_reconcile_lease = now_ms.saturating_add(CLOUD_SEAL_RECONCILE_LEASE_MS);
-    let mut due_seals: Vec<StoredCloudSealPending> = seal_pending_entries
-        .into_iter()
-        .filter(|e| e.next_reconcile_at <= now_ms)
-        .collect();
-    due_seals.sort_by(|a, b| {
-        a.next_reconcile_at
-            .cmp(&b.next_reconcile_at)
-            .then_with(|| a.conversation_id.cmp(&b.conversation_id))
-    });
-    let mut seal_reconciles = Vec::with_capacity(CLOUD_MAINT_MAX_SEAL_RECONCILES);
-    for mut entry in due_seals {
-        if seal_reconciles.len() >= CLOUD_MAINT_MAX_SEAL_RECONCILES {
-            break;
-        }
-        match get_cloud_conversation(tx, &entry.conversation_id)? {
-            Some(row) if row.lifecycle_state == CloudLifecycleState::Active => {
-                entry.next_reconcile_at = seal_reconcile_lease;
-                set_cloud_seal_pending(tx, &entry)?;
-                seal_reconciles.push(ClaimedCloudSealReconcile {
-                    conversation_id: entry.conversation_id,
-                    init_nonce: row.init_nonce,
-                    generation: entry.generation,
-                    attempts: entry.attempts,
-                });
-            }
-            _ => {
-                // Already sealed, deleting, initializing, or fully gone: clean up stale marker.
-                delete_cloud_seal_pending(tx, &entry.conversation_id)?;
-            }
-        }
-    }
-
     let lease_candidates = [
         (!repairs.is_empty()).then_some(repair_lease),
         (!purges.is_empty()).then_some(purge_lease),
-        (!seal_reconciles.is_empty()).then_some(seal_reconcile_lease),
     ];
     let lease_alarm_ms = match lease_candidates.into_iter().flatten().min() {
         Some(ts) => Some(ts),
@@ -2472,7 +2095,6 @@ pub fn cloud_maintenance_begin_tx(
         expired_init_folded,
         repairs,
         purges,
-        seal_reconciles,
         lease_alarm_ms,
     })
 }
@@ -2513,48 +2135,16 @@ pub enum CloudPurgeResult {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "outcome", rename_all = "snake_case")]
-pub enum CloudSealReconcileResult {
-    /// `ConversationDO` authoritatively returned a complete committed seal manifest -> complete
-    /// irreversible `active -> sealed` transition and clear `seal_pending`.
-    ConfirmedSealed {
-        conversation_id: String,
-        manifest: CloudSealManifest,
-    },
-    /// `ConversationDO` authoritatively confirmed `sealed === false` -> CAS-rollback `seal_pending`
-    /// strictly iff stored `generation == generation`.
-    ConfirmedNotSealed {
-        conversation_id: String,
-        generation: u64,
-    },
-    /// Probe failed or was ambiguous -> keep `seal_pending` protection intact and schedule retry.
-    Failed {
-        conversation_id: String,
-        generation: u64,
-        error: String,
-    },
-    /// `PIKA_CONV` unavailable / cloud disabled -> keep `seal_pending` intact and defer `+300 s`.
-    SkippedDisabled {
-        conversation_id: String,
-        generation: u64,
-    },
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudMaintenanceCommitOutcome {
     pub repairs_completed: usize,
     pub purges_completed: usize,
     pub purges_failed: usize,
-    #[serde(default)]
-    pub seals_completed: usize,
-    #[serde(default)]
-    pub seals_rolled_back: usize,
     /// Conversation IDs whose purge `attempts >= CLOUD_PURGE_ALERT_ATTEMPTS` (`12`).
     pub alert_purge_conversation_ids: Vec<String>,
     pub followup_alarm_ms: Option<i64>,
-    /// `true` iff the tenant has no cloud conversations, pending purges, `seal_pending` intents,
+    /// `true` iff the tenant has no cloud conversations, pending purges,
     /// or remaining GC rows (`cloud_idempotency_keys`, `retired_objects`, `object_intents`).
     pub tenant_cloud_empty: bool,
 }
@@ -2567,19 +2157,16 @@ pub fn cloud_purge_backoff_ms(attempts: i64) -> i64 {
         .min(CLOUD_PURGE_MAX_BACKOFF_MS)
 }
 
-/// Atomic `PikaDO` commit transaction for `CloudMaintenance` (`RFC-010` §4.1.3 item 5, `Astra P0-01`).
+/// Atomic `PikaDO` commit transaction for `CloudMaintenance` (`RFC-010` §4.1.3 item 5).
 pub fn cloud_maintenance_commit_tx(
     tx: &mut dyn MetaTx,
     repair_results: &[CloudRepairResult],
     purge_results: &[CloudPurgeResult],
-    seal_reconcile_results: &[CloudSealReconcileResult],
     now_ms: i64,
 ) -> Result<CloudMaintenanceCommitOutcome> {
     let mut repairs_completed = 0usize;
     let mut purges_completed = 0usize;
     let mut purges_failed = 0usize;
-    let mut seals_completed = 0usize;
-    let mut seals_rolled_back = 0usize;
     let mut alert_purge_conversation_ids = Vec::new();
 
     for res in repair_results {
@@ -2649,7 +2236,6 @@ pub fn cloud_maintenance_commit_tx(
                         sql_params!(conversation_id),
                     )?;
                     delete_cloud_model_meta_hints(tx, conversation_id)?;
-                    delete_cloud_seal_pending(tx, conversation_id)?;
                     purges_completed += 1;
                 }
             }
@@ -2710,71 +2296,6 @@ pub fn cloud_maintenance_commit_tx(
         }
     }
 
-    for res in seal_reconcile_results {
-        match res {
-            CloudSealReconcileResult::ConfirmedSealed {
-                conversation_id,
-                manifest,
-            } => {
-                match seal_cloud_conversation(tx, conversation_id, manifest, now_ms) {
-                    Ok(
-                        SealCloudConversationOutcome::Sealed(_)
-                        | SealCloudConversationOutcome::AlreadySealed(_),
-                    ) => {
-                        seals_completed += 1;
-                    }
-                    Ok(
-                        SealCloudConversationOutcome::Deleted { .. }
-                        | SealCloudConversationOutcome::NotFound,
-                    ) => {
-                        delete_cloud_seal_pending(tx, conversation_id)?;
-                    }
-                    Ok(_) | Err(_) => {
-                        // Conservative: never drop `seal_pending` on invalid manifest/conflict.
-                    }
-                }
-            }
-            CloudSealReconcileResult::ConfirmedNotSealed {
-                conversation_id,
-                generation,
-            } => {
-                if let Some(cur) = get_cloud_seal_pending(tx, conversation_id)?
-                    && cur.generation == *generation
-                {
-                    delete_cloud_seal_pending(tx, conversation_id)?;
-                    seals_rolled_back += 1;
-                }
-            }
-            CloudSealReconcileResult::Failed {
-                conversation_id,
-                generation,
-                error,
-            } => {
-                if let Some(mut cur) = get_cloud_seal_pending(tx, conversation_id)?
-                    && cur.generation == *generation
-                {
-                    cur.attempts = cur.attempts.saturating_add(1);
-                    cur.next_reconcile_at = now_ms.saturating_add(
-                        cloud_purge_backoff_ms(cur.attempts).max(CLOUD_SEAL_RECONCILE_LEASE_MS),
-                    );
-                    cur.last_error = Some(cut_bytes(error, MAX_CLOUD_ERROR_BYTES).to_owned());
-                    set_cloud_seal_pending(tx, &cur)?;
-                }
-            }
-            CloudSealReconcileResult::SkippedDisabled {
-                conversation_id,
-                generation,
-            } => {
-                if let Some(mut cur) = get_cloud_seal_pending(tx, conversation_id)?
-                    && cur.generation == *generation
-                {
-                    cur.next_reconcile_at = now_ms.saturating_add(CLOUD_DISABLED_DEFER_MS);
-                    set_cloud_seal_pending(tx, &cur)?;
-                }
-            }
-        }
-    }
-
     let followup_alarm_ms = compute_cloud_followup_alarm_ms(tx, now_ms)?;
     let tenant_cloud_empty = is_tenant_cloud_empty(tx)?;
 
@@ -2782,8 +2303,6 @@ pub fn cloud_maintenance_commit_tx(
         repairs_completed,
         purges_completed,
         purges_failed,
-        seals_completed,
-        seals_rolled_back,
         alert_purge_conversation_ids,
         followup_alarm_ms,
         tenant_cloud_empty,
@@ -2796,21 +2315,18 @@ pub struct CloudDisabledDeferOutcome {
     pub folded_initializing: usize,
     pub deferred_repairs: usize,
     pub deferred_purges: usize,
-    #[serde(default)]
-    pub deferred_seal_reconciles: usize,
     pub next_alarm_ms: i64,
 }
 
 /// Direct `SkippedDisabled` deferral committed in `PikaDO::alarm()` whenever `PIKA_CLOUD_JOBS` is
-/// absent or Cloud purge is disabled (`RFC-010` §4.1.3 item 2, P1-08, `Astra P0-01`):
+/// absent or Cloud purge is disabled (`RFC-010` §4.1.3 item 2, P1-08):
 ///
 /// NEVER extends `init_deadline_ms` on `cloud_conversations` (which would re-open an expired
-/// activation window!) and NEVER clears `cloud:seal_pending:*` protection markers! Instead:
+/// activation window!). Instead:
 /// 1. FIRST folds all expired `initializing` rows (`init_deadline_ms <= now_ms`) into `deleting`
 ///    + `deleted_cloud_conversations` + `withdraw_cloud_archive_stream_tx` + `pending_cloud_purges`.
-/// 2. THEN pushes all due `repair_deadline_ms`, `pending_cloud_purges.next_retry_at`, and
-///    `cloud:seal_pending:*` `next_reconcile_at` forward by `+300_000 ms` with `claim_token = NULL`,
-///    leaving `attempts` unchanged, eliminating `5 s` alarm spin loops.
+/// 2. THEN pushes all due `repair_deadline_ms` and `pending_cloud_purges.next_retry_at` forward by
+///    `+300_000 ms` with `claim_token = NULL`, leaving `attempts` unchanged.
 pub fn defer_due_cloud_maintenance_disabled_tx(
     tx: &mut dyn MetaTx,
     cfg: &EngineConfig,
@@ -2845,19 +2361,10 @@ pub fn defer_due_cloud_maintenance_disabled_tx(
          WHERE next_retry_at <= ?1",
         sql_params!(now_ms, next_alarm_ms),
     )?;
-    let mut deferred_seal_reconciles = 0usize;
-    for mut entry in list_cloud_seal_pending(tx)? {
-        if entry.next_reconcile_at <= now_ms {
-            entry.next_reconcile_at = next_alarm_ms;
-            set_cloud_seal_pending(tx, &entry)?;
-            deferred_seal_reconciles += 1;
-        }
-    }
     Ok(CloudDisabledDeferOutcome {
         folded_initializing,
         deferred_repairs,
         deferred_purges,
-        deferred_seal_reconciles,
         next_alarm_ms,
     })
 }
@@ -2879,37 +2386,25 @@ fn min_future_i64(r: &dyn MetaRead, sql: &str, now_ms: i64) -> Result<Option<i64
 
 /// Queries split due (`<= now_ms`) and future (`> now_ms`) deadlines across `CloudMaintenance`
 /// tables (`cloud_conversations.init_deadline_ms`, `cloud_conversations.repair_deadline_ms`,
-/// `pending_cloud_purges.next_retry_at`, and `cloud:seal_pending:*` `next_reconcile_at`).
+/// and `pending_cloud_purges.next_retry_at`).
 pub fn inspect_cloud_maintenance_deadlines(
     r: &dyn MetaRead,
     now_ms: i64,
 ) -> Result<CloudAlarmDeadlines> {
-    let seal_pending = list_cloud_seal_pending(r)?;
-    let has_due_seal = seal_pending.iter().any(|e| e.next_reconcile_at <= now_ms);
-    let f_seal = seal_pending
-        .iter()
-        .filter(|e| e.next_reconcile_at > now_ms)
-        .map(|e| e.next_reconcile_at)
-        .min();
-
-    let has_due = has_due_seal
-        || r.exists(
-            "SELECT 1 FROM cloud_conversations \
-             WHERE lifecycle_state = 'initializing' AND init_deadline_ms <= ?1 LIMIT 1",
-            sql_params!(now_ms),
-        )?
-        || r.exists(
-            "SELECT 1 FROM cloud_conversations \
-             WHERE lifecycle_state = 'active' AND repair_state = 'pending' \
-               AND repair_deadline_ms <= ?1 \
-               AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'cloud:seal_pending:' || id LIMIT 1) \
-             LIMIT 1",
-            sql_params!(now_ms),
-        )?
-        || r.exists(
-            "SELECT 1 FROM pending_cloud_purges WHERE next_retry_at <= ?1 LIMIT 1",
-            sql_params!(now_ms),
-        )?;
+    let has_due = r.exists(
+        "SELECT 1 FROM cloud_conversations \
+         WHERE lifecycle_state = 'initializing' AND init_deadline_ms <= ?1 LIMIT 1",
+        sql_params!(now_ms),
+    )? || r.exists(
+        "SELECT 1 FROM cloud_conversations \
+         WHERE lifecycle_state = 'active' AND repair_state = 'pending' \
+           AND repair_deadline_ms <= ?1 \
+         LIMIT 1",
+        sql_params!(now_ms),
+    )? || r.exists(
+        "SELECT 1 FROM pending_cloud_purges WHERE next_retry_at <= ?1 LIMIT 1",
+        sql_params!(now_ms),
+    )?;
 
     let f_init = min_future_i64(
         r,
@@ -2921,8 +2416,7 @@ pub fn inspect_cloud_maintenance_deadlines(
         r,
         "SELECT MIN(repair_deadline_ms) FROM cloud_conversations \
          WHERE lifecycle_state = 'active' AND repair_state = 'pending' \
-           AND repair_deadline_ms > ?1 \
-           AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'cloud:seal_pending:' || id LIMIT 1)",
+           AND repair_deadline_ms > ?1",
         now_ms,
     )?;
     let f_purge = min_future_i64(
@@ -2931,7 +2425,7 @@ pub fn inspect_cloud_maintenance_deadlines(
         now_ms,
     )?;
 
-    let next_future_ms = [f_init, f_repair, f_purge, f_seal]
+    let next_future_ms = [f_init, f_repair, f_purge]
         .into_iter()
         .flatten()
         .min();

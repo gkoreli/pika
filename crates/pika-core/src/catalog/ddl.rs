@@ -33,6 +33,7 @@ pub const NON_DERIVED_TABLES: &[&str] = &[
     "telemetry_anomalies",
     "workspaces",
     "node_agents",
+    "agent_reads",
     "bots",
     "bot_automations",
     "bot_webhooks",
@@ -45,6 +46,7 @@ pub const NON_DERIVED_TABLES: &[&str] = &[
     "pending_cloud_purges",
     "cloud_idempotency_keys",
     "cloud_memory_saves",
+    "node_document_access",
 ];
 
 /// Derived projection, rollup, and search index tables rebuilt by `pika reindex`.
@@ -121,6 +123,13 @@ CREATE TABLE IF NOT EXISTS nodes (
     created_at INTEGER NOT NULL,
     last_seen_at INTEGER,
     last_host TEXT
+) WITHOUT ROWID;
+
+-- A row: the agents of this node may read and edit documents. Its own table, because it is newer than `nodes`
+-- and older builds that share the database must keep working.
+CREATE TABLE IF NOT EXISTS node_document_access (
+    node_id TEXT PRIMARY KEY,
+    granted_at INTEGER NOT NULL
 ) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS join_tickets (
@@ -414,6 +423,14 @@ CREATE TABLE IF NOT EXISTS workspaces (
     room_name TEXT NOT NULL UNIQUE,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS agent_reads (
+    node_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    through_turn INTEGER NOT NULL,
+    revision INTEGER NOT NULL UNIQUE,
+    PRIMARY KEY (node_id, agent_id)
 ) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS node_agents (
@@ -1018,6 +1035,7 @@ CREATE INDEX IF NOT EXISTS idx_stream_tool_calls_memory ON stream_tool_calls(sid
 CREATE INDEX IF NOT EXISTS idx_relay_mailbox_session_seq ON relay_mailbox(session_id, seq);
 CREATE INDEX IF NOT EXISTS idx_relay_mailbox_sent_at ON relay_mailbox(sent_at);
 CREATE INDEX IF NOT EXISTS idx_relay_mailbox_room ON relay_mailbox(room);
+CREATE INDEX IF NOT EXISTS idx_relay_room_messages_id ON relay_room_messages(id);
 CREATE INDEX IF NOT EXISTS idx_bot_webhook_deliveries_expires ON bot_webhook_deliveries(expires_at) WHERE status IN ('buffered', 'dispatched');
 CREATE INDEX IF NOT EXISTS idx_segments_object ON segments(object);
 CREATE INDEX IF NOT EXISTS idx_segments_sidecar ON segments(sidecar);

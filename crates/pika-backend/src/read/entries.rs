@@ -647,9 +647,7 @@ fn write_scrubbed_json_string_capped(
 ) -> Result<bool, ReadError> {
     // Check pre-redaction length via decoded_len or char scan when small; for large strings
     // stream via JsonScrubCursor on the standalone quoted JSON string (`O(1)` RAM, zero pre-cut!).
-    let mut cursor = scope
-        .new_json_scrub_cursor(raw_quoted, &NoopHook, true)
-        .map_err(map_mem_pool_err)?;
+    let mut cursor = scope.new_json_scrub_cursor(raw_quoted, &NoopHook, true);
     let mut emitted_chars = 0usize;
     let mut started = false;
     let mut in_escape = false;
@@ -657,9 +655,8 @@ fn write_scrubbed_json_string_capped(
     let mut utf8_rem = 0u8;
 
     out.push(b'"');
-    while let Some(chunk) = scope
-        .next_json_scrub_chunk(&mut cursor, raw_quoted, &NoopHook, 64 * 1024)
-        .map_err(map_mem_pool_err)?
+    while let Some(chunk) =
+        scope.next_json_scrub_chunk(&mut cursor, raw_quoted, &NoopHook, 64 * 1024)
     {
         let mut i = 0usize;
         if !started {
@@ -830,9 +827,8 @@ fn stream_rewrite_large_valid_json(
                 if replaced.chars().nth(MAX_TEXT_FIELD_CHARS).is_some() {
                     *truncated = true;
                 }
-                let scrubbed = sc
-                    .scrub_text_windowed_prefix(&replaced, MAX_TEXT_FIELD_CHARS, None, false)
-                    .map_err(map_mem_pool_err)?;
+                let scrubbed =
+                    sc.scrub_text_windowed_prefix(&replaced, MAX_TEXT_FIELD_CHARS, None, false);
                 write_json_quoted(&scrubbed, out)
                     .map_err(|_| ReadError::new(500, "internal_error"))?;
                 return Ok(());
@@ -844,7 +840,7 @@ fn stream_rewrite_large_valid_json(
                 if dec.chars().nth(MAX_TEXT_FIELD_CHARS).is_some() {
                     *truncated = true;
                 }
-                let scrubbed = sc.apply_text(&dec).map_err(map_mem_pool_err)?;
+                let scrubbed = sc.apply_text(&dec);
                 let cut = cut_chars(&scrubbed, MAX_TEXT_FIELD_CHARS);
                 if cut.len() < scrubbed.len() {
                     *truncated = true;
@@ -1092,7 +1088,7 @@ fn stream_rewrite_large_valid_json(
                         }
                         *first = false;
                         if let Some(sc) = scope {
-                            let scrubbed_key = sc.apply_text(&key).map_err(map_mem_pool_err)?;
+                            let scrubbed_key = sc.apply_text(&key);
                             write_json_quoted(&scrubbed_key, out)
                                 .map_err(|_| ReadError::new(500, "internal_error"))?;
                         } else {
@@ -1183,9 +1179,7 @@ fn write_bounded_preview_string(
         .map_err(map_mem_pool_err)?;
         write_json_quoted(&preview, out).map_err(|_| ReadError::new(500, "internal_error"))?;
     } else if let Some(sc) = scope {
-        let scrubbed = sc
-            .scrub_text_windowed_prefix(text, MAX_ENTRY_PREVIEW_BYTES, None, false)
-            .map_err(map_mem_pool_err)?;
+        let scrubbed = sc.scrub_text_windowed_prefix(text, MAX_ENTRY_PREVIEW_BYTES, None, false);
         let cut = cut_bytes(&scrubbed, MAX_ENTRY_PREVIEW_BYTES);
         write_json_quoted(cut, out).map_err(|_| ReadError::new(500, "internal_error"))?;
     } else {
@@ -1264,7 +1258,7 @@ fn serialize_single_entry(
             });
             let tr = if let Some(sc) = redact_scope {
                 let pre = oversized_strings(&val);
-                sc.apply_value(&mut val).map_err(map_mem_pool_err)?;
+                sc.apply_value(&mut val);
                 let post = truncate_strings(&mut val);
                 pre || post
             } else {
@@ -1518,7 +1512,7 @@ pub async fn handle_session_entries_bytes_with_pin<M: ReadPinMeta, O: Objects>(
                 pass1_truncated = true;
                 return Err(CoreError::BadRequest(BUDGET_STOP_SENTINEL.into()));
             }
-            redact_scope.discover(text)?;
+            redact_scope.discover(text);
             pass1_count += 1;
             pass1_est_bytes = pass1_est_bytes.saturating_add(est);
             page_end_seq = Some(seq);
@@ -1532,7 +1526,6 @@ pub async fn handle_session_entries_bytes_with_pin<M: ReadPinMeta, O: Objects>(
     {
         return Err(map_mem_pool_err(e));
     }
-    redact_scope.check_limit().map_err(map_mem_pool_err)?;
 
     let Some(end_seq) = page_end_seq else {
         return Ok(br#"{"items":[]}"#.to_vec());
@@ -1681,10 +1674,9 @@ impl PreparedRawStream {
                 *pos = end;
                 Ok(Some(slice))
             }
-            RawStreamCursor::Json(cur) => self
+            RawStreamCursor::Json(cur) => Ok(self
                 .scope
-                .next_json_scrub_chunk(cur, &self.raw_str, &self.hook, cap)
-                .map_err(map_mem_pool_err),
+                .next_json_scrub_chunk(cur, &self.raw_str, &self.hook, cap)),
         }
     }
 
@@ -1716,7 +1708,7 @@ fn can_fast_path_owner_omit_memory(raw_str: &str, memory_calls: &BTreeSet<String
 }
 
 /// Prepares an owned `'static` pull-streamable `/raw` response (runs Pass-1 discovery BEFORE HTTP `200`,
-/// failing closed on `ScopeLimitExceeded`, `NotFound`, or `MemPoolBusy`).
+/// failing on `NotFound` or `MemPoolBusy`).
 #[allow(clippy::too_many_arguments)]
 pub async fn prepare_session_raw_stream<M: ReadPinMeta, O: Objects>(
     pin: &ReadPin,
@@ -1764,9 +1756,7 @@ pub async fn prepare_session_raw_stream<M: ReadPinMeta, O: Objects>(
             });
         }
         let dummy_scope = PikaScope::new();
-        let cursor = dummy_scope
-            .new_json_scrub_cursor(&raw_str, &hook, false)
-            .map_err(map_mem_pool_err)?;
+        let cursor = dummy_scope.new_json_scrub_cursor(&raw_str, &hook, false);
         return Ok(PreparedRawStream {
             raw_str,
             scope: dummy_scope,
@@ -1778,11 +1768,8 @@ pub async fn prepare_session_raw_stream<M: ReadPinMeta, O: Objects>(
 
     let hook = OwnedPikaOmitMemoryHook::with_arena(mem_arc, Arc::new(pin.arena_calls.clone()));
     let mut redact_scope = PikaScope::new();
-    redact_scope.discover(&raw_str).map_err(map_mem_pool_err)?;
-    redact_scope.check_limit().map_err(map_mem_pool_err)?;
-    let cursor = redact_scope
-        .new_json_scrub_cursor(&raw_str, &hook, true)
-        .map_err(map_mem_pool_err)?;
+    redact_scope.discover(&raw_str);
+    let cursor = redact_scope.new_json_scrub_cursor(&raw_str, &hook, true);
     Ok(PreparedRawStream {
         raw_str,
         scope: redact_scope,

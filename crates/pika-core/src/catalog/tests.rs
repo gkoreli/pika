@@ -32,12 +32,13 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         .unwrap();
 
     let expected = [
-        // 43 non-derived state tables
+        // 45 non-derived state tables
         "settings",
         "auth_sessions",
         "pkce_codes",
         "rate_limits",
         "nodes",
+        "node_document_access",
         "join_tickets",
         "pending_node_deletes",
         "deleted_streams",
@@ -64,6 +65,7 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "telemetry_anomalies",
         "workspaces",
         "node_agents",
+        "agent_reads",
         "bots",
         "bot_automations",
         "bot_webhooks",
@@ -105,8 +107,8 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "object_intents",
         "retired_objects",
     ];
-    assert_eq!(expected.len(), 70);
-    assert_eq!(NON_DERIVED_TABLES.len(), 43);
+    assert_eq!(expected.len(), 72);
+    assert_eq!(NON_DERIVED_TABLES.len(), 45);
     for name in expected {
         assert!(tables.contains(name), "missing table {name}");
     }
@@ -129,7 +131,7 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
     ] {
         assert!(!tables.contains(removed), "legacy table {removed} must be removed");
     }
-    assert_eq!(tables.len(), 70);
+    assert_eq!(tables.len(), 72);
     // Non-derived and reindex-clear manifests must be strictly disjoint.
     let non_derived_set: BTreeSet<&str> = NON_DERIVED_TABLES.iter().copied().collect();
     for derived in REINDEX_CLEAR_TABLES {
@@ -141,6 +143,7 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
     for required_non_derived in [
         "workspaces",
         "node_agents",
+        "agent_reads",
         "projects",
         "pkce_codes",
         "rate_limits",
@@ -158,6 +161,7 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "pending_cloud_purges",
         "cloud_idempotency_keys",
         "cloud_memory_saves",
+        "node_document_access",
     ] {
         assert!(non_derived_set.contains(required_non_derived));
     }
@@ -219,6 +223,7 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "idx_relay_mailbox_session_seq",
         "idx_relay_mailbox_sent_at",
         "idx_relay_mailbox_room",
+        "idx_relay_room_messages_id",
         "idx_bot_webhook_deliveries_expires",
         "idx_segments_object",
         "idx_segments_sidecar",

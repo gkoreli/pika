@@ -160,12 +160,10 @@ pub enum CoreError {
     /// mapped to `503 service_unavailable` + `Retry-After: 1` publicly without forcing `FlushHot`).
     CatalogRevConflict(String),
     MemPoolBusy(String),
-    ScopeLimitExceeded(String),
     BadRequest(String),
     Forbidden(String),
     StaleArchiveEpoch(String),
     ConversationSealed(String),
-    ConversationSealPending(String),
     CloudSessionActive { conversation_id: String },
     Internal(anyhow::Error),
 }
@@ -179,7 +177,6 @@ impl CoreError {
             Self::Conflict(_)
             | Self::StaleArchiveEpoch(_)
             | Self::ConversationSealed(_)
-            | Self::ConversationSealPending(_)
             | Self::CloudSessionActive { .. } => 409,
             Self::NotFound(_) => 404,
             Self::Forbidden(_) => 403,
@@ -187,8 +184,7 @@ impl CoreError {
             | Self::BusySearch(_)
             | Self::CatalogRevConflict(_)
             | Self::StorageInconsistency(_)
-            | Self::MemPoolBusy(_)
-            | Self::ScopeLimitExceeded(_) => 503,
+            | Self::MemPoolBusy(_) => 503,
             Self::BadRequest(_) => 400,
             Self::Internal(_) => 500,
         }
@@ -206,12 +202,10 @@ impl fmt::Display for CoreError {
             Self::BusySearch(msg) => write!(f, "search busy: {msg}"),
             Self::CatalogRevConflict(msg) => write!(f, "catalog rev conflict: {msg}"),
             Self::MemPoolBusy(msg) => write!(f, "memory pool busy: {msg}"),
-            Self::ScopeLimitExceeded(msg) => write!(f, "redaction scope limit exceeded: {msg}"),
             Self::BadRequest(msg) => write!(f, "bad request: {msg}"),
             Self::Forbidden(msg) => write!(f, "forbidden: {msg}"),
             Self::StaleArchiveEpoch(msg) => write!(f, "stale archive epoch: {msg}"),
             Self::ConversationSealed(msg) => write!(f, "conversation sealed: {msg}"),
-            Self::ConversationSealPending(msg) => write!(f, "conversation seal pending: {msg}"),
             Self::CloudSessionActive { conversation_id } => {
                 write!(f, "cloud session active: {conversation_id}")
             }
@@ -252,7 +246,6 @@ impl From<StoreError> for CoreError {
             StoreError::InvalidInput(msg) => Self::BadRequest(msg),
             StoreError::Unavailable(msg) => Self::ServiceUnavailable(msg),
             StoreError::MemPoolBusy(msg) => Self::MemPoolBusy(msg),
-            StoreError::ScopeLimitExceeded(msg) => Self::ScopeLimitExceeded(msg),
             StoreError::Io(err) => Self::Internal(err),
         }
     }

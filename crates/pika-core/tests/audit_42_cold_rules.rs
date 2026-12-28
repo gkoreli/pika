@@ -90,7 +90,7 @@ fn audit_42_first_use_of_the_rules_fits_its_memory() {
         drop(extracted);
 
         let mut scope = PikaScope::new();
-        scope.discover(&line).unwrap();
+        scope.discover(&line);
         let mut out = LeakCheck { values: &values, seen: Vec::with_capacity(32 * 1024), written: 0, markers: 0 };
         scope.scrub_line_streaming(&line, &BTreeSet::new(), &mut out).unwrap();
         // the text is one string, of which the head is shown

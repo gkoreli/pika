@@ -28,10 +28,11 @@ pub fn secret_name(name: &str) -> bool {
 /// What `_KEY` ends the name of when that is for finding something, or for everyone. [`credential_words`] knows more.
 const PLAIN_KEYS: &[&str] = &["public", "publishable", "primary", "foreign", "storage", "pane"];
 
-/// Says only the end of a name tells that it holds a secret: SERVICE_X_KEY in upper case, pass, db_pass.
+/// Says only the end of a name tells that it holds a secret: SERVICE_X_KEY in upper case, pass, db_pass,
+/// or a bare `auth` field (Docker config.json).
 fn named_by_its_end(name: &str) -> bool {
     let key = name.ends_with("_KEY") && !name.bytes().any(|c| c.is_ascii_lowercase());
-    name == "pass" || name.ends_with("_pass") || name.ends_with("_PASS") || key && {
+    name == "pass" || name.ends_with("_pass") || name.ends_with("_PASS") || name.eq_ignore_ascii_case("auth") || key && {
         let words = name_words(name.as_bytes());
         credential_words(&words) && !words.iter().any(|w| PLAIN_KEYS.contains(&w.as_str()))
     }
@@ -39,7 +40,7 @@ fn named_by_its_end(name: &str) -> bool {
 
 /// Of a [`secret_name`], whether the value has a say too.
 pub(super) fn judged_by_value(name: &str) -> bool {
-    name.eq_ignore_ascii_case("key") || !NAME.is_match(name)
+    name.eq_ignore_ascii_case("key") || name.eq_ignore_ascii_case("auth") || !NAME.is_match(name)
 }
 
 /// Whether `v` can be the secret of a name that only its end tells. Code has names, versions and paths in a `_KEY`.
@@ -71,7 +72,15 @@ pub(super) fn image_url_end(s: &str) -> Option<usize> {
 /// A bare key is often a map key. Use the assignment rule's strict predicate in JSON too. `visit_in` keeps
 /// replacement values explicitly, so fields replaced during discovery cannot consume another string's spans.
 pub fn secret_field(key: &str, s: &str) -> bool {
-    let judge = || if key.eq_ignore_ascii_case("key") { bare_key(s) } else { value_of_ending(key, s) };
+    let judge = || {
+        if key.eq_ignore_ascii_case("key") {
+            bare_key(s)
+        } else if key.eq_ignore_ascii_case("auth") {
+            s.len() >= 8 && basic_value(s)
+        } else {
+            value_of_ending(key, s)
+        }
+    };
     secret_name(key) && (!judged_by_value(key) || judge())
 }
 
@@ -154,6 +163,7 @@ const SECRET_NAMES: &[(&str, &str)] = &[
     ("access[_-]?key", "key"),
     ("private[_-]?key", "key"),
     ("priv[_-]?key", "key"),
+    ("client[_-]?key", "key"),
     ("credential", "credential"),
 ];
 
@@ -294,8 +304,8 @@ pub(super) fn key_at(s: &str, a: usize, b: usize) -> bool {
     if v.len() < 6 || !v.bytes().all(|c| c.is_ascii_digit()) {
         return false;
     }
-    let before = s[..a].trim_end_matches([' ', '\t', '"', '\'', '“', '「', '\\']);
-    let after = s[b..].trim_start_matches([' ', '\t']);
+    let before = s[floor_char_boundary(s, a.saturating_sub(64))..a].trim_end_matches([' ', '\t', '"', '\'', '“', '「', '\\']);
+    let after = s[b..floor_char_boundary(s, b.saturating_add(64))].trim_start_matches([' ', '\t']);
     KEY_SEPARATORS.iter().any(|c| before.ends_with(c)) && !QUANTITY_UNITS.iter().any(|u| after.starts_with(u))
 }
 
@@ -316,12 +326,14 @@ fn not_code(s: &str, a: usize, b: usize) -> bool {
     if !IDENT_PATH.is_match(&s[a..b]) {
         return true;
     }
-    let rest = s[b..].trim_start_matches([' ', '\t']);
+    let after = &s[b..floor_char_boundary(s, b.saturating_add(256))];
+    let rest = after.trim_start_matches([' ', '\t']);
     if rest.starts_with('(') {
         return false;
     }
     let quoted = a > 0 && matches!(s.as_bytes()[a - 1], b'"' | b'\'');
-    if quoted || !s[..a].trim_end_matches([' ', '\t']).ends_with(':') {
+    let before = &s[floor_char_boundary(s, a.saturating_sub(256))..a];
+    if quoted || !before.trim_end_matches([' ', '\t']).ends_with(':') {
         return true;
     }
     rest.bytes().next().is_none_or(|c| !b";,)}]|?&<>".contains(&c))
@@ -333,7 +345,9 @@ fn not_code(s: &str, a: usize, b: usize) -> bool {
 pub(super) fn hidden_in_url(s: &str, a: usize, b: usize) -> bool {
     let bytes = s.as_bytes();
     let pw = &s[a..b];
-    let Some(i) = s[..a].rfind("//") else { return true };
+    let back = floor_char_boundary(s, a.saturating_sub(512));
+    let Some(rel) = s[back..a].rfind("//") else { return true };
+    let i = back + rel;
     if bytes[a - 1] != b':' {
         return true;
     }
@@ -341,7 +355,7 @@ pub(super) fn hidden_in_url(s: &str, a: usize, b: usize) -> bool {
         return false; // the user name
     }
     // the host and the path, to the URL's end or as far as an address goes that has the password in it
-    let most = floor_char_boundary(s, b + 1 + 4096 + pw.len());
+    let most = floor_char_boundary(s, b + 1 + 512 + pw.len());
     let mut end = b + 1;
     while end < most && !b" \t\r\n\"'<>`\\)]}".contains(&bytes[end]) {
         end += 1;
@@ -410,8 +424,9 @@ fn skill_name(s: &str, a: usize, b: usize) -> bool {
     if a < 2 || bytes[a - 1] != b':' || !SKILL_SLUG.is_match(&s[a..b]) || not_a_slug(&s[a..b]) {
         return false;
     }
+    let limit = a.saturating_sub(128);
     let mut i = a - 1;
-    while i > 0 && (bytes[i - 1].is_ascii_lowercase() || bytes[i - 1].is_ascii_digit() || bytes[i - 1] == b'-') {
+    while i > limit && (bytes[i - 1].is_ascii_lowercase() || bytes[i - 1].is_ascii_digit() || bytes[i - 1] == b'-') {
         i -= 1;
     }
     i < a - 1
@@ -439,19 +454,20 @@ const SOURCE_EXT: &[&str] = &[
 /// The `(start, end)` of the identifier immediately before `:` or `=` preceding `s[at]`.
 fn field_name_before(s: &[u8], at: usize) -> Option<(usize, usize)> {
     let space = |c: u8| b" \t\"'\\".contains(&c);
+    let limit = at.saturating_sub(512);
     let mut i = at;
-    while i > 0 && space(s[i - 1]) {
+    while i > limit && space(s[i - 1]) {
         i -= 1;
     }
-    if i == 0 || s[i - 1] != b':' && s[i - 1] != b'=' {
+    if i <= limit || s[i - 1] != b':' && s[i - 1] != b'=' {
         return None;
     }
     i -= 1;
-    while i > 0 && space(s[i - 1]) {
+    while i > limit && space(s[i - 1]) {
         i -= 1;
     }
     let end = i;
-    while i > 0 && (s[i - 1].is_ascii_alphanumeric() || b"_.-".contains(&s[i - 1])) {
+    while i > limit && (s[i - 1].is_ascii_alphanumeric() || b"_.-".contains(&s[i - 1])) {
         i -= 1;
     }
     (i < end).then_some((i, end))
@@ -588,10 +604,12 @@ fn id_around(s: &[u8], a: usize, b: usize) -> Option<(usize, usize)> {
         return Some((a, b));
     }
     let (mut l, mut r) = (a, b);
-    while l > 0 && hex_or_hyphen(s[l - 1]) {
+    let left_limit = a.saturating_sub(128);
+    let right_limit = b.saturating_add(128).min(s.len());
+    while l > left_limit && hex_or_hyphen(s[l - 1]) {
         l -= 1;
     }
-    while r < s.len() && hex_or_hyphen(s[r]) {
+    while r < right_limit && hex_or_hyphen(s[r]) {
         r += 1;
     }
     while l < r && s[l] == b'-' {
@@ -775,7 +793,8 @@ pub(super) fn header_at(s: &str, a: usize, b: usize) -> bool {
 
 /// The words of the flag before the argument at `s[at]`: --db-password is db, password.
 fn flag_words(s: &str, at: usize) -> Option<Vec<String>> {
-    let before = s[..at].trim_end_matches(['"', '\'', '\\']);
+    let from = floor_char_boundary(s, at.saturating_sub(256));
+    let before = s[from..at].trim_end_matches(['"', '\'', '\\']);
     let flag = before.trim_end_matches([' ', '\t']);
     let name = flag.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_')).next()?;
     (flag.len() < before.len() && name.starts_with('-')).then(|| name_words(name.as_bytes()))

@@ -28,6 +28,9 @@ pub struct AuthNodeResp {
     pub node_id: String,
     pub name: String,
     pub read_access: bool,
+    /// Absent from an older `PikaDO` during a deploy, which then counts as not allowed.
+    #[serde(default)]
+    pub document_access: bool,
 }
 
 pub fn do_auth_node<M: Meta>(meta: &M, req: &AuthNodeReq) -> Result<AuthNodeResp, AuthError> {
@@ -35,10 +38,14 @@ pub fn do_auth_node<M: Meta>(meta: &M, req: &AuthNodeReq) -> Result<AuthNodeResp
     if req.require_read_access && !node.read_access {
         return Err(AuthError::new(403, "read_access_denied"));
     }
+    let document_access = meta
+        .read(|r| catalog::node_has_document_access(r, &node.node_id))
+        .map_err(|_| AuthError::new(500, "internal_error"))?;
     Ok(AuthNodeResp {
         node_id: node.node_id,
         name: node.name,
         read_access: node.read_access,
+        document_access,
     })
 }
 

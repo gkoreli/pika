@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use pika_core::catalog::{
-    delete_node_channel, delete_pending_node_delete, get_node_channel, upsert_node_channel,
+    delete_node_channel, delete_pending_node_delete, get_node_channel, set_node_document_access,
+    upsert_node_channel,
 };
 use pika_core::sql_params;
 use pika_core::traits::{Clock, IdGen, Meta, MetaReadExt};
@@ -47,7 +48,8 @@ fn build_nodes_list_json<M: Meta>(
     }
     let mut items = meta.read(|tx| {
         let rows = tx.query(
-            "SELECT id, name, last_host, public_key, last_seen_at, read_access FROM nodes LIMIT 500",
+            "SELECT id, name, last_host, public_key, last_seen_at, read_access, \
+             EXISTS (SELECT 1 FROM node_document_access d WHERE d.node_id = nodes.id) FROM nodes LIMIT 500",
             &[],
         )?;
         let mut out = Vec::with_capacity(rows.len());
@@ -58,6 +60,7 @@ fn build_nodes_list_json<M: Meta>(
             let public_key = r.get_opt_str(3)?.map(str::to_owned);
             let last_seen_at = r.get_opt_i64(4)?;
             let read_access = r.get_bool(5)?;
+            let document_access = r.get_bool(6)?;
             let connected_at = online_by_node.get(&id).copied();
             let online = connected_at.is_some();
             let mut obj = json!({
@@ -65,6 +68,7 @@ fn build_nodes_list_json<M: Meta>(
                 "name": name,
                 "online": online,
                 "readAccess": read_access,
+                "documentAccess": document_access,
             });
             set_opt(&mut obj, "host", host);
             set_opt(&mut obj, "publicKey", public_key);
@@ -667,6 +671,7 @@ pub fn http_node_delete_at<M: Meta>(
         for pk in &affected_pks {
             reconcile_project_room_tx(tx, &crate::platform::CryptoIdGen, pk, now_ms)?;
         }
+        set_node_document_access(tx, node_id, false, now_ms)?;
         tx.execute("DELETE FROM nodes WHERE id = ?1", sql_params!(node_id))?;
         Ok(Some(hash))
     })
