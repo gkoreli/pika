@@ -6,6 +6,7 @@ import { join } from "node:path";
 import type { BrowserWindow, MessageChannelMain, MessagePortMain, Session, WebContents } from "electron";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocketServer } from "ws";
+import { FRAME_HEADERS } from "../../../web/src/documents/modes/web/policy";
 
 const electronMocks = vi.hoisted(() => {
 	const openExternalMock = vi.fn(async () => {});
@@ -377,6 +378,26 @@ describe("Update origin guard & URL/navigation security filters", () => {
 });
 
 describe("app://pika protocol & SPA fallback", () => {
+	it("serves the web document frame with its own policy, and nothing else with it", async () => {
+		const dist = makeTempDir("pika-doc-frame-");
+		writeFileSync(join(dist, "index.html"), "<!doctype html><html><head></head><body>app</body></html>");
+		const cfg = () => ({ origin: "https://pika.example.com", basePath: "/", paired: true });
+		const get = (path: string) => handleAppProtocolRequest(new Request(`app://pika${path}`), dist, cfg);
+		// Without the file: an error, never the app in the frame.
+		expect((await get("/doc-frame.html")).status).toBe(404);
+		const file = "<!doctype html><html><head></head><body>frame</body></html>";
+		writeFileSync(join(dist, "doc-frame.html"), file);
+		const frame = await get("/doc-frame.html");
+		expect(frame.status).toBe(200);
+		expect(await frame.text()).toBe(file);
+		for (const [name, value] of Object.entries(FRAME_HEADERS)) expect(frame.headers.get(name)).toBe(value);
+		for (const path of ["/", "/doc-frame", "/doc-frame.html/", "/x/doc-frame.html"]) {
+			const other = await get(path);
+			expect(other.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
+			expect(other.headers.get("connection-allowlist")).toBeNull();
+		}
+	});
+
 	it("serves assets, 404s missing /assets/*, prevents path traversal, and injects desktop meta on SPA fallback", async () => {
 		const dist = makeTempDir("pika-dist-");
 		mkdirSync(join(dist, "assets"), { recursive: true });

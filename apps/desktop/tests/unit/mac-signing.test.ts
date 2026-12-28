@@ -84,6 +84,8 @@ interface BuildMacModule {
 		appRoot?: string;
 		repoRoot?: string;
 		arch?: string;
+		platform?: string;
+		hostPlatform?: string;
 		env?: EnvMap;
 		execFile?: (file: string, args: string[], opts: Record<string, unknown>) => unknown;
 	}) => { staged: boolean; stageDir: string; cliPath: string; cleanup: () => void };
@@ -802,7 +804,7 @@ describe("entitlements.mac.plist and electron-builder configs", () => {
 			const protocolShimDir = join(dir, "node_modules", "@pika", "protocol");
 			expect(
 				buildMac.writeWorkspacePackageShim({ pkgName: "@pika/protocol", stagedPkgDir: resolve(repoRoot, "packages", "protocol"), shimDir: protocolShimDir, relativePackagesDir: "protocol" }),
-			).toEqual({ ".": "./index.mjs", "./protocol": "./protocol.mjs", "./crypto": "./crypto.mjs" });
+			).toEqual({ ".": "./index.mjs", "./protocol": "./protocol.mjs", "./crypto": "./crypto.mjs", "./qr": "./qr.mjs" });
 			expect(readFileSync(join(protocolShimDir, "index.mjs"), "utf8")).toBe('export * from "../../../packages/protocol/src/index.ts";\n');
 
 			const customPkgDir = join(dir, "packages", "custom");
@@ -816,55 +818,149 @@ describe("entitlements.mac.plist and electron-builder configs", () => {
 		});
 	});
 
-	it("retries stagePikaNodeRuntime with --prefer-offline after resetting partial files from a failed --offline deploy and preserves stderr on failure", () => {
+	it("stages pika-node with frozen-lockfile install, retries --offline with --prefer-offline, preserves stderr, and rejects wrong package versions", () => {
 		withTempDir("pika-mac-stage-fallback-", (dir) => {
 			const repoRoot = join(dir, "repo");
 			const appRoot = join(dir, "app");
-			mkdirSync(join(repoRoot, "packages", "pika-node"), { recursive: true });
-			writeFileSync(join(repoRoot, "packages", "pika-node", "package.json"), JSON.stringify({ name: "@pika/node", version: "0.3.0" }));
+			mkdirSync(join(repoRoot, "packages", "pika-node", "src"), { recursive: true });
+			writeFileSync(join(repoRoot, "package.json"), JSON.stringify({ name: "pika-root", private: true }));
+			writeFileSync(join(repoRoot, "pnpm-workspace.yaml"), 'packages:\n  - "packages/*"\n  - "apps/*"\n');
+			writeFileSync(
+				join(repoRoot, "pnpm-lock.yaml"),
+				[
+					"lockfileVersion: '9.0'",
+					"",
+					"importers:",
+					"  .: {}",
+					"  apps/web:",
+					"    dependencies:",
+					"      monaco-editor:",
+					"        specifier: 0.50.0",
+					"        version: 0.50.0",
+					"  packages/pika-node:",
+					"    dependencies:",
+					"      '@pika/protocol':",
+					"        specifier: workspace:*",
+					"        version: link:../protocol",
+					"      '@pika/agent-modules':",
+					"        specifier: workspace:*",
+					"        version: link:../agent-modules",
+					"      ws:",
+					"        specifier: ^8.23.1",
+					"        version: 8.23.1",
+					"  packages/protocol: {}",
+					"  packages/agent-modules: {}",
+					"",
+					"snapshots:",
+					"  monaco-editor@0.50.0: {}",
+					"  ws@8.23.1: {}",
+					"",
+				].join("\n"),
+			);
+			writeFileSync(
+				join(repoRoot, "packages", "pika-node", "package.json"),
+				JSON.stringify({
+					name: "@pika/node",
+					version: "0.3.0",
+					dependencies: { "@pika/protocol": "workspace:*", "@pika/agent-modules": "workspace:*", ws: "^8.23.1" },
+				}),
+			);
+			writeFileSync(join(repoRoot, "packages", "pika-node", "src", "cli.ts"), "export {};\n");
 			mkdirSync(join(repoRoot, "packages", "protocol"), { recursive: true });
 			writeFileSync(join(repoRoot, "packages", "protocol", "package.json"), JSON.stringify({ name: "@pika/protocol", version: "0.3.0", exports: { ".": "./src/index.ts" } }));
 			mkdirSync(join(repoRoot, "packages", "agent-modules"), { recursive: true });
 			writeFileSync(join(repoRoot, "packages", "agent-modules", "package.json"), JSON.stringify({ name: "@pika/agent-modules", version: "0.3.0", exports: { "./manifest": "./manifest.ts" } }));
+			mkdirSync(join(repoRoot, "packages", "docs-text", "src"), { recursive: true });
+			for (const file of readdirSync(resolve(desktopRoot, "../../packages/docs-text/src"))) {
+				if (file.endsWith(".ts")) writeFileSync(join(repoRoot, "packages", "docs-text", "src", file), file);
+			}
 			mkdirSync(appRoot, { recursive: true });
 
-			const calls: string[][] = [];
+			const calls: { args: string[]; cwd: string }[] = [];
 			const staged = buildMac.stagePikaNodeRuntime({
 				appRoot,
 				repoRoot,
 				arch: "arm64",
+				hostPlatform: "darwin-arm64",
 				env: { PIKA_SKIP_STAGE_SMOKE: "1" },
-				execFile: (_bin, args) => {
-					calls.push([...args]);
-					const targetDir = args[args.length - 1]!;
+				execFile: (_bin, args, opts) => {
+					const cwd = (opts as { cwd: string }).cwd;
+					calls.push({ args: [...args], cwd });
 					if (args.includes("--offline")) {
-						writeFileSync(join(targetDir, "partial.tmp"), "dirty");
+						mkdirSync(join(cwd, "node_modules", "partial"), { recursive: true });
 						const err = new Error("Command failed") as Error & { stderr?: string };
 						err.stderr = "ERR_PNPM_NO_OFFLINE_META";
 						throw err;
 					}
-					expect(readdirSync(targetDir)).toEqual([]);
-					mkdirSync(join(targetDir, "node_modules"), { recursive: true });
-					mkdirSync(join(targetDir, "src"), { recursive: true });
-					writeFileSync(join(targetDir, "package.json"), JSON.stringify({ name: "@pika/node", version: "0.3.0" }));
-					writeFileSync(join(targetDir, "src", "cli.ts"), "export {};\n");
+					expect(existsSync(join(cwd, "node_modules"))).toBe(false);
+					expect(readFileSync(join(cwd, "pnpm-lock.yaml"), "utf8")).not.toContain("apps/web:");
+					mkdirSync(join(cwd, "node_modules", "ws"), { recursive: true });
+					writeFileSync(join(cwd, "node_modules", "ws", "package.json"), JSON.stringify({ name: "ws", version: "8.23.1" }));
 				},
 			});
 			try {
 				expect(staged.staged).toBe(true);
 				expect(calls).toHaveLength(2);
-				expect(calls[0]).toContain("--offline");
-				expect(calls[1]).toContain("--prefer-offline");
+				expect(calls[0]!.args).toEqual(expect.arrayContaining(["install", "--frozen-lockfile", "--prod", "--config.node-linker=hoisted", "--offline"]));
+				expect(calls[1]!.args).toEqual(expect.arrayContaining(["install", "--frozen-lockfile", "--prod", "--config.node-linker=hoisted", "--prefer-offline"]));
 				expect(existsSync(staged.cliPath)).toBe(true);
+				expect(readFileSync(join(staged.stageDir, "packages", "docs-text", "src", "local-images.ts"), "utf8")).toBe("local-images.ts");
 			} finally {
 				staged.cleanup();
 			}
+
+			// Lockfile mismatch fails immediately without retrying online.
+			let lockMismatchCalls = 0;
+			expect(() =>
+				buildMac.stagePikaNodeRuntime({
+					appRoot,
+					repoRoot,
+					arch: "arm64",
+					hostPlatform: "darwin-arm64",
+					env: { PIKA_SKIP_STAGE_SMOKE: "1" },
+					execFile: () => {
+						lockMismatchCalls += 1;
+						const err = new Error("Command failed") as Error & { stderr?: string };
+						err.stderr = "ERR_PNPM_OUTDATED_LOCKFILE Cannot install with frozen-lockfile";
+						throw err;
+					},
+				}),
+			).toThrow(/ERR_PNPM_OUTDATED_LOCKFILE/);
+			expect(lockMismatchCalls).toBe(1);
+
+			// Wrong installed version in staged node_modules stops packing and names the package.
+			expect(() =>
+				buildMac.stagePikaNodeRuntime({
+					appRoot,
+					repoRoot,
+					arch: "arm64",
+					hostPlatform: "darwin-arm64",
+					env: { PIKA_SKIP_STAGE_SMOKE: "1" },
+					execFile: (_bin, _args, opts) => {
+						const cwd = (opts as { cwd: string }).cwd;
+						mkdirSync(join(cwd, "node_modules", "ws"), { recursive: true });
+						writeFileSync(join(cwd, "node_modules", "ws", "package.json"), JSON.stringify({ name: "ws", version: "8.99.0" }));
+					},
+				}),
+			).toThrow(/ws.*8\.99\.0.*8\.23\.1/);
+
+			// Foreign target platform is refused cleanly.
+			expect(() =>
+				buildMac.stagePikaNodeRuntime({
+					appRoot,
+					repoRoot,
+					arch: "x64",
+					hostPlatform: "darwin-arm64",
+					env: { PIKA_SKIP_STAGE_SMOKE: "1" },
+				}),
+			).toThrow(/Cannot pack pika-node for darwin-x64 on host darwin-arm64/);
 
 			expect(() =>
 				buildMac.stagePikaNodeRuntime({
 					appRoot,
 					repoRoot,
 					arch: "arm64",
+					hostPlatform: "darwin-arm64",
 					env: { PIKA_SKIP_STAGE_SMOKE: "1" },
 					execFile: () => {
 						const err = new Error("Command failed") as Error & { stderr?: string };

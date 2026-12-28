@@ -16,6 +16,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { assertMatchingHostPlatform, stageLockedNodeRuntime } from "./stage-locked-node.mjs";
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(scriptDir, "..");
@@ -307,60 +308,6 @@ function removeMatchingEntries(rootDir, predicate) {
 	}
 }
 
-/**
- * Writes symlink-free `.mjs` re-export shims under `node_modules/@pika/<pkg>` mirroring every
- * subpath in the staged workspace package's `package.json` `exports` map so Node 22.19+ native
- * TypeScript stripping resolves `.ts` sources placed under `packages/<dir>/` in any clean directory.
- */
-function writeWorkspacePackageShim({ pkgName, stagedPkgDir, shimDir, relativePackagesDir }) {
-	const rawPkg = JSON.parse(fs.readFileSync(path.join(stagedPkgDir, "package.json"), "utf8"));
-	const rawExports =
-		typeof rawPkg.exports === "string"
-			? { ".": rawPkg.exports }
-			: rawPkg.exports && typeof rawPkg.exports === "object"
-				? rawPkg.exports
-				: { ".": "./src/index.ts" };
-	const shimExports = {};
-	fs.mkdirSync(shimDir, { recursive: true });
-
-	for (const [subpath, targetSpec] of Object.entries(rawExports)) {
-		const target =
-			typeof targetSpec === "string"
-				? targetSpec
-				: targetSpec && typeof targetSpec === "object"
-					? (targetSpec.import ?? targetSpec.default)
-					: null;
-		if (typeof target !== "string" || target.length === 0) continue;
-
-		const cleanSubpath = subpath === "." ? "index" : subpath.replace(/^\.\//, "");
-		const shimRelPath = `./${cleanSubpath}.mjs`;
-		const shimAbsPath = path.join(shimDir, `${cleanSubpath}.mjs`);
-		const depth = cleanSubpath.split("/").length - 1;
-		const up = "../".repeat(3 + depth);
-		const normalizedTarget = target.replace(/^\.\//, "");
-
-		fs.mkdirSync(path.dirname(shimAbsPath), { recursive: true });
-		fs.writeFileSync(shimAbsPath, `export * from "${up}packages/${relativePackagesDir}/${normalizedTarget}";\n`, "utf8");
-		shimExports[subpath] = shimRelPath;
-	}
-
-	fs.writeFileSync(
-		path.join(shimDir, "package.json"),
-		`${JSON.stringify(
-			{
-				name: pkgName,
-				version: typeof rawPkg.version === "string" ? rawPkg.version : "0.9.1",
-				private: true,
-				type: "module",
-				exports: shimExports,
-			},
-			null,
-			2,
-		)}\n`,
-		"utf8",
-	);
-}
-
 function pruneStagedRuntime(stageDir, platform) {
 	const [targetOs = process.platform, targetArch = process.arch] = platform.split("-");
 	const targetKey = `${targetOs}-${targetArch}`;
@@ -423,97 +370,31 @@ function pruneStagedRuntime(stageDir, platform) {
 	removeMatchingEntries(nodeModulesDir, (_entry, _full, st) => st.isSymbolicLink());
 }
 
-function formatExecError(err) {
-	const base = err instanceof Error ? err.message : String(err);
-	const stderr = err?.stderr ? String(err.stderr).trim() : "";
-	const stdout = err?.stdout ? String(err.stdout).trim() : "";
-	const details = [stderr, stdout].filter(Boolean).join("\n");
-	return details ? `${base}\n${details}` : base;
-}
-
 /**
  * Stages a self-contained, symlink-free runnable `pika-node` runtime into `stageDir`
- * with hoisted production `node_modules` and `.mjs` shims for `@pika/protocol` and `@pika/agent-modules`.
+ * with hoisted, lockfile-pinned production `node_modules` and `.mjs` shims for
+ * `@pika/protocol` and `@pika/agent-modules`.
  */
 function stageSelfContainedNodeRuntime(stageDir, platform) {
-	const deployTmp = fs.mkdtempSync(path.join(os.tmpdir(), "pika-node-deploy-"));
-	try {
-		const pnpmBin = process.platform === "win32" ? "pnpm.cmd" : "pnpm";
-		const runDeploy = (extraArgs) =>
-			execFileSync(
-				pnpmBin,
-				["--filter", "@pika/node", "--prod", "deploy", "--legacy", "--config.node-linker=hoisted", ...extraArgs, deployTmp],
-				{ cwd: repoRoot, stdio: ["ignore", "pipe", "pipe"] },
-			);
-		try {
-			runDeploy(["--offline"]);
-		} catch {
-			// A failed `--offline` deploy can leave copied workspace files in `deployTmp`
-			// (for example on a cold CI runner missing metadata cache); reset `deployTmp`
-			// before retrying online so pnpm does not fail with ERR_PNPM_DEPLOY_DIR_NOT_EMPTY.
-			fs.rmSync(deployTmp, { recursive: true, force: true });
-			fs.mkdirSync(deployTmp, { recursive: true });
-			try {
-				runDeploy(["--prefer-offline"]);
-			} catch (retryErr) {
-				throw new Error(formatExecError(retryErr));
-			}
-		}
+	stageLockedNodeRuntime({
+		repoRoot,
+		stageDir,
+		platform,
+		prune: (dir) => pruneStagedRuntime(dir, platform),
+	});
+}
 
-		const packagesDir = path.join(stageDir, "packages");
-		const stagedNodePkgDir = path.join(packagesDir, "pika-node");
-		const stagedProtocolDir = path.join(packagesDir, "protocol");
-		const stagedAgentModulesDir = path.join(packagesDir, "agent-modules");
-		fs.mkdirSync(stagedNodePkgDir, { recursive: true });
-
-		const targetNodeModules = path.join(stageDir, "node_modules");
-		fs.cpSync(path.join(deployTmp, "node_modules"), targetNodeModules, { recursive: true });
-
-		const deployedProtocol = path.join(targetNodeModules, "@pika", "protocol");
-		const deployedAgentModules = path.join(targetNodeModules, "@pika", "agent-modules");
-		if (fs.existsSync(deployedProtocol)) {
-			fs.renameSync(deployedProtocol, stagedProtocolDir);
-		} else {
-			fs.cpSync(path.join(repoRoot, "packages", "protocol"), stagedProtocolDir, { recursive: true });
-		}
-		if (fs.existsSync(deployedAgentModules)) {
-			fs.renameSync(deployedAgentModules, stagedAgentModulesDir);
-		} else {
-			fs.cpSync(path.join(repoRoot, "packages", "agent-modules"), stagedAgentModulesDir, { recursive: true });
-		}
-
-		for (const item of ["package.json", "bin", "src", "scripts"]) {
-			const srcItem = path.join(deployTmp, item);
-			if (fs.existsSync(srcItem)) {
-				fs.cpSync(srcItem, path.join(stagedNodePkgDir, item), { recursive: true });
-			}
-		}
-		const launcherBin = path.join(stagedNodePkgDir, "bin", "pika-node");
-		if (fs.existsSync(launcherBin)) {
-			fs.chmodSync(launcherBin, 0o755);
-		}
-		const supervisorScript = path.join(stagedNodePkgDir, "src", "upgrade-supervisor.mjs");
-		if (fs.existsSync(supervisorScript)) {
-			fs.chmodSync(supervisorScript, 0o755);
-		}
-
-		writeWorkspacePackageShim({
-			pkgName: "@pika/protocol",
-			stagedPkgDir: stagedProtocolDir,
-			shimDir: path.join(targetNodeModules, "@pika", "protocol"),
-			relativePackagesDir: "protocol",
+function runTarAsync(args, { env }) {
+	return new Promise((resolvePromise, rejectPromise) => {
+		const child = spawn("tar", args, { env, stdio: "inherit" });
+		child.once("error", (err) => {
+			rejectPromise(err);
 		});
-		writeWorkspacePackageShim({
-			pkgName: "@pika/agent-modules",
-			stagedPkgDir: stagedAgentModulesDir,
-			shimDir: path.join(targetNodeModules, "@pika", "agent-modules"),
-			relativePackagesDir: "agent-modules",
+		child.once("close", (code, signal) => {
+			if (code === 0) resolvePromise();
+			else rejectPromise(new Error(signal ? `tar terminated by signal ${signal}` : `tar exited with code ${code}`));
 		});
-
-		pruneStagedRuntime(stageDir, platform);
-	} finally {
-		fs.rmSync(deployTmp, { recursive: true, force: true });
-	}
+	});
 }
 
 function readEmbeddedPublisherPublicKey() {
@@ -933,6 +814,7 @@ async function buildPlatformRelease(opts) {
 	}
 
 	const platform = opts.platform ?? `${process.platform}-${process.arch}`;
+	assertMatchingHostPlatform(platform);
 	const repo = opts.repo ?? process.env.GITHUB_REPOSITORY ?? "minhuw/pika";
 	const tag = opts.tag ?? `v${version}`;
 	const releaseBaseUrl = (opts.releaseBaseUrl ?? `https://github.com/${repo}/releases/download/${tag}`).replace(/\/+$/, "");
@@ -1000,9 +882,8 @@ async function buildPlatformRelease(opts) {
 
 		const artifactName = `${rootFolderName}.tar.gz`;
 		const tarballPath = path.join(outDir, artifactName);
-		execFileSync("tar", ["-czf", tarballPath, "-C", stageParent, rootFolderName], {
+		await runTarAsync(["-czf", tarballPath, "-C", stageParent, rootFolderName], {
 			env: { ...process.env, COPYFILE_DISABLE: "1" },
-			stdio: "inherit",
 		});
 
 		// Unconditionally verify bundled LSP lockfile digests inside the generated tarball before signing/boot-verify.

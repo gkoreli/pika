@@ -27,6 +27,19 @@ const MIME_TYPES: Record<string, string> = {
 	".map": "application/json; charset=utf-8",
 };
 
+/** The frame that runs the page of a web document. Only this path may be framed, and only by the app itself. */
+const DOC_FRAME_PATH = "/doc-frame.html";
+/** Kept equal to `FRAME_HEADERS` in `apps/web/src/documents/modes/web/policy.ts`, which explains them; a test compares. */
+const DOC_FRAME_HEADERS: Record<string, string> = {
+	"content-security-policy":
+		"sandbox allow-scripts allow-forms; default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; worker-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'",
+	"connection-allowlist": "()",
+	"x-content-type-options": "nosniff",
+	"referrer-policy": "no-referrer",
+	"x-dns-prefetch-control": "off",
+	"cache-control": "no-cache",
+};
+
 const escapeHtmlAttr = (value: string): string =>
 	value.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 
@@ -112,6 +125,20 @@ export async function handleAppProtocolRequest(
 
 	const safePath = resolveSafeDistFile(webDistDir, parsed.pathname);
 	if (!safePath) return new Response("Forbidden", { status: 403, headers: baseHeaders });
+
+	if (parsed.pathname === DOC_FRAME_PATH) {
+		// Served as it is: no app policy, no injected meta tags, and never index.html in its place.
+		if (!(await statRegularFile(safePath))) return textError("Not Found", 404);
+		const html = await readFile(safePath, "utf8");
+		return new Response(request.method === "HEAD" ? null : html, {
+			status: 200,
+			headers: {
+				...DOC_FRAME_HEADERS,
+				"content-type": "text/html; charset=utf-8",
+				"content-length": String(Buffer.byteLength(html, "utf8")),
+			},
+		});
+	}
 
 	const isAssetRoute = parsed.pathname === "/assets" || parsed.pathname.startsWith("/assets/");
 	const fileStat = await statRegularFile(safePath);

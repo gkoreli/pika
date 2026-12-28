@@ -272,7 +272,7 @@ export interface LaunchedDesktop {
 	close(): Promise<void>;
 }
 
-export async function launchDesktop(opts: { serverUrl?: string; userDataDir?: string; env?: Record<string, string> } = {}): Promise<LaunchedDesktop> {
+export async function launchDesktop(opts: { serverUrl?: string; userDataDir?: string; env?: Record<string, string>; args?: string[] } = {}): Promise<LaunchedDesktop> {
 	const userDataDir = opts.userDataDir ?? makeTempDir("pika-electron-ud-");
 	mkdirSync(userDataDir, { recursive: true });
 	const env: Record<string, string> = {};
@@ -285,7 +285,7 @@ export async function launchDesktop(opts: { serverUrl?: string; userDataDir?: st
 		...(opts.env ?? {}),
 	});
 
-	const app = await _electron.launch({ args: [MAIN_ENTRY], env });
+	const app = await _electron.launch({ args: [...(opts.args ?? []), MAIN_ENTRY], env });
 	const page = await app.firstWindow();
 	await page.waitForLoadState("domcontentloaded");
 	const consoleErrors: string[] = [];

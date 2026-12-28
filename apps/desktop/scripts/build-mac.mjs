@@ -8,16 +8,16 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	readdirSync,
-	readFileSync,
-	renameSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { stageLockedNodeRuntime } from "../../../scripts/stage-locked-node.mjs";
 import { installMacApp } from "./install-mac.mjs";
 
+export { writeWorkspacePackageShim } from "../../../scripts/stage-node-workspace.mjs";
 export const MAC_CONFIG_FILE = "electron-builder.mac.yml";
 export const RTC_HELPER_BUNDLE_NAME = "PikaRtcHelper.app";
 export const RTC_HELPER_BUNDLE_ID = "dev.pika.rtc-helper";
@@ -594,37 +594,6 @@ export function pruneStagedPikaNode(stageDir, arch = process.arch) {
 	removeMatchingEntries(nm, (_entry, _full, st) => st.isSymbolicLink());
 }
 
-export function writeWorkspacePackageShim({ pkgName, stagedPkgDir, shimDir, relativePackagesDir }) {
-	const rawPkg = JSON.parse(readFileSync(join(stagedPkgDir, "package.json"), "utf8"));
-	const rawExports =
-		typeof rawPkg.exports === "string"
-			? { ".": rawPkg.exports }
-			: rawPkg.exports && typeof rawPkg.exports === "object"
-				? rawPkg.exports
-				: { ".": "./src/index.ts" };
-	const shimExports = {};
-	mkdirSync(shimDir, { recursive: true });
-
-	for (const [subpath, targetSpec] of Object.entries(rawExports)) {
-		const target =
-			typeof targetSpec === "string" ? targetSpec : targetSpec && typeof targetSpec === "object" ? (targetSpec.import ?? targetSpec.default) : null;
-		if (typeof target !== "string" || !target) continue;
-		const cleanSubpath = subpath === "." ? "index" : subpath.replace(/^\.\//, "");
-		const shimAbsPath = join(shimDir, `${cleanSubpath}.mjs`);
-		const up = "../".repeat(3 + cleanSubpath.split("/").length - 1);
-		mkdirSync(dirname(shimAbsPath), { recursive: true });
-		writeFileSync(shimAbsPath, `export * from "${up}packages/${relativePackagesDir}/${target.replace(/^\.\//, "")}";\n`, "utf8");
-		shimExports[subpath] = `./${cleanSubpath}.mjs`;
-	}
-
-	writeFileSync(
-		join(shimDir, "package.json"),
-		`${JSON.stringify({ name: pkgName, version: typeof rawPkg.version === "string" ? rawPkg.version : "0.9.1", private: true, type: "module", exports: shimExports }, null, 2)}\n`,
-		"utf8",
-	);
-	return shimExports;
-}
-
 function formatExecError(error) {
 	const base = error instanceof Error ? error.message : String(error);
 	const stderr = error?.stderr ? String(error.stderr).trim() : "";
@@ -637,6 +606,8 @@ export function stagePikaNodeRuntime({
 	appRoot = DEFAULT_APP_ROOT,
 	repoRoot = DEFAULT_REPO_ROOT,
 	arch = process.arch,
+	platform = `darwin-${arch}`,
+	hostPlatform = `${process.platform}-${process.arch}`,
 	env = process.env,
 	execFile = execFileSync,
 } = {}) {
@@ -656,56 +627,18 @@ export function stagePikaNodeRuntime({
 		}
 	};
 
-	const deployTmp = mkdtempSync(join(tmpdir(), "pika-node-stage-"));
 	try {
-		const pnpmBin = process.platform === "win32" ? "pnpm.cmd" : "pnpm";
-		const runDeploy = (extraArgs) =>
-			execFile(
-				pnpmBin,
-				["--filter", "@pika/node", "--prod", "deploy", "--legacy", "--config.node-linker=hoisted", ...extraArgs, deployTmp],
-				{ cwd: repoRoot, env, stdio: ["ignore", "pipe", "pipe"] },
-			);
-		try {
-			runDeploy(["--offline"]);
-		} catch {
-			// A failed `--offline` deploy can leave copied workspace files in `deployTmp`
-			// (for example on a cold CI runner missing pnpm metadata cache); reset `deployTmp`
-			// before retrying online so pnpm does not fail with ERR_PNPM_DEPLOY_DIR_NOT_EMPTY.
-			rmSync(deployTmp, { recursive: true, force: true });
-			mkdirSync(deployTmp, { recursive: true });
-			try {
-				runDeploy(["--prefer-offline"]);
-			} catch (retryError) {
-				throw new Error(formatExecError(retryError));
-			}
-		}
+		stageLockedNodeRuntime({
+			repoRoot,
+			stageDir,
+			platform,
+			hostPlatform,
+			env,
+			execFile,
+			prune: (dir) => pruneStagedPikaNode(dir, arch),
+		});
 
-		const packagesDir = join(stageDir, "packages");
-		const stagedNodePkgDir = join(packagesDir, "pika-node");
-		const targetNodeModules = join(stageDir, "node_modules");
-		mkdirSync(stagedNodePkgDir, { recursive: true });
-		cpSync(join(deployTmp, "node_modules"), targetNodeModules, { recursive: true });
-
-		for (const [pkgName, dirName] of [
-			["@pika/protocol", "protocol"],
-			["@pika/agent-modules", "agent-modules"],
-		]) {
-			const deployed = join(targetNodeModules, "@pika", dirName);
-			const stagedPkgDir = join(packagesDir, dirName);
-			if (existsSync(deployed)) renameSync(deployed, stagedPkgDir);
-			else cpSync(resolve(repoRoot, "packages", dirName), stagedPkgDir, { recursive: true });
-			writeWorkspacePackageShim({ pkgName, stagedPkgDir, shimDir: deployed, relativePackagesDir: dirName });
-		}
-
-		for (const item of ["package.json", "bin", "src", "scripts"]) {
-			const srcItem = join(deployTmp, item);
-			if (existsSync(srcItem)) cpSync(srcItem, join(stagedNodePkgDir, item), { recursive: true });
-		}
-		const launcherBin = join(stagedNodePkgDir, "bin", "pika-node");
-		if (existsSync(launcherBin)) chmodSync(launcherBin, 0o755);
-
-		pruneStagedPikaNode(stageDir, arch);
-
+		const stagedNodePkgDir = join(stageDir, "packages", "pika-node");
 		if (!isTruthyFlag(env.PIKA_SKIP_STAGE_SMOKE)) {
 			try {
 				execFile(
@@ -722,8 +655,6 @@ export function stagePikaNodeRuntime({
 	} catch (error) {
 		cleanup();
 		throw error;
-	} finally {
-		rmSync(deployTmp, { recursive: true, force: true });
 	}
 }
 
