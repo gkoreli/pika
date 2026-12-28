@@ -8,7 +8,8 @@
 	"exports": {
 		".": "./src/index.ts",
 		"./protocol": "./src/protocol.ts",
-		"./crypto": "./src/crypto.ts"
+		"./crypto": "./src/crypto.ts",
+		"./qr": "./src/qr.ts"
 	},
 	"scripts": {
 		"test": "vitest run",

@@ -4,7 +4,7 @@
  */
 import {
     fromBase64Url, LIMITS, PROTOCOL_VERSION, toBase64Url, utf8Length,
-    type ChannelCloseCode, type Hs1, type Hs2, type Hs3, type Rec,
+    type ChannelCloseCode, type Hs1, type Hs2, type Hs3, type PairTokenMode, type Rec,
 } from "./protocol.ts";
 
 type Bytes = Uint8Array<ArrayBuffer>;
@@ -21,6 +21,7 @@ const SIGN = { name: "ECDSA", hash: "SHA-256" } as const;
 const HANDSHAKE_LABEL = "pika-node/1 handshake";
 const NODE_SIG = "pika-node/1 node-sig";
 const CLIENT_SIG = "pika-node/1 client-sig";
+const PAIR_PROOF_LABEL = "pika-node/1 pair";
 const C2N = "pika-node/1 c2n";
 const N2C = "pika-node/1 n2c";
 const AAD = "pika-node/1 rec|";
@@ -57,11 +58,45 @@ function lp(part: Uint8Array | string): Bytes {
     return out;
 }
 
-const hex = (bytes: ArrayBuffer): string => [...new Uint8Array(bytes)].map(byte => byte.toString(16).padStart(2, "0")).join("");
+const hex = (bytes: ArrayBuffer | Uint8Array): string =>
+    [...(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes))].map(byte => byte.toString(16).padStart(2, "0")).join("");
+
+/** Constant-time byte slice comparison (returns false on mismatched length without leaking content). */
+export function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
+    if (a.length !== b.length) return false;
+    let diff = 0;
+    for (let i = 0; i < a.length; i++) diff |= a[i]! ^ b[i]!;
+    return diff === 0;
+}
+
+/** Raw 32-byte SHA-256 of a public key's SPKI DER. */
+export async function fingerprintBytes(spki: Uint8Array): Promise<Bytes> {
+    return new Uint8Array(await subtle().digest("SHA-256", new Uint8Array(spki)));
+}
 
 /** Lowercase hex SHA-256 of a public key's SPKI DER. */
 export async function fingerprint(spki: Uint8Array): Promise<string> {
-    return hex(await subtle().digest("SHA-256", new Uint8Array(spki)));
+    return hex(await fingerprintBytes(spki));
+}
+
+/** Unpadded base64url (43 chars) SHA-256 of a public key's SPKI DER. */
+export async function fingerprintBase64Url(spki: Uint8Array): Promise<string> {
+    return toBase64Url(await fingerprintBytes(spki));
+}
+
+/** Computes `base64url(HMAC-SHA-256(secret, "pika-node/1 pair" || th))`. */
+export async function computePairProof(secret: Uint8Array, th: Uint8Array): Promise<string> {
+    const key = await subtle().importKey("raw", new Uint8Array(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    const mac = await subtle().sign("HMAC", key, concat(utf8(PAIR_PROOF_LABEL), th));
+    return toBase64Url(new Uint8Array(mac));
+}
+
+/** Verifies `proofB64` against `HMAC-SHA-256(secret, "pika-node/1 pair" || th)` in constant time. */
+export async function verifyPairProof(secret: Uint8Array, th: Uint8Array, proofB64: string): Promise<boolean> {
+    const proof = fromBase64Url(proofB64);
+    if (!proof || proof.length !== 32) return false;
+    const key = await subtle().importKey("raw", new Uint8Array(secret), { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
+    return subtle().verify("HMAC", key, proof, concat(utf8(PAIR_PROOF_LABEL), th));
 }
 
 /** A new ECDSA P-256 identity. Browsers keep the default `extractable: false`; a node needs true to store its key once. */
@@ -160,26 +195,68 @@ export async function answerHandshake(identity: Identity, ids: ChannelIds, hs1: 
     return { hs2, pending: { ids, clientKey: client.key, clientSpki: client.spki, clientFingerprint: await fingerprint(client.spki), label, eph: pair, peer, th } };
 }
 
+/** Out-of-band pairing material carried from the `#fragment` of a one-time pair link. */
+export interface ClientPairHandshake {
+    pid: string;
+    secret: string;
+    expectedNodeFingerprintB64: string;
+    mode?: PairTokenMode;
+}
+
 /**
- * Step 3 (client): verifies the node's signature and, when `pinned` is given, its fingerprint (`node_key_changed`).
- * Without a pin the caller may send `hs3` only to enrol, and no inner message until the user confirms `nodeFingerprint`.
+ * Step 3 (client): verifies the node's key against `pair.expectedNodeFingerprintB64` (full 256-bit constant-time
+ * check -> `node_key_mismatch`) and/or `pinned` (`node_key_changed`), then verifies the node's signature over `th`,
+ * BEFORE signing `hs3` or computing any pair HMAC proof.
+ * Without a pin or pair link the caller may send `hs3` only to enrol, and no inner message until the user confirms `nodeFingerprint`.
  */
-export async function finishClientHandshake(pending: ClientPending, hs2: Hs2, pinned?: string): Promise<{ hs3: Hs3; session: Session; nodeKey: string; nodeFingerprint: string }> {
+export async function finishClientHandshake(
+    pending: ClientPending,
+    hs2: Hs2,
+    pinned?: string,
+    pair?: ClientPairHandshake,
+): Promise<{ hs3: Hs3; session: Session; nodeKey: string; nodeFingerprint: string; th: Bytes }> {
     if (hs2.v !== PROTOCOL_VERSION) throw new ChannelError("unsupported_version", `unsupported version ${hs2.v}`);
     const node = await verifyKey(hs2.nodeKey);
-    const nodeFingerprint = await fingerprint(node.spki);
-    if (pinned !== undefined && pinned !== nodeFingerprint) throw new ChannelError("node_key_changed", `node key ${nodeFingerprint} is not the pinned ${pinned}`);
+    const nodeFpBytes = await fingerprintBytes(node.spki);
+    const nodeFingerprint = hex(nodeFpBytes);
+    if (pair !== undefined) {
+        const expectedBytes = fromBase64Url(pair.expectedNodeFingerprintB64);
+        if (!expectedBytes || expectedBytes.length !== 32 || !constantTimeEqual(nodeFpBytes, expectedBytes)) {
+            throw new ChannelError("node_key_mismatch", "node key does not match the pair link");
+        }
+    }
+    if (pinned !== undefined && pinned !== nodeFingerprint) {
+        throw new ChannelError("node_key_changed", `node key ${nodeFingerprint} is not the pinned ${pinned}`);
+    }
     const peer = await peerEph(hs2.eph);
     const th = await transcript(pending.ids, pending.identity.spki, pending.ephRaw, pending.label, node.spki, fromBase64Url(hs2.eph)!);
     if (!await verify(node.key, NODE_SIG, th, hs2.sig)) throw new ChannelError("handshake_failed", "bad node signature");
-    const hs3: Hs3 = { t: "hs3", sig: await sign(pending.identity, CLIENT_SIG, th) };
-    return { hs3, session: await deriveSession("client", pending.ids, pending.eph.privateKey, peer, th), nodeKey: hs2.nodeKey, nodeFingerprint };
+    let pairProofObj: Hs3["pair"];
+    if (pair !== undefined) {
+        const secretBytes = fromBase64Url(pair.secret);
+        if (!secretBytes || secretBytes.length < 16 || secretBytes.length > 32) {
+            throw new ChannelError("pair_token_invalid", "invalid pair secret");
+        }
+        pairProofObj = { pid: pair.pid, proof: await computePairProof(secretBytes, th) };
+    }
+    const hs3: Hs3 = {
+        t: "hs3",
+        sig: await sign(pending.identity, CLIENT_SIG, th),
+        ...(pairProofObj ? { pair: pairProofObj } : {}),
+    };
+    return {
+        hs3,
+        session: await deriveSession("client", pending.ids, pending.eph.privateKey, peer, th),
+        nodeKey: hs2.nodeKey,
+        nodeFingerprint,
+        th,
+    };
 }
 
-/** Step 4 (node): verifies the client's signature. The allowlist check is the caller's, with `clientFingerprint`. */
-export async function finishNodeHandshake(pending: NodePending, hs3: Hs3): Promise<{ session: Session; clientFingerprint: string }> {
+/** Step 4 (node): verifies the client's signature. The allowlist / pair-proof check is the caller's, with `clientFingerprint` and `th`. */
+export async function finishNodeHandshake(pending: NodePending, hs3: Hs3): Promise<{ session: Session; clientFingerprint: string; th: Bytes }> {
     if (!await verify(pending.clientKey, CLIENT_SIG, pending.th, hs3.sig)) throw new ChannelError("handshake_failed", "bad client signature");
-    return { session: await deriveSession("node", pending.ids, pending.eph.privateKey, pending.peer, pending.th), clientFingerprint: pending.clientFingerprint };
+    return { session: await deriveSession("node", pending.ids, pending.eph.privateKey, pending.peer, pending.th), clientFingerprint: pending.clientFingerprint, th: pending.th };
 }
 
 // ---------------------------------------------------------------------------------------------------------------

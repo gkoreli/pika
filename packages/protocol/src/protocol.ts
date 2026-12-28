@@ -47,6 +47,7 @@ export const LIMITS = {
 	maxUploadChunkBytes: 512 * KiB,
 	maxWatchesPerChannel: 64,
 	maxPendingEnrolments: 16,
+	maxActivePairTokens: 8,
 	maxBridgeLineBytes: 1 * MiB,
 	maxEnv: 64,
 	maxArgv: 256,
@@ -75,6 +76,7 @@ export const LIMITS = {
 	maxBotWebhookBytes: 256 * KiB,
 	maxBotAutomations: 128,
 	maxBotPageLimit: 500,
+	maxBotFailureDeliveries: 50,
 	/** Shortest client fingerprint prefix `pika-node clients add` accepts, in hex characters. */
 	minFingerprintPrefix: 20,
 } as const;
@@ -104,6 +106,8 @@ export const timing = {
 	helloTimeoutMs: 10_000,
 	handshakeTimeoutMs: 10_000,
 	pendingEnrolmentMs: 10 * 60_000,
+	pairTokenTtlMs: 5 * 60_000,
+	pairTokenRetentionMs: 5 * 60_000,
 	outputFlushMs: 16,
 	watchCoalesceMs: 100,
 	uploadIdleMs: 60_000,
@@ -120,6 +124,7 @@ export const timing = {
 export const CHANNEL_CLOSE_CODES = [
 	"closed", "node_offline", "client_gone", "unknown_node", "too_many_channels", "handshake_timeout",
 	"handshake_failed", "unsupported_version", "client_not_allowed", "client_removed", "node_key_changed",
+	"node_key_mismatch", "pair_token_invalid", "pair_token_expired", "pair_token_used", "pair_token_conflict", "pair_denied",
 	"replay", "out_of_order", "decrypt_failed", "rekey_required", "too_large", "protocol_error",
 ] as const;
 export type ChannelCloseCode = typeof CHANNEL_CLOSE_CODES[number];
@@ -133,12 +138,50 @@ export type ErrorCode = typeof ERROR_CODES[number];
 
 /**
  * What a daemon offers, in `welcome.capabilities`: core (`terminal`, `files`, `agent`) and optional
- * (`bots`, `browser`, `desktop`, `rtc`, `lsp`, `search`, `magpie-quota`) capability flags.
+ * (`bots`, `browser`, `desktop`, `rtc`, `lsp`, `search`, `magpie-quota`, `safe-write`, `dismiss-interruption`,
+ * `webhook-run-again`, `file-review`, `fs-read-bytes`, `review-folder`) capability flags.
+ *
+ * `safe-write`: `fs.write` keeps a symbolic link, and of two writes from the same content it accepts one. A client saves
+ * a file by itself, without a key press of the owner, only where this is offered.
+ *
+ * `dismiss-interruption`: the node answers `agent.dismiss_interruption`.
+ *
+ * `webhook-run-again`: the node answers `bot.webhook.run_again`.
+ *
+ * `file-review`: Review of local Markdown files. Older nodes have only Direct.
+ *
+ * `fs-read-bytes`: the node answers ranged binary `fs.readBytes`.
+ *
+ * `review-folder`: Review of local LaTeX, Typst, and web folders.
+ *
+ * `web-page-read`: `fs.readBytes` enforces the strict web-page allowlist (`webPage: true`) and `fs.list` returns `realRoot`.
+ *
+ * `documents`: agents on this node have the document tools (`document_read`, `document_edit`, `document_script`, `document_create`) and can answer document comments.
+ *
+ * `message-id`: `agent.command` (`prompt`, `steer`, `follow_up`) and `agent.spawn` (`initialPrompt`) accept an optional ASCII `messageId` (1..64 printable ASCII chars) for at-most-once execution, reserving in-flight IDs and persisting the last 64 answers per agent.
  */
+export const DOCUMENTS_CAPABILITY = "documents";
+export const MESSAGE_ID_CAPABILITY = "message-id";
+export const FS_READ_BYTES_CAPABILITY = "fs-read-bytes";
+export const REVIEW_FOLDER_CAPABILITY = "review-folder";
+export const WEB_PAGE_READ_CAPABILITY = "web-page-read";
 export const CAPABILITIES = [
-	"terminal", "files", "agent", "bots", "browser", "desktop", "rtc", "lsp", "search", "magpie-quota",
+	"terminal", "files", "agent", "bots", "browser", "desktop", "rtc", "lsp", "search", "magpie-quota", "safe-write", "dismiss-interruption", "webhook-run-again", "file-review", FS_READ_BYTES_CAPABILITY, REVIEW_FOLDER_CAPABILITY, WEB_PAGE_READ_CAPABILITY, "pair-v2", DOCUMENTS_CAPABILITY, MESSAGE_ID_CAPABILITY,
 ] as const;
 export type Capability = typeof CAPABILITIES[number];
+
+/** Offered besides `CAPABILITIES`, only on machines the LaTeX engine exists for. `latex.status` tells whether it can run there. */
+export const LATEX_CAPABILITY = "latex";
+/** Offered alongside `LATEX_CAPABILITY` when the daemon supports compiling a LaTeX folder directly (`latex.compileFolder`). */
+export const LATEX_FOLDER_CAPABILITY = "latex-folder";
+export const LATEX_LIMITS = {
+	files: 500,
+	fileBytes: 20 * MiB,
+	documentBytes: 200 * MiB,
+	pdfBytes: 50 * MiB,
+	chunkBytes: 384 * KiB,
+	logChars: 16 * KiB,
+} as const;
 
 /** `TerminalInfo.role` of a setup script's terminal. */
 export const SETUP_ROLE = "setup";
@@ -330,6 +373,7 @@ const withId = (schema: ObjSchema<any, any>): { readonly parseFields: ParseField
 const CONTROL = /[\x00-\x1f\x7f-\x9f]/;
 const ID = /^[A-Za-z0-9_-]{1,64}$/;
 const REQUEST_ID = /^[A-Za-z0-9._:-]{1,64}$/;
+const MESSAGE_ID = /^[\x21-\x7E]{1,64}$/;
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const HEX64 = /^[0-9a-f]{64}$/;
 const B64URL = /^[A-Za-z0-9_-]*$/;
@@ -353,6 +397,8 @@ const singleLineStr = (max: number) => s.str(v => typeof v === "string" && v.len
 const regexStr = (re: RegExp) => s.str(v => typeof v === "string" && re.test(v));
 const id = regexStr(ID);
 const requestId = regexStr(REQUEST_ID);
+const messageIdSchema = regexStr(MESSAGE_ID);
+export const isMessageId = s.guard(messageIdSchema);
 const safeId = s.str(v => typeof v === "string" && SAFE_ID.test(v) && !v.includes(".."));
 export const isSafeId = s.guard(safeId);
 const botSlug = regexStr(BOT_SLUG);
@@ -483,11 +529,19 @@ export type Limits = Infer<typeof limitsSchema>;
 const routeFrameSchema = s.obj({ channel: id, body: anyObj });
 const routeCloseSchema = s.obj({ channel: id, code: label(64), reason: s.opt(label(200)) });
 const nodeHelloSchema = s.obj({ host: label(255), version: label(64), protocolVersions: s.arr(int(1), 16, 1), publicKey: spki });
-const nodeWelcomeSchema = s.obj({ node: id, nodeName: label(64), serverVersion: label(64), limits: limitsSchema, transportVersion });
+const nodeWelcomeSchema = s.obj({
+	node: id,
+	nodeName: label(64),
+	serverVersion: label(64),
+	limits: limitsSchema,
+	transportVersion,
+});
 const routeOpenSchema = s.obj({ channel: id, client: s.obj({ session: label(64), userAgent: s.opt(label(512)), ip: s.opt(label(64)) }) });
 const nodeInfoSchema = s.obj({
 	id, name: label(64), host: s.opt(label(255)), online: s.bool, version: s.opt(label(64)),
 	publicKey: s.opt(spki), connectedAt: s.opt(time), lastSeenAt: s.opt(time),
+	/** Whether the agents of this node may use documents. Absent on an older server. */
+	documentAccess: s.opt(s.bool),
 });
 const clientWelcomeSchema = s.obj({ serverVersion: label(64), limits: limitsSchema, transportVersion });
 const nodesFrameSchema = s.obj({ items: s.arr(nodeInfoSchema, 1_000) });
@@ -540,10 +594,20 @@ export const parseServerToClient = parser<ServerToClient>(serverToClientSchemas)
 
 const P256_RAW = 65;
 const SIGNATURE = 64;
+const pairPid = b64url(6, 16);
+const pairProof = b64url(32, 32);
+const pairCheckCode = regexStr(/^[0-9]{4}$/);
+const pairTokenModeSchema = s.lit("direct", "confirm_on_approver");
+export type PairTokenMode = Infer<typeof pairTokenModeSchema>;
+const pairResolvedOutcomeSchema = s.lit("approved", "denied", "conflict", "expired", "cancelled");
+export type PairResolvedOutcome = Infer<typeof pairResolvedOutcomeSchema>;
+const hs3PairProofSchema = s.obj({ pid: pairPid, proof: pairProof });
+export type Hs3PairProof = Infer<typeof hs3PairProofSchema>;
+
 const channelBodySchemas = {
 	hs1: s.obj({ v: int(1), clientKey: spki, eph: b64url(P256_RAW, P256_RAW), label: s.opt(label(64)) }),
 	hs2: s.obj({ v: int(1), nodeKey: spki, eph: b64url(P256_RAW, P256_RAW), sig: b64url(SIGNATURE, SIGNATURE) }),
-	hs3: s.obj({ sig: b64url(SIGNATURE, SIGNATURE) }),
+	hs3: s.obj({ sig: b64url(SIGNATURE, SIGNATURE), pair: s.opt(hs3PairProofSchema) }),
 	hs_error: s.obj({ code: label(64), fingerprint: s.opt(hex64) }),
 	// The ciphertext is the plaintext plus a 16-byte tag.
 	rec: s.obj({ n: int(0, LIMITS.maxRecords - 1), ct: b64url(16, LIMITS.maxRecordBytes + 16) }),
@@ -562,6 +626,8 @@ export type ClientRole = Infer<typeof clientRole>;
 export interface ClientKey { fingerprint: string; publicKey: string; label: string; addedAt: number; role: ClientRole }
 export interface ClientsFile { version: 1; clients: ClientKey[] }
 export interface PendingClient { fingerprint: string; publicKey: string; label: string; at: number }
+/** A pending `confirm_on_approver` pairing request waiting for 4-digit check-code approval on an authorized browser. */
+export interface PendingPairRequest { pid: string; label: string; checkCode: string; remainingMs?: number; expiresAt?: number; createdAt?: number }
 
 // ---------------------------------------------------------------------------------------------------------------
 // 4. Inner domain schemas & types
@@ -576,7 +642,8 @@ const terminalInfoSchema = s.obj({
 });
 export type TerminalInfo = Infer<typeof terminalInfoSchema>;
 
-const statSchema = s.obj({ size: time, mtimeMs: time, hash: s.opt(hex64) });
+/** `ctimeMs` also changes when a program puts a file back with its old `mtimeMs`. `fs.read` and `fs.write` tell it. */
+const statSchema = s.obj({ size: time, mtimeMs: time, ctimeMs: s.opt(time), hash: s.opt(hex64) });
 export type Stat = Infer<typeof statSchema>;
 export interface DirEntry { name: string; kind: "file" | "dir" | "symlink" | "other"; size: number; mtimeMs: number }
 
@@ -616,7 +683,8 @@ const signalSchema = s.lit("SIGTERM", "SIGHUP", "SIGINT", "SIGKILL");
 export type Signal = Infer<typeof signalSchema>;
 
 export interface GitStatusEntry { path: string; x: string; y: string; from?: string; conflict?: true; submodule?: true; indexHash?: string }
-export interface GitStatus { top: string; branch?: string; entries: GitStatusEntry[]; truncated: boolean }
+/** `head` is the commit that is checked out without a branch. */
+export interface GitStatus { top: string; branch?: string; head?: string; entries: GitStatusEntry[]; truncated: boolean }
 
 // Agent & conversation domain schemas
 const agentRunState = s.lit("idle", "running", "waiting_input", "waiting_approval", "interrupted", "hibernated", "queued");
@@ -814,6 +882,24 @@ const botRunRecordSchema = s.obj({
 export type BotRunRecord = Infer<typeof botRunRecordSchema>;
 export const isBotRunRecord = s.guard(botRunRecordSchema);
 
+/**
+ * The longest answer that a run's summary holds whole. It is a little less than the field takes, so that a cut summary
+ * is always longer than a whole one: the server keeps no field of a run that it does not know, so the length is the sign.
+ */
+const MAX_WHOLE_SUMMARY_BYTES = 16 * KiB - 14;
+
+export function botRunSummary(answer: string): string {
+	if (utf8Length(answer) <= MAX_WHOLE_SUMMARY_BYTES) return answer;
+	const bytes = new TextEncoder().encode(answer);
+	let end = MAX_WHOLE_SUMMARY_BYTES;
+	// Not inside a character.
+	while ((bytes[end]! & 0xc0) === 0x80) end--;
+	return `${new TextDecoder().decode(bytes.subarray(0, end))}\n…`;
+}
+
+/** Whether `summary` is only the start of the answer. Older nodes cut it at the field's end, which is longer still. */
+export const isBotRunSummaryCut = ({ summary }: Pick<BotRunRecord, "summary">): boolean => utf8Length(summary ?? "") > MAX_WHOLE_SUMMARY_BYTES;
+
 const botNeedMetadataSchema = makeSchema<Record<string, unknown>>(v => {
 	if (!isRecord(v)) return false;
 	try { return utf8Length(JSON.stringify(v)) <= 32 * KiB; }
@@ -835,6 +921,35 @@ const botNeedRecordSchema = s.obj({
 });
 export type BotNeedRecord = Infer<typeof botNeedRecordSchema>;
 export const isBotNeedRecord = s.guard(botNeedRecordSchema);
+
+const botNeedFailureSchema = s.obj({
+	kind: s.lit("failed", "missed"),
+	/** The automation's id, the key of a built-in job, or `webhook:` and the id of the automation or the webhook. */
+	task: nonBlankString(256),
+	/** A `webhook` is run again only by `bot.webhook.run_again`: `bot.run.trigger` would run without its payload. */
+	triggerKind: s.lit(...BOT_RUN_TRIGGER_KINDS, "webhook"),
+	automationId: s.opt(safeId),
+	count: int(1),
+	/** When the newest failure happened, or the newest missed run was due. */
+	lastAt: time,
+	/**
+	 * Of a webhook: the failed deliveries that can run again, the newest first, and until when the server keeps their
+	 * payloads. `count` may be higher, as only the newest are listed. Never anything of a payload.
+	 */
+	deliveries: s.opt(s.arr(s.obj({ id: safeId, expiresAt: time }), LIMITS.maxBotFailureDeliveries)),
+	/** The newest run that `bot.webhook.run_again` started for it. While it works, no other can start. */
+	againRunId: s.opt(safeId),
+});
+export type BotNeedFailure = Infer<typeof botNeedFailureSchema>;
+const isBotNeedFailure = s.guard(botNeedFailureSchema);
+/**
+ * What a need says about a scheduled task that failed or was missed. It stands in `metadata.failure` of a `suggestion`
+ * and is no kind of its own: the server refuses kinds it does not know, and an older app shows title and text as they are.
+ */
+export function botNeedFailure(need: Pick<BotNeedRecord, "metadata">): BotNeedFailure | undefined {
+	const failure = need.metadata?.failure;
+	return isBotNeedFailure(failure) ? failure : undefined;
+}
 
 const FORBIDDEN_BOT_WEBHOOK_KEYS = ["secretEnc", "secret_enc"] as const;
 const botWebhookRecordSchema = s.obj(
@@ -1298,7 +1413,7 @@ const agentModelCostSchema = s.obj({ input: nonNegNum, output: nonNegNum, cacheR
 export type AgentModelCost = Infer<typeof agentModelCostSchema>;
 
 const agentModelOptionSchema = s.obj({
-	id: label(256), name: s.opt(label(256)), reasoning: s.opt(s.bool), contextWindow: s.opt(int(1)), cost: s.opt(agentModelCostSchema),
+	id: label(256), name: s.opt(label(256)), reasoning: s.opt(s.bool), thinkingLevels: s.opt(s.arr(agentThinkingLevel, 8)), contextWindow: s.opt(int(1)), cost: s.opt(agentModelCostSchema),
 });
 export type AgentModelOption = Infer<typeof agentModelOptionSchema>;
 export const isAgentModelOption: Check = agentModelOptionSchema.check;
@@ -1380,10 +1495,29 @@ const magpieQuotaResultSchema = s.obj(
 export type MagpieQuotaResult = Infer<typeof magpieQuotaResultSchema>;
 export const isMagpieQuotaResult = s.guard(magpieQuotaResultSchema);
 
+/**
+ * A restart of the node cut the agent off while it worked or waited for the owner (`runState: "interrupted"`). `at` is
+ * its last sign of life, `doing` one line for the owner. `restart` is the same for all `agents` that one restart cut
+ * off, and `agents` says how many they are. A client that does not know the note shows a plain interruption.
+ */
+const interruptedByRestartSchema = s.obj({
+	at: time, doing: s.opt(label(256)), restart: s.opt(s.obj({ id, agents: int(1) })),
+});
+export type InterruptedByRestart = Infer<typeof interruptedByRestartSchema>;
+
+/**
+ * The last finished turn (`completedTurn`) that ended with an error, and why in a fixed sentence when that is known. It
+ * stays when later turns succeed: a client shows the failure until the owner has read that far.
+ */
+const failedTurnSchema = s.obj({ turn: int(1), reason: s.opt(label(256)) });
+export type FailedTurn = Infer<typeof failedTurnSchema>;
+
 const agentInfoSchema = s.obj(
 	{
 		agentId: id, sessionId: safeId, rootSessionId: safeId, cwd: absPath, name: s.opt(label(LIMITS.maxAgentName)),
 		runState: agentRunState, archived: s.bool, pinned: s.bool, generation: int(0), leafId: s.nullable(safeId),
+		/** Finished runs of this conversation since read tracking was installed. Older nodes omit it. */
+		completedTurn: s.opt(int(0)),
 		pendingRequests: s.arr(pendingAgentUIRequest, 128), pid: s.opt(int(0)), createdAt: s.opt(time), updatedAt: s.opt(time),
 		provider: s.opt(label(256)), model: s.opt(label(256)), thinking: s.opt(label(256)), serviceTier: s.opt(serviceTierSchema),
 		sessionFile: s.opt(absPath), exited: s.opt(exitStatus), checkoutId: s.opt(checkoutIdSchema), worktreePath: s.opt(absPath),
@@ -1392,6 +1526,7 @@ const agentInfoSchema = s.obj(
 		projectKey: s.opt(projectKey), projectName: s.opt(label(1_024)), projectRoot: s.opt(absPath),
 		conversationTools: s.opt(conversationToolsSchema), activeDescendants: s.opt(int(0)),
 		botId: s.opt(safeId), botPermissionMode: s.opt(botPermissionModeSchema), botTriggerKind: s.opt(botTriggerKindSchema),
+		interruptedByRestart: s.opt(interruptedByRestartSchema), failedTurn: s.opt(failedTurnSchema),
 	},
 	{
 		refine: info => {
@@ -1434,7 +1569,11 @@ export const isAgentAttachResult: Check = agentAttachResultSchema.check;
 
 const agentImageSchema = s.obj({ type: s.lit("image"), data: nonEmptyBounded(LIMITS.maxAgentCommandBytes), mimeType: label(128) });
 export type AgentImage = Infer<typeof agentImageSchema>;
-const agentInitialPromptSchema = s.obj({ message: nonEmptyBounded(LIMITS.maxAgentCommandBytes), images: s.opt(s.arr(agentImageSchema, LIMITS.maxAgentImages)) });
+const agentInitialPromptSchema = s.obj({
+	message: nonEmptyBounded(LIMITS.maxAgentCommandBytes),
+	images: s.opt(s.arr(agentImageSchema, LIMITS.maxAgentImages)),
+	messageId: s.opt(messageIdSchema),
+});
 export type AgentInitialPrompt = Infer<typeof agentInitialPromptSchema>;
 const agentPrewarmStatusSchema = s.lit("already_warm", "hydrating", "skipped_headroom", "skipped_state");
 export type AgentPrewarmStatus = Infer<typeof agentPrewarmStatusSchema>;
@@ -1463,7 +1602,11 @@ export type OrchestrationControlCommand =
 	| { type?: "orchestration"; action: "council_stop"; councilId: string }
 	| { type?: "orchestration"; action: "stop"; target: StopTaskTarget };
 
-const agentMsgBase = { message: nonEmptyBounded(LIMITS.maxAgentCommandBytes), images: s.opt(s.arr(agentImageSchema, LIMITS.maxAgentImages)) };
+const agentMsgBase = {
+	message: nonEmptyBounded(LIMITS.maxAgentCommandBytes),
+	images: s.opt(s.arr(agentImageSchema, LIMITS.maxAgentImages)),
+	messageId: s.opt(messageIdSchema),
+};
 const agentCommandSchema = s.disc("type", {
 	prompt: s.obj({ ...agentMsgBase, streamingBehavior: s.opt(s.lit("steer", "followUp")) }),
 	steer: s.obj(agentMsgBase),
@@ -2124,7 +2267,67 @@ const bySessionId = s.obj({ sessionId: safeId });
 const byPath = s.obj({ path: absPath });
 const byCheckoutId = s.obj({ checkoutId: checkoutIdSchema });
 
+// LaTeX. Files travel by SHA-256, so that an unchanged figure is sent once. `document` only names the working
+// directory on the node: it keeps the intermediate files that make the next compilation fast.
+/** Relative, with "/" between the parts; no part is empty, "." or "..". */
+const latexPath = s.str(v => singleLineStr(200).check(v) && !(v as string).includes("\\") && (v as string).split("/").every(part => part !== "" && part !== "." && part !== ".."));
+const latexFileSchema = s.obj({ path: latexPath, hash: hex64, size: int(0, LATEX_LIMITS.fileBytes) });
+export type LatexFile = Infer<typeof latexFileSchema>;
+const latexOverlaySchema = s.obj({ path: latexPath, text: str(LIMITS.maxReadBytes) });
+export type LatexOverlay = Infer<typeof latexOverlaySchema>;
+export interface LatexDiagnostic {
+	severity: "error" | "warning";
+	message: string;
+	hints: string[];
+	file?: string;
+	/** From 1. */
+	line?: number;
+}
+export interface LatexOutput { hash: string; size: number }
+export interface LatexCompiledFile { path: string; hash: string }
+export interface LatexSkippedFile { path: string; reason: string }
+export type LatexCompileResult =
+	/** Send these with `latex.put`, then ask again. */
+	| { state: "missing"; hashes: string[] }
+	/** A newer request for the same document took over. */
+	| { state: "superseded" }
+	| {
+			state: "done"; ok: boolean; milliseconds: number; diagnostics: LatexDiagnostic[]; /** The end of the engine's output. */ log: string; pdf?: LatexOutput; synctex?: LatexOutput;
+			/** Only after `quick`: references, citations or page numbers may be old. Ask again without it. */
+			provisional?: boolean;
+			/** Actual files placed in the working directory for this compile (`latex.compileFolder`). */
+			files?: LatexCompiledFile[];
+			/** Files in the folder left out of compilation, with plain-English reasons (`latex.compileFolder`). */
+			skipped?: LatexSkippedFile[];
+			/** Git-ignored files inside `root` pulled in on demand when the compiler asked for them (`latex.compileFolder`). */
+			rescued?: string[];
+	  };
+export interface LatexStatusResult {
+	/** `absent`: the first compilation installs it. `unavailable`: it cannot run here, for `reason`. */
+	state: "unavailable" | "absent" | "installing" | "ready";
+	reason?: string;
+	engine: string;
+}
+
 const requestSchemas = {
+	"latex.status": s.empty,
+	"latex.put": s.obj({ document: safeId, hash: hex64, size: int(0, LATEX_LIMITS.fileBytes), offset: int(0, LATEX_LIMITS.fileBytes), data: b64url(0, LATEX_LIMITS.chunkBytes) }),
+	/** `quick` allows a result after one pass, marked `provisional`. A node that does not know it does all passes. */
+	"latex.compile": s.obj({ document: safeId, main: latexPath, files: s.arr(latexFileSchema, LATEX_LIMITS.files, 1), quick: s.opt(s.bool), client: s.opt(safeId) }),
+	/** Compiles a LaTeX folder on disk directly, applying optional unsaved text overlays only in the engine's working copy. */
+	"latex.compileFolder": s.obj(
+		{
+			document: safeId,
+			root: absPath,
+			main: latexPath,
+			quick: s.opt(s.bool),
+			overlays: s.opt(s.arr(latexOverlaySchema, 64)),
+			client: s.opt(safeId),
+		},
+		{ refine: m => !m.overlays || new Set(m.overlays.map(o => o.path)).size === m.overlays.length },
+	),
+	/** Reads an output of the last compilation. */
+	"latex.read": s.obj({ document: safeId, hash: hex64, offset: int(0, LATEX_LIMITS.pdfBytes) }),
 	"term.create": s.obj({ cols, rows, cwd: s.opt(absPath), argv: s.opt(s.arr(label(4_096), LIMITS.maxArgv, 1)), env: s.opt(env) }),
 	"term.list": s.empty,
 	"term.attach": byTermId,
@@ -2136,6 +2339,10 @@ const requestSchemas = {
 	"clients.list": s.empty,
 	"clients.allow": s.obj({ fingerprint: hex64, role: s.opt(clientRole), label: s.opt(label(64)) }),
 	"clients.remove": s.obj({ fingerprint: hex64 }),
+	"clients.pair_create": s.empty,
+	"clients.pair_cancel": s.obj({ pid: pairPid }),
+	"clients.pair_approve": s.obj({ pid: pairPid, checkCode: pairCheckCode }),
+	"clients.pair_deny": s.obj({ pid: pairPid }),
 	"agent.list": s.obj({ includeArchived: s.opt(s.bool) }),
 	"agent.spawn": s.obj(
 		{
@@ -2153,6 +2360,7 @@ const requestSchemas = {
 	"agent.command": s.obj({ agentId: id, command: agentCommandSchema }),
 	"agent.respond": s.obj({ agentId: id, requestId, response: agentUiResponseSchema }),
 	"agent.archive": s.obj({ agentId: id, archived: s.bool, pinned: s.opt(s.bool) }),
+	"agent.dismiss_interruption": byAgentId,
 	"agent.resume": bySessionId,
 	"agent.delete": bySessionId,
 	"agent.stop": s.obj({ agentId: id, signal: s.opt(agentSignal) }),
@@ -2166,6 +2374,11 @@ const requestSchemas = {
 		triggerKind: s.opt(botRunTriggerKindSchema),
 		prompt: s.opt(nonBlankString(LIMITS.maxAgentCommandBytes)),
 	}),
+	/**
+	 * Runs a webhook's failed delivery of an entry in "Needs you" again (`botNeedFailure`), or the next older one when its
+	 * payload is gone. It only names the delivery: the node asks the server for the payload, which stays untrusted.
+	 */
+	"bot.webhook.run_again": s.obj({ botId: safeId, needId: safeId, deliveryId: safeId }),
 	"bot.run.stop": s.obj({ botId: safeId, runId: safeId }),
 	"bot.runs.list": s.obj({ botId: safeId, limit: s.opt(int(1, LIMITS.maxBotPageLimit)) }),
 	"bot.needs.list": s.obj({ botId: s.opt(safeId), status: s.opt(botNeedStatusSchema) }),
@@ -2213,7 +2426,31 @@ const requestSchemas = {
 	"worktree.create": s.obj({ checkoutId: checkoutIdSchema, name: label(255), base: s.opt(label(255)), cols: s.opt(cols), rows: s.opt(rows) }),
 	"worktree.remove": s.obj({ checkoutId: checkoutIdSchema, path: absPath, deleteBranch: s.opt(s.bool), force: s.opt(s.bool) }),
 	"fs.readDir": byPath,
+	"review.list": s.obj({ path: s.opt(absPath) }),
+	"review.set": s.obj({
+		path: absPath,
+		change: s.disc("kind", {
+			mode: s.exact({ mode: s.lit("direct", "review") }),
+			// Supply the agentId of the forthcoming spawn to start the agent in the copy.
+			prepare: s.exact({ agentId: id, sessionId: s.opt(safeId) }),
+			// Forget the receipt, leaving even a damaged or unrecognisable checkout on disk.
+			discard: s.exact({ proposalId: id, remove: s.opt(s.bool) }),
+			reset: s.exact({}),
+			// Only when the proposal advertises pictureReceipts. No file is written by this request.
+			preparePictures: s.exact({ proposalId: id, baseHash: hex64, copyHash: hex64, ownerHash: hex64, textHash: hex64, data: b64url(0, LIMITS.maxReadBytes) }),
+			// The app saves an acceptance by ordinary safe-write first. Advance only its base here.
+			accept: s.exact({ proposalId: id, file: s.opt(latexPath), baseHash: hex64, copyHash: hex64, savedHash: hex64, data: b64url(0, LIMITS.maxReadBytes) }),
+			reject: s.exact({ proposalId: id, file: s.opt(latexPath), baseHash: hex64, copyHash: hex64, data: b64url(0, LIMITS.maxReadBytes) }),
+		}),
+	}),
 	"fs.read": byPath,
+	"fs.readBytes": s.obj({
+		path: absPath,
+		offset: int(0, LATEX_LIMITS.fileBytes),
+		length: s.opt(int(1, LATEX_LIMITS.chunkBytes)),
+		root: s.opt(absPath),
+		webPage: s.opt(s.bool),
+	}),
 	"fs.write": s.obj(
 		{ path: absPath, encoding: encodingSchema, data: anyStr, expected: expectedSchema, mode: s.opt(int(0, 0o7777)) },
 		{ refine: m => m.encoding === "utf8" ? utf8Length(m.data) <= LIMITS.maxReadBytes : b64url(0, LIMITS.maxReadBytes).check(m.data) },
@@ -2385,7 +2622,70 @@ export type AgentSpawnResult = {
 };
 type Empty = Record<never, never>;
 
+/** Sentinel SHA-256 hex digest representing an absent file in folder Review (`added` base or `deleted` copy). */
+export const REVIEW_ABSENT_HASH = "0".repeat(64);
+
+/** One changed file inside a folder Review proposal (`FileProposal.kind === "folder"`). */
+export interface FileProposalFile {
+	/** Relative path inside the reviewed folder root (`/`-separated). */
+	path: string;
+	/** Absent for newly added files. */
+	basePath?: string;
+	/** Absent for deleted files. */
+	copyPath?: string;
+	/** Absolute path in the owner's checkout. */
+	ownerPath: string;
+	kind: "modified" | "added" | "deleted";
+}
+
+/** Read basePath and copyPath separately with fs.read. Two full documents need not fit one reply. */
+export interface FileProposal {
+	id: string;
+	/** `"folder"` for folder Review proposals; omitted or `"file"` for single-file Markdown Review. */
+	kind?: "file" | "folder";
+	/** Changed text files inside a folder Review proposal (present when `kind === "folder"`). */
+	files?: FileProposalFile[];
+	/** An empty copy can still be the working directory of a conversation. It has no card. */
+	state: "open" | "settled";
+	agentId: string;
+	name?: string;
+	sessionId?: string;
+	turnId?: string;
+	createdAt: number;
+	updatedAt: number;
+	tree: string;
+	basePath: string;
+	copyPath: string;
+	/** Repository-relative names. Work outside the proposal is retained in tree. */
+	otherFiles?: string[];
+	/** The list of names is bounded even when the agent built a whole project. */
+	otherFileCount?: number;
+	headChanged?: boolean;
+	pictures?: { path: string; issue?: string }[];
+	/** The node can record the exact pictures selected before the app saves. */
+	pictureReceipts?: true;
+	/** Missing file, changed branch, or unavailable copy. Do not save an acceptance. */
+	issue?: string;
+}
+export interface FileReview {
+	/** A failed ownership check on discard leaves the folder for manual recovery. */
+	retainedTree?: string;
+	backup?: string;
+	path: string;
+	mode: "direct" | "review";
+	/** When present, Review cannot be started here. Direct and existing proposals remain available. */
+	issue?: string;
+	proposals: FileProposal[];
+	/** Includes collisions that happened between the list and the actual save. */
+	pictureIssues?: { path: string; issue: string }[];
+}
+
 export interface Results {
+	"latex.status": LatexStatusResult;
+	"latex.put": { received: number };
+	"latex.compile": LatexCompileResult;
+	"latex.compileFolder": LatexCompileResult;
+	"latex.read": { data: string; eof: boolean };
 	"term.create": { terminal: TerminalInfo };
 	"term.list": { terminals: TerminalInfo[]; truncated?: boolean };
 	"term.attach": { terminal: TerminalInfo; snapshot: Snapshot; writerEpoch?: number };
@@ -2394,9 +2694,13 @@ export interface Results {
 	"term.cwd": { cwd: string };
 	"term.rename": { terminal: TerminalInfo };
 	"term.restart": { terminal: TerminalInfo };
-	"clients.list": { clients: ClientKey[]; pending: PendingClient[] };
+	"clients.list": { clients: ClientKey[]; pending: PendingClient[]; pairRequests?: PendingPairRequest[] };
 	"clients.allow": { client: ClientKey };
 	"clients.remove": { removed?: boolean };
+	"clients.pair_create": { pid: string; secret: string; nodeFingerprint: string; remainingMs: number; expiresAt?: number };
+	"clients.pair_cancel": { cancelled?: boolean };
+	"clients.pair_approve": { client: ClientKey };
+	"clients.pair_deny": { denied?: boolean };
 	"agent.list": { agents: AgentInfo[]; truncated?: boolean };
 	"agent.spawn": AgentSpawnResult;
 	"agent.prewarm": Infer<typeof agentPrewarmResultSchema>;
@@ -2408,6 +2712,7 @@ export interface Results {
 	"agent.command": { response: AgentCommandResponse; agent?: AgentInfo };
 	"agent.respond": { agent: AgentInfo };
 	"agent.archive": { agent: AgentInfo };
+	"agent.dismiss_interruption": { agent: AgentInfo };
 	"agent.resume": { agent: AgentInfo };
 	"agent.delete": { sessionId: string; deleted: boolean; deletedFiles?: number };
 	"agent.stop": Empty;
@@ -2416,6 +2721,7 @@ export interface Results {
 	"bot.list": { bots: BotRecord[]; truncated?: boolean };
 	"bot.sync": { synced: number };
 	"bot.run.trigger": { run: BotRunRecord };
+	"bot.webhook.run_again": { run: BotRunRecord };
 	"bot.run.stop": { ok: true };
 	"bot.runs.list": { runs: BotRunRecord[]; truncated?: boolean };
 	"bot.needs.list": { needs: BotNeedRecord[]; truncated?: boolean };
@@ -2455,12 +2761,16 @@ export interface Results {
 	"worktree.create": { checkout: Checkout; worktree: Worktree; setupTerminal?: TerminalInfo };
 	"worktree.remove": { checkout: Checkout; branch?: BranchRemoval };
 	"fs.readDir": { entries: DirEntry[]; truncated: boolean };
-	"fs.read": { encoding: Encoding; data: string; stat: Stat };
+	/** `realPath` is there when the path leads through a symbolic link: two paths may name one file. */
+	"review.list": FileReview | { documents: FileReview[] };
+	"review.set": FileReview;
+	"fs.read": { encoding: Encoding; data: string; stat: Stat; realPath?: string };
+	"fs.readBytes": { data: string; offset: number; size: number; eof: boolean; stat: Stat };
 	"fs.write": { stat: Stat };
 	"fs.watch": { watch: string };
 	"fs.unwatch": Empty;
 	"fs.gitShow": { encoding: Encoding; data: string };
-	"fs.list": { paths: string[]; truncated: boolean; source: "git" | "walk" };
+	"fs.list": { paths: string[]; truncated: boolean; source: "git" | "walk"; realRoot?: string };
 	"fs.search": FsSearchResult;
 	"fs.replace": FsReplaceResult;
 	"git.status": GitStatus;
@@ -2494,6 +2804,8 @@ const welcomeLimitsSchema = s.obj({
 });
 
 const nodeEventSchemas = {
+	/** To the clients that wait for a compilation. `step` is engine, packages, format (at installation), fetch, or compile. */
+	"latex.progress": s.obj({ document: safeId, step: label(64), done: s.opt(int(0)), total: s.opt(int(0)), name: s.opt(label(255)) }),
 	welcome: s.obj({
 		node: id, name: label(64), host: label(255), home: absPath, version: label(64),
 		buildNumber: int(1), activeRuns: int(0), protocolVersion: int(1),
@@ -2511,6 +2823,7 @@ const nodeEventSchemas = {
 	"checkouts.changed": s.obj({ checkouts: s.arr(checkoutSchema, LIMITS.maxCheckouts), truncated: s.bool }),
 	"term.placed": s.obj({ terminalId: id, checkoutId: s.nullable(checkoutIdSchema), worktreePath: s.nullable(absPath) }),
 	"term.exit": s.obj({ terminalId: id, code: exitCode, signal: exitSignal }),
+	"review.changed": s.obj({ path: absPath }),
 	"fs.changed": s.obj({ watch: id, path: absPath, kind: s.lit("change", "rename", "gone") }),
 	"agent.created": s.obj({ agent: agentInfoSchema, clientNonce: s.opt(safeId) }),
 	"agent.status": s.obj({ agent: agentInfoSchema, availableCommands: s.opt(s.arr(agentSlashCommandSchema, LIMITS.maxAvailableCommands)) }),
@@ -2543,6 +2856,12 @@ const nodeEventSchemas = {
 	"bot.updated": s.obj({ bot: botRecordSchema }),
 	"bot.run.updated": s.obj({ run: botRunRecordSchema }),
 	"bot.need.updated": s.obj({ need: botNeedRecordSchema }),
+	/** Sent ONLY inside an AES-256-GCM encrypted record after the node accepts `hs3` for a `confirm_on_approver` token. */
+	hs_wait: s.obj({ pid: pairPid, checkCode: pairCheckCode, remainingMs: s.opt(int(0)), expiresAt: s.opt(time) }),
+	/** Additive signal sent to open authorized channels whenever the node's allowlist or pending clients change. */
+	"clients.changed": s.empty,
+	"clients.pair_requested": s.obj({ pid: pairPid, label: label(64), checkCode: pairCheckCode, remainingMs: s.opt(int(0)), expiresAt: s.opt(time) }),
+	"clients.pair_resolved": s.obj({ pid: pairPid, outcome: pairResolvedOutcomeSchema }),
 	"lsp.state": s.obj({
 		serverId: safeId,
 		projectRoot: s.opt(absPath),
@@ -2585,6 +2904,7 @@ const nodeEventSchemas = {
 };
 
 export type Welcome = Tagged<"type", "welcome", typeof nodeEventSchemas.welcome>;
+export type HsWait = Tagged<"type", "hs_wait", typeof nodeEventSchemas.hs_wait>;
 export type NodeEvent = TaggedUnion<typeof nodeEventSchemas>;
 export type NodeMessage = Reply | NodeEvent;
 
@@ -2698,6 +3018,203 @@ export function matchFingerprint(prefix: string, fingerprints: readonly string[]
 	const normalized = prefix.replace(/\s+/g, "").toLowerCase();
 	if (normalized.length < LIMITS.minFingerprintPrefix || !/^[0-9a-f]+$/.test(normalized)) return [];
 	return fingerprints.filter(fingerprint => fingerprint.startsWith(normalized));
+}
+
+/** Converts a 64-char hex SHA-256 fingerprint into its 43-char unpadded base64url encoding. */
+export function fingerprintHexToBase64Url(hexFp: string): string | undefined {
+	if (!HEX64.test(hexFp)) return undefined;
+	const bytes = new Uint8Array(32);
+	for (let i = 0; i < 32; i++) bytes[i] = Number.parseInt(hexFp.slice(i * 2, i * 2 + 2), 16);
+	return toBase64Url(bytes);
+}
+
+/** Converts a 43-char unpadded base64url SHA-256 fingerprint into its 64-char lowercase hex encoding. */
+export function fingerprintBase64UrlToHex(b64Fp: string): string | undefined {
+	const bytes = fromBase64Url(b64Fp);
+	if (!bytes || bytes.length !== 32) return undefined;
+	let out = "";
+	for (let i = 0; i < bytes.length; i++) out += bytes[i]!.toString(16).padStart(2, "0");
+	return out;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Pair links (format, parse, redact)
+
+export interface ParsedPairLink {
+	nodeId: string;
+	pid: string;
+	secret: string;
+	nodeFingerprintB64: string;
+	nodeFingerprintHex: string;
+	/** Advisory client-side expiry (ms since epoch) if encoded in the fragment; never trusted over the node's own clock. */
+	expiresAt?: number;
+	/** Advisory pre-click wording hint if encoded in the fragment; the node enforces token mode authoritatively. */
+	modeHint?: PairTokenMode;
+}
+
+/** Formats a one-time pair link (`https://<origin><basePath>/pair/<nodeId>#<pid>.<S>.<nodeFpB64>[.<expSec>][.c]`). */
+export function formatPairLink(params: {
+	origin?: string;
+	basePath?: string;
+	nodeId: string;
+	pid: string;
+	secret: string;
+	nodeFingerprintB64: string;
+	expiresAt?: number;
+	mode?: PairTokenMode;
+}): string {
+	const parts = [params.pid, params.secret, params.nodeFingerprintB64];
+	if (typeof params.expiresAt === "number" && Number.isFinite(params.expiresAt) && params.expiresAt > 0) {
+		parts.push(String(Math.floor(params.expiresAt / 1000)));
+	}
+	if (params.mode === "confirm_on_approver") parts.push("c");
+	const fragment = parts.join(".");
+	if (!params.origin) return `${params.nodeId}#${fragment}`;
+	const cleanOrigin = params.origin.replace(/\/+$/, "");
+	const cleanBase = (params.basePath ?? "").replace(/\/+$/, "");
+	return `${cleanOrigin}${cleanBase}/pair/${params.nodeId}#${fragment}`;
+}
+
+/**
+ * Parses a pair link from a full URL (`https://.../pair/<nodeId>#...`), a relative path (`/pair/<nodeId>#...`),
+ * a compact `<nodeId>#<pid>.<S>.<nodeFpB64>` string, or a bare fragment `#<pid>.<S>.<nodeFpB64>` when `fallbackNodeId` is given.
+ */
+export function parsePairLink(input: string, fallbackNodeId?: string): ParsedPairLink | undefined {
+	if (typeof input !== "string") return undefined;
+	const trimmed = input.trim();
+	if (trimmed.length === 0 || trimmed.length > 2_048 || CONTROL.test(trimmed)) return undefined;
+
+	let nodeId: string | undefined;
+	let fragment: string | undefined;
+
+	const hashIdx = trimmed.indexOf("#");
+	if (hashIdx >= 0) {
+		const before = trimmed.slice(0, hashIdx);
+		fragment = trimmed.slice(hashIdx + 1);
+		if (before.length === 0) {
+			nodeId = fallbackNodeId;
+		} else {
+			const pairMatch = /(?:^|\/)pair\/([^/?#]+)$/.exec(before);
+			if (pairMatch) {
+				nodeId = pairMatch[1];
+			} else if (ID.test(before)) {
+				nodeId = before;
+			} else {
+				try {
+					const parsed = new URL(trimmed);
+					const pathMatch = /(?:^|\/)pair\/([^/?#]+)$/.exec(parsed.pathname);
+					if (pathMatch) nodeId = pathMatch[1];
+				} catch {
+					return undefined;
+				}
+			}
+		}
+	} else if (fallbackNodeId) {
+		nodeId = fallbackNodeId;
+		fragment = trimmed;
+	} else {
+		return undefined;
+	}
+
+	if (!nodeId || !ID.test(nodeId) || !fragment || fragment.includes("#")) return undefined;
+	const segments = fragment.split(".");
+	if (segments.length < 3 || segments.length > 5) return undefined;
+	const [pid, secret, nodeFingerprintB64, expSecRaw, modeRaw] = segments;
+	if (!pid || !secret || !nodeFingerprintB64) return undefined;
+	const pidBytes = fromBase64Url(pid);
+	const secretBytes = fromBase64Url(secret);
+	const nodeFingerprintHex = fingerprintBase64UrlToHex(nodeFingerprintB64);
+	if (!pidBytes || pidBytes.length < 6 || pidBytes.length > 16) return undefined;
+	if (!secretBytes || secretBytes.length < 16 || secretBytes.length > 32) return undefined;
+	if (!nodeFingerprintHex) return undefined;
+
+	let expiresAt: number | undefined;
+	let modeHint: PairTokenMode | undefined;
+	if (expSecRaw !== undefined) {
+		if ((expSecRaw === "c" || expSecRaw === "d") && modeRaw === undefined) {
+			modeHint = expSecRaw === "c" ? "confirm_on_approver" : "direct";
+		} else {
+			if (!/^[1-9][0-9]{8,12}$/.test(expSecRaw)) return undefined;
+			const expSec = Number(expSecRaw);
+			if (!Number.isSafeInteger(expSec)) return undefined;
+			expiresAt = expSec * 1000;
+			if (modeRaw !== undefined) {
+				if (modeRaw === "c") modeHint = "confirm_on_approver";
+				else if (modeRaw === "d") modeHint = "direct";
+				else return undefined;
+			}
+		}
+	}
+
+	return {
+		nodeId,
+		pid,
+		secret,
+		nodeFingerprintB64,
+		nodeFingerprintHex,
+		...(expiresAt !== undefined ? { expiresAt } : {}),
+		...(modeHint !== undefined ? { modeHint } : {}),
+	};
+}
+
+const PAIR_LINK_RE =
+	/(?:(?<![A-Za-z0-9_\\-])|(?<=%23|%2523|\\u0023|\\\\|\\[nrtbf]))[A-Za-z0-9_-]{8}\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}(?:\.\d{9,13})?(?:\.[cd])?(?![A-Za-z0-9_-])/g;
+const REDACTED_TOKEN_STR = "[REDACTED]";
+const REDACTED_TOKEN_BYTES = new TextEncoder().encode(REDACTED_TOKEN_STR);
+const LATIN1_DECODER = new TextDecoder("latin1");
+
+/**
+ * Redacts pair fragments `<pid>.<secret>.<fp>[.<expSec>][.<c|d>]` directly on raw bytes,
+ * overwriting each match with a same-length ASCII mark so upload byte offsets stay unchanged.
+ */
+export function redactPairLinksBytes(input: Uint8Array): Uint8Array {
+	if (input.length < 75) return input;
+	const firstDot = input.indexOf(0x2e);
+	if (firstDot < 0 || input.indexOf(0x2e, firstDot + 1) < 0) return input;
+	const view = LATIN1_DECODER.decode(input);
+	PAIR_LINK_RE.lastIndex = 0;
+	let match = PAIR_LINK_RE.exec(view);
+	if (!match) return input;
+	const out = new Uint8Array(input);
+	while (match) {
+		const start = match.index;
+		const len = match[0].length;
+		out.set(REDACTED_TOKEN_BYTES, start);
+		out.fill(0x20, start + REDACTED_TOKEN_BYTES.length, start + len);
+		match = PAIR_LINK_RE.exec(view);
+	}
+	return out;
+}
+
+/**
+ * Redacts pair fragments `<pid>.<secret>.<fp>[.<expSec>][.<c|d>]` in a string with a
+ * same-length ASCII mark so UTF-8 byte lengths stay unchanged for upload offsets.
+ */
+export function redactPairLinks(text: string): string {
+	if (text.length < 75) return text;
+	const firstDot = text.indexOf(".");
+	if (firstDot < 0 || text.indexOf(".", firstDot + 1) < 0) return text;
+	return text.replace(PAIR_LINK_RE, (m) => REDACTED_TOKEN_STR + " ".repeat(m.length - REDACTED_TOKEN_STR.length));
+}
+
+/** Maximum rendered length of a browser/client name in Unicode code points. */
+export const MAX_CLIENT_LABEL_CHARS = 40;
+const BIDI_AND_INVISIBLE = /\u034f|[\u00ad\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\u3164\ufeff\uffa0]|\p{Cf}/gu;
+const UNICODE_WS = /[\s\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+/g;
+
+/**
+ * Strips terminal sequences, control characters, Unicode bidi overrides/isolates, and invisible format characters
+ * from a browser label, collapses whitespace, and caps the result at 40 code points.
+ */
+export function sanitizeClientLabel(raw: unknown, fallback = "Browser"): string {
+	if (typeof raw !== "string") return fallback;
+	const cleaned = sanitize(raw)
+		.replace(BIDI_AND_INVISIBLE, "")
+		.replace(UNICODE_WS, " ")
+		.trim();
+	if (!cleaned) return fallback;
+	const chars = [...cleaned];
+	return (chars.length > MAX_CLIENT_LABEL_CHARS ? chars.slice(0, MAX_CLIENT_LABEL_CHARS).join("") : cleaned).trim() || fallback;
 }
 
 // ---------------------------------------------------------------------------------------------------------------

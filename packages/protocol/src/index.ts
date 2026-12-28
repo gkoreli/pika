@@ -4,3 +4,4 @@
  */
 export * from "./protocol.ts";
 export * from "./crypto.ts";
+export * from "./qr.ts";

@@ -2,10 +2,10 @@ import { describe, expect, it } from "vitest";
 import {
 	AGENT_KINDS, BOT_NEED_KINDS, BOT_NEED_RESOLUTION_STATUSES, BOT_NEED_STATUSES, BOT_PERMISSION_MODES,
 	BOT_RUN_STATUSES, BOT_RUN_TRIGGER_KINDS, BOT_TRIGGER_KINDS, BOT_WEBHOOK_DELIVERY_STATUSES,
-	BOT_WEBHOOK_PROVIDERS, CAPABILITIES, DEFAULT_BOT_LOOK_AROUND_CONFIG, DEFAULT_BOT_MEMORY_UPKEEP_CONFIG,
+	BOT_WEBHOOK_PROVIDERS, botRunSummary, CAPABILITIES, DEFAULT_BOT_LOOK_AROUND_CONFIG, DEFAULT_BOT_MEMORY_UPKEEP_CONFIG,
 	DEFAULT_CONVERSATION_TOOLS, isAgentInfo, isAgentKind, isAgentModelId, isAgentThinkingLevel, isBotAutomation,
 	isBotEventFilter, isBotLookAroundConfig, isBotMemorySnapshot, isBotMemoryUndoResult, isBotMemoryUpkeepConfig,
-	isBotNeedKind, isBotNeedRecord, isBotNeedStatus, isBotPermissionMode, isBotRecord, isBotRunRecord,
+	botNeedFailure, isBotNeedKind, isBotNeedRecord, isBotNeedStatus, isBotPermissionMode, isBotRecord, isBotRunRecord, isBotRunSummaryCut,
 	isBotRunStatus, isBotRunTriggerKind, isBotSlug, isBotToolsConfig, isBotTriggerKind, isBotWebhookDeliveryRecord,
 	isBotWebhookDeliveryStatus, isBotWebhookProvider, isBotWebhookRecord, isSafeBranch, isSafeId, isUnixMs,
 	LIMITS, PROTOCOL_VERSION,
@@ -571,6 +571,7 @@ describe("Pika Bots additive wire contract (docs/specs/BOTS.md)", () => {
 			| "bot.sync"
 			| "agent.spawn"
 			| "bot.run.trigger"
+			| "bot.webhook.run_again"
 			| "bot.run.stop"
 			| "bot.runs.list"
 			| "bot.needs.list"
@@ -601,6 +602,7 @@ describe("Pika Bots additive wire contract (docs/specs/BOTS.md)", () => {
 			{ type: "bot.run.trigger", id: "b-9", botId: "bot_01JBOT0001", triggerKind: "once" },
 			{ type: "bot.run.trigger", id: "b-10", botId: "bot_01JBOT0001", triggerKind: "look_around" },
 			{ type: "bot.run.trigger", id: "b-11", botId: "bot_01JBOT0001", triggerKind: "memory_upkeep" },
+			{ type: "bot.webhook.run_again", id: "b-11b", botId: "bot_01JBOT0001", needId: "need_1", deliveryId: "whd_1" },
 			{ type: "bot.run.stop", id: "b-12", botId: "bot_01JBOT0001", runId: "run_01JBOTRUN001" },
 			{ type: "bot.runs.list", id: "b-13", botId: "bot_01JBOT0001" },
 			{ type: "bot.runs.list", id: "b-14", botId: "bot_01JBOT0001", limit: 50 },
@@ -646,6 +648,8 @@ describe("Pika Bots additive wire contract (docs/specs/BOTS.md)", () => {
 			{ type: "bot.run.trigger", id: "x10", botId: "bot_1", triggerKind: "webhook" },
 			{ type: "bot.run.trigger", id: "x11", botId: "bot_1", triggerKind: "chatroom" },
 			{ type: "bot.run.trigger", id: "x12", botId: "bot_1", prompt: "   \n\t " },
+			{ type: "bot.webhook.run_again", id: "x12b", botId: "bot_1", needId: "need_1" },
+			{ type: "bot.webhook.run_again", id: "x12c", botId: "bot_1", needId: "need_1", deliveryId: "../ack" },
 			{ type: "bot.run.stop", id: "x13", botId: "bot_1" },
 			{ type: "bot.run.stop", id: "x14", botId: "bot_1", runId: "../escape" },
 			{ type: "bot.runs.list", id: "x15", botId: "bot_1", limit: 0 },
@@ -783,5 +787,40 @@ describe("Pika Bots additive wire contract (docs/specs/BOTS.md)", () => {
 		expect(isBotSlug("Bad Slug")).toBe(false);
 		expect(isUnixMs(NOW_MS)).toBe(true);
 		expect(isUnixMs("not-a-timestamp")).toBe(false);
+	});
+});
+
+describe("the sign of a cut summary", () => {
+	it("is its length alone: no whole answer is as long, and an older node's cut one is", () => {
+		for (const unit of ["a", "ä", "漢", "😀"]) {
+			const size = new TextEncoder().encode(unit).length;
+			for (let count = Math.floor(16_340 / size); count * size < 16_420; count++) {
+				const answer = unit.repeat(count);
+				const summary = botRunSummary(answer);
+				expect(new TextEncoder().encode(summary).length).toBeLessThanOrEqual(16 * 1024);
+				expect(isBotRunSummaryCut({ summary })).toBe(summary !== answer);
+				if (summary !== answer) expect(answer.startsWith(summary.replace(/\n…$/, ""))).toBe(true);
+			}
+		}
+		expect(isBotRunSummaryCut({ summary: "漢".repeat(5_461) })).toBe(true);
+		expect([isBotRunSummaryCut({}), isBotRunSummaryCut({ summary: null }), isBotRunSummaryCut({ summary: "short…" })]).toEqual([false, false, false]);
+	});
+});
+
+describe("botNeedFailure", () => {
+	const failure = { kind: "failed", task: "webhook:auto_1", triggerKind: "webhook", count: 2, lastAt: 1_000 };
+	const read = (value: unknown) => botNeedFailure({ metadata: { failure: value } });
+
+	it("reads an entry with and without the events that can run again, and passes over fields of a newer node", () => {
+		// An older node writes no `deliveries`; an older app reads ours as this one reads `later`.
+		expect(read(failure)).toEqual(failure);
+		expect(read({ ...failure, later: [1] })).toMatchObject(failure);
+		expect(read({ ...failure, deliveries: [{ id: "whd_1", expiresAt: 2_000 }], againRunId: "run_1" })).toMatchObject({ deliveries: [{ id: "whd_1" }] });
+	});
+
+	it("refuses deliveries that are no ids, or too many", () => {
+		expect(read({ ...failure, deliveries: [{ id: "../ack", expiresAt: 2_000 }] })).toBeUndefined();
+		const many = Array.from({ length: LIMITS.maxBotFailureDeliveries + 1 }, (_, i) => ({ id: `whd_${i}`, expiresAt: 2_000 }));
+		expect(read({ ...failure, deliveries: many })).toBeUndefined();
 	});
 });

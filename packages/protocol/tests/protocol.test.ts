@@ -8,7 +8,7 @@ import {
 	isAgentToolHotspot, isAgentToolStatEntry, isAgentTurnTelemetry, isBrowserInspectBox, isBrowserInspectResult,
 	isCheckout, isCloneUrl, isConversationTools, isMagpieQuotaCard, isMagpieQuotaGroup, isMagpieQuotaReport,
 	isMagpieQuotaResult, isMagpieQuotaWindow, isOrchestrationStateSnapshot, isOversizedSessionEntryStub,
-	isServiceTier, isStopTaskTarget, isUnixMs, isWorktree, LIMITS, LineDecoder, LineTooLong, LSP_LIMITS, matchFingerprint,
+	isServiceTier, isStopTaskTarget, isUnixMs, isWorktree, DOCUMENTS_CAPABILITY, FS_READ_BYTES_CAPABILITY, isMessageId, LATEX_CAPABILITY, LATEX_FOLDER_CAPABILITY, LATEX_LIMITS, LIMITS, LineDecoder, LineTooLong, LSP_LIMITS, matchFingerprint, MESSAGE_ID_CAPABILITY, REVIEW_ABSENT_HASH, REVIEW_FOLDER_CAPABILITY, WEB_PAGE_READ_CAPABILITY,
 	maxInnerJsonForFrame, ORCHESTRATION_CARD_STATUSES, ORCHESTRATION_COMMAND_ACTIONS, ORCHESTRATION_HERDER_STOP_SCOPES,
 	ORCHESTRATION_WORKER_KINDS, ORCHESTRATION_WORKER_STATUSES, ORCHESTRATION_WORKTREE_STATUSES,
 	producerJsonBudgetForFrame, PROTOCOL_VERSION, PROTOCOL_VERSIONS, parseChannelBody, parseClientMessage,
@@ -198,6 +198,13 @@ describe("inner messages", () => {
 		expectParsed(parseClientMessage, [
 			{ type: "term.create", id: "1", cols: 80, rows: 24, argv: ["pi"], env: { FOO: "bar" } },
 			{ type: "term.input", terminalId: "t1", data: "ls\r" },
+			{ type: "review.list", id: "1", path: "/a" },
+			{ type: "review.list", id: "1" },
+			{ type: "review.set", id: "1", path: "/a", change: { kind: "discard", proposalId: "p" } },
+			{ type: "review.set", id: "2", path: "/a", change: { kind: "mode", mode: "review" } },
+			{ type: "review.set", id: "3", path: "/a", change: { kind: "prepare", agentId: "test" } },
+			{ type: "review.set", id: "5", path: "/a", change: { kind: "preparePictures", proposalId: "p", baseHash: "a".repeat(64), copyHash: "b".repeat(64), ownerHash: "c".repeat(64), textHash: "d".repeat(64), data: b64(10) } },
+			{ type: "review.set", id: "4", path: "/a", change: { kind: "accept", proposalId: "p", baseHash: "a".repeat(64), copyHash: "c".repeat(64), savedHash: "d".repeat(64), data: b64(10) } },
 			{ type: "fs.write", id: "2", path: "/a", encoding: "utf8", data: "x", expected: { absent: true } },
 			{ type: "fs.write", id: "2", path: "/a", encoding: "utf8", data: "x", expected: { mtimeMs: 1, size: 1 } },
 			{ type: "fs.uploadChunk", id: "3", upload: "u1", offset: 0, data: b64(10) },
@@ -208,6 +215,9 @@ describe("inner messages", () => {
 			{ type: "fs.list", id: "6", root: "/a", limit: LIMITS.maxListEntries },
 			{ type: "git.status", id: "8", root: "/a" },
 		], [
+			{ type: "review.list", id: "1", path: "relative/path" },
+			{ type: "review.set", id: "1", path: "/a", change: { kind: "reject", proposalId: "p", data: "" } },
+			{ type: "review.set", id: "1", path: "/a", change: { kind: "mode", mode: "redirect" } },
 			{ type: "fs.read", id: "1", path: "relative/path" },
 			{ type: "fs.read", id: "1", path: "/a\0b" },
 			{ type: "fs.write", id: "2", path: "/a", encoding: "utf8", data: "x", expected: {} },
@@ -446,7 +456,8 @@ describe("checkouts", () => {
 		const maxListEnvelopeBytes = Math.ceil((LIMITS.maxListBytes + 256 + 16) * 4 / 3) + 256;
 		expect(maxListEnvelopeBytes).toBeLessThan(1_048_576);
 		expect(CAPABILITIES).toEqual([
-			"terminal", "files", "agent", "bots", "browser", "desktop", "rtc", "lsp", "search", "magpie-quota",
+			"terminal", "files", "agent", "bots", "browser", "desktop", "rtc", "lsp", "search", "magpie-quota", "safe-write",
+			"dismiss-interruption", "webhook-run-again", "file-review", "fs-read-bytes", "review-folder", "web-page-read", "pair-v2", "documents", "message-id",
 		]);
 		expect(isUnixMs(now)).toBe(true);
 		expect(isUnixMs(-1)).toBe(false);
@@ -843,16 +854,29 @@ describe("checkouts", () => {
 		]);
 	});
 
+	it("takes an agent with and without the note of a restart, and with fields that a newer node adds", () => {
+		const cut = makeAgent({ runState: "interrupted", interruptedByRestart: { at: 1, doing: "Running bash" } });
+		for (const info of [cut, makeAgent({ runState: "interrupted" }), makeAgent({ interruptedByRestart: { at: 1 } }), makeAgent({ interruptedByRestart: { at: 1, restart: { id: "r1", agents: 7 } } }), { ...cut, addedLater: { at: 1 } }]) expect(isAgentInfo(info)).toBe(true);
+		for (const note of [{ doing: "Running bash" }, { at: 1, doing: "two\nlines" }, { at: 1, restart: { id: "r1", agents: 0 } }]) expect(isAgentInfo({ ...cut, interruptedByRestart: note })).toBe(false);
+	});
+
+	it("takes an agent with and without the count of its turns and the one that failed", () => {
+		for (const extra of [{}, { completedTurn: 2 }, { completedTurn: 2, failedTurn: { turn: 2 } }, { completedTurn: 3, failedTurn: { turn: 2, reason: "Why." } }]) expect(isAgentInfo(makeAgent(extra))).toBe(true);
+		for (const failedTurn of [{ turn: 0 }, { reason: "Why." }, { turn: 1, reason: "two\nlines" }]) expect(isAgentInfo({ ...makeAgent(), failedTurn })).toBe(false);
+	});
+
 	it("validates agent.models, AgentInfo contextUsage/sessionModes, and agent.attach availableCommands", () => {
 		expect(parseClientMessage({ type: "agent.models", id: "am1" })).toEqual({ ok: true, message: { type: "agent.models", id: "am1" } });
 		expect(parseClientMessage({ type: "agent.models" }).ok).toBe(false);
 
 		expectPred(isAgentModelOption, [
-			{ id: "claude-sonnet-4-5", name: "Claude Sonnet 4.5", reasoning: true, contextWindow: 200_000 },
+			{ id: "claude-sonnet-4-5", name: "Claude Sonnet 4.5", reasoning: true, thinkingLevels: ["off", "low", "medium", "high"], contextWindow: 200_000 },
+			{ id: "auto/deepseek-flash", name: "DeepSeek V4.1 Flash", reasoning: true, thinkingLevels: ["off", "high"] },
 			{ id: "kimi-k3", name: "Kimi K3", reasoning: true, contextWindow: 256_000, cost: { input: 1.2, output: 4.8, cacheRead: 0.15, cacheWrite: 1.5 } },
 			{ id: "gpt-4o", cost: { input: 2.5, output: 10 } },
 			{ id: "gpt-4o" },
 		], [
+			{ id: "bad-thinking", thinkingLevels: ["turbo"] },
 			{ id: "bad-cost", cost: { input: -1, output: 10 } },
 			{ id: "bad-cost-missing", cost: { input: 1 } },
 			{ id: "", contextWindow: 1000 },
@@ -1339,6 +1363,7 @@ describe("Fast spawn, prewarm, and atomic model config", () => {
 			{ type: "agent.status", agent: baseAgent, availableCommands: [{ name: "bad name" }] },
 		]);
 		for (const evt of [
+			{ type: "review.changed", path: "/a" },
 			{ type: "agent.created", agent: baseAgent, clientNonce: "nonce-1234" },
 			{ type: "agent.created", agent: baseAgent },
 			{ type: "agent.status", agent: baseAgent, availableCommands: commands },
@@ -2065,6 +2090,235 @@ describe("outer frame ceiling and inner JSON budgets", () => {
 			{ type: "agent.context_details", id: "cd6" },
 			{ type: "agent.context_details", id: "cd7", agentId: "bad id" },
 			{ type: "agent.context_details", id: "cd8", agentId: "ag-1", category: "unknownCategory" },
+		]);
+	});
+
+	it("validates additive latex.compileFolder requests and capability constant", () => {
+		expect(LATEX_CAPABILITY).toBe("latex");
+		expect(LATEX_FOLDER_CAPABILITY).toBe("latex-folder");
+		expectParsed(parseClientMessage, [
+			{ type: "latex.compileFolder", id: "lf1", document: "folder-doc_1", root: "/work/paper", main: "main.tex" },
+			{
+				type: "latex.compileFolder",
+				id: "lf2",
+				document: "folder-doc_1",
+				root: "/work/paper",
+				main: "sub/main.tex",
+				quick: true,
+				overlays: [
+					{ path: "sub/main.tex", text: "\\documentclass{article}\\begin{document}hi\\end{document}" },
+					{ path: "中文/章节.tex", text: "你好" },
+				],
+			},
+			{
+				type: "latex.compileFolder",
+				id: "lf3",
+				document: "folder-doc_1",
+				root: "/work/paper",
+				main: "main.tex",
+				overlays: Array.from({ length: 64 }, (_, i) => ({ path: `p${i}.tex`, text: "x" })),
+			},
+			{
+				type: "latex.compileFolder",
+				id: "lf4",
+				document: "folder-doc_1",
+				root: "/work/paper",
+				main: "main.tex",
+				overlays: [{ path: "main.tex", text: "a".repeat(LIMITS.maxReadBytes) }],
+				client: "win_1",
+			},
+			{
+				type: "latex.compile",
+				id: "lc1",
+				document: "doc_1",
+				main: "main.tex",
+				files: [{ path: "main.tex", hash: "a".repeat(64), size: 1 }],
+				client: "win_2",
+			},
+		], [
+			// Bad optional client id
+			{ type: "latex.compileFolder", id: "lfe0", document: "doc1", root: "/work/paper", main: "main.tex", client: "../bad" },
+			{ type: "latex.compile", id: "lce0", document: "doc1", main: "main.tex", files: [{ path: "main.tex", hash: "a".repeat(64), size: 1 }], client: "has space" },
+			// Relative root
+			{ type: "latex.compileFolder", id: "lfe1", document: "doc1", root: "work/paper", main: "main.tex" },
+			// Path traversal in main
+			{ type: "latex.compileFolder", id: "lfe2", document: "doc1", root: "/work/paper", main: "../secret.tex" },
+			{ type: "latex.compileFolder", id: "lfe3", document: "doc1", root: "/work/paper", main: "a/../b.tex" },
+			{ type: "latex.compileFolder", id: "lfe4", document: "doc1", root: "/work/paper", main: "/abs/main.tex" },
+			{ type: "latex.compileFolder", id: "lfe5", document: "doc1", root: "/work/paper", main: "a\\b.tex" },
+			// Path traversal in overlay
+			{
+				type: "latex.compileFolder",
+				id: "lfe6",
+				document: "doc1",
+				root: "/work/paper",
+				main: "main.tex",
+				overlays: [{ path: "../escape.tex", text: "x" }],
+			},
+			// > 64 overlays
+			{
+				type: "latex.compileFolder",
+				id: "lfe7",
+				document: "doc1",
+				root: "/work/paper",
+				main: "main.tex",
+				overlays: Array.from({ length: 65 }, (_, i) => ({ path: `p${i}.tex`, text: "x" })),
+			},
+			// > 512 KiB overlay text
+			{
+				type: "latex.compileFolder",
+				id: "lfe8",
+				document: "doc1",
+				root: "/work/paper",
+				main: "main.tex",
+				overlays: [{ path: "main.tex", text: "a".repeat(LIMITS.maxReadBytes + 1) }],
+			},
+			// Duplicate overlay paths
+			{
+				type: "latex.compileFolder",
+				id: "lfe9",
+				document: "doc1",
+				root: "/work/paper",
+				main: "main.tex",
+				overlays: [
+					{ path: "main.tex", text: "one" },
+					{ path: "main.tex", text: "two" },
+				],
+			},
+			// Bad document id
+			{ type: "latex.compileFolder", id: "lfe10", document: "../bad", root: "/work/paper", main: "main.tex" },
+		]);
+	});
+
+	it("advertises additive documents capability absent from published v0.9.1 nodes", () => {
+		const V0_9_1_CAPABILITIES = [
+			"terminal", "files", "agent", "bots", "browser", "desktop", "rtc", "lsp", "search", "magpie-quota",
+		];
+		expect(DOCUMENTS_CAPABILITY).toBe("documents");
+		expect(CAPABILITIES).toContain(DOCUMENTS_CAPABILITY);
+		expect(V0_9_1_CAPABILITIES).not.toContain(DOCUMENTS_CAPABILITY);
+	});
+
+	it("validates additive fs.readBytes requests and capability constant", () => {
+		expect(FS_READ_BYTES_CAPABILITY).toBe("fs-read-bytes");
+		expect(CAPABILITIES).toContain(FS_READ_BYTES_CAPABILITY);
+		expect(WEB_PAGE_READ_CAPABILITY).toBe("web-page-read");
+		expect(CAPABILITIES).toContain(WEB_PAGE_READ_CAPABILITY);
+		expectParsed(parseClientMessage, [
+			{ type: "fs.readBytes", id: "rb1", path: "/work/paper/fig/plot.png", offset: 0 },
+			{ type: "fs.readBytes", id: "rb2", path: "/work/paper/fig/plot.png", offset: 0, length: LATEX_LIMITS.chunkBytes },
+			{ type: "fs.readBytes", id: "rb3", path: "/work/paper/fig/plot.png", offset: LATEX_LIMITS.fileBytes, length: 1, root: "/work/paper" },
+			{ type: "fs.readBytes", id: "rb4", path: "/work/site/img/pic.png", offset: 0, root: "/work/site", webPage: true },
+			{ type: "fs.readBytes", id: "rb5", path: "/work/site/img/pic.png", offset: 0, root: "/work/site", webPage: false },
+		], [
+			// Relative path
+			{ type: "fs.readBytes", id: "rbe1", path: "fig/plot.png", offset: 0 },
+			// NUL byte in path
+			{ type: "fs.readBytes", id: "rbe2", path: "/work/a\0b.png", offset: 0 },
+			// Relative root
+			{ type: "fs.readBytes", id: "rbe3", path: "/work/paper/a.png", offset: 0, root: "work/paper" },
+			// Negative offset
+			{ type: "fs.readBytes", id: "rbe4", path: "/work/paper/a.png", offset: -1 },
+			// Over-limit offset (> 20 MiB)
+			{ type: "fs.readBytes", id: "rbe5", path: "/work/paper/a.png", offset: LATEX_LIMITS.fileBytes + 1 },
+			// Zero length
+			{ type: "fs.readBytes", id: "rbe6", path: "/work/paper/a.png", offset: 0, length: 0 },
+			// Over chunkBytes length (> 384 KiB)
+			{ type: "fs.readBytes", id: "rbe7", path: "/work/paper/a.png", offset: 0, length: LATEX_LIMITS.chunkBytes + 1 },
+			// Missing offset
+			{ type: "fs.readBytes", id: "rbe8", path: "/work/paper/a.png" },
+			// Non-boolean webPage
+			{ type: "fs.readBytes", id: "rbe9", path: "/work/site/a.png", offset: 0, root: "/work/site", webPage: "yes" },
+		]);
+	});
+
+	it("validates additive review-folder capability and review.set file parameter", () => {
+		expect(REVIEW_FOLDER_CAPABILITY).toBe("review-folder");
+		expect(REVIEW_ABSENT_HASH).toBe("0".repeat(64));
+		expect(CAPABILITIES).toContain(REVIEW_FOLDER_CAPABILITY);
+		const H1 = "a".repeat(64);
+		const H2 = "b".repeat(64);
+		expectParsed(parseClientMessage, [
+			{
+				type: "review.set",
+				id: "rf1",
+				path: "/work/paper",
+				change: { kind: "accept", proposalId: "p1", file: "sections/method.tex", baseHash: H1, copyHash: H2, savedHash: H2, data: "" },
+			},
+			{
+				type: "review.set",
+				id: "rf2",
+				path: "/work/paper",
+				change: { kind: "accept", proposalId: "p1", file: "sections/new.tex", baseHash: REVIEW_ABSENT_HASH, copyHash: H2, savedHash: H2, data: b64(4) },
+			},
+			{
+				type: "review.set",
+				id: "rf3",
+				path: "/work/paper",
+				change: { kind: "reject", proposalId: "p1", file: "sections/deleted.tex", baseHash: H1, copyHash: REVIEW_ABSENT_HASH, data: b64(4) },
+			},
+			// Omitted file remains valid for single-file Markdown Review
+			{
+				type: "review.set",
+				id: "rf4",
+				path: "/work/Note.md",
+				change: { kind: "accept", proposalId: "p1", baseHash: H1, copyHash: H2, savedHash: H2, data: b64(4) },
+			},
+		], [
+			// Path traversal in file rejected
+			{
+				type: "review.set",
+				id: "rfe1",
+				path: "/work/paper",
+				change: { kind: "accept", proposalId: "p1", file: "../escape.tex", baseHash: H1, copyHash: H2, savedHash: H2, data: "" },
+			},
+			{
+				type: "review.set",
+				id: "rfe2",
+				path: "/work/paper",
+				change: { kind: "reject", proposalId: "p1", file: "/abs/path.tex", baseHash: H1, copyHash: H2, data: "" },
+			},
+			{
+				type: "review.set",
+				id: "rfe3",
+				path: "/work/paper",
+				change: { kind: "reject", proposalId: "p1", file: "a\\b.tex", baseHash: H1, copyHash: H2, data: "" },
+			},
+			// Unknown extra field still rejected by s.exact
+			{
+				type: "review.set",
+				id: "rfe4",
+				path: "/work/paper",
+				change: { kind: "accept", proposalId: "p1", file: "main.tex", baseHash: H1, copyHash: H2, savedHash: H2, data: "", extra: true },
+			},
+		]);
+	});
+
+	it("validates additive message-id capability and optional ASCII messageId on agent commands and spawn", () => {
+		expect(MESSAGE_ID_CAPABILITY).toBe("message-id");
+		expect(CAPABILITIES).toContain(MESSAGE_ID_CAPABILITY);
+		expect(isMessageId("msg-1")).toBe(true);
+		expect(isMessageId("a".repeat(64))).toBe(true);
+		expect(isMessageId("bat_01JQ:abc.def")).toBe(true);
+		expect(isMessageId("")).toBe(false);
+		expect(isMessageId("a".repeat(65))).toBe(false);
+		expect(isMessageId("has space")).toBe(false);
+		expect(isMessageId("bad\nid")).toBe(false);
+		expect(isMessageId("café")).toBe(false);
+
+		expectParsed(parseClientMessage, [
+			{ type: "agent.command", id: "m1", agentId: "a1", command: { type: "prompt", message: "hello", messageId: "e-1" } },
+			{ type: "agent.command", id: "m2", agentId: "a1", command: { type: "steer", message: "turn", messageId: "e-2" } },
+			{ type: "agent.command", id: "m3", agentId: "a1", command: { type: "follow_up", message: "more", messageId: "a".repeat(64) } },
+			{ type: "agent.command", id: "m4", agentId: "a1", command: { type: "prompt", message: "legacy without id" } },
+			{ type: "agent.spawn", id: "m5", profile: { kind: "coding", cwd: "/work" }, initialPrompt: { message: "start", messageId: "e-start" } },
+			{ type: "agent.spawn", id: "m6", profile: { kind: "coding", cwd: "/work" }, initialPrompt: { message: "legacy start" } },
+		], [
+			{ type: "agent.command", id: "me1", agentId: "a1", command: { type: "prompt", message: "hello", messageId: "" } },
+			{ type: "agent.command", id: "me2", agentId: "a1", command: { type: "prompt", message: "hello", messageId: "a".repeat(65) } },
+			{ type: "agent.command", id: "me3", agentId: "a1", command: { type: "steer", message: "turn", messageId: "bad id" } },
+			{ type: "agent.command", id: "me4", agentId: "a1", command: { type: "follow_up", message: "more", messageId: "non-ascii-é" } },
+			{ type: "agent.spawn", id: "me5", profile: { kind: "coding", cwd: "/work" }, initialPrompt: { message: "start", messageId: "bad\nid" } },
 		]);
 	});
 });
