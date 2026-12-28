@@ -14,6 +14,9 @@ export const LSP_ENABLED: boolean = true;
 /** Phase 1 LSP watchdogs and process-group teardown are POSIX-only (macOS & Linux). */
 export const LSP_PLATFORM_SUPPORTED = process.platform === "darwin" || process.platform === "linux";
 
+/** The machines the pinned LaTeX engine exists for. Whether it can be confined there, `latex.status` tells. */
+export const LATEX_SUPPORTED = ["darwin-arm64", "linux-x64", "linux-arm64"].includes(`${process.platform}-${process.arch}`);
+
 /**
  * Projects a capability list with or without `"lsp"` over widened `readonly string[]` so strict
  * TypeScript never triggers TS2367 before or after Step 4.
@@ -57,6 +60,9 @@ export interface Paths {
 	previousRuntimeLink: string;
 	/** Managed LSP tool root (`$PIKA_NODE_HOME/tools/lsp`); created lazily only when LSP is enabled. */
 	toolsLspDir: string;
+	toolsTectonicDir: string;
+	/** Working directories of LaTeX documents. */
+	latexDir: string;
 }
 
 export function paths(home = process.env.PIKA_NODE_HOME?.trim() || join(homedir(), ".pika-node")): Paths {
@@ -87,6 +93,8 @@ export function paths(home = process.env.PIKA_NODE_HOME?.trim() || join(homedir(
 		runtimeLink: join(home, "runtime", "current"),
 		previousRuntimeLink: join(home, "runtime", "previous"),
 		toolsLspDir: join(home, "tools", "lsp"),
+		toolsTectonicDir: join(home, "tools", "tectonic"),
+		latexDir: join(home, "latex"),
 	};
 }
 

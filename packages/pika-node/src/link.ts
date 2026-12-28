@@ -13,11 +13,13 @@ import {
 	parseJson,
 	parseServerToNode,
 	PROTOCOL_VERSIONS,
+	sanitizeClientLabel,
 	timing,
 	toBase64Url,
 	utf8Length,
 	type Body,
 	type ChannelCloseCode,
+	type ClientKey,
 	type ClientRole,
 	type NodeMessage,
 	type NodeToServer,
@@ -27,7 +29,7 @@ import {
 import type { Daemon, Peer } from "./daemon.ts";
 import { VERSION, type Paths } from "./paths.ts";
 import type { RelayV2Client } from "./relay.ts";
-import { addPending, Allowlist, loadConfig, onClientsChanged, type ServerConfig } from "./store.ts";
+import { addPending, Allowlist, loadConfig, onClientsChanged, upsertClient, type ServerConfig } from "./store.ts";
 
 const MAX_CHANNELS = 64;
 const MAX_BACKOFF_MS = 60_000;
@@ -46,8 +48,9 @@ class Channel implements Peer {
 	readonly id: string;
 	readonly channelId: string;
 	readonly name: string;
-	phase: "hs1" | "hs3" | "open" | "closed" = "hs1";
+	phase: "hs1" | "hs3" | "awaiting_approval" | "open" | "closed" = "hs1";
 	pending: NodePending | undefined;
+	pairPid: string | undefined;
 	session: Session | undefined;
 	clientFingerprint: string | undefined;
 	clientLabel: string | undefined;
@@ -163,7 +166,7 @@ export class Link {
 			this.setRelay(options.relay);
 		}
 		this.#allowlist = new Allowlist(options.paths);
-		this.#unsubClientsChanged = onClientsChanged(options.paths.db, () => this.syncAllowlistNow());
+		this.#unsubClientsChanged = onClientsChanged(options.paths.db, () => this.#reloadAllowlist(false, true));
 	}
 
 	/** Attaches the multiplexed Relay/catalog/board controller sharing this `/api/node/ws` connection. */
@@ -195,8 +198,7 @@ export class Link {
 	/** Forces an immediate allowlist reload + channel eviction for removed clients (called on `clients.remove` or DB mutation). */
 	syncAllowlistNow(removedFingerprint?: string): void {
 		if (removedFingerprint) this.#daemon.onClientRevoked(removedFingerprint, "clients.remove");
-		this.#allowlist.reload(true);
-		this.#reconcileOpenChannels();
+		this.#reloadAllowlist(true, false);
 	}
 
 	#reconcileOpenChannels(): void {
@@ -209,6 +211,11 @@ export class Link {
 			} else {
 				channel.role = this.#allowlist.roleOf(fp);
 			}
+		}
+		const cancelledPids = this.#daemon.pairTokens.cancelWhereCreatorNotIn((fp) => this.#allowlist.has(fp));
+		for (const pid of cancelledPids) {
+			this.rejectWaitingPair(pid, "client_removed");
+			this.#daemon.broadcastPairEvent({ type: "clients.pair_resolved", pid, outcome: "cancelled" });
 		}
 	}
 
@@ -442,7 +449,12 @@ export class Link {
 				this.#backoff = 1_000;
 				this.lastHubPongAt = Date.now();
 				this.#log(`server link: online as node ${frame.node} (${frame.nodeName})`);
-				this.#setState({ state: "online", url: this.state.url, node: frame.node, nodeName: frame.nodeName });
+				this.#setState({
+					state: "online",
+					url: this.state.url,
+					node: frame.node,
+					nodeName: frame.nodeName,
+				});
 				this.#relay?.onTransportOpen(frame);
 				void this.#daemon.bots.syncFromServer();
 				return;
@@ -492,6 +504,52 @@ export class Link {
 		}
 	}
 
+	/** Transitions a channel held in `awaiting_approval` for `pid` to `open` and sends encrypted `welcome`. */
+	approveWaitingPair(pid: string, client: ClientKey): void {
+		this.#reloadAllowlist(true);
+		for (const channel of [...this.#channels.values()]) {
+			if (channel.phase !== "awaiting_approval" || channel.pairPid !== pid) continue;
+			if (!channel.session || channel.clientFingerprint !== client.fingerprint) continue;
+			if (!this.#allowlist.has(client.fingerprint)) {
+				this.sendRaw({ type: "frame", channel: channel.id, body: { t: "hs_error", code: "client_removed" } });
+				this.closeChannel(channel, "client_removed");
+				continue;
+			}
+			this.#openChannel(channel, channel.session, client.fingerprint, channel.clientLabel ?? client.label);
+		}
+	}
+
+	/** Closes any channel held in `awaiting_approval` for `pid` with `code`. */
+	rejectWaitingPair(pid: string, code: ChannelCloseCode, exclude?: Channel): void {
+		for (const channel of [...this.#channels.values()]) {
+			if (channel === exclude) continue;
+			if (channel.phase !== "awaiting_approval" || channel.pairPid !== pid) continue;
+			this.sendRaw({ type: "frame", channel: channel.id, body: { t: "hs_error", code } });
+			this.closeChannel(channel, code);
+		}
+	}
+
+	#openChannel(channel: Channel, session: Session, clientFingerprint: string, label: string | undefined): void {
+		clearTimeout(channel.timer);
+		channel.pending = undefined;
+		channel.pairPid = undefined;
+		channel.session = session;
+		channel.clientFingerprint = clientFingerprint;
+		channel.clientLabel = label;
+		channel.role = this.#allowlist.roleOf(clientFingerprint);
+		channel.phase = "open";
+		this.#log(`${channel.name}: open for client ${clientFingerprint.slice(0, 32)} (${channel.role})`);
+		this.#daemon.addPeer(channel);
+	}
+
+	#onPairWaitExpired(channel: Channel, pid: string): void {
+		if (channel.closed || channel.phase !== "awaiting_approval" || channel.pairPid !== pid) return;
+		this.#daemon.pairTokens.expire(pid);
+		this.sendRaw({ type: "frame", channel: channel.id, body: { t: "hs_error", code: "pair_token_expired" } });
+		this.closeChannel(channel, "pair_token_expired");
+		this.#daemon.broadcastPairEvent({ type: "clients.pair_resolved", pid, outcome: "expired" });
+	}
+
 	async #onBody(channel: Channel, body: Body): Promise<void> {
 		if (channel.closed) return;
 		const parsed = parseChannelBody(body);
@@ -508,41 +566,128 @@ export class Link {
 				channel.phase = "hs3";
 				this.sendRaw({ type: "frame", channel: channel.id, body: hs2 });
 			} else if (channel.phase === "hs3" && message.t === "hs3") {
-				const { session, clientFingerprint } = await finishNodeHandshake(channel.pending!, message);
+				const pending = channel.pending!;
+				const cleanLabel = sanitizeClientLabel(pending.label);
+				const { session, clientFingerprint, th } = await finishNodeHandshake(pending, message);
+				if (channel.closed) return;
 				this.#reloadAllowlist(true);
-				if (!this.#allowlist.has(clientFingerprint)) {
-					const pending = channel.pending!;
-					addPending(this.#paths, {
-						fingerprint: clientFingerprint,
-						publicKey: toBase64Url(pending.clientSpki),
-						label: pending.label,
-						at: Date.now(),
-					});
-					this.#log(
-						`${channel.name}: client ${clientFingerprint.slice(0, 32)} (${pending.label || "no label"}) is not allowed; recorded as pending`,
-					);
-					this.sendRaw({
-						type: "frame",
-						channel: channel.id,
-						body: { t: "hs_error", code: "client_not_allowed", fingerprint: clientFingerprint },
-					});
-					this.closeChannel(channel, "client_not_allowed");
+				if (this.#allowlist.has(clientFingerprint)) {
+					if (message.pair) this.#daemon.pairTokens.burn(message.pair.pid);
+					this.#openChannel(channel, session, clientFingerprint, cleanLabel);
 					return;
 				}
-				clearTimeout(channel.timer);
-				const label = channel.pending?.label;
-				channel.pending = undefined;
-				channel.session = session;
-				channel.clientFingerprint = clientFingerprint;
-				channel.clientLabel = label;
-				channel.role = this.#allowlist.roleOf(clientFingerprint);
-				channel.phase = "open";
-				this.#log(`${channel.name}: open for client ${clientFingerprint.slice(0, 32)} (${channel.role})`);
-				this.#daemon.addPeer(channel);
+				if (message.pair) {
+					const result = await this.#daemon.pairTokens.consumeOrWait({
+						pid: message.pair.pid,
+						proof: message.pair.proof,
+						th,
+						clientFingerprint,
+						clientPublicKey: toBase64Url(pending.clientSpki),
+						clientLabel: cleanLabel,
+						onAllow: (entry) => upsertClient(this.#paths, entry),
+					});
+					if (channel.closed) {
+						if (result.kind === "waiting") {
+							this.#daemon.pairTokens.cancel(result.pid);
+						}
+						return;
+					}
+					if (result.kind === "allowed") {
+						this.#reloadAllowlist(true, true);
+						if (!this.#allowlist.has(clientFingerprint)) {
+							this.sendRaw({ type: "frame", channel: channel.id, body: { t: "hs_error", code: "client_removed" } });
+							this.closeChannel(channel, "client_removed");
+							return;
+						}
+						this.#openChannel(channel, session, clientFingerprint, cleanLabel);
+						return;
+					}
+					if (result.kind === "waiting") {
+						const liveStatus = this.#daemon.pairTokens.getStatus(result.pid);
+						if (!liveStatus || liveStatus.state !== "waiting_approval") {
+							const code: ChannelCloseCode = liveStatus?.state === "cancelled" ? "pair_token_conflict" : "pair_token_expired";
+							this.sendRaw({ type: "frame", channel: channel.id, body: { t: "hs_error", code } });
+							this.closeChannel(channel, code);
+							return;
+						}
+						clearTimeout(channel.timer);
+						channel.pending = undefined;
+						channel.session = session;
+						channel.clientFingerprint = clientFingerprint;
+						channel.clientLabel = result.label;
+						channel.pairPid = result.pid;
+						channel.phase = "awaiting_approval";
+						channel.timer = setTimeout(
+							() => this.#onPairWaitExpired(channel, result.pid),
+							Math.max(1, Math.ceil(result.expiresMono - performance.now())),
+						);
+						channel.timer.unref?.();
+						this.#log(`${channel.name}: awaiting approval for pair ${result.pid} (${result.label})`);
+						// Send `hs_wait` strictly as an AES-256-GCM encrypted record of the verified session
+						// (record n = 0; subsequent `welcome` after approval seals as n = 1 in strict order).
+						// Carries node-drawn random `checkCode` and monotonic `remainingMs` (never a wall-clock date).
+						const waitMsg = JSON.stringify({
+							type: "hs_wait",
+							pid: result.pid,
+							checkCode: result.checkCode,
+							remainingMs: result.remainingMs,
+						});
+						session.seal(waitMsg).then(
+							(rec) => {
+								if (channel.phase === "awaiting_approval" || channel.phase === "open") {
+									this.sendEncryptedFrame(channel.id, rec);
+								}
+							},
+							(error: unknown) => {
+								this.closeChannel(channel, error instanceof ChannelError ? error.code : "protocol_error");
+							},
+						);
+						this.#daemon.broadcastPairEvent({
+							type: "clients.pair_requested",
+							pid: result.pid,
+							label: result.label,
+							checkCode: result.checkCode,
+							remainingMs: result.remainingMs,
+						});
+						return;
+					}
+					if (result.kind === "conflict") {
+						this.rejectWaitingPair(result.pid, "pair_token_conflict", channel);
+						this.sendRaw({ type: "frame", channel: channel.id, body: { t: "hs_error", code: "pair_token_conflict" } });
+						this.closeChannel(channel, "pair_token_conflict");
+						this.#daemon.broadcastPairEvent({ type: "clients.pair_resolved", pid: result.pid, outcome: "conflict" });
+						return;
+					}
+					if (result.burnedWaiting) {
+						this.rejectWaitingPair(message.pair.pid, "pair_token_conflict", channel);
+						this.#daemon.broadcastPairEvent({ type: "clients.pair_resolved", pid: message.pair.pid, outcome: "conflict" });
+					}
+					this.sendRaw({ type: "frame", channel: channel.id, body: { t: "hs_error", code: result.code } });
+					this.closeChannel(channel, result.code);
+					return;
+				}
+				addPending(this.#paths, {
+					fingerprint: clientFingerprint,
+					publicKey: toBase64Url(pending.clientSpki),
+					label: cleanLabel,
+					at: Date.now(),
+				});
+				this.#daemon.broadcastClientsChanged();
+				this.#log(
+					`${channel.name}: client ${clientFingerprint.slice(0, 32)} (${cleanLabel}) is not allowed; recorded as pending`,
+				);
+				this.sendRaw({
+					type: "frame",
+					channel: channel.id,
+					body: { t: "hs_error", code: "client_not_allowed", fingerprint: clientFingerprint },
+				});
+				this.closeChannel(channel, "client_not_allowed");
+				return;
 			} else if (channel.phase === "open" && message.t === "rec") {
 				this.#checkAllowlist();
 				if (channel.closed) return;
 				const text = await channel.session!.open(message);
+				this.#checkAllowlist();
 				if (!channel.closed) this.#daemon.handle(channel, parseJson(text));
 			} else {
 				this.closeChannel(channel, "protocol_error", `unexpected ${message.t} during ${channel.phase}`);
@@ -558,15 +703,19 @@ export class Link {
 		}
 	}
 
-	#reloadAllowlist(force = false): boolean {
+	#reloadAllowlist(force = false, notifyPeers = true): boolean {
 		const changed = this.#allowlist.reload(force);
-		if (changed && this.#allowlist.error) this.#log(`allowlist unreadable, denying every client: ${this.#allowlist.error}`);
+		if (changed) {
+			if (this.#allowlist.error) this.#log(`allowlist unreadable, denying every client: ${this.#allowlist.error}`);
+			if (notifyPeers) this.#daemon.broadcastClientsChanged();
+		}
+		if (changed || force) this.#reconcileOpenChannels();
 		return changed;
 	}
 
 	/** Removing a key closes that key's open channels at once and trips the 0 s RTC/Browser revocation fence. */
 	#checkAllowlist(): void {
-		if (this.#reloadAllowlist()) this.#reconcileOpenChannels();
+		this.#reloadAllowlist();
 	}
 
 	/** Ends a channel from this side and tells the server. */
@@ -584,13 +733,21 @@ export class Link {
 	/** Forgets a channel and its key material. */
 	#drop(channel: Channel): void {
 		if (channel.closed) return;
+		const waitingPid = channel.phase === "awaiting_approval" ? channel.pairPid : undefined;
 		channel.phase = "closed";
 		clearTimeout(channel.timer);
 		channel.pending = undefined;
+		channel.pairPid = undefined;
 		channel.session = undefined;
 		this.#channels.delete(channel.id);
 		this.state = { ...this.state, channels: this.#channels.size };
 		this.#daemon.removePeer(channel);
+		if (waitingPid) {
+			const { changed } = this.#daemon.pairTokens.cancel(waitingPid);
+			if (changed) {
+				this.#daemon.broadcastPairEvent({ type: "clients.pair_resolved", pid: waitingPid, outcome: "cancelled" });
+			}
+		}
 	}
 
 	stop(): void {

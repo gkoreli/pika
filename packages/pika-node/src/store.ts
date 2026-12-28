@@ -820,14 +820,22 @@ export function upsertClientFile(dbPath: string, entry: ClientKey): ClientKey {
 	return saved;
 }
 
-/** Directly upserts an allowed client (used by verified `pika-node join`, Desktop admin bootstrap, and role updates). */
+/** Directly upserts an allowed client (used by verified `pika-node join`, pairing, Desktop admin bootstrap, and role updates). */
 export function upsertClient(p: Pick<Paths, "db">, entry: ClientKey): ClientKey {
-	return upsertClientFile(p.db, entry);
+	const saved = withNodeDb(p.db, (db) =>
+		runInTransaction(db, () => {
+			const row = upsertClientRow(db, entry);
+			db.prepare("DELETE FROM pending_clients WHERE fingerprint = ?").run(entry.fingerprint);
+			return row;
+		}),
+	);
+	notifyClientsChanged(p.db);
+	return saved;
 }
 
-/** `pika-node clients remove <prefix>`: revokes the one matching allowed key. */
+/** `pika-node clients remove <prefix>`: revokes the one matching allowed key from `node.sqlite`. */
 export function removeClient(p: Pick<Paths, "db">, prefix: string): ClientKey {
-	const removed = withNodeDb(p.db, (db) =>
+	const target = withNodeDb(p.db, (db) =>
 		runInTransaction(db, () => {
 			const clients = readClientsFromDb(db);
 			const matches = matchFingerprint(
@@ -838,13 +846,14 @@ export function removeClient(p: Pick<Paths, "db">, prefix: string): ClientKey {
 				throw new Error(`no allowed client matches that fingerprint (give at least ${LIMITS.minFingerprintPrefix} hex characters)`);
 			}
 			if (matches.length > 1) throw new Error("more than one allowed client matches; give a longer prefix");
-			const target = clients.find((row) => row.fingerprint === matches[0])!;
-			db.prepare("DELETE FROM clients WHERE fingerprint = ?").run(target.fingerprint);
-			return target;
+			const matched = clients.find((row) => row.fingerprint === matches[0])!;
+			db.prepare("DELETE FROM clients WHERE fingerprint = ?").run(matched.fingerprint);
+			db.prepare("DELETE FROM pending_clients WHERE fingerprint = ?").run(matched.fingerprint);
+			return matched;
 		}),
 	);
 	notifyClientsChanged(p.db);
-	return removed;
+	return target;
 }
 
 /**
@@ -852,13 +861,11 @@ export function removeClient(p: Pick<Paths, "db">, prefix: string): ClientKey {
  * (zero `statSync` polling; uses SQLite `PRAGMA data_version` for cross-process freshness).
  */
 export class Allowlist {
-	static readonly #CHECK_INTERVAL_MS = 250;
 	#dbPath: string;
 	#db: DatabaseSync | undefined;
 	#stmtDataVersion: StatementSync | undefined;
 	#stmtSelectClients: StatementSync | undefined;
 	#dataVersion = -1;
-	#lastCheckedAt = 0;
 	#roles = new Map<string, ClientRole>();
 	/** Why the store could not be read; every client is denied until it is fixed. */
 	error: string | undefined;
@@ -878,25 +885,19 @@ export class Allowlist {
 		return db;
 	}
 
-	/** Refreshes roles when `force` is true or another connection modified `node.sqlite`; returns true when roles may have changed. */
+	/** Refreshes roles when `force` is true or another connection modified `node.sqlite`; returns true only when roles or error state actually changed. */
 	reload(force = false): boolean {
-		const now = Date.now();
-		if (!force && !this.error && this.#db && this.#dataVersion >= 0 && now - this.#lastCheckedAt < Allowlist.#CHECK_INTERVAL_MS) {
-			return false;
-		}
 		try {
 			const db = this.#ensureDb();
 			if (!db) {
-				if (this.#dataVersion === 0 && !this.error) return false;
+				const changed = this.#roles.size > 0 || this.error !== undefined;
 				this.#dataVersion = 0;
-				this.#lastCheckedAt = now;
 				this.#roles = new Map();
 				this.error = undefined;
-				return true;
+				return changed;
 			}
 			const row = this.#stmtDataVersion!.get() as { data_version?: number } | undefined;
 			const version = typeof row?.data_version === "number" ? row.data_version : -1;
-			this.#lastCheckedAt = now;
 			if (!force && version === this.#dataVersion && !this.error) return false;
 			this.#dataVersion = version;
 			const roles = new Map<string, ClientRole>();
@@ -904,14 +905,24 @@ export class Allowlist {
 			for (const entry of rows) {
 				if (isClientRole(entry.role)) roles.set(entry.fingerprint, entry.role);
 			}
+			let changed = this.error !== undefined || roles.size !== this.#roles.size;
+			if (!changed) {
+				for (const [fp, role] of roles) {
+					if (this.#roles.get(fp) !== role) {
+						changed = true;
+						break;
+					}
+				}
+			}
 			this.#roles = roles;
 			this.error = undefined;
-			return true;
+			return changed;
 		} catch (error) {
+			const changed = this.#roles.size > 0 || this.error === undefined;
 			this.#roles = new Map();
 			this.error = (error as Error).message;
 			this.close();
-			return true;
+			return changed;
 		}
 	}
 
@@ -932,7 +943,6 @@ export class Allowlist {
 	close(): void {
 		this.#stmtDataVersion = undefined;
 		this.#stmtSelectClients = undefined;
-		this.#lastCheckedAt = 0;
 		if (!this.#db) return;
 		try {
 			this.#db.close();
@@ -943,3 +953,4 @@ export class Allowlist {
 		this.#dataVersion = -1;
 	}
 }
+

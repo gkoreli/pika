@@ -58,6 +58,9 @@ CREATE TABLE IF NOT EXISTS sessions (
 	bot_tools_json TEXT,
 	run_state TEXT NOT NULL DEFAULT 'hibernated',
 	telemetry_summary_json TEXT,
+	activity_json TEXT,
+	message_ids_json TEXT,
+	completed_turn INTEGER NOT NULL DEFAULT 0,
 	created_at INTEGER NOT NULL,
 	updated_at INTEGER NOT NULL
 );
@@ -153,6 +156,14 @@ CREATE INDEX IF NOT EXISTS idx_session_lineage_child ON session_lineage(child_se
 `;
 
 function ensureAdditiveV1Objects(db: DatabaseSync): void {
+	// Old sessions start read. Recheck under the writer lock when Desktop and
+	// the daemon first open an existing catalog at the same time.
+	const hasTurns = () => db.prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'completed_turn'").get();
+	if (!hasTurns()) {
+		runInTransaction(db, () => {
+			if (!hasTurns()) db.exec("ALTER TABLE sessions ADD COLUMN completed_turn INTEGER NOT NULL DEFAULT 0");
+		});
+	}
 	const placeholders = ADDITIVE_V1_OBJECTS.map(() => "?").join(", ");
 	const row = db
 		.prepare(`SELECT COUNT(*) AS n FROM sqlite_master WHERE name IN (${placeholders})`)
@@ -160,6 +171,25 @@ function ensureAdditiveV1Objects(db: DatabaseSync): void {
 	if ((row?.n ?? 0) < ADDITIVE_V1_OBJECTS.length) {
 		db.exec(ADDITIVE_V1_DDL);
 	}
+}
+
+/** An older build names its columns when it writes a row, so it leaves this one as it is. */
+function ensureActivityColumn(db: DatabaseSync): void {
+	const missing = () => db.prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'activity_json'").get() === undefined;
+	if (!missing()) return;
+	// The CLI may open the same file now: look again under the write lock.
+	runInTransaction(db, () => {
+		if (missing()) db.exec("ALTER TABLE sessions ADD COLUMN activity_json TEXT");
+	});
+}
+
+/** Additive v1 column for per-agent idempotent messageId cache (last 64 IDs + answers). */
+function ensureMessageIdsColumn(db: DatabaseSync): void {
+	const missing = () => db.prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'message_ids_json'").get() === undefined;
+	if (!missing()) return;
+	runInTransaction(db, () => {
+		if (missing()) db.exec("ALTER TABLE sessions ADD COLUMN message_ids_json TEXT");
+	});
 }
 
 function tightenMode(filePath: string): void {
@@ -225,6 +255,8 @@ export function openNodeDb(dbPath: string): DatabaseSync {
 			});
 		} else {
 			ensureAdditiveV1Objects(db);
+			ensureActivityColumn(db);
+			ensureMessageIdsColumn(db);
 		}
 		tightenMode(dbPath);
 		tightenMode(`${dbPath}-wal`);

@@ -17,12 +17,15 @@ import {
 } from "@pika/protocol/protocol";
 import type { Daemon, Peer } from "./daemon.ts";
 
+import { VERSION } from "./paths.ts";
+
 class SocketPeer implements Peer {
 	readonly name: string;
 	readonly channelId: string;
 	readonly clientFingerprint = "local-socket-admin";
 	readonly clientLabel = "local attach";
 	readonly role = "admin" as const;
+	readonly isLocal = true;
 	#socket: Socket;
 	constructor(socket: Socket, name: string) {
 		this.#socket = socket;
@@ -113,6 +116,185 @@ function listen(server: Server, path: string): Promise<void> {
 		server.once("listening", onListening);
 		server.listen(path);
 	});
+}
+
+/** Error when no daemon is listening on `daemon.sock` (`ENOENT`/`ECONNREFUSED`). */
+export class DaemonNotRunningError extends Error {
+	constructor(message = "daemon is not running") {
+		super(message);
+		this.name = "DaemonNotRunningError";
+	}
+}
+
+/** Error when a daemon IS listening on `daemon.sock` but did not answer in time. */
+export class DaemonUnresponsiveError extends Error {
+	constructor(message = "running daemon did not respond") {
+		super(message);
+		this.name = "DaemonUnresponsiveError";
+	}
+}
+
+/** Structured error reply returned by a running daemon on `daemon.sock`. */
+export class LocalDaemonRequestError extends Error {
+	readonly code: string;
+	constructor(code: string, message: string) {
+		super(message);
+		this.name = "LocalDaemonRequestError";
+		this.code = code;
+	}
+}
+
+export interface LocalDaemonClient {
+	request<T = Record<string, unknown>>(type: string, params?: Record<string, unknown>, timeoutMs?: number): Promise<T>;
+	close(): void;
+	onClose(listener: () => void): void;
+}
+
+/** Opens a local NDJSON client session to `$PIKA_NODE_HOME/run/daemon.sock` (completing `hello` -> `welcome`). */
+export function connectLocalDaemon(socketPath: string, timeoutMs = 2_000): Promise<LocalDaemonClient> {
+	return new Promise((resolve, reject) => {
+		const socket = connect(socketPath);
+		const decoder = new LineDecoder();
+		let connected = false;
+		let ready = false;
+		let settled = false;
+		let closed = false;
+		let seq = 0;
+		const pending = new Map<
+			string,
+			{ resolve: (result: unknown) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }
+		>();
+		const closeListeners = new Set<() => void>();
+
+		const rejectInitial = (error: Error) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(connectTimer);
+			reject(error);
+		};
+
+		const failAll = (error: Error) => {
+			for (const entry of pending.values()) {
+				clearTimeout(entry.timer);
+				entry.reject(error);
+			}
+			pending.clear();
+		};
+
+		const connectTimer = setTimeout(() => {
+			if (!ready) {
+				rejectInitial(
+					connected
+						? new DaemonUnresponsiveError("running daemon did not confirm on local socket")
+						: new DaemonUnresponsiveError("timed out waiting for daemon socket"),
+				);
+				socket.destroy();
+			}
+		}, timeoutMs);
+		connectTimer.unref?.();
+
+		socket.setEncoding("utf8");
+		socket.once("connect", () => {
+			connected = true;
+			socket.write(encodeLine({ type: "hello", role: "client", version: VERSION, protocolVersion: PROTOCOL_VERSION }));
+		});
+		socket.on("data", (chunk: string) => {
+			let lines: string[];
+			try {
+				lines = decoder.push(chunk);
+			} catch (error) {
+				socket.destroy();
+				if (!ready) reject(error as Error);
+				return;
+			}
+			for (const line of lines) {
+				const msg = parseJson(line) as Record<string, unknown> | undefined;
+				if (!msg || typeof msg !== "object") continue;
+				if (!ready && msg.type === "welcome") {
+					ready = true;
+					settled = true;
+					clearTimeout(connectTimer);
+					resolve({
+						request<T = Record<string, unknown>>(
+							type: string,
+							params: Record<string, unknown> = {},
+							reqTimeoutMs = 5_000,
+						): Promise<T> {
+							if (closed) return Promise.reject(new DaemonNotRunningError("daemon socket closed"));
+							const id = `loc-${++seq}`;
+							return new Promise<T>((res, rej) => {
+								const timer = setTimeout(() => {
+									pending.delete(id);
+									rej(new DaemonUnresponsiveError(`running daemon did not confirm ${type}`));
+								}, reqTimeoutMs);
+								timer.unref?.();
+								pending.set(id, { resolve: res as (v: unknown) => void, reject: rej, timer });
+								socket.write(encodeLine({ type, id, ...params }));
+							});
+						},
+						close() {
+							closed = true;
+							socket.destroy();
+						},
+						onClose(listener) {
+							closeListeners.add(listener);
+						},
+					});
+					continue;
+				}
+				if (msg.type === "reply" && typeof msg.id === "string") {
+					const entry = pending.get(msg.id);
+					if (!entry) continue;
+					pending.delete(msg.id);
+					clearTimeout(entry.timer);
+					const err = msg.error as { code?: string; message?: string } | undefined;
+					if (err) {
+						entry.reject(new LocalDaemonRequestError(err.code || "error", err.message || err.code || "daemon request failed"));
+					} else {
+						entry.resolve(msg.result);
+					}
+				}
+			}
+		});
+		socket.on("error", (error: NodeJS.ErrnoException) => {
+			clearTimeout(connectTimer);
+			const wrapped =
+				error.code === "ENOENT" || error.code === "ECONNREFUSED"
+					? new DaemonNotRunningError("daemon is not running")
+					: error;
+			if (!ready) rejectInitial(wrapped);
+			else failAll(wrapped);
+		});
+		socket.on("close", () => {
+			clearTimeout(connectTimer);
+			closed = true;
+			if (!ready) {
+				rejectInitial(
+					connected
+						? new DaemonUnresponsiveError("running daemon closed local socket before confirming")
+						: new DaemonNotRunningError("daemon socket closed before welcome"),
+				);
+			} else {
+				failAll(new DaemonNotRunningError("daemon stopped"));
+			}
+			for (const listener of closeListeners) listener();
+		});
+	});
+}
+
+/** Convenience one-shot local RPC to the running daemon. */
+export async function localDaemonRequest<T = Record<string, unknown>>(
+	socketPath: string,
+	type: string,
+	params: Record<string, unknown> = {},
+	timeoutMs = 5_000,
+): Promise<T> {
+	const client = await connectLocalDaemon(socketPath, timeoutMs);
+	try {
+		return await client.request<T>(type, params, timeoutMs);
+	} finally {
+		client.close();
+	}
 }
 
 /** Whether a daemon answers on `path`. */

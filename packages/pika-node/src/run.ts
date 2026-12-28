@@ -41,9 +41,12 @@ export async function runDaemon(
 		log,
 		nodeId: () => link?.node ?? "local",
 		nodeName: () => link?.nodeName || undefined,
+		nodeFingerprint: () => identity.fingerprint,
 		lastHubPongAt: () => link?.lastHubPongAt ?? Date.now(),
 		rttMs: () => link?.rttMs,
 		onClientsChanged: (removedFp) => link?.syncAllowlistNow(removedFp),
+		onPairApproved: (pid, client) => link?.approveWaitingPair(pid, client),
+		onPairRejected: (pid, code) => link?.rejectWaitingPair(pid, code),
 		...options.daemonOptions,
 		lspInstallerOptions: {
 			autoRecover: false,
@@ -56,7 +59,9 @@ export async function runDaemon(
 		await daemon.shutdown();
 		return undefined;
 	}
-	// Run post-bind LSP lease & `.promote.json` recovery strictly AFTER socket bind succeeds (RFC-011 §4.2.2 #5).
+	// A losing contender must never settle the active daemon's proposals.
+	daemon.review.recover();
+	// Sweep leftover LSP staging directories after socket bind succeeds.
 	void daemon.lspInstaller?.recoverAndSweep();
 	writeAtomic(p.pid, `${process.pid}\n`);
 	const startedAt = Date.now();
@@ -103,6 +108,7 @@ export async function runDaemon(
 			...(reply.replyTo ? { replyTo: reply.replyTo } : {}),
 		}),
 	);
+	daemon.bots.setSessionUploadWait((sessionId, ms) => ingest.waitUploaded(sessionId, ms));
 	daemon.bots.setOnBotsChanged(() => relay.syncCatalog());
 
 	let stopped = false;

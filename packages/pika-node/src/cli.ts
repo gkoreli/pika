@@ -12,9 +12,10 @@ import { confirmDaemonIdle } from "./drain-probe.ts";
 import { NodeError } from "./errors.ts";
 import { joinNode } from "./join.ts";
 import { BUILD_NUMBER, ensureDirs, paths as defaultPaths, rotateLogIfOversizedSync, VERSION, type Paths } from "./paths.ts";
+import { maybePrintJoinPairLink, runPairCommand } from "./pair-cli.ts";
 import { runDaemon } from "./run.ts";
 import { installService, type ServiceSpec } from "./service.ts";
-import { alive } from "./socket.ts";
+import { alive, DaemonNotRunningError, DaemonUnresponsiveError, LocalDaemonRequestError, localDaemonRequest } from "./socket.ts";
 import { allowPending, CREDENTIAL, loadConfig, loadIdentity, readClients, readPending, removeClient, saveConfig } from "./store.ts";
 import { performUpgrade } from "./upgrade.ts";
 import { runSupervisedActivation } from "./upgrade-supervisor.mjs";
@@ -26,7 +27,10 @@ const USAGE = `pika-node ${VERSION}
   pika-node status                         daemon, server link, and terminals
   pika-node run                            run the daemon in the foreground
   pika-node attach                         speak the inner protocol on stdio (ssh fallback); starts the daemon if needed
-  pika-node join <url> [--no-service]      enroll with a hub (ticket on stdin), install background service, and start daemon
+  pika-node pair [--no-open] [--qr] [--url <origin>] [--print-link]
+                                           mint a 5-minute one-time link to connect a browser
+  pika-node join <url> [--no-service] [--print-link]
+                                           enroll with a hub (ticket on stdin), install background service, and start daemon
   pika-node service install [--dry-run]    install user-level OS background service (launchd/systemd/schtasks)
   pika-node upgrade [--force]              download and verify a signed release from independent release origin
   pika-node config set desktop <off|view|control>
@@ -279,8 +283,32 @@ async function clients(p: Paths, args: string[]): Promise<void> {
 				].join("\n") + "\n",
 			);
 		} else if (action === "remove") {
-			const key = removeClient(p, prefix!);
-			process.stdout.write(`removed client ${key.label || "(no label)"} ${key.fingerprint}\n`);
+			let key: { label?: string; fingerprint: string };
+			let olderDaemonFallback = false;
+			try {
+				const res = await localDaemonRequest<{ client: { label?: string; fingerprint: string } }>(
+					p.socket,
+					"local.clients_remove",
+					{ prefix: prefix! },
+					2_000,
+				);
+				key = res.client;
+			} catch (error) {
+				if (error instanceof DaemonUnresponsiveError) {
+					fail("running daemon did not confirm removal; the browser may still be connected");
+				}
+				const isOlderDaemon = error instanceof LocalDaemonRequestError && error.code === "unsupported";
+				if (!(error instanceof DaemonNotRunningError) && !isOlderDaemon) throw error;
+				olderDaemonFallback = isOlderDaemon;
+				key = removeClient(p, prefix!);
+			}
+			if (olderDaemonFallback) {
+				process.stdout.write(
+					`Removed ${key.label || "(no label)"} ${key.fingerprint} from the list. The running pika-node is older and closes the connection within 20 seconds.\n`,
+				);
+			} else {
+				process.stdout.write(`removed client ${key.label || "(no label)"} ${key.fingerprint}\n`);
+			}
 		} else fail(`unknown clients action ${action}`);
 	} catch (error) {
 		fail((error as Error).message);
@@ -459,10 +487,13 @@ async function joinCmd(p: Paths, args: string[]): Promise<void> {
 		return fail("join ticket must be provided via prompt/stdin, never in argv");
 	}
 	let skipService = false;
+	let printLink = false;
 	const positional: string[] = [];
 	for (const arg of args) {
 		if (arg === "--no-service" || arg === "--skip-service") {
 			skipService = true;
+		} else if (arg === "--print-link") {
+			printLink = true;
 		} else if (arg.startsWith("-")) {
 			return fail(`unknown option for join: ${arg}`);
 		} else {
@@ -471,14 +502,15 @@ async function joinCmd(p: Paths, args: string[]): Promise<void> {
 	}
 	const [url] = positional;
 	if (!url || positional.length > 1) {
-		return fail("usage: pika-node join <PIKA_URL> [--no-service] (join ticket is read strictly from prompt/stdin, never argv)");
+		return fail("usage: pika-node join <PIKA_URL> [--no-service] [--print-link] (join ticket is read strictly from prompt/stdin, never argv)");
 	}
 	const ticket = await readStdin("join ticket (pkt_<secret>.<adminSpkiSha256>): ");
 	if (!ticket) {
 		return fail("empty join ticket; paste pkt_<secret>.<adminSpkiSha256> and press Enter");
 	}
+	let joinResult: Awaited<ReturnType<typeof joinNode>>;
 	try {
-		const result = await joinNode({
+		joinResult = await joinNode({
 			paths: p,
 			serverUrl: url,
 			ticket,
@@ -486,7 +518,7 @@ async function joinCmd(p: Paths, args: string[]): Promise<void> {
 				process.stderr.write(`pika-node: join attempt ${attempt}/${maxAttempts} failed (${error}); retrying in ${delayMs}ms...\n`);
 			},
 		});
-		process.stdout.write(`joined ${url} as ${result.nodeName} (${result.nodeId})\n`);
+		process.stdout.write(`joined ${url} as ${joinResult.nodeName} (${joinResult.nodeId})\n`);
 	} catch (error) {
 		if (error instanceof NodeError) return fail(error.message);
 		throw error;
@@ -494,6 +526,11 @@ async function joinCmd(p: Paths, args: string[]): Promise<void> {
 	if (!skipService) {
 		await activateJoinedNode(p, url);
 	}
+	await maybePrintJoinPairLink(p, {
+		nodeId: joinResult.nodeId,
+		origin: url,
+		printLink,
+	});
 }
 
 async function serviceCmd(p: Paths, args: string[]): Promise<void> {
@@ -635,6 +672,11 @@ async function main(argv: string[]): Promise<void> {
 		}
 		case "attach":
 			return attach(p);
+		case "pair": {
+			const code = await runPairCommand(p, rest);
+			if (code !== 0) process.exit(code);
+			return;
+		}
 		case "clients":
 			return clients(p, rest);
 		case "identity":

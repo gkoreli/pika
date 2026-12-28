@@ -1,16 +1,11 @@
-import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
 	chmodSync,
 	existsSync,
-	lstatSync,
-	mkdirSync,
 	mkdtempSync,
 	readFileSync,
-	readlinkSync,
 	realpathSync,
 	rmSync,
-	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
@@ -21,11 +16,7 @@ import type { NodeMessage } from "@pika/protocol/protocol";
 import { afterEach, describe, expect, it } from "vitest";
 import { Daemon, type Peer } from "../src/daemon.ts";
 import { groupAliveNonZombie, sampleProcessGroupRssBytes, sha256Hex } from "../src/lsp-framing.ts";
-import {
-	downloadAndVerifyHttpsArtifact,
-	LspInstaller,
-	type LspReadyManifest,
-} from "../src/lsp-installer.ts";
+import { downloadAndVerifyHttpsArtifact } from "../src/lsp-installer.ts";
 import { MemoryBudget } from "../src/memory.ts";
 import { paths } from "../src/paths.ts";
 import { Allowlist, removeClient, upsertClient } from "../src/store.ts";
@@ -36,8 +27,6 @@ const GiB = 1024 * MiB;
 
 const tempDirs: string[] = [];
 const daemons: Daemon[] = [];
-const installers: LspInstaller[] = [];
-const childPidsToKill: number[] = [];
 
 function makeTempDir(prefix = "pika-lsp-inst-"): string {
 	const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -49,18 +38,6 @@ afterEach(async () => {
 	while (daemons.length > 0) {
 		const d = daemons.pop()!;
 		await d.shutdown().catch(() => {});
-	}
-	while (installers.length > 0) {
-		const i = installers.pop()!;
-		await i.dispose().catch(() => {});
-	}
-	while (childPidsToKill.length > 0) {
-		const pgid = childPidsToKill.pop()!;
-		try {
-			process.kill(-pgid, "SIGKILL");
-		} catch {
-			// ESRCH
-		}
 	}
 	while (tempDirs.length > 0) {
 		const dir = tempDirs.pop()!;
@@ -117,72 +94,6 @@ function makePeer(name: string, opts: { role?: "admin" | "member"; fingerprint?:
 	return peer;
 }
 
-/** Creates a valid v1 (or future v2) generation directory with a real executable mock LSP entry. */
-function seedGeneration(
-	toolsLspDir: string,
-	serverId: string,
-	genDirName: string,
-	opts: { manifestVersion?: number; version?: string; integrityHash?: string; invalid?: boolean } = {},
-): string {
-	const genDir = join(toolsLspDir, serverId, genDirName);
-	const entryRel = "node_modules/@vtsls/language-server/bin/vtsls.js";
-	const stdlibRel = "node_modules/typescript/lib";
-	mkdirSync(join(genDir, "node_modules", "@vtsls", "language-server", "bin"), { recursive: true });
-	mkdirSync(join(genDir, stdlibRel), { recursive: true });
-	writeFileSync(join(genDir, stdlibRel, "lib.dom.d.ts"), "interface Window { name: string; }\n");
-
-	const entryScript = `#!/usr/bin/env node
-let buf = Buffer.alloc(0);
-let exp = -1;
-function send(m) {
-  const b = Buffer.from(JSON.stringify(m), "utf8");
-  process.stdout.write(Buffer.concat([Buffer.from("Content-Length: " + b.length + "\\r\\n\\r\\n", "ascii"), b]));
-}
-process.stdin.on("data", (c) => {
-  buf = Buffer.concat([buf, c]);
-  for (;;) {
-    if (exp < 0) {
-      const i = buf.indexOf("\\r\\n\\r\\n");
-      if (i < 0) break;
-      const m = /content-length:\\s*(\\d+)/i.exec(buf.subarray(0, i).toString("latin1"));
-      exp = Number(m[1]);
-      buf = buf.subarray(i + 4);
-    }
-    if (buf.length < exp) break;
-    const msg = JSON.parse(buf.subarray(0, exp).toString("utf8"));
-    buf = buf.subarray(exp);
-    exp = -1;
-    if (msg.method === "initialize") {
-      send({ jsonrpc: "2.0", id: msg.id, result: { capabilities: { positionEncoding: "utf-16", textDocumentSync: 2 } } });
-    } else if (msg.method === "shutdown") {
-      send({ jsonrpc: "2.0", id: msg.id, result: null });
-    } else if (msg.method === "exit") {
-      process.exit(0);
-    }
-  }
-});
-`;
-	writeFileSync(join(genDir, entryRel), entryScript, { mode: 0o755 });
-	chmodSync(join(genDir, entryRel), 0o755);
-
-	if (!opts.invalid) {
-		const manifest: LspReadyManifest = {
-			manifestVersion: opts.manifestVersion ?? 1,
-			serverId,
-			version: opts.version ?? "0.3.0",
-			sdkVersion: "5.9.3",
-			integrityHash: opts.integrityHash ?? "a".repeat(64),
-			platform: process.platform,
-			arch: process.arch,
-			launch: { kind: "node", relEntry: entryRel, args: ["--stdio"] },
-			stdlibRelPaths: [stdlibRel],
-			smokeProbedAt: Date.now(),
-		};
-		writeFileSync(join(genDir, ".pika-ready.json"), `${JSON.stringify(manifest, null, 2)}\n`);
-	}
-	return genDir;
-}
-
 /** Writes a fake `npm ci` script that populates `stageDir` with a working mock vtsls + `.npm-cache`. */
 function createFakeNpmInstallScript(dir: string, opts: { slowMs?: number; brokenLsp?: boolean } = {}): string {
 	const script = join(dir, "fake-npm.mjs");
@@ -216,7 +127,7 @@ process.stdin.on("data",(c)=>{buf=Buffer.concat([buf,c]);for(;;){if(exp<0){const
 	return script;
 }
 
-describe("RFC-011 Step 2: LspInstaller, Durable Leases, 6-Row Matrix, & Forced In-Mutex Authz", () => {
+describe("LspInstaller & Forced In-Mutex Authz", () => {
 	it("verifies streaming https:// download, SHA-256 mismatch unlink, and gunzip cap over offline loopback HTTP", async () => {
 		const rawPayload = Buffer.from("hello-lsp-binary-".repeat(256), "utf8");
 		const gzPayload = gzipSync(rawPayload);
@@ -311,8 +222,6 @@ describe("RFC-011 Step 2: LspInstaller, Durable Leases, 6-Row Matrix, & Forced I
 				hostBinaryResolver: () => undefined, // Force managed install path!
 			},
 			lspInstallerOptions: {
-				hostBootHash: "b00711111111",
-				pidNsId: "ns-1",
 				installIdGenerator: () => ids[idIdx++] ?? "cccccc",
 				npmCommandOverride: () => ({ command: process.execPath, args: [fakeNpm] }),
 			},
@@ -392,381 +301,6 @@ describe("RFC-011 Step 2: LspInstaller, Durable Leases, 6-Row Matrix, & Forced I
 		expect(linkAllowlist.reload(true)).toBe(true);
 		expect(linkAllowlist.isAdmin(remoteFp)).toBe(false);
 		linkAllowlist.close();
-	});
-
-	it("enforces host-boot vs cross-namespace durable leases, temp-suffix precedence, OS junk tolerance, detached orphan survival, and forceClearQuarantine semantics", async () => {
-		const home = makeTempDir("pika-lsp-lease-home-");
-		const p = paths(home);
-		const sDir = join(p.toolsLspDir, "vtsls");
-		const lDir = join(sDir, ".leases");
-		const stageRoot = join(p.toolsLspDir, ".stage");
-		mkdirSync(lDir, { recursive: true });
-		mkdirSync(stageRoot, { recursive: true });
-
-		// Seed two generations + a staged dir + a trash dir
-		const genA = seedGeneration(p.toolsLspDir, "vtsls", "0.3.0-aaaa1111-g11111");
-		const genB = seedGeneration(p.toolsLspDir, "vtsls", "0.3.0-bbbb2222-g22222");
-		const stageX = join(stageRoot, "vtsls-stage1");
-		mkdirSync(stageX, { recursive: true });
-		const trashY = join(stageRoot, "trash-vtsls-old");
-		mkdirSync(trashY, { recursive: true });
-
-		// 1. OS junk (.DS_Store, ._foo) + crashed writeAtomic *.tmp + exact temp-suffix precedence (`v1-...-a.tmp.b.json`)
-		writeFileSync(join(lDir, ".DS_Store"), "junk");
-		writeFileSync(join(lDir, "._appledouble"), "junk");
-		const crashedTmp = join(lDir, "v1-b00711111111-abc.json.1234.999999.abcd12.tmp");
-		writeFileSync(crashedTmp, "{truncated");
-		const realLeaseWithTmpInName = join(lDir, "v1-b00711111111-a.tmp.b.json");
-		writeFileSync(
-			realLeaseWithTmpInName,
-			JSON.stringify({
-				leaseVersion: 1,
-				leaseId: "a.tmp.b",
-				serverId: "vtsls",
-				targetKind: "generation",
-				targetDirName: "0.3.0-aaaa1111-g11111",
-				hostBootHash: "b00711111111",
-				pidNsId: "ns-OTHER", // Cross-PID-namespace on SAME host boot!
-				daemonBootId: "old-daemon",
-				daemonPid: 999999,
-				watchdogPid: null,
-				pgid: 999998,
-				leaderStartTime: null,
-				state: "running",
-				createdAt: 100_000,
-			}),
-		);
-		// Cross-namespace stage lease (triggers 10 min unresolved-stage fence!)
-		const crossNsStageLease = join(lDir, "v1-b00711111111-stage99.json");
-		writeFileSync(
-			crossNsStageLease,
-			JSON.stringify({
-				leaseVersion: 1,
-				leaseId: "stage99",
-				serverId: "vtsls",
-				targetKind: "stage",
-				targetDirName: "vtsls-stage1",
-				hostBootHash: "b00711111111",
-				pidNsId: "ns-OTHER",
-				daemonBootId: "old-daemon",
-				daemonPid: 999999,
-				watchdogPid: null,
-				pgid: null,
-				leaderStartTime: null,
-				state: "launching",
-				createdAt: 100_000,
-			}),
-		);
-
-		// Detached orphan child survival (leader exits leaving live child in pgid!)
-		const leader = spawn(
-			process.execPath,
-			[
-				"-e",
-				`import("node:child_process").then(({ spawn }) => { const c = spawn(process.execPath, ["-e", "setInterval(()=>{}, 1000)"], { stdio: "ignore" }); c.unref(); process.exit(0); });`,
-			],
-			{ detached: true, stdio: "ignore" },
-		);
-		const orphanPgid = leader.pid!;
-		childPidsToKill.push(orphanPgid);
-		await new Promise<void>((r) => leader.once("exit", () => r()));
-		await new Promise((r) => setTimeout(r, 80));
-		expect(await groupAliveNonZombie(orphanPgid, Date.now() + 200)).toBe(true);
-
-		const orphanLease = join(lDir, "v1-b00711111111-orphan.json");
-		writeFileSync(
-			orphanLease,
-			JSON.stringify({
-				leaseVersion: 1,
-				leaseId: "orphan",
-				serverId: "vtsls",
-				targetKind: "generation",
-				targetDirName: "0.3.0-bbbb2222-g22222",
-				hostBootHash: "b00711111111",
-				pidNsId: "ns-SAME",
-				daemonBootId: "old-daemon",
-				daemonPid: 88888,
-				watchdogPid: null,
-				pgid: orphanPgid,
-				leaderStartTime: null,
-				state: "stuck",
-				createdAt: 100_000,
-			}),
-		);
-
-		let clock = 100_500;
-		const daemon = new Daemon({
-			paths: p,
-			enableLsp: true,
-			agentOptions: { memoryBudget: new MemoryBudget({ memoryProvider: () => ({ free: 16 * GiB, total: 32 * GiB }) }) },
-			lspOptions: { hostBinaryResolver: () => undefined },
-			lspInstallerOptions: {
-				hostBootHash: "b00711111111",
-				pidNsId: "ns-SAME",
-				now: () => clock,
-				restartRaceWaitMs: 50,
-				npmCommandOverride: () => ({ command: process.execPath, args: ["-e", "process.exit(0)"] }),
-			},
-		});
-		daemons.push(daemon);
-		await daemon.lspInstaller!.ready;
-
-		// Verification:
-		expect(daemon.lspInstaller!.getRecoveryState("vtsls")).toBe("ready");
-		// Crashed *.tmp was cleaned up (NOT corrupt!), trash-vtsls-old swept since ready!
-		expect(existsSync(crashedTmp)).toBe(false);
-		expect(existsSync(trashY)).toBe(false);
-		// Real `v1-...-a.tmp.b.json` was NOT deleted as temp & conservatively quarantined genA!
-		expect(existsSync(realLeaseWithTmpInName)).toBe(true);
-		expect(existsSync(genA)).toBe(true);
-		// Cross-ns stage lease preserved stageX AND holds global max-1 slot inside 10 min fence!
-		expect(existsSync(crossNsStageLease)).toBe(true);
-		expect(existsSync(stageX)).toBe(true);
-		// Live orphan child preserved orphanLease & genB with ZERO signals sent!
-		expect(existsSync(orphanLease)).toBe(true);
-		expect(existsSync(genB)).toBe(true);
-		expect(await groupAliveNonZombie(orphanPgid, Date.now() + 200)).toBe(true);
-
-		const peer = makePeer("admin-lease", { role: "admin", fingerprint: "local-socket-admin" });
-		daemon.addPeer(peer);
-		// Install blocked by 10 min unresolved-stage fence -> busy!
-		const busyReply = await peer.sendRequestRaw(daemon, { type: "lsp.install", serverId: "vtsls" });
-		expect(busyReply.error?.code).toBe("busy");
-
-		// Kill orphan child & confirm reboot (`b00722222222`) immediately unlinks ALL prior-boot v1 leases!
-		try {
-			process.kill(-orphanPgid, "SIGKILL");
-		} catch {
-			// ESRCH
-		}
-		await daemon.shutdown();
-
-		// Boot fresh daemon on NEW hostBootHash ("b00722222222") -> confirmed host reboot unlinks all b00711111111 leases & sweeps!
-		const daemonReboot = new Daemon({
-			paths: p,
-			enableLsp: true,
-			agentOptions: { memoryBudget: new MemoryBudget({ memoryProvider: () => ({ free: 16 * GiB, total: 32 * GiB }) }) },
-			lspInstallerOptions: { hostBootHash: "b00722222222", pidNsId: "ns-SAME" },
-		});
-		daemons.push(daemonReboot);
-		await daemonReboot.lspInstaller!.ready;
-
-		expect(existsSync(realLeaseWithTmpInName)).toBe(false);
-		expect(existsSync(crossNsStageLease)).toBe(false);
-		expect(existsSync(orphanLease)).toBe(false);
-		expect(existsSync(genA)).toBe(false);
-		expect(existsSync(genB)).toBe(false);
-		expect(existsSync(stageX)).toBe(false);
-	});
-
-	it("verifies interruption-closed 6-row .promote.json recovery matrix, future-manifest guards, and forceClearQuarantine vs future-first immunity", async () => {
-		// 1. Row 4b rollback crash-interruption at EVERY mutation step: (C, A) -> (C, B) -> (A, B) -> ready!
-		for (const crashStep of ["row4b_restore_previous", "row4b_restore_current"]) {
-			const home = makeTempDir("pika-lsp-r4b-");
-			const p = paths(home);
-			const sDir = join(p.toolsLspDir, "vtsls");
-			seedGeneration(p.toolsLspDir, "vtsls", "0.3.0-aaaa1111-genAAA");
-			seedGeneration(p.toolsLspDir, "vtsls", "0.3.0-bbbb2222-genBBB");
-			seedGeneration(p.toolsLspDir, "vtsls", "0.3.0-cccc3333-genCCC", { invalid: true });
-			symlinkSync("0.3.0-cccc3333-genCCC", join(sDir, "current"));
-			symlinkSync("0.3.0-aaaa1111-genAAA", join(sDir, "previous"));
-			writeFileSync(
-				join(sDir, ".promote.json"),
-				JSON.stringify({
-					journalVersion: 1,
-					priorCurrent: "0.3.0-aaaa1111-genAAA",
-					nextCurrent: "0.3.0-cccc3333-genCCC",
-					priorPrevious: "0.3.0-bbbb2222-genBBB",
-				}),
-			);
-
-			// First boot crashes immediately after `crashStep`
-			const inst1 = new LspInstaller({
-				paths: p,
-				memoryBudget: new MemoryBudget(),
-				rawWorkspaceRoots: () => new Set(),
-				getWatchdogInfo: () => ({ path: "", sha256: "", emptyCwd: home }),
-				stopServersForId: async () => {},
-				clearStickyCrashForServerId: () => {},
-				broadcastState: () => {},
-				isPeerRegistered: () => true,
-				log: () => {},
-				hostBootHash: "b00700000001",
-				pidNsId: "ns-1",
-				onAfterPromoteMutation: (step) => {
-					if (step === crashStep) throw new Error("injected crash");
-				},
-			});
-			installers.push(inst1);
-			await inst1.ready;
-			await inst1.dispose();
-
-			// Second boot re-enters and MUST converge cleanly to `"ready"` with current=A, previous=B, C swept!
-			const inst2 = new LspInstaller({
-				paths: p,
-				memoryBudget: new MemoryBudget(),
-				rawWorkspaceRoots: () => new Set(),
-				getWatchdogInfo: () => ({ path: "", sha256: "", emptyCwd: home }),
-				stopServersForId: async () => {},
-				clearStickyCrashForServerId: () => {},
-				broadcastState: () => {},
-				isPeerRegistered: () => true,
-				log: () => {},
-				hostBootHash: "b00700000001",
-				pidNsId: "ns-1",
-			});
-			installers.push(inst2);
-			await inst2.ready;
-			expect(inst2.getRecoveryState("vtsls")).toBe("ready");
-			expect(readlinkSync(join(sDir, "current"))).toBe("0.3.0-aaaa1111-genAAA");
-			expect(readlinkSync(join(sDir, "previous"))).toBe("0.3.0-bbbb2222-genBBB");
-			expect(existsSync(join(sDir, ".promote.json"))).toBe(false);
-			expect(existsSync(join(sDir, "0.3.0-cccc3333-genCCC"))).toBe(false);
-		}
-
-		// 2. Row 4a with C === B and invalid A unlinks duplicate previous === C!
-		{
-			const home = makeTempDir("pika-lsp-r4a-");
-			const p = paths(home);
-			const sDir = join(p.toolsLspDir, "vtsls");
-			seedGeneration(p.toolsLspDir, "vtsls", "0.3.0-aaaa1111-genAAA", { invalid: true });
-			seedGeneration(p.toolsLspDir, "vtsls", "0.3.0-bbbb2222-genBBB");
-			symlinkSync("0.3.0-bbbb2222-genBBB", join(sDir, "current"));
-			symlinkSync("0.3.0-bbbb2222-genBBB", join(sDir, "previous"));
-			writeFileSync(
-				join(sDir, ".promote.json"),
-				JSON.stringify({
-					journalVersion: 1,
-					priorCurrent: "0.3.0-aaaa1111-genAAA",
-					nextCurrent: "0.3.0-bbbb2222-genBBB",
-					priorPrevious: "0.3.0-bbbb2222-genBBB",
-				}),
-			);
-			const inst = new LspInstaller({
-				paths: p,
-				memoryBudget: new MemoryBudget(),
-				rawWorkspaceRoots: () => new Set(),
-				getWatchdogInfo: () => ({ path: "", sha256: "", emptyCwd: home }),
-				stopServersForId: async () => {},
-				clearStickyCrashForServerId: () => {},
-				broadcastState: () => {},
-				isPeerRegistered: () => true,
-				log: () => {},
-				hostBootHash: "b00700000002",
-				pidNsId: "ns-1",
-			});
-			installers.push(inst);
-			await inst.ready;
-			expect(inst.getRecoveryState("vtsls")).toBe("ready");
-			expect(readlinkSync(join(sDir, "current"))).toBe("0.3.0-bbbb2222-genBBB");
-			expect(existsSync(join(sDir, "previous"))).toBe(false);
-		}
-
-		// 3. Row 6 corrupt (nextCurrent === priorCurrent) -> ordinary lsp.uninstall resets back to "ready"!
-		{
-			const home = makeTempDir("pika-lsp-r6-");
-			const p = paths(home);
-			const sDir = join(p.toolsLspDir, "vtsls");
-			const trashDir = join(p.toolsLspDir, ".stage", "trash-vtsls-keep");
-			mkdirSync(trashDir, { recursive: true });
-			seedGeneration(p.toolsLspDir, "vtsls", "0.3.0-aaaa1111-genAAA");
-			writeFileSync(
-				join(sDir, ".promote.json"),
-				JSON.stringify({
-					journalVersion: 1,
-					priorCurrent: "0.3.0-aaaa1111-genAAA",
-					nextCurrent: "0.3.0-aaaa1111-genAAA",
-					priorPrevious: null,
-				}),
-			);
-			const daemon = new Daemon({
-				paths: p,
-				enableLsp: true,
-				lspInstallerOptions: { hostBootHash: "b00700000003", pidNsId: "ns-1" },
-			});
-			daemons.push(daemon);
-			await daemon.lspInstaller!.ready;
-			expect(daemon.lspInstaller!.getRecoveryState("vtsls")).toBe("corrupt");
-			// Trash MUST NOT be swept while corrupt!
-			expect(existsSync(trashDir)).toBe(true);
-
-			const peer = makePeer("admin-r6", { fingerprint: "local-socket-admin" });
-			daemon.addPeer(peer);
-			const res = await peer.sendRequest<{ removed: boolean }>(daemon, { type: "lsp.uninstall", serverId: "vtsls" });
-			expect(res.removed).toBe(true);
-			expect(daemon.lspInstaller!.getRecoveryState("vtsls")).toBe("ready");
-			expect(existsSync(trashDir)).toBe(false);
-		}
-
-		// 4. Downgraded-daemon future-manifest guard: current=v2, previous=v1 -> runs previous read-only with updateAvailable: true, refuses install & uninstall!
-		{
-			const home = makeTempDir("pika-lsp-fut-");
-			const p = paths(home);
-			const sDir = join(p.toolsLspDir, "vtsls");
-			seedGeneration(p.toolsLspDir, "vtsls", "0.4.0-ffff2222-genV2", { manifestVersion: 2, version: "0.4.0" });
-			seedGeneration(p.toolsLspDir, "vtsls", "0.3.0-aaaa1111-genV1", { manifestVersion: 1, version: "0.3.0" });
-			symlinkSync("0.4.0-ffff2222-genV2", join(sDir, "current"));
-			symlinkSync("0.3.0-aaaa1111-genV1", join(sDir, "previous"));
-
-			const daemon = new Daemon({
-				paths: p,
-				enableLsp: true,
-				lspInstallerOptions: { hostBootHash: "b00700000005", pidNsId: "ns-1" },
-			});
-			daemons.push(daemon);
-			await daemon.lspInstaller!.ready;
-
-			const resolved = daemon.lspInstaller!.resolveManagedServer("vtsls");
-			expect(resolved?.version).toBe("0.3.0");
-			expect(resolved?.updateAvailable).toBe(true);
-			expect(lstatSync(join(sDir, "current")).isSymbolicLink()).toBe(true);
-
-			const peer = makePeer("admin-fut", { fingerprint: "local-socket-admin" });
-			daemon.addPeer(peer);
-			const instReply = await peer.sendRequestRaw(daemon, { type: "lsp.install", serverId: "vtsls" });
-			expect(instReply.error?.code).toBe("unsupported");
-			const uninstReply = await peer.sendRequest<{ removed: boolean; reason?: string }>(daemon, {
-				type: "lsp.uninstall",
-				serverId: "vtsls",
-				forceClearQuarantine: true,
-			});
-			expect(uninstReply).toEqual({ removed: false, reason: "unsupported_future_state" });
-			// Byte-for-byte untouched!
-			expect(readlinkSync(join(sDir, "current"))).toBe("0.4.0-ffff2222-genV2");
-		}
-
-		// 5. Row 5 future journalVersion: 2 + FUTURE_LEASE_RE preserves EVERY file byte-for-byte even with forceClearQuarantine: true!
-		{
-			const home = makeTempDir("pika-lsp-fut2-");
-			const p = paths(home);
-			const sDir = join(p.toolsLspDir, "vtsls");
-			const lDir = join(sDir, ".leases");
-			mkdirSync(lDir, { recursive: true });
-			const futLease = join(lDir, "v2-b00799999999-abc.json");
-			writeFileSync(futLease, JSON.stringify({ leaseVersion: 2 }));
-			const futPromote = join(sDir, ".promote.json");
-			writeFileSync(futPromote, JSON.stringify({ journalVersion: 2 }));
-
-			const daemon = new Daemon({
-				paths: p,
-				enableLsp: true,
-				lspInstallerOptions: { hostBootHash: "b00700000004", pidNsId: "ns-1" },
-			});
-			daemons.push(daemon);
-			await daemon.lspInstaller!.ready;
-			expect(daemon.lspInstaller!.getRecoveryState("vtsls")).toBe("unsupported_future");
-
-			const peer = makePeer("admin-fut2", { fingerprint: "local-socket-admin" });
-			daemon.addPeer(peer);
-			const uninst = await peer.sendRequest<{ removed: boolean; reason?: string }>(daemon, {
-				type: "lsp.uninstall",
-				serverId: "vtsls",
-				forceClearQuarantine: true,
-			});
-			expect(uninst).toEqual({ removed: false, reason: "unsupported_future_state" });
-			expect(existsSync(futLease)).toBe(true);
-			expect(existsSync(futPromote)).toBe(true);
-		}
 	});
 
 	describe.skipIf(process.env.PIKA_LSP_LIVE !== "1")("Opt-in live pinned vtsls@0.3.0 suite (PIKA_LSP_LIVE=1)", () => {

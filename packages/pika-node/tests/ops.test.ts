@@ -4,7 +4,7 @@
  */
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, createPublicKey, sign as ed25519Sign, generateKeyPairSync } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -1244,7 +1244,314 @@ describe("upgrade (RFC-004 §3.1.3)", () => {
 		expect(readPendingUpgrade(home)).toBeUndefined();
 		const targetDir = readlinkSync(home.runtimeLink);
 		expect(resolveRunnableReleaseEntry(targetDir)?.entry).toBe(join(targetDir, "packages", "pika-node", "src", "cli.ts"));
+
+		// Verify every package in the unpacked release matches pnpm-lock.yaml, and every single loss fails.
+		const stageLockedUrl = new URL("../../../scripts/stage-locked-node.mjs", import.meta.url).href;
+		const { verifyStagedNodeModulesAgainstLockfile } = (await import(stageLockedUrl)) as {
+			verifyStagedNodeModulesAgainstLockfile: (
+				stageDir: string,
+				root: string,
+				opts?: { platform?: string },
+			) => { checkedCount: number; packages: { relPath: string; dirPath: string; name: string; version: string }[] };
+		};
+		const verified = verifyStagedNodeModulesAgainstLockfile(targetDir, repoRoot, { platform: platformKey });
+		expect(verified.checkedCount).toBeGreaterThan(100);
+
+		// Remove each real packaged node_modules entry once (including nested copies and shims) and assert every loss fails.
+		for (const pkg of verified.packages) {
+			const pkgJsonPath = join(pkg.dirPath, "package.json");
+			const orig = readFileSync(pkgJsonPath, "utf8");
+			unlinkSync(pkgJsonPath);
+			try {
+				expect(() => verifyStagedNodeModulesAgainstLockfile(targetDir, repoRoot, { platform: platformKey })).toThrow();
+			} finally {
+				writeFileSync(pkgJsonPath, orig, "utf8");
+			}
+		}
+
+		// Tampering a version stops verification and names the package.
+		const piAiPkgPath = join(targetDir, "node_modules", "@earendil-works", "pi-ai", "package.json");
+		expect(existsSync(piAiPkgPath)).toBe(true);
+		const origPiAi = readFileSync(piAiPkgPath, "utf8");
+		const piAiPkg = JSON.parse(origPiAi) as { version: string };
+		writeFileSync(piAiPkgPath, JSON.stringify({ name: "@earendil-works/pi-ai", version: "99.0.0" }));
+		try {
+			expect(() => verifyStagedNodeModulesAgainstLockfile(targetDir, repoRoot, { platform: platformKey })).toThrow(
+				new RegExp(`@earendil-works/pi-ai.*99\\.0\\.0.*${piAiPkg.version.replaceAll(".", "\\.")}`),
+			);
+		} finally {
+			writeFileSync(piAiPkgPath, origPiAi, "utf8");
+		}
 	}, 120_000);
+
+	it("catches every single package loss (top-level, transitive, optional, nested, shims) and foreign-platform additions across darwin-arm64, linux-x64, linux-arm64, and win32-x64", async () => {
+		const repoRoot = resolve(ROOT, "..", "..");
+		const stageLockedUrl = new URL("../../../scripts/stage-locked-node.mjs", import.meta.url).href;
+		const { collectLockedNodeDependencies, scanInstalledNodeModules, verifyStagedNodeModulesAgainstLockfile } = (await import(stageLockedUrl)) as {
+			collectLockedNodeDependencies: (
+				root: string,
+				opts?: { platform?: string; libc?: string },
+			) => {
+				workspacePackages: Map<string, { relDir: string; version: string }>;
+				expectedVersions: Map<string, Set<string>>;
+				importerEdges: Map<string, { name: string; version: string }>;
+				snapshotsByNameVersion: Map<string, { snapKey: string; edges: Map<string, { name: string; version: string }> }[]>;
+			};
+			scanInstalledNodeModules: (dir: string) => { relPath: string; dirPath: string; name: string; version: string }[];
+			verifyStagedNodeModulesAgainstLockfile: (
+				stageDir: string,
+				root: string,
+				opts?: { platform?: string; libc?: string },
+			) => { checkedCount: number; packages: { relPath: string; dirPath: string; name: string; version: string }[] };
+		};
+
+		const buildValidHoistedTree = (stageDir: string, platform: string) => {
+			const { workspacePackages, expectedVersions, importerEdges, snapshotsByNameVersion } = collectLockedNodeDependencies(repoRoot, { platform });
+			const writePkg = (dir: string, name: string, version: string) => {
+				mkdirSync(dir, { recursive: true });
+				writeFileSync(join(dir, "package.json"), JSON.stringify({ name, version }), "utf8");
+			};
+			for (const [name, info] of workspacePackages) {
+				if (info.relDir === "packages/pika-node") continue;
+				writePkg(join(stageDir, "node_modules", ...name.split("/")), name, info.version);
+			}
+			const topVersion = new Map<string, string>();
+			for (const [name, versions] of expectedVersions) {
+				const direct = importerEdges.get(name)?.version;
+				const chosen = direct && versions.has(direct) ? direct : [...versions].sort()[0]!;
+				topVersion.set(name, chosen);
+				writePkg(join(stageDir, "node_modules", ...name.split("/")), name, chosen);
+			}
+			for (const [nvKey, snaps] of snapshotsByNameVersion) {
+				const at = nvKey.lastIndexOf("@");
+				const parentName = nvKey.slice(0, at);
+				const parentVer = nvKey.slice(at + 1);
+				if (topVersion.get(parentName) !== parentVer) continue;
+				const parentDir = join(stageDir, "node_modules", ...parentName.split("/"));
+				const snap = snaps.find((s) => [...s.edges.entries()].some(([cn, cv]) => topVersion.get(cn) !== cv.version)) ?? snaps[0]!;
+				for (const [childDep, childInfo] of snap.edges) {
+					if (topVersion.get(childDep) !== childInfo.version) {
+						writePkg(join(parentDir, "node_modules", ...childDep.split("/")), childInfo.name, childInfo.version);
+					}
+				}
+			}
+			for (const pkg of scanInstalledNodeModules(join(stageDir, "node_modules"))) {
+				if (!pkg.relPath.includes("/node_modules/")) continue;
+				const snaps = snapshotsByNameVersion.get(`${pkg.name}@${pkg.version}`) ?? [];
+				if (!snaps.length) continue;
+				for (const [childDep, childInfo] of snaps[0]!.edges) {
+					if (topVersion.get(childDep) !== childInfo.version) {
+						writePkg(join(pkg.dirPath, "node_modules", ...childDep.split("/")), childInfo.name, childInfo.version);
+					}
+				}
+			}
+		};
+
+		const targets = [
+			{ platform: "darwin-arm64", foreign: { name: "@ff-labs/fff-bin-linux-x64-gnu", version: "0.11.0" } },
+			{ platform: "linux-x64", foreign: { name: "@ff-labs/fff-bin-darwin-arm64", version: "0.11.0" } },
+			{ platform: "linux-arm64", foreign: { name: "@ff-labs/fff-bin-darwin-arm64", version: "0.11.0" } },
+			{ platform: "win32-x64", foreign: { name: "@ff-labs/fff-bin-linux-x64-gnu", version: "0.11.0" } },
+		];
+
+		for (const { platform, foreign } of targets) {
+			const stageDir = makeTempDir();
+			buildValidHoistedTree(stageDir, platform);
+			const baseline = verifyStagedNodeModulesAgainstLockfile(stageDir, repoRoot, { platform });
+			expect(baseline.checkedCount).toBeGreaterThan(130);
+
+			let caught = 0;
+			const missed: string[] = [];
+			for (const pkg of baseline.packages) {
+				const pkgJson = join(pkg.dirPath, "package.json");
+				const saved = readFileSync(pkgJson, "utf8");
+				unlinkSync(pkgJson);
+				try {
+					verifyStagedNodeModulesAgainstLockfile(stageDir, repoRoot, { platform });
+					missed.push(`${pkg.relPath} (${pkg.name}@${pkg.version})`);
+				} catch {
+					caught++;
+				} finally {
+					writeFileSync(pkgJson, saved, "utf8");
+				}
+			}
+			expect(missed).toEqual([]);
+			expect(caught).toBe(baseline.packages.length);
+
+			// Foreign-platform package addition must fail loudly and name the package.
+			const foreignDir = join(stageDir, "node_modules", ...foreign.name.split("/"));
+			mkdirSync(foreignDir, { recursive: true });
+			writeFileSync(join(foreignDir, "package.json"), JSON.stringify(foreign), "utf8");
+			expect(() => verifyStagedNodeModulesAgainstLockfile(stageDir, repoRoot, { platform })).toThrow(
+				new RegExp(foreign.name.replaceAll("/", "\\/")),
+			);
+			rmSync(foreignDir, { recursive: true, force: true });
+
+			// Unexpected non-node package from outside the locked prod graph must fail loudly.
+			const extraDir = join(stageDir, "node_modules", "monaco-editor");
+			mkdirSync(extraDir, { recursive: true });
+			writeFileSync(join(extraDir, "package.json"), JSON.stringify({ name: "monaco-editor", version: "0.50.0" }), "utf8");
+			expect(() => verifyStagedNodeModulesAgainstLockfile(stageDir, repoRoot, { platform })).toThrow(/monaco-editor@0\.50\.0/);
+		}
+	});
+
+	it("retries --prefer-offline when --offline omits a target-platform optional package and refuses foreign --platform", async () => {
+		const repoRoot = resolve(ROOT, "..", "..");
+		const stageLockedUrl = new URL("../../../scripts/stage-locked-node.mjs", import.meta.url).href;
+		const { stageLockedNodeRuntime } = (await import(stageLockedUrl)) as {
+			stageLockedNodeRuntime: (opts: {
+				repoRoot: string;
+				stageDir: string;
+				platform?: string;
+				hostPlatform?: string;
+				execFile?: (bin: string, args: string[], opts: { cwd: string }) => unknown;
+			}) => { checkedCount: number };
+		};
+
+		// 1. Minimal synthetic repo with a target-platform optional package: --offline exits 0 without it -> must retry --prefer-offline!
+		const miniRepo = makeTempDir();
+		mkdirSync(join(miniRepo, "packages", "pika-node", "src"), { recursive: true });
+		mkdirSync(join(miniRepo, "packages", "protocol", "src"), { recursive: true });
+		mkdirSync(join(miniRepo, "packages", "agent-modules"), { recursive: true });
+		mkdirSync(join(miniRepo, "packages", "docs-text", "src"), { recursive: true });
+		for (const f of ["merge.ts", "diff.ts", "local-images.ts"]) {
+			writeFileSync(join(miniRepo, "packages", "docs-text", "src", f), "export {};\n");
+		}
+		writeFileSync(join(miniRepo, "package.json"), JSON.stringify({ name: "mini-root", private: true }));
+		writeFileSync(join(miniRepo, "pnpm-workspace.yaml"), 'packages:\n  - "packages/*"\n');
+		writeFileSync(
+			join(miniRepo, "packages", "pika-node", "package.json"),
+			JSON.stringify({
+				name: "@pika/node",
+				version: "0.9.1",
+				dependencies: { "@pika/protocol": "workspace:*", "@pika/agent-modules": "workspace:*", fff: "1.0.0" },
+			}),
+		);
+		writeFileSync(join(miniRepo, "packages", "pika-node", "src", "cli.ts"), "export {};\n");
+		writeFileSync(join(miniRepo, "packages", "protocol", "package.json"), JSON.stringify({ name: "@pika/protocol", version: "0.9.1", exports: { ".": "./src/index.ts" } }));
+		writeFileSync(join(miniRepo, "packages", "protocol", "src", "index.ts"), "export {};\n");
+		writeFileSync(join(miniRepo, "packages", "agent-modules", "package.json"), JSON.stringify({ name: "@pika/agent-modules", version: "0.9.1", exports: { "./manifest": "./manifest.ts" } }));
+		writeFileSync(join(miniRepo, "packages", "agent-modules", "manifest.ts"), "export {};\n");
+		writeFileSync(
+			join(miniRepo, "pnpm-lock.yaml"),
+			[
+				"lockfileVersion: '9.0'",
+				"",
+				"importers:",
+				"  .: {}",
+				"  packages/pika-node:",
+				"    dependencies:",
+				"      '@pika/protocol':",
+				"        specifier: workspace:*",
+				"        version: link:../protocol",
+				"      '@pika/agent-modules':",
+				"        specifier: workspace:*",
+				"        version: link:../agent-modules",
+				"      fff:",
+				"        specifier: 1.0.0",
+				"        version: 1.0.0",
+				"  packages/protocol: {}",
+				"  packages/agent-modules: {}",
+				"",
+				"packages:",
+				"  fff@1.0.0:",
+				"    resolution: {integrity: sha512-aaa}",
+				"  fff-darwin-arm64@1.0.0:",
+				"    resolution: {integrity: sha512-bbb}",
+				"    cpu: [arm64]",
+				"    os: [darwin]",
+				"  fff-linux-x64@1.0.0:",
+				"    resolution: {integrity: sha512-ccc}",
+				"    cpu: [x64]",
+				"    os: [linux]",
+				"",
+				"snapshots:",
+				"  fff@1.0.0:",
+				"    optionalDependencies:",
+				"      fff-darwin-arm64: 1.0.0",
+				"      fff-linux-x64: 1.0.0",
+				"  fff-darwin-arm64@1.0.0:",
+				"    optional: true",
+				"  fff-linux-x64@1.0.0:",
+				"    optional: true",
+				"",
+			].join("\n"),
+		);
+
+		const seenArgs: string[][] = [];
+		const stageOut = makeTempDir();
+		const res = stageLockedNodeRuntime({
+			repoRoot: miniRepo,
+			stageDir: stageOut,
+			platform: "darwin-arm64",
+			hostPlatform: "darwin-arm64",
+			execFile: (_bin, args, opts) => {
+				seenArgs.push([...args]);
+				// Always write fff; only write fff-darwin-arm64 on --prefer-offline (simulating incomplete offline store).
+				mkdirSync(join(opts.cwd, "node_modules", "fff"), { recursive: true });
+				writeFileSync(join(opts.cwd, "node_modules", "fff", "package.json"), JSON.stringify({ name: "fff", version: "1.0.0" }));
+				if (args.includes("--prefer-offline")) {
+					mkdirSync(join(opts.cwd, "node_modules", "fff-darwin-arm64"), { recursive: true });
+					writeFileSync(join(opts.cwd, "node_modules", "fff-darwin-arm64", "package.json"), JSON.stringify({ name: "fff-darwin-arm64", version: "1.0.0" }));
+				}
+			},
+		});
+		expect(res.checkedCount).toBe(4); // fff, fff-darwin-arm64, @pika/protocol, @pika/agent-modules
+		expect(seenArgs).toHaveLength(2);
+		expect(seenArgs[0]).toEqual(expect.arrayContaining(["--frozen-lockfile", "--offline"]));
+		expect(seenArgs[1]).toEqual(expect.arrayContaining(["--frozen-lockfile", "--prefer-offline"]));
+
+		// If even --prefer-offline omits the platform optional package, packing stops and names it.
+		expect(() =>
+			stageLockedNodeRuntime({
+				repoRoot: miniRepo,
+				stageDir: makeTempDir(),
+				platform: "darwin-arm64",
+				hostPlatform: "darwin-arm64",
+				execFile: (_bin, _args, opts) => {
+					mkdirSync(join(opts.cwd, "node_modules", "fff"), { recursive: true });
+					writeFileSync(join(opts.cwd, "node_modules", "fff", "package.json"), JSON.stringify({ name: "fff", version: "1.0.0" }));
+				},
+			}),
+		).toThrow(/fff-darwin-arm64@1\.0\.0/);
+
+		// 2. Foreign --platform is refused with a clear sentence.
+		expect(() =>
+			stageLockedNodeRuntime({
+				repoRoot: miniRepo,
+				stageDir: makeTempDir(),
+				platform: "linux-x64",
+				hostPlatform: "darwin-arm64",
+			}),
+		).toThrow(/Cannot pack pika-node for linux-x64 on host darwin-arm64/);
+
+		const foreignPlatform = process.platform === "darwin" ? "linux-x64" : "darwin-arm64";
+		const scriptPath = join(repoRoot, "scripts", "release-node.mjs");
+		let cliErr = "";
+		try {
+			execFileSync(
+				process.execPath,
+				[
+					scriptPath,
+					"--version",
+					"0.9.9",
+					"--build-number",
+					"99",
+					"--sync-staged-build-number",
+					"--platform",
+					foreignPlatform,
+					"--allow-unsigned",
+					"--out-dir",
+					makeTempDir(),
+				],
+				{ cwd: repoRoot, stdio: ["ignore", "pipe", "pipe"] },
+			);
+		} catch (e) {
+			const err = e as { stderr?: Buffer | string };
+			cliErr = String(err.stderr ?? "");
+		}
+		expect(cliErr).toContain(`Cannot pack pika-node for ${foreignPlatform}`);
+	}, 60_000);
 
 	it("independently rolls back runtime/current and restarts previous daemon when candidate crashes or reports wrong build", async () => {
 		const home = makeTempHome();
