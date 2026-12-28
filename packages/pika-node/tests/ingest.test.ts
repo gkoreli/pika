@@ -386,6 +386,14 @@ process.on("message", (msg) => {
 			send({ type: "agent.http", callId, request: { method: "GET", path: "/memory", query: { view: "index", emptyKey: "" }, resolveProjectScope: true } });
 			return;
 		}
+		if (text === "CALL_PICTURE") {
+			const callId = "c" + (++callSeq);
+			pendingHttp.set(callId, (resp) => {
+				send({ type: "command_reply", reqId: msg.reqId, ok: true, data: { ok: resp.ok, size: resp.data?.picture.data.length } });
+			});
+			send({ type: "agent.http", callId, request: { method: "GET", path: "/documents/doc_1/picture", query: { address: "s_1", width: "1280" } } });
+			return;
+		}
 		if (text === "CALL_BAD_PATH") {
 			const callId = "c" + (++callSeq);
 			pendingHttp.set(callId, (resp) => {
@@ -415,6 +423,8 @@ process.on("message", (msg) => {
 		);
 
 		const token = `pkn_${"z".repeat(43)}`;
+		/** 1 MiB of PNG, the most that one tool result may have. */
+		const PICTURE_BASE64 = 1_398_104;
 		const fetched: Array<{ url: string; auth: string | null }> = [];
 		const env: DaemonTestEnv = createDaemonTestEnv({
 			nodeId: "node-proxy-1",
@@ -425,6 +435,7 @@ process.on("message", (msg) => {
 					const url = String(input);
 					const headers = new Headers(init?.headers);
 					fetched.push({ url, auth: headers.get("authorization") });
+					if (url.includes("/picture")) return Response.json({ picture: { data: "A".repeat(PICTURE_BASE64) } });
 					return new Response(JSON.stringify({ index: "[n1] Fact", notes: [] }), {
 						status: 200,
 						headers: { "content-type": "application/json" },
@@ -479,6 +490,14 @@ process.on("message", (msg) => {
 		expect(badRes.response.data.resp.ok).toBe(false);
 		expect(badRes.response.data.resp.status).toBe(400);
 		expect(fetched).toHaveLength(1);
+
+		// The largest picture of a document passes the HTTP proxy and the IPC to the worker whole.
+		const picture = await c.request<{ response: { data: { ok: boolean; size: number } } }>("agent.command", {
+			agentId: a1.agentId,
+			command: { type: "prompt", message: "CALL_PICTURE" },
+		});
+		expect(picture.response.data).toEqual({ ok: true, size: PICTURE_BASE64 });
+		expect(fetched[1]!.url).toBe("https://pika.example/api/node/agent/documents/doc_1/picture?address=s_1&width=1280");
 
 		// 3. dream.activity from worker 1 fans out dream.preempt IPC to sibling worker 2 on the same cwd!
 		await c.request("agent.command", {
@@ -755,5 +774,55 @@ describe("RFC-009 Step 4A IngestService hardening", () => {
 		const herderSent = fake.batches.flatMap((b) => b.payload.streams).find((s) => s.key === "herder:run_bisect");
 		expect(herderSent?.goalMd).toBe("# Goal\n");
 		expect(herderSent?.planMd).toBe("# Plan\n");
+	});
+});
+
+describe("IngestService.waitUploaded", () => {
+	const line = (id: string) => `${JSON.stringify({ type: "session", id })}\n`;
+	const setup = (transport: IngestTransport) => {
+		const home = tempHome();
+		ensureDirs(home);
+		const start = () => {
+			const service = new IngestService({ dir: home.spoolDir, getServer: () => ({ url: "https://pika.example", credential: "test" }), transport, scanIntervalMs: 20 });
+			cleanups.push(() => service.stop());
+			return service;
+		};
+		cleanups.push(() => home.cleanup());
+		const file = join(home.home, "s1.jsonl");
+		writeFileSync(file, line("s1"));
+		return { start, file };
+	};
+	const open = (service: IngestService, file: string) => service.openStream({ key: "session:s1", kind: "session", path: file });
+
+	it("says yes once the server has all of the session, also after it is closed and after a restart", async () => {
+		let answer = false;
+		const fake = createFakeIngestTransport({ onBatch: () => (answer ? undefined : { status: 503, text: "" }) });
+		const { start, file } = setup(fake.transport);
+		const service = start();
+		await open(service, file);
+		expect(await service.waitUploaded("s1", 150)).toBe(false);
+		answer = true;
+		const waiting = service.waitUploaded("s1", 5_000);
+		expect(await waiting).toBe(true);
+		// The answer's own line comes last: a session of which a part is there is not enough.
+		answer = false;
+		appendFileSync(file, line("more"));
+		expect(await service.waitUploaded("s1", 150)).toBe(false);
+		answer = true;
+		await service.closeStream("session:s1");
+		expect(await service.waitUploaded("s1", 5_000)).toBe(true);
+		await service.stop();
+		expect(await start().waitUploaded("s1", 1_000)).toBe(true);
+	});
+
+	it("says no at once when the server refused the session, and in time for one it does not know", async () => {
+		const fake = createFakeIngestTransport({ onBatch: () => ({ status: 400, text: JSON.stringify({ error: "bad", details: { key: "session:s1" } }) }) });
+		const { start, file } = setup(fake.transport);
+		const service = start();
+		await open(service, file);
+		const at = Date.now();
+		expect(await service.waitUploaded("s1", 5_000)).toBe(false);
+		expect(Date.now() - at).toBeLessThan(3_000);
+		expect(await service.waitUploaded("unknown", 100)).toBe(false);
 	});
 });

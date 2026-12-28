@@ -25,6 +25,7 @@ import {
 	type AgentModelCost,
 	type AgentModelOption,
 	type AgentModelProviderCatalog,
+	type AgentThinkingLevel,
 	type MagpieQuotaCard,
 	type MagpieQuotaGroup,
 	type MagpieQuotaResult,
@@ -88,8 +89,23 @@ interface RawModelLike {
 	id: string;
 	name?: string;
 	reasoning?: boolean;
+	thinkingLevelMap?: Partial<Record<AgentThinkingLevel, string | null>>;
 	contextWindow?: number;
 	cost?: RawModelCostLike;
+}
+
+const EXTENDED_THINKING_LEVELS: readonly AgentThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/** Matches `@earendil-works/pi-ai` `getSupportedThinkingLevels(model)` so clients only offer levels the runtime accepts. */
+export function supportedThinkingLevelsOf(model: RawModelLike): AgentThinkingLevel[] | undefined {
+	if (model.reasoning === false) return ["off"];
+	if (model.reasoning !== true) return undefined;
+	return EXTENDED_THINKING_LEVELS.filter((level) => {
+		const mapped = model.thinkingLevelMap?.[level];
+		if (mapped === null) return false;
+		if (level === "xhigh" || level === "max") return mapped !== undefined;
+		return true;
+	});
 }
 
 export interface ModelsRuntimeLike {
@@ -208,10 +224,12 @@ function mapModelOptions(rawModels: readonly RawModelLike[]): AgentModelOption[]
 	return rawModels.map((m) => {
 		const name = typeof m.name === "string" ? m.name.trim() : "";
 		const cost = mapModelCost(m.cost);
+		const thinkingLevels = supportedThinkingLevelsOf(m);
 		return {
 			id: m.id,
 			...(name ? { name } : {}),
 			...(typeof m.reasoning === "boolean" ? { reasoning: m.reasoning } : {}),
+			...(thinkingLevels ? { thinkingLevels } : {}),
 			...(typeof m.contextWindow === "number" && Number.isFinite(m.contextWindow) && m.contextWindow > 0
 				? { contextWindow: Math.round(m.contextWindow) }
 				: {}),

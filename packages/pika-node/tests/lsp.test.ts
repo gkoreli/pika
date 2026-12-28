@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { generateIdentity } from "@pika/protocol/crypto";
 import { CAPABILITIES, type NodeMessage, toBase64Url } from "@pika/protocol/protocol";
 import { afterEach, describe, expect, it } from "vitest";
@@ -22,7 +23,7 @@ import {
 	sha256Hex,
 } from "../src/lsp-framing.ts";
 import { MemoryBudget } from "../src/memory.ts";
-import { LSP_ENABLED, LSP_PLATFORM_SUPPORTED, paths, projectCapabilities } from "../src/paths.ts";
+import { LATEX_SUPPORTED, LSP_ENABLED, LSP_PLATFORM_SUPPORTED, paths, projectCapabilities } from "../src/paths.ts";
 import { effectiveLspConfig, loadConfig, saveConfig } from "../src/store.ts";
 
 const KiB = 1024;
@@ -391,10 +392,10 @@ process.stdin.on("data", (chunk) => {
 	return scriptPath;
 }
 
-async function waitFor<T>(fn: () => T | undefined, timeoutMs = 4_000): Promise<T> {
+async function waitFor<T>(fn: () => Promise<T | undefined> | T | undefined, timeoutMs = 4_000): Promise<T> {
 	const deadline = Date.now() + timeoutMs;
 	while (Date.now() < deadline) {
-		const v = fn();
+		const v = await fn();
 		if (v !== undefined) return v;
 		await new Promise((r) => setTimeout(r, 15));
 	}
@@ -417,7 +418,7 @@ describe("RFC-011 Step 1B: LspManager & Daemon Host-Mode Integration", () => {
 		const defaultWelcome = defaultPeer.messages[0];
 		expect(defaultWelcome?.type).toBe("welcome");
 		if (defaultWelcome?.type === "welcome") {
-			expect(defaultWelcome.capabilities).toEqual(projectCapabilities(CAPABILITIES, LSP_ENABLED && LSP_PLATFORM_SUPPORTED));
+			expect(defaultWelcome.capabilities).toEqual([...projectCapabilities(CAPABILITIES, LSP_ENABLED && LSP_PLATFORM_SUPPORTED), ...(LATEX_SUPPORTED ? ["latex", "latex-folder"] : [])]);
 		}
 		expect(Boolean(defaultDaemon.lsp)).toBe(LSP_ENABLED && LSP_PLATFORM_SUPPORTED);
 		expect(Boolean(defaultDaemon.lspInstaller)).toBe(LSP_ENABLED && LSP_PLATFORM_SUPPORTED);
@@ -476,8 +477,8 @@ describe("RFC-011 Step 1B: LspManager & Daemon Host-Mode Integration", () => {
 			});
 			return caps;
 		};
-		expect(await runJoinProbe()).toEqual(projectCapabilities(CAPABILITIES, LSP_ENABLED && LSP_PLATFORM_SUPPORTED));
-		expect(await runJoinProbe(false)).toEqual(projectCapabilities(CAPABILITIES, false));
+		expect(await runJoinProbe()).toEqual([...projectCapabilities(CAPABILITIES, LSP_ENABLED && LSP_PLATFORM_SUPPORTED), ...(LATEX_SUPPORTED ? ["latex", "latex-folder"] : [])]);
+		expect(await runJoinProbe(false)).toEqual([...projectCapabilities(CAPABILITIES, false), ...(LATEX_SUPPORTED ? ["latex", "latex-folder"] : [])]);
 	});
 
 	it("enforces LspFrameParser byte boundaries, O(1) stream-skip, idle survival, and dual deadlines", async () => {
@@ -1633,4 +1634,217 @@ describe("RFC-011 Step 1B: LspManager & Daemon Host-Mode Integration", () => {
 		}
 		expect(alive).toBe(false);
 	});
+
+	it.skipIf(process.platform === "win32")(
+		"leaves no language server or grandchild behind when the daemon is killed with SIGKILL",
+		async () => {
+			const { spawn } = await import("node:child_process");
+			const { probeDaemonSocketWelcome } = await import("../src/upgrade-supervisor.mjs");
+
+			const home = makeTempDir("pika-lsp-sigkill-home-");
+			const workspace = makeTempDir("pika-lsp-sigkill-ws-");
+			const runnerDir = makeTempDir("pika-lsp-sigkill-run-");
+			const p = paths(home);
+
+			writeFileSync(join(workspace, "tsconfig.json"), "{}\n");
+			const tsFile = join(workspace, "index.ts");
+			const tsContent = 'export const greeting: string = "hello pika";\n';
+			writeFileSync(tsFile, tsContent);
+
+			// Mock stdio LSP that spawns a grandchild in the same process group (-pgid)
+			const mockLspPath = join(runnerDir, "mock-lsp-grandchild.mjs");
+			writeFileSync(
+				mockLspPath,
+				`import { spawn } from "node:child_process";
+const grandchild = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+grandchild.unref();
+let buf = Buffer.alloc(0);
+let exp = -1;
+function send(m) {
+	const b = Buffer.from(JSON.stringify(m), "utf8");
+	process.stdout.write(Buffer.concat([Buffer.from("Content-Length: " + b.length + "\\r\\n\\r\\n", "ascii"), b]));
+}
+process.stdin.on("data", (chunk) => {
+	buf = Buffer.concat([buf, chunk]);
+	for (;;) {
+		if (exp < 0) {
+			const i = buf.indexOf("\\r\\n\\r\\n");
+			if (i < 0) break;
+			const m = /content-length:\\s*(\\d+)/i.exec(buf.subarray(0, i).toString("latin1"));
+			if (!m) process.exit(2);
+			exp = Number(m[1]);
+			buf = buf.subarray(i + 4);
+		}
+		if (buf.length < exp) break;
+		const msg = JSON.parse(buf.subarray(0, exp).toString("utf8"));
+		buf = buf.subarray(exp);
+		exp = -1;
+		if (msg.method === "initialize") {
+			send({ jsonrpc: "2.0", id: msg.id, result: { capabilities: { positionEncoding: "utf-16", textDocumentSync: 2 } } });
+		} else if (msg.method === "shutdown") {
+			send({ jsonrpc: "2.0", id: msg.id, result: null });
+		} else if (msg.method === "exit") {
+			process.exit(0);
+		}
+	}
+});
+`,
+				{ mode: 0o755 },
+			);
+			chmodSync(mockLspPath, 0o755);
+
+			const srcDir = resolve(dirname(fileURLToPath(import.meta.url)), "..", "src");
+			const runnerPath = join(runnerDir, "daemon-runner.mjs");
+			writeFileSync(
+				runnerPath,
+				`import { runDaemon } from ${JSON.stringify(pathToFileURL(join(srcDir, "run.ts")).href)};
+import { paths } from ${JSON.stringify(pathToFileURL(join(srcDir, "paths.ts")).href)};
+import { MemoryBudget } from ${JSON.stringify(pathToFileURL(join(srcDir, "memory.ts")).href)};
+const GiB = 1024 * 1024 * 1024;
+const running = await runDaemon(paths(process.env.PIKA_NODE_HOME), {
+	exitOnStop: true,
+	daemonOptions: {
+		enableLsp: true,
+		agentOptions: { memoryBudget: new MemoryBudget({ memoryProvider: () => ({ free: 16 * GiB, total: 32 * GiB }) }) },
+		lspOptions: {
+			hostBinaryResolver: (spec) =>
+				spec.serverId === "vtsls" ? { command: process.execPath, args: [${JSON.stringify(mockLspPath)}] } : undefined,
+		},
+	},
+});
+if (!running) process.exit(1);
+`,
+				{ mode: 0o755 },
+			);
+
+			const isGroupEsrch = (pgid: number): boolean => {
+				try {
+					process.kill(-pgid, 0);
+					return false;
+				} catch (err) {
+					return (err as NodeJS.ErrnoException).code === "ESRCH";
+				}
+			};
+
+			const child = spawn(process.execPath, [runnerPath], {
+				env: { ...process.env, PIKA_NODE_HOME: home },
+				stdio: "ignore",
+			});
+
+			let sock: import("node:net").Socket | undefined;
+			let lspPgid: number | undefined;
+			try {
+				await waitFor(async () => ((await probeDaemonSocketWelcome(p.socket, 250)).reachable ? true : undefined), 10_000);
+
+				const requestSocket = await new Promise<{
+					request: <T = Record<string, unknown>>(req: Record<string, unknown>) => Promise<T>;
+					close: () => void;
+				}>((resolveClient, rejectClient) => {
+					const socket = connect(p.socket);
+					sock = socket;
+					socket.setEncoding("utf8");
+					let settled = false;
+					let buf = "";
+					let nextId = 1;
+					const waiters = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+					socket.on("error", (err) => {
+						if (!settled) {
+							settled = true;
+							rejectClient(err);
+						}
+					});
+					socket.once("connect", () => {
+						socket.write(`${JSON.stringify({ type: "hello", role: "client", version: "sigkill-test", protocolVersion: 1 })}\n`);
+					});
+					socket.on("data", (chunk: string) => {
+						buf += chunk;
+						for (;;) {
+							const nl = buf.indexOf("\n");
+							if (nl < 0) break;
+							const line = buf.slice(0, nl).trim();
+							buf = buf.slice(nl + 1);
+							if (!line) continue;
+							const msg = JSON.parse(line) as NodeMessage;
+							if (!settled && msg.type === "welcome") {
+								settled = true;
+								resolveClient({
+									request<T = Record<string, unknown>>(req: Record<string, unknown>): Promise<T> {
+										const id = `sk${nextId++}`;
+										return new Promise<T>((res, rej) => {
+											waiters.set(id, { resolve: (v) => res(v as T), reject: rej });
+											socket.write(`${JSON.stringify({ ...req, id })}\n`);
+										});
+									},
+									close: () => socket.destroy(),
+								});
+								continue;
+							}
+							if (msg.type === "reply") {
+								const w = waiters.get(msg.id);
+								if (w) {
+									waiters.delete(msg.id);
+									if (msg.error) w.reject(new Error(`${msg.error.code}: ${msg.error.message}`));
+									else w.resolve(msg.result);
+								}
+							}
+						}
+					});
+				});
+
+				await requestSocket.request({
+					type: "lsp.open",
+					filePath: tsFile,
+					languageId: "typescript",
+					bindingId: "b-sigkill",
+					docVersion: 1,
+					bufHash: sha256Hex(tsContent),
+					text: tsContent,
+					visible: true,
+				});
+
+				const readyServer = await waitFor(async () => {
+					const st = await requestSocket.request<{ servers: Array<{ serverId: string; state: string; pid?: number }> }>({
+						type: "lsp.status",
+					});
+					return st.servers.find((s) => s.serverId === "vtsls" && s.state === "ready" && (s.pid ?? 0) > 0);
+				}, 8_000);
+
+				lspPgid = readyServer.pid!;
+				expect(isGroupEsrch(lspPgid)).toBe(false);
+
+				requestSocket.close();
+				sock = undefined;
+
+				const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((res) => {
+					child.once("exit", (code, signal) => res({ code, signal }));
+				});
+				child.kill("SIGKILL");
+				const exitInfo = await exited;
+				expect(exitInfo.signal).toBe("SIGKILL");
+
+				// Watchdog detects fd 3 EOF and kills the entire LSP process group (leader + grandchild)
+				await waitFor(() => (isGroupEsrch(lspPgid!) ? true : undefined), 3_000);
+				expect(isGroupEsrch(lspPgid)).toBe(true);
+				expect(await groupAliveNonZombie(lspPgid, Date.now() + 200)).toBe(false);
+				lspPgid = undefined;
+			} finally {
+				sock?.destroy();
+				if (lspPgid && !isGroupEsrch(lspPgid)) {
+					try {
+						process.kill(-lspPgid, "SIGKILL");
+					} catch {
+						// ESRCH
+					}
+				}
+				if (child.exitCode === null && child.signalCode === null) {
+					try {
+						child.kill("SIGKILL");
+					} catch {
+						// ESRCH
+					}
+				}
+			}
+		},
+		20_000,
+	);
 });

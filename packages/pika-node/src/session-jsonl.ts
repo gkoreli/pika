@@ -109,6 +109,84 @@ export function previewText(rawLine: string): string {
 	return cleaned.length > ENTRY_PREVIEW_MAX_CHARS ? `${cleaned.slice(0, ENTRY_PREVIEW_MAX_CHARS)}…` : cleaned;
 }
 
+function decodedBase64Bytes(base64: string): number {
+	const trimmed = base64.trim();
+	if (trimmed.length === 0) return 0;
+	const pad = trimmed.endsWith("==") ? 2 : trimmed.endsWith("=") ? 1 : 0;
+	return Math.max(0, Math.floor((trimmed.length * 3) / 4) - pad);
+}
+
+/**
+ * Compacts an oversized user `message` entry by replacing only large inline base64 `image`
+ * payloads with additive `{ type: "image", mimeType, name?, omitted: true, byteLength }` stubs
+ * until the serialized entry fits within `maxBytes` (`<= 256 KiB`). All user text blocks remain
+ * intact. Returns `undefined` if the entry is not a user message with inline images or still
+ * exceeds `maxBytes` after stripping all image payloads.
+ */
+export function compactOversizedImageMessage(
+	entry: unknown,
+	maxBytes: number = LIMITS.oversizedEntryThreshold,
+): SessionEntryRecord | undefined {
+	if (!entry || typeof entry !== "object" || Array.isArray(entry)) return undefined;
+	const rec = entry as Record<string, unknown>;
+	if (rec.type !== "message" || typeof rec.id !== "string") return undefined;
+	const msg = rec.message;
+	if (!msg || typeof msg !== "object" || Array.isArray(msg)) return undefined;
+	const msgRec = msg as Record<string, unknown>;
+	if (msgRec.role !== "user" || !Array.isArray(msgRec.content)) return undefined;
+
+	const content = msgRec.content as unknown[];
+	const imageCandidates: Array<{ index: number; dataLen: number }> = [];
+	for (let i = 0; i < content.length; i++) {
+		const block = content[i];
+		if (!block || typeof block !== "object" || Array.isArray(block)) continue;
+		const b = block as Record<string, unknown>;
+		if (b.type === "image" && typeof b.data === "string" && b.data.length > 0) {
+			imageCandidates.push({ index: i, dataLen: b.data.length });
+		}
+	}
+	if (imageCandidates.length === 0) return undefined;
+
+	// Strip the largest inline image payloads first so small sibling images stay inline when room permits.
+	imageCandidates.sort((a, b) => b.dataLen - a.dataLen);
+	const nextContent = content.slice();
+	for (const { index } of imageCandidates) {
+		const orig = nextContent[index] as Record<string, unknown>;
+		const rawName =
+			typeof orig.name === "string"
+				? orig.name
+				: typeof orig.fileName === "string"
+					? orig.fileName
+					: typeof orig.filename === "string"
+						? orig.filename
+						: undefined;
+		const stub: Record<string, unknown> = {
+			type: "image",
+			...(typeof orig.mimeType === "string" && orig.mimeType.trim() ? { mimeType: orig.mimeType } : {}),
+			...(rawName && rawName.trim() ? { name: rawName.trim() } : {}),
+			omitted: true,
+			byteLength: decodedBase64Bytes(orig.data as string),
+		};
+		nextContent[index] = stub;
+		const candidate: Record<string, unknown> = {
+			...rec,
+			message: {
+				...msgRec,
+				content: nextContent,
+			},
+		};
+		if (Buffer.byteLength(JSON.stringify(candidate), "utf8") <= maxBytes) {
+			return candidate as SessionEntryRecord;
+		}
+	}
+	return undefined;
+}
+
+const MAX_COMPACTABLE_USER_IMAGE_LINE_BYTES = 16 * 1024 * 1024;
+
+const isCompactableOversizedUserItem = (item: IndexedSessionEntry): boolean =>
+	item.oversized && item.type === "message" && item.messageRole === "user" && item.byteLength <= MAX_COMPACTABLE_USER_IMAGE_LINE_BYTES;
+
 export function makeOversizedEntryStub(
 	id: string,
 	type: string,
@@ -128,8 +206,8 @@ export function makeOversizedEntryStub(
 
 /**
  * Converts a persisted `SessionEntry` into a wire-safe `AgentAttachEntry`, replacing entries
- * exceeding `LIMITS.oversizedEntryThreshold` (256 KiB) with an `OversizedSessionEntryStub`
- * matching `readSessionEntriesFromFile()`.
+ * exceeding `LIMITS.oversizedEntryThreshold` (256 KiB) with a compacted user-image record when
+ * possible, or an `OversizedSessionEntryStub` matching `readSessionEntriesFromFile()`.
  */
 export function toWireSessionEntry<T extends { id: string; type: string; parentId?: string | null }>(
 	entry: T,
@@ -137,6 +215,8 @@ export function toWireSessionEntry<T extends { id: string; type: string; parentI
 	const raw = JSON.stringify(entry);
 	const byteLength = Buffer.byteLength(raw, "utf8");
 	if (byteLength > LIMITS.oversizedEntryThreshold) {
+		const compacted = compactOversizedImageMessage(entry);
+		if (compacted) return compacted;
 		return makeOversizedEntryStub(
 			entry.id,
 			entry.type,
@@ -369,6 +449,23 @@ export function readSessionEntriesFromFile(filePath: string): ParsedSessionLines
 			if (!meta || meta.type === "session") {
 				if (meta?.type === "session" && !headerId) headerId = meta.id;
 				continue;
+			}
+			if (
+				meta.type === "message" &&
+				byteLength <= MAX_COMPACTABLE_USER_IMAGE_LINE_BYTES &&
+				/"role"\s*:\s*"user"/.test(trimmed.slice(0, OVERSIZED_EDGE_CAPTURE_BYTES) + trimmed.slice(-OVERSIZED_EDGE_CAPTURE_BYTES))
+			) {
+				try {
+					const compacted = compactOversizedImageMessage(JSON.parse(trimmed));
+					if (compacted) {
+						const item: ParsedSessionEntry = { id: meta.id, parentId: meta.parentId, rawLine: trimmed, byteLength, parsed: compacted };
+						entries.push(item);
+						byId.set(meta.id, item);
+						continue;
+					}
+				} catch {
+					/* fall through to oversized stub */
+				}
 			}
 			const stub = makeOversizedEntryStub(meta.id, meta.type, meta.parentId, trimmed, byteLength);
 			const item: ParsedSessionEntry = { id: meta.id, parentId: meta.parentId, rawLine: trimmed, byteLength, stub };
@@ -707,10 +804,12 @@ export async function readSessionFileIndexAsync(filePath: string): Promise<Sessi
 				return;
 			}
 			const stub = makeOversizedEntryStub(meta.id, meta.type, meta.parentId, head, span.byteLength);
+			const isUserMessage = meta.type === "message" && (/"role"\s*:\s*"user"/.test(head) || /"role"\s*:\s*"user"/.test(tail));
 			const item: IndexedSessionEntry = {
 				id: meta.id,
 				type: meta.type,
 				parentId: meta.parentId,
+				...(isUserMessage ? { messageRole: "user" } : {}),
 				byteOffset: span.byteOffset,
 				byteLength: span.byteLength,
 				oversized: true,
@@ -940,8 +1039,8 @@ export async function readSessionBranchSliceAsync(
 
 	const maxEntriesBytes = options.maxEntriesBytes !== undefined ? Math.max(0, Math.floor(options.maxEntriesBytes)) : undefined;
 
-	// Fast path when all entries in `candidate` are already oversized stubs in memory.
-	if (candidate.every((item) => item.oversized)) {
+	// Fast path when all entries in `candidate` are already non-compactable oversized stubs in memory.
+	if (candidate.every((item) => item.oversized && !isCompactableOversizedUserItem(item))) {
 		if (maxEntriesBytes === undefined) {
 			return {
 				index,
@@ -1001,8 +1100,8 @@ export async function readSessionBranchSliceAsync(
 
 		if (maxEntriesBytes === undefined) {
 			const needRead = candidate.filter((item) => !item.oversized);
-			const minOff = Math.min(...needRead.map((item) => item.byteOffset));
-			const maxEnd = Math.max(...needRead.map((item) => item.byteOffset + item.byteLength));
+			const minOff = needRead.length > 0 ? Math.min(...needRead.map((item) => item.byteOffset)) : 0;
+			const maxEnd = needRead.length > 0 ? Math.max(...needRead.map((item) => item.byteOffset + item.byteLength)) : 0;
 			const spanBytes = maxEnd - minOff;
 			let spanBuf: Buffer | undefined;
 			if (needRead.length > 1 && spanBytes <= SLICE_CONTIGUOUS_READ_CAP) {
@@ -1018,6 +1117,18 @@ export async function readSessionBranchSliceAsync(
 			const entries: AgentAttachEntry[] = [];
 			for (const item of candidate) {
 				if (item.oversized && item.stub) {
+					if (isCompactableOversizedUserItem(item)) {
+						try {
+							const text = await readEntryText(item, undefined, 0, 0);
+							const compacted = compactOversizedImageMessage(JSON.parse(text));
+							if (compacted) {
+								entries.push(compacted);
+								continue;
+							}
+						} catch {
+							/* fall back to stub */
+						}
+					}
 					entries.push(item.stub);
 					continue;
 				}
@@ -1072,7 +1183,16 @@ export async function readSessionBranchSliceAsync(
 			let entry: AgentAttachEntry;
 			let rawText: string | undefined;
 			if (item.oversized && item.stub) {
-				entry = item.stub;
+				let compacted: SessionEntryRecord | undefined;
+				if (isCompactableOversizedUserItem(item)) {
+					try {
+						const fullText = await readEntryText(item, undefined, 0, 0);
+						compacted = compactOversizedImageMessage(JSON.parse(fullText));
+					} catch {
+						/* fall back to stub */
+					}
+				}
+				entry = compacted ?? item.stub;
 			} else {
 				rawText = await readEntryText(item, spanBuf, tailMinOff, tailMaxEnd);
 				try {

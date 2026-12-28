@@ -116,6 +116,8 @@ import {
 	type ServiceTierSessionLike,
 	type TelemetryEventInput,
 } from "./agent-telemetry.ts";
+import { reviewGuard } from "./review-guard.ts";
+import type { ReviewCall } from "./local-review.ts";
 import type { NodeMemoryConfig, NodeRelayConfig } from "./store.ts";
 
 export {
@@ -189,6 +191,7 @@ export interface WorkerInitMessage {
 	telemetryThrottleMs?: number;
 	initialTelemetry?: AgentTelemetrySnapshot;
 	readOnlyDream?: boolean;
+	fileReview?: boolean;
 	skipAgentModules?: boolean;
 	injectFauxProvider?: boolean;
 }
@@ -197,6 +200,7 @@ export type ParentToWorkerMessage =
 	| WorkerInitMessage
 	| { type: "command"; reqId: string; command: AgentCommand }
 	| { type: "ui_response"; requestId: string; response: AgentUIResponse }
+	| { type: "review.reply"; callId: string; reason?: string }
 	| { type: "fff.reply"; callId: string; ok: boolean; value?: unknown; error?: string }
 	| { type: "agent.http_reply"; callId: string; response: DaemonAgentHttpResponse }
 	| { type: "ingest.status_reply"; callId: string; status: DaemonIngestStatus }
@@ -230,14 +234,21 @@ interface WorkerSnapshotFields {
 	activeDescendants?: number;
 }
 
+/** How the last turn ended: pi's `stopReason` ("stop", "error", "aborted", …). The words of an error stay on this machine. */
+export interface TurnEnd {
+	stopReason: string;
+	errorMessage?: string;
+}
+
 export type WorkerToParentMessage =
 	| ({ type: "ready"; sessionId: string; tools: string[]; chdirDisabled: boolean } & WorkerSnapshotFields)
 	| { type: "init_error"; message: string }
 	| { type: "event"; event: AgentEventPayload; leafId?: string | null; rawSdkDeltas?: number; coalescedWsFrames?: number }
 	| { type: "telemetry"; telemetry: AgentTelemetrySnapshot }
-	| ({ type: "status"; runState: string; sessionId?: string } & WorkerSnapshotFields)
+	| ({ type: "status"; runState: string; sessionId?: string; turnEnd?: TurnEnd } & WorkerSnapshotFields)
 	| { type: "command_reply"; reqId: string; ok: boolean; data?: Record<string, unknown>; code?: string; message?: string }
 	| { type: "ui_request"; request: PendingAgentUIRequest }
+	| { type: "review.call"; callId: string; request: ReviewCall }
 	| { type: "fff.call"; callId: string; method: string; params: Record<string, unknown> }
 	| { type: "agent.http"; callId: string; request: Omit<DaemonAgentHttpRequest, "signal"> }
 	| { type: "ingest.open_stream"; sessionId: string; sessionFile: string; cwd: string; meta?: Record<string, unknown> }
@@ -1887,6 +1898,7 @@ function isRunningAsEntrypoint(): boolean {
 async function runWorkerMain(): Promise<void> {
 	disableProcessChdir();
 
+	const pendingReview = new Map<string, (reason?: string) => void>();
 	const pendingFff = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
 	const pendingAgentHttp = new Map<string, { resolve: (v: DaemonAgentHttpResponse) => void; timer?: NodeJS.Timeout }>();
 	const pendingIngestStatus = new Map<string, { resolve: (v: DaemonIngestStatus) => void; timer?: NodeJS.Timeout }>();
@@ -1994,6 +2006,8 @@ async function runWorkerMain(): Promise<void> {
 		};
 	};
 
+	let turnEnd: TurnEnd | undefined;
+
 	const emitStatus = (runState: string, session?: AgentSession, extra?: { availableCommands?: AgentSlashCommand[] }) => {
 		lastRunState = runState;
 		telemetryBroadcaster?.cancel();
@@ -2003,6 +2017,7 @@ async function runWorkerMain(): Promise<void> {
 			...sessionSnapshotFields(session),
 			...(session?.sessionId ? { sessionId: session.sessionId } : {}),
 			...(session ? { name: extractSessionName(session) } : {}),
+			...(runState === "idle" && turnEnd ? { turnEnd } : {}),
 			...(extra?.availableCommands ? { availableCommands: extra.availableCommands } : {}),
 		});
 	};
@@ -2639,7 +2654,22 @@ async function runWorkerMain(): Promise<void> {
 					}).extensions
 				: createRuntimeExtensions(host, enabledOptional).extensions;
 
-		const extraFactories: ExtensionFactory[] = [];
+		const review = reviewGuard((request) => new Promise((resolveCall) => {
+			const callId = randomBytes(12).toString("hex");
+			const timer = setTimeout(() => {
+				pendingReview.delete(callId);
+				resolveCall("Review did not answer in time. Retry before editing the file.");
+			}, 90_000);
+			timer.unref();
+			pendingReview.set(callId, (reason) => {
+				clearTimeout(timer);
+				pendingReview.delete(callId);
+				resolveCall(reason);
+			});
+			sendToParent({ type: "review.call", callId, request });
+		}));
+		if (init.fileReview) host.childSessionHooks.sync("file-review", { name: "file-review", extensionFactory: review.child }, true);
+		const extraFactories: ExtensionFactory[] = init.fileReview ? [review.root] : [];
 		if (!init.skipAgentModules) {
 			extraFactories.push(createFormattingPromptExtension({ includeFileLinks: true }));
 			if (!isAutomatedBotRun) {
@@ -2757,6 +2787,9 @@ async function runWorkerMain(): Promise<void> {
 						args = {};
 					}
 					return fauxAssistantMessage([fauxToolCall(toolName, args as never)], { stopReason: "toolUse" });
+				}
+				if (text.startsWith("__FAUX_ERROR__ ")) {
+					return fauxAssistantMessage("", { stopReason: "error", errorMessage: text.slice("__FAUX_ERROR__ ".length) });
 				}
 				if (text.startsWith("__FAUX_SLEEP__")) {
 					const m = /__FAUX_SLEEP__\s+(\d+)/.exec(text);
@@ -2974,6 +3007,10 @@ async function runWorkerMain(): Promise<void> {
 				// Flush buffered streaming deltas now and defer `message_end` to the next microtask so the
 				// persisted `SessionEntry` is emitted via `entry_appended` immediately beforehand.
 				if (event.type === "message_end") {
+					if (event.message.role === "assistant") {
+						const { stopReason, errorMessage } = event.message;
+						turnEnd = { stopReason, ...(errorMessage ? { errorMessage: clampEventString(errorMessage, 2048) } : {}) };
+					}
 					coalescer?.flush();
 					if (projected) {
 						deferredAfterPersist.push(projected);
@@ -3017,6 +3054,7 @@ async function runWorkerMain(): Promise<void> {
 
 				let statusEmitted = false;
 				if (event.type === "agent_start") {
+					turnEnd = undefined;
 					isBusy = true;
 					clearIdleTimer();
 					emitStatus("running", session);
@@ -3037,6 +3075,8 @@ async function runWorkerMain(): Promise<void> {
 					statusEmitted = true;
 					if (settled) resetIdleTimer();
 				} else if (event.type === "agent_settled") {
+					// An abort between two tries leaves the error of the first as the last message.
+					if (event.aborted) turnEnd = { stopReason: "aborted" };
 					isBusy = false;
 					emitStatus(pendingUi.size > 0 ? lastRunState : "idle", session);
 					statusEmitted = true;
@@ -3457,6 +3497,9 @@ async function runWorkerMain(): Promise<void> {
 				}
 				return;
 			}
+			case "review.reply":
+				pendingReview.get(msg.callId)?.(msg.reason);
+				return;
 			case "fff.reply": {
 				const pending = pendingFff.get(msg.callId);
 				if (!pending) return;

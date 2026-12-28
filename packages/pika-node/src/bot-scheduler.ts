@@ -28,6 +28,10 @@ const MAX_SET_TIMEOUT_MS = 2_147_000_000; // < 2^31 - 1 ms (~24.8 days) to avoid
 const MAX_CRON_SEARCH_MINUTES = 5 * 366 * 24 * 60; // 5 years (covers Feb 29)
 const MIN_INTERVAL_MS = 1_000;
 const MAX_INTERVAL_MS = 366 * 24 * 60 * 60_000;
+/** Missed runs are counted up to here: a cron of every minute has half a million in a year. */
+export const MAX_MISSED_RUNS = 999;
+/** Why the runs of a daemon that stops are aborted, to tell them from those the owner stopped. */
+export const SHUTDOWN_REASON = "daemon shutting down";
 
 const MONTH_ALIASES: Readonly<Record<string, number>> = {
 	jan: 1,
@@ -569,6 +573,32 @@ export function evaluateJobSchedule(job: ScheduledBotJob, nowMs: number): JobSch
 	return { dueNow: false, missedCatchUp: false, nextRunAtMs: targetMs };
 }
 
+/** The times after `sinceMs` and up to `nowMs` at which `job` was due, for one that is not due now: nobody runs them any more. */
+export function missedRuns(job: ScheduledBotJob, sinceMs: number, nowMs: number): { count: number; lastMs: number } | undefined {
+	if (sinceMs >= nowMs) return undefined;
+	if (job.scheduleKind === "once") {
+		const dueMs = parseOnceMs(job.scheduleSpec);
+		return dueMs > sinceMs && dueMs <= nowMs ? { count: 1, lastMs: dueMs } : undefined;
+	}
+	if (job.scheduleKind === "interval") {
+		const everyMs = parseIntervalMs(job.scheduleSpec);
+		const anchorMs = job.lastRunAtMs ?? job.createdAtMs;
+		const last = Math.floor((nowMs - anchorMs) / everyMs);
+		const count = last - Math.max(0, Math.floor((sinceMs - anchorMs) / everyMs));
+		return count > 0 ? { count: Math.min(count, MAX_MISSED_RUNS), lastMs: anchorMs + last * everyMs } : undefined;
+	}
+	const expr = parseCronExpression(job.scheduleSpec);
+	const tz = normalizeTimezone(job.timezone);
+	let count = 0;
+	for (let due = nextCronOccurrence(expr, sinceMs, tz); due !== undefined && due <= nowMs && count < MAX_MISSED_RUNS; due = nextCronOccurrence(expr, due, tz)) {
+		count++;
+	}
+	if (count === 0) return undefined;
+	const lastMs = prevCronOccurrence(expr, nowMs, tz, nowMs - sinceMs);
+	if (lastMs === undefined) throw new Error(`cron "${job.scheduleSpec}" has a next time but no previous one`);
+	return { count, lastMs };
+}
+
 function parseTimestampMs(raw: number | string | null | undefined, fallbackMs: number): number {
 	if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) return Math.floor(raw);
 	if (typeof raw !== "string" || !raw) return fallbackMs;
@@ -739,6 +769,8 @@ export interface BotSchedulerOptions {
 	executeJob: (job: ScheduledBotJob, ctx: BotSchedulerExecuteContext) => Promise<void>;
 	/** Optional gate checked before firing a scheduled run (e.g. `look_around.maxProposalsPerDay`). */
 	canRunJob?: (job: ScheduledBotJob) => boolean;
+	/** A due time that is left out on purpose (`canRunJob`, or the run before still works), so it was not missed. */
+	onSkip?: (job: ScheduledBotJob, dueMs: number) => void;
 	now?: () => number;
 	log?: (line: string) => void;
 	maxTimerDelayMs?: number;
@@ -956,7 +988,7 @@ export class BotScheduler {
 			if (!entry.inFlight) {
 				if (this.#options.canRunJob && !this.#options.canRunJob(entry.job)) {
 					// Daily budget exhausted; record slot as handled and arm next occurrence.
-					entry.job.lastRunAtMs = Math.max(entry.job.lastRunAtMs ?? 0, evaluation.scheduledAtMs ?? this.#now());
+					this.#skip(entry, evaluation.scheduledAtMs ?? this.#now());
 					this.#scheduleNext(entry, evaluation.nextRunAtMs);
 					return;
 				}
@@ -970,6 +1002,11 @@ export class BotScheduler {
 		}
 
 		this.#scheduleNext(entry, evaluation.nextRunAtMs);
+	}
+
+	#skip(entry: ManagedJobEntry, dueMs: number): void {
+		entry.job.lastRunAtMs = Math.max(entry.job.lastRunAtMs ?? 0, dueMs);
+		this.#options.onSkip?.({ ...entry.job }, dueMs);
 	}
 
 	#scheduleNext(entry: ManagedJobEntry, targetMs: number | undefined): void {
@@ -995,12 +1032,12 @@ export class BotScheduler {
 			}
 			if (entry.inFlight) {
 				// Prevent overlapping duplicate runs for the same automation; skip this tick and arm next.
-				entry.job.lastRunAtMs = Math.max(entry.job.lastRunAtMs ?? 0, targetMs);
+				this.#skip(entry, targetMs);
 				this.#armEntry(entry, false);
 				return;
 			}
 			if (this.#options.canRunJob && !this.#options.canRunJob(entry.job)) {
-				entry.job.lastRunAtMs = Math.max(entry.job.lastRunAtMs ?? 0, targetMs);
+				this.#skip(entry, targetMs);
 				this.#armEntry(entry, false);
 				return;
 			}
@@ -1059,7 +1096,7 @@ export class BotScheduler {
 			}
 			entry.nextRunAtMs = undefined;
 			if (entry.inFlight) {
-				entry.inFlight.controller.abort(new Error("daemon shutting down"));
+				entry.inFlight.controller.abort(new Error(SHUTDOWN_REASON));
 				running.push(entry.inFlight.promise);
 			}
 		}

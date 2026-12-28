@@ -12,6 +12,7 @@ import {
 	type NodeDiagnosticsResult,
 	type NodeDiskUsage,
 	type NodeWorkerDiagnostic,
+	redactPairLinks,
 } from "@pika/protocol/protocol";
 import { type Paths, VERSION } from "./paths.ts";
 import type { LingerStatus } from "./service.ts";
@@ -36,7 +37,7 @@ const REDACT_RULES: ReadonlyArray<readonly [RegExp, string]> = [
  * Scrubs node/owner/join credentials, Bearer tokens, and common API keys/secrets with `[REDACTED]`.
  */
 export function redactSecrets(text: string): string {
-	let out = text;
+	let out = redactPairLinks(text);
 	for (const [pattern, replacement] of REDACT_RULES) {
 		out = out.replace(pattern, replacement);
 	}

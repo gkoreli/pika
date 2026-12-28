@@ -44,9 +44,13 @@ import {
 	isBotSlug,
 	isBotToolsConfig,
 	isBotTriggerKind,
+	isBotWebhookDeliveryRecord,
 	isSafeBranch,
 	isSafeId,
+	DEFAULT_BOT_MEMORY_UPKEEP_CONFIG,
 	LIMITS,
+	botNeedFailure,
+	botRunSummary,
 	producerJsonBudgetForFrame,
 	sanitize,
 	utf8Length,
@@ -56,6 +60,7 @@ import {
 	type BotEventFilter,
 	type BotLookAroundConfig,
 	type BotMemoryUpkeepConfig,
+	type BotNeedFailure,
 	type BotNeedRecord,
 	type BotNeedStatus,
 	type BotPermissionMode,
@@ -66,18 +71,24 @@ import {
 	type BotTriggerKind,
 	type BotWebhookDeliveryRecord,
 	type NodeEvent,
+	type Requests,
 	type Results,
 	type ServiceTier,
 } from "@pika/protocol/protocol";
 import type { AgentManager, AgentPeer, BotWorkerBridge } from "./agent.ts";
+import { INTERRUPTED_ERROR, lateNote, MISSED_REASON, ownerReason, readRunEnd, roomFailureLine, runLink, sessionLink, type RunEnd } from "./bot-failure.ts";
 import {
 	BotScheduler,
 	LOOK_AROUND_JOB_KEY,
+	MAX_MISSED_RUNS,
 	MEMORY_UPKEEP_JOB_KEY,
+	missedRuns,
+	SHUTDOWN_REASON,
 	zonedDateKey,
 	type ScheduledBotJob,
 } from "./bot-scheduler.ts";
 import { NodeError } from "./errors.ts";
+import { isTooLongForRoom, keptAnswer, roomPost } from "./room-post.ts";
 import { openNodeDb, runInTransaction } from "./node-db.ts";
 import { ensureDirs, writeAtomic, type Paths } from "./paths.ts";
 import { filterUnmanagedRooms, type RelayCatalogEntry } from "./relay.ts";
@@ -88,6 +99,10 @@ const CONTROL_RE = /[\x00-\x1f\x7f-\x9f]/g;
 const MAX_LOCAL_RUNS = 500;
 const MAX_LOCAL_NEEDS = 500;
 const MAX_SUMMARY_BYTES = 16 * 1024;
+/** How long the post of a cut answer waits for its session to reach the server. */
+const SESSION_UPLOAD_WAIT_MS = 10_000;
+/** The server keeps a webhook's delivery for so long. */
+const WEBHOOK_KEPT_MS = 7 * 24 * 60 * 60_000;
 const MAX_BODY_BYTES = 64 * 1024;
 const MAX_NEED_METADATA_BYTES = 32 * 1024;
 const MAX_BOT_LIST_WIRE_BYTES = producerJsonBudgetForFrame();
@@ -579,6 +594,78 @@ interface MaterializedBotState {
 	lastPersistedAutomations?: Map<string, string>;
 }
 
+/** A task of a bot that runs by a schedule or a webhook. */
+interface BotTask {
+	key: string;
+	name: string;
+	triggerKind: BotNeedFailure["triggerKind"];
+	automationId?: string;
+}
+
+/**
+ * Up to when the due times of a bot's tasks are settled (run, reported, or left out on purpose), kept in the bot's
+ * record on this node. `from` is when the record began: nothing before it is reported, as older nodes kept none.
+ */
+interface ScheduleWatch {
+	from: number;
+	until: number;
+	/** Later times of single tasks. */
+	tasks: Record<string, number>;
+}
+const SCHEDULE_WATCH_FIELD = "scheduleWatch";
+
+/**
+ * A room that waits for the end of a run: its answer, or the line that it failed. Kept in the bot's record on this node
+ * until it is posted, so that neither a restart nor a lost connection loses it or posts it twice.
+ */
+interface OwedPost {
+	runId: string;
+	room: string;
+	replyTo: string;
+}
+const OWED_POSTS_FIELD = "owedRoomPosts";
+
+interface RunParams {
+	triggerKind: BotTriggerKind;
+	triggerRef?: string;
+	triggerSummary?: string;
+	automationId?: string;
+	jobKey?: string;
+	permissionMode: BotPermissionMode;
+	prompt: string;
+	/** The prompt was given for this run and is not its task's. */
+	ownPrompt?: boolean;
+	cwd?: string;
+	maxTurns: number;
+	untrustedPayload: boolean;
+	/** The room that called, and the message. */
+	room?: Omit<OwedPost, "runId">;
+	/** The server's id of a webhook's delivery. */
+	deliveryId?: string;
+	webhook?: RunExtras["webhook"];
+	again?: RunExtras["again"];
+}
+
+/** What this node keeps with a run's row beside the record, for a restart. It never leaves the node. */
+interface RunExtras {
+	/**
+	 * How to start a run that is still "queued". It goes in the same write that makes the run "running", just before the
+	 * prompt goes out: a run without it has begun, or nobody can tell, and does not run again.
+	 */
+	start?: RunParams & { on: boolean };
+	/** A webhook's run is started by the server, which delivers again what was not acknowledged. */
+	deliveryId?: string;
+	/** The webhook, for its entry in "Needs you" when it has no task, and until when the server keeps the payload. */
+	webhook?: { id: string; name: string; expiresAt?: number };
+	/**
+	 * The entry in "Needs you" and its delivery that the owner runs again. It stands apart from `deliveryId`, as the server
+	 * does not start such a run: it waits with its prompt and goes on after a restart like any other.
+	 */
+	again?: { needId: string; deliveryId: string };
+	/** The answer for a room (`keptAnswer`), until it is posted. */
+	answer?: string;
+}
+
 const WEBHOOK_DISPATCH_CONCURRENCY = 4;
 
 interface ActiveRunHandle {
@@ -591,6 +678,9 @@ interface ActiveRunHandle {
 	controller: AbortController;
 	promise: Promise<BotRunRecord>;
 }
+
+const times = (count: number): string => (count > MAX_MISSED_RUNS ? `${MAX_MISSED_RUNS}+` : String(count));
+const failedTimes = (count: number): string => (count === 1 ? "failed" : `failed ${times(count)} times`);
 
 export class BotManager {
 	#options: BotManagerOptions;
@@ -611,14 +701,20 @@ export class BotManager {
 	#stmtUpdateBotNeedsSynced: StatementSync | undefined;
 	#bots = new Map<string, MaterializedBotState>();
 	#activeRuns = new Map<string, ActiveRunHandle>();
+	#runExtras = new Map<string, RunExtras>();
 	#inFlightDeliveries = new Set<string>();
 	#processedDeliveries = new Set<string>();
+	/** Entries whose Run again asks the server for the payload; the run itself blocks a second one after that. */
+	#fetchingAgain = new Set<string>();
 	#webhookQueue: BotWebhookDeliveryRecord[] = [];
 	#webhookQueuedIds = new Set<string>();
 	#webhookWorkersActive = 0;
 	#processedChatMessages = new Set<string>();
 	#syncInFlight: Promise<{ synced: number }> | undefined;
 	#syncQueued = false;
+	/** Entries of failed tasks go to the server one after another, so that a count never arrives before its entry. */
+	#failureSends: Promise<void> = Promise.resolve();
+	#waitForSession: ((sessionId: string, ms: number) => Promise<boolean>) | undefined;
 	#disposed = false;
 	readonly scheduler: BotScheduler;
 
@@ -633,6 +729,7 @@ export class BotManager {
 		this.scheduler = new BotScheduler({
 			executeJob: (job, ctx) => this.#executeScheduledJob(job, ctx),
 			canRunJob: (job) => this.#canRunScheduledJob(job),
+			onSkip: (job, dueMs) => this.#settleDueTime(job, dueMs),
 			now: this.#now,
 			log: this.#log,
 		});
@@ -652,6 +749,11 @@ export class BotManager {
 	/** Updates the chatroom reply sender (wired after `RelayV2Client` is constructed in `run.ts`). */
 	setChatroomReplySender(sender: ((reply: BotChatroomReply) => boolean | Promise<boolean>) | undefined): void {
 		this.#options.sendChatroomReply = sender;
+	}
+
+	/** Tells whether the server has a session, after `ms` at the latest (wired to the ingest in `run.ts`). */
+	setSessionUploadWait(wait: ((sessionId: string, ms: number) => Promise<boolean>) | undefined): void {
+		this.#waitForSession = wait;
 	}
 
 	/** Updates the callback invoked when materialized bots or chatroom memberships change. */
@@ -896,7 +998,12 @@ export class BotManager {
 					try {
 						const parsed = JSON.parse(runRow.record_json) as Record<string, unknown>;
 						const normalizedRun = this.#normalizeRunRecord(parsed, safeId);
-						if (normalizedRun) runs.push(normalizedRun);
+						if (!normalizedRun) continue;
+						runs.push(normalizedRun);
+						const { start, deliveryId, webhook, again, answer } = parsed as RunExtras;
+						if (start || deliveryId || again || answer) {
+							this.#runExtras.set(normalizedRun.id, { ...(start ? { start } : {}), ...(deliveryId ? { deliveryId } : {}), ...(webhook ? { webhook } : {}), ...(again ? { again } : {}), ...(answer ? { answer } : {}) });
+						}
 					} catch {
 						/* skip malformed row */
 					}
@@ -1221,6 +1328,10 @@ export class BotManager {
 		}
 	}
 
+	#runRow(run: BotRunRecord): string {
+		return JSON.stringify({ ...run, ...this.#runExtras.get(run.id) });
+	}
+
 	#persistRuns(state: MaterializedBotState, targetRun?: BotRunRecord): void {
 		try {
 			const db = this.#openDb(true)!;
@@ -1228,7 +1339,7 @@ export class BotManager {
 			const toUpsert = targetRun ? [targetRun] : state.runs.slice(0, MAX_LOCAL_RUNS);
 			runInTransaction(db, () => {
 				for (const run of toUpsert) {
-					this.#stmtUpsertRun!.run(run.id, state.bot.id, JSON.stringify(run), run.startedAt);
+					this.#stmtUpsertRun!.run(run.id, state.bot.id, this.#runRow(run), run.startedAt);
 				}
 				if (state.runs.length >= MAX_LOCAL_RUNS) {
 					this.#stmtPruneRuns!.run(state.bot.id, state.bot.id, MAX_LOCAL_RUNS);
@@ -1530,6 +1641,7 @@ export class BotManager {
 					const safe = this.#normalizeNeedRecord(rawNeed as Record<string, unknown>, safeId);
 					if (!safe) continue;
 					const prev = byId.get(safe.id);
+					if (prev && this.#failureIsNewer(prev, safe)) continue;
 					byId.set(safe.id, safe);
 					if (
 						!prev ||
@@ -1571,7 +1683,12 @@ export class BotManager {
 			if (hasServerNeeds) {
 				this.#persistNeeds(state, changedNeeds);
 			}
+			// Before the schedule, so that a run that still waits is seen when its task is due again.
+			this.#resumeQueuedRuns(state);
 			this.scheduler.syncBot(state.bot, state.automations);
+			this.#reportCutOffRuns(state);
+			this.#reportMissedRuns(state);
+			if (hasServerNeeds) this.#resendFailures(state, needsByBot.get(safeId) ?? []);
 			for (const need of changedNeeds) {
 				this.#broadcastNeedUpdated(need);
 			}
@@ -1588,6 +1705,13 @@ export class BotManager {
 		}
 
 		this.#options.onBotsChanged?.();
+
+		// After `onBotsChanged`, which makes the bots members of their rooms: only members may post.
+		for (const botId of assignedIds) {
+			void this.#postOwed(botId).catch((error) => {
+				this.#log(`bots: could not post what the rooms of ${botId} wait for: ${error instanceof Error ? error.message : String(error)}`);
+			});
+		}
 
 		// Enqueue buffered / unacked webhook deliveries asynchronously with bounded concurrency so
 		// `syncFromServer` releases `#syncInFlight` immediately without blocking behind LLM turns.
@@ -1645,6 +1769,7 @@ export class BotManager {
 		} catch {
 			return false;
 		}
+		for (const run of this.#bots.get(safeId)?.runs ?? []) this.#runExtras.delete(run.id);
 		const existed = this.#bots.delete(safeId);
 		this.scheduler.removeBot(safeId);
 
@@ -1716,38 +1841,36 @@ export class BotManager {
 			// Not assigned to this node; do not ack as failed in case it was just reassigned.
 			return false;
 		}
+		const known = state.runs.find((run) => this.#runExtras.get(run.id)?.deliveryId === delivery.id);
+		if (known && known.status !== "queued") {
+			// It had begun before a restart, or its end was never acknowledged: it does not run twice.
+			this.#rememberProcessedDelivery(delivery.id);
+			if (known.status === "failed") await this.#ackDelivery(delivery.id, "failed", known.error || "webhook run failed");
+			else await this.#ackDelivery(delivery.id, "acked");
+			return true;
+		}
 		if (!state.bot.enabled) {
+			if (known) this.#dropQueuedRun(state, known);
 			await this.#ackDelivery(delivery.id, "failed", "bot is disabled on host node");
 			return false;
 		}
 
-		let matchedAuto: BotAutomation | undefined;
-		if (delivery.automationId) {
-			matchedAuto = state.automations.find((a) => a.id === delivery.automationId);
-			if (matchedAuto && !matchedAuto.enabled) {
-				await this.#ackDelivery(delivery.id, "failed", "matched webhook automation is disabled");
-				return false;
-			}
-		} else {
-			matchedAuto = state.automations.find((a) => a.triggerKind === "webhook" && a.enabled);
+		const matchedAuto = delivery.automationId
+			? state.automations.find((a) => a.id === delivery.automationId)
+			: state.automations.find((a) => a.triggerKind === "webhook" && a.enabled);
+		if (matchedAuto && !matchedAuto.enabled) {
+			if (known) this.#dropQueuedRun(state, known);
+			await this.#ackDelivery(delivery.id, "failed", "matched webhook automation is disabled");
+			return false;
 		}
 
 		this.#inFlightDeliveries.add(delivery.id);
 		try {
-			const prompt = formatUntrustedWebhookPrompt(delivery, matchedAuto);
-			const triggerRef = sanitizeLabel(delivery.deliveryId || delivery.id, 256, delivery.id);
-			const { handle } = this.#startBotRun(state, {
-				triggerKind: "webhook",
-				triggerRef,
-				triggerSummary: `Webhook (${delivery.provider}${delivery.eventName ? `: ${delivery.eventName}` : ""})`,
-				...(matchedAuto ? { automationId: matchedAuto.id } : {}),
-				permissionMode: matchedAuto?.permissionMode ?? state.bot.permissionMode,
-				prompt,
-				...(matchedAuto?.cwd ? { cwd: matchedAuto.cwd } : {}),
-				maxTurns: matchedAuto?.maxTurns ?? DEFAULT_WEBHOOK_MAX_TURNS,
-				untrustedPayload: true,
-			});
+			const params: RunParams = { ...this.#webhookRunParams(state, delivery, matchedAuto), deliveryId: delivery.id };
+			const { handle } = this.#startBotRun(state, params, { resumed: known });
 			const finalRun = await handle.promise;
+			// The daemon stops and the run has not begun: without an answer the server delivers it again.
+			if (finalRun.status === "queued") return false;
 			this.#rememberProcessedDelivery(delivery.id);
 			if (finalRun.status === "failed") {
 				await this.#ackDelivery(delivery.id, "failed", finalRun.error || "webhook run failed");
@@ -1763,6 +1886,113 @@ export class BotManager {
 		} finally {
 			this.#inFlightDeliveries.delete(delivery.id);
 		}
+	}
+
+	/** The one place that makes a run of a delivery: its payload goes in as untrusted data, whoever starts the run. */
+	#webhookRunParams(state: MaterializedBotState, delivery: BotWebhookDeliveryRecord, auto: BotAutomation | undefined): RunParams {
+		const expiresAt = sanitizeNullableUnixMs(delivery.expiresAt);
+		return {
+			triggerKind: "webhook",
+			triggerRef: sanitizeLabel(delivery.deliveryId || delivery.id, 256, delivery.id),
+			webhook: { id: delivery.webhookId, name: delivery.provider === "github" ? "GitHub webhook" : "Webhook", ...(expiresAt ? { expiresAt } : {}) },
+			triggerSummary: `Webhook (${delivery.provider}${delivery.eventName ? `: ${delivery.eventName}` : ""})`,
+			...(auto ? { automationId: auto.id } : {}),
+			permissionMode: auto?.permissionMode ?? state.bot.permissionMode,
+			prompt: formatUntrustedWebhookPrompt(delivery, auto),
+			...(auto?.cwd ? { cwd: auto.cwd } : {}),
+			maxTurns: auto?.maxTurns ?? DEFAULT_WEBHOOK_MAX_TURNS,
+			untrustedPayload: true,
+		};
+	}
+
+	/**
+	 * Runs a failed delivery of an entry in "Needs you" again because the owner asks for it, which the memory of handled
+	 * deliveries does not hinder. The node takes the payload from the server itself and never from the app.
+	 */
+	async runWebhookAgain(params: Requests["bot.webhook.run_again"]): Promise<Results["bot.webhook.run_again"]> {
+		const { botId, needId } = params;
+		const listed = this.#deliveriesToRunAgain(botId, needId);
+		const named = listed.findIndex((item) => item.id === params.deliveryId);
+		// Another window has run it meanwhile: this press must not run an event that it did not mean.
+		if (named < 0) throw new NodeError("conflict", "This event no longer waits for a run.");
+		if (this.#fetchingAgain.has(needId) || this.#isRunningAgain(botId, needId)) throw new NodeError("busy", "This event already runs again.");
+		this.#fetchingAgain.add(needId);
+		try {
+			for (const { id } of listed.slice(named)) {
+				const delivery = await this.#fetchFailedDelivery(botId, id);
+				// While the server answered, the owner may have closed the entry or turned the task off.
+				this.#deliveriesToRunAgain(botId, needId);
+				const state = this.#requireBot(botId);
+				const need = state.needs.find((item) => item.id === needId)!;
+				if (!delivery) {
+					this.#changeFailure(state, need, { without: id });
+					continue;
+				}
+				const automationId = botNeedFailure(need)!.automationId ?? delivery.automationId;
+				const auto = state.automations.find((item) => (automationId ? item.id === automationId : item.triggerKind === "webhook" && item.enabled));
+				if (auto && !auto.enabled) throw new NodeError("conflict", "The task of this webhook is turned off.");
+				const { run } = this.#startBotRun(state, { ...this.#webhookRunParams(state, delivery, auto), ownPrompt: true, again: { needId, deliveryId: id } });
+				this.#changeFailure(state, need, { started: run.id });
+				return { run };
+			}
+			throw new NodeError("not_found", "The server no longer has the content of this event.");
+		} finally {
+			this.#fetchingAgain.delete(needId);
+		}
+	}
+
+	/** The deliveries of an open entry whose payloads the server still has by their time; throws when none may run. */
+	#deliveriesToRunAgain(botId: string, needId: string): NonNullable<BotNeedFailure["deliveries"]> {
+		const state = this.#requireBot(botId);
+		const need = state.needs.find((item) => item.id === needId && item.status === "open");
+		const failure = need && botNeedFailure(need);
+		if (failure?.triggerKind !== "webhook") throw new NodeError("not_found", "This entry is closed.");
+		if (!state.bot.enabled) throw new NodeError("conflict", "The bot is turned off.");
+		if (failure.automationId && !state.automations.some((item) => item.id === failure.automationId && item.enabled)) {
+			throw new NodeError("conflict", "The task of this webhook is turned off or deleted.");
+		}
+		return (failure.deliveries ?? []).filter((item) => item.expiresAt > this.#nowMs());
+	}
+
+	#isRunningAgain(botId: string, needId: string): boolean {
+		return this.#requireBot(botId).runs.some((run) => (run.status === "queued" || run.status === "running") && this.#runExtras.get(run.id)?.again?.needId === needId);
+	}
+
+	/**
+	 * A failed delivery with its payload, or undefined when the server has it no more, or not for this node. No route only
+	 * reads one, but the acknowledgement answers with it. It says "failed" once more, which changes nothing, and makes sure
+	 * that the server does not send the delivery by itself while it runs again.
+	 */
+	async #fetchFailedDelivery(botId: string, deliveryId: string): Promise<BotWebhookDeliveryRecord | undefined> {
+		const server = this.#server();
+		if (!server?.url || !server.credential) throw new NodeError("io", "The machine of the bot is not connected to a server.");
+		const error = this.#requireBot(botId).runs.find((run) => run.status === "failed" && this.#deliveryOf(run) === deliveryId)?.error;
+		let res: Response;
+		let body: { delivery?: unknown };
+		try {
+			res = await this.#fetch(`${server.url.replace(/\/+$/, "")}/api/node/sync/bots/deliveries/${encodeURIComponent(deliveryId)}/ack`, {
+				method: "POST",
+				headers: { Authorization: `Bearer ${server.credential}`, "Content-Type": "application/json" },
+				body: JSON.stringify({ status: "failed", error: truncateUtf8(error || "webhook run failed", 2_048) }),
+				signal: AbortSignal.timeout(15_000),
+			});
+			if (res.status === 404 || res.status === 403) return undefined;
+			if (!res.ok) throw new Error(`HTTP ${res.status}`);
+			body = (await res.json()) as { delivery?: unknown };
+		} catch (cause) {
+			throw new NodeError("io", `The server did not hand over the event: ${cause instanceof Error ? cause.message : String(cause)}`);
+		}
+		const { delivery } = body;
+		if (!isBotWebhookDeliveryRecord(delivery) || delivery.id !== deliveryId || delivery.botId !== botId || delivery.payload === undefined) {
+			throw new NodeError("io", "The server answered with something that is not this event.");
+		}
+		return delivery.expiresAt > this.#nowMs() ? delivery : undefined;
+	}
+
+	/** The server's id of the delivery that `run` handled, at first or again. */
+	#deliveryOf(run: BotRunRecord): string | undefined {
+		const extras = this.#runExtras.get(run.id);
+		return extras?.deliveryId ?? extras?.again?.deliveryId;
 	}
 
 	#rememberProcessedDelivery(deliveryId: string): void {
@@ -1821,6 +2051,15 @@ export class BotManager {
 			}
 
 			handled = true;
+			const triggerRef = sanitizeLabel(`#${normalizedRoom}:${msg.messageId}`, 256, msg.messageId);
+			// After a restart the server may send a message again. Its run is on the disk: this node starts it if it had not
+			// begun (`#resumeQueuedRuns`), and otherwise it has its answer or its line.
+			if (
+				this.#owedPosts(state).some((owed) => owed.replyTo === msg.messageId) ||
+				state.runs.some((run) => run.triggerRef === triggerRef && (run.finishedAt || this.#runExtras.has(run.id)))
+			) {
+				continue;
+			}
 			const sender = msg.fromName || msg.fromSessionId || "user";
 			const prompt = formatUntrustedChatroomPrompt({
 				room: normalizedRoom,
@@ -1828,7 +2067,6 @@ export class BotManager {
 				messageId: msg.messageId,
 				text: msg.text,
 			});
-			const triggerRef = sanitizeLabel(`#${normalizedRoom}:${msg.messageId}`, 256, msg.messageId);
 			const { handle } = this.#startBotRun(state, {
 				triggerKind: "chatroom",
 				triggerRef,
@@ -1837,35 +2075,104 @@ export class BotManager {
 				prompt,
 				maxTurns: DEFAULT_CHATROOM_MAX_TURNS,
 				untrustedPayload: true,
+				room: { room: normalizedRoom, replyTo: msg.messageId },
 			});
-
-			tasks.push(
-				handle.promise
-					.then(async (finalRun) => {
-						const replyText = finalRun.summary?.trim();
-						if (finalRun.status === "succeeded" && replyText && this.#options.sendChatroomReply) {
-							await this.#options.sendChatroomReply({
-								botId: bot.id,
-								botSlug: bot.slug,
-								fromSessionId: selfRelaySid,
-								room: normalizedRoom,
-								text: truncateUtf8(replyText, 16 * 1024),
-								replyTo: msg.messageId,
-							});
-						}
-					})
-					.catch((error) => {
-						this.#log(
-							`bot chatroom reply failed for ${bot.id} in #${normalizedRoom}: ${error instanceof Error ? error.message : String(error)}`,
-						);
-					}),
-			);
+			tasks.push(this.#postAtEnd(bot.id, handle));
 		}
 
 		if (tasks.length > 0) {
 			await Promise.allSettled(tasks);
 		}
 		return handled;
+	}
+
+	#owedPosts(state: MaterializedBotState): OwedPost[] {
+		return (state.extraFields[OWED_POSTS_FIELD] as OwedPost[] | undefined) ?? [];
+	}
+
+	#setOwedPosts(state: MaterializedBotState, owed: OwedPost[]): void {
+		state.extraFields[OWED_POSTS_FIELD] = owed;
+		this.#persistBotFiles(state);
+	}
+
+	async #postAtEnd(botId: string, handle: ActiveRunHandle): Promise<void> {
+		try {
+			await handle.promise;
+			await this.#postOwed(botId);
+		} catch (error) {
+			this.#log(`bots: could not post to the rooms of ${botId}: ${error instanceof Error ? error.message : String(error)}`);
+		}
+	}
+
+	#roomAnswer(run: BotRunRecord): { answer: string; note?: string } | undefined {
+		const answer = this.#runExtras.get(run.id)?.answer ?? run.summary;
+		if (run.status !== "succeeded" || !answer?.trim()) return undefined;
+		return { answer, note: lateNote(run.finishedAt ?? run.startedAt, this.#nowMs()) };
+	}
+
+	/** The link of a cut answer. A post is written once, so there is one only when the server has the session already. */
+	async #wholeAnswerLink(run: BotRunRecord): Promise<string | undefined> {
+		const post = this.#roomAnswer(run);
+		if (!post || !run.sessionId || !this.#waitForSession || !isTooLongForRoom(post.answer, post.note)) return undefined;
+		try {
+			return (await this.#waitForSession(run.sessionId, SESSION_UPLOAD_WAIT_MS)) ? sessionLink(this.#server()?.url, run.sessionId) : undefined;
+		} catch (error) {
+			this.#log(`bots: cannot tell whether the server has the session ${run.sessionId}: ${error instanceof Error ? error.message : String(error)}`);
+			return undefined;
+		}
+	}
+
+	/** What a room gets to read of the end of `run`; nothing when the owner stopped it. */
+	#roomText(botId: string, run: BotRunRecord, wholeAnswer: string | undefined): string | undefined {
+		const post = this.#roomAnswer(run);
+		if (post) return roomPost(post.answer, post.note, wholeAnswer);
+		if (run.status !== "succeeded" && run.status !== "failed") return undefined;
+		return roomFailureLine(run.status === "failed" ? ownerReason(run.error) : undefined, runLink(this.#server()?.url, botId));
+	}
+
+	/** Posts what rooms wait for of runs that have ended. What cannot be posted waits for the next connection. */
+	async #postOwed(botId: string): Promise<void> {
+		const start = this.#bots.get(botId);
+		for (const owed of start ? this.#owedPosts(start) : []) {
+			if (this.#activeRuns.has(owed.runId)) continue;
+			// First, as it may wait; the post may be another call's by then.
+			const ended = this.#bots.get(botId)?.runs.find((item) => item.id === owed.runId);
+			const wholeAnswer = ended && (await this.#wholeAnswerLink(ended));
+			// The next daemon posts what this one no longer can.
+			if (this.#disposed) return;
+			const state = this.#bots.get(botId);
+			if (!state) continue;
+			const without = this.#owedPosts(state).filter((item) => item.runId !== owed.runId);
+			// Another call has posted it meanwhile.
+			if (without.length === this.#owedPosts(state).length) continue;
+			const run = state.runs.find((item) => item.id === owed.runId);
+			// Taken off before the post, so that a crash in between cannot post it twice.
+			this.#setOwedPosts(state, without);
+			if (!run) this.#log(`bots: ${botId} has nothing to post to #${owed.room}: its run ${owed.runId} is gone`);
+			const text = run && this.#roomText(botId, run, wholeAnswer);
+			if (!text) continue;
+			let problem = "not connected";
+			let sent = false;
+			try {
+				sent = (await this.#options.sendChatroomReply?.({
+					botId,
+					botSlug: state.bot.slug,
+					fromSessionId: botRelaySessionId(botId),
+					room: owed.room,
+					text,
+					replyTo: owed.replyTo,
+				})) === true;
+			} catch (error) {
+				problem = error instanceof Error ? error.message : String(error);
+			}
+			if (sent) {
+				if (this.#runExtras.delete(run.id) && !this.#disposed) this.#persistRuns(state, run);
+				continue;
+			}
+			this.#log(`bots: ${botId} could not post to #${owed.room} about ${owed.runId} (${problem}); it is tried again with the next connection`);
+			const current = this.#bots.get(botId);
+			if (current && !this.#disposed) this.#setOwedPosts(current, [...this.#owedPosts(current), owed]);
+		}
 	}
 
 	// -----------------------------------------------------------------------------------------------------------
@@ -2034,6 +2341,7 @@ export class BotManager {
 			...(jobKey ? { jobKey } : {}),
 			permissionMode,
 			prompt,
+			...(params.prompt?.trim() ? { ownPrompt: true } : {}),
 			...(automation?.cwd ? { cwd: automation.cwd } : {}),
 			maxTurns: automation?.maxTurns ?? (triggerKind === "memory_upkeep" ? 6 : 24),
 			untrustedPayload: false,
@@ -2050,7 +2358,14 @@ export class BotManager {
 		if (!active || active.botId !== state.bot.id) {
 			const existing = state.runs.find((r) => r.id === params.runId);
 			if (!existing) throw new NodeError("not_found", `run ${params.runId} not found for bot ${state.bot.id}`);
+			if (existing.status === "queued") this.#dropQueuedRun(state, existing);
 			return { ok: true };
+		}
+		// On the disk at once: a crash before the run has ended must neither start it again nor call it a failure.
+		const run = state.runs.find((r) => r.id === params.runId);
+		if (run) {
+			run.status = "stopped";
+			this.#persistRuns(state, run);
 		}
 		active.controller.abort(new Error("stopped by user"));
 		if (active.agentId) {
@@ -2408,6 +2723,8 @@ export class BotManager {
 	#canRunScheduledJob(job: ScheduledBotJob): boolean {
 		const state = this.#bots.get(job.botId);
 		if (!state || !state.bot.enabled) return false;
+		// The run before still waits or works, one of Run again or from before a restart too.
+		if (this.#hasActiveRunForJob(job.botId, job.jobKey)) return false;
 		if (job.triggerKind === "look_around" && typeof job.maxProposalsPerDay === "number") {
 			if (job.maxProposalsPerDay <= 0) return false;
 			if (this.#countLookAroundNeedsToday(state, job.timezone) >= job.maxProposalsPerDay) {
@@ -2435,8 +2752,7 @@ export class BotManager {
 			...(job.cwd ? { cwd: job.cwd } : {}),
 			maxTurns: job.maxTurns,
 			untrustedPayload: false,
-			externalSignal: ctx.signal,
-		});
+		}, { externalSignal: ctx.signal });
 		await handle.promise;
 	}
 
@@ -2444,7 +2760,66 @@ export class BotManager {
 		for (const active of this.#activeRuns.values()) {
 			if (active.botId === botId && active.jobKey === jobKey) return true;
 		}
-		return false;
+		return (this.#bots.get(botId)?.runs ?? []).some((run) => run.status === "queued" && this.#runExtras.get(run.id)?.start?.jobKey === jobKey);
+	}
+
+	/** Whether the owner lets `params` run now: the bot, its task, and its place in the room. */
+	#isOn(state: MaterializedBotState, params: Pick<RunParams, "triggerKind" | "automationId" | "room">): boolean {
+		const { bot } = state;
+		if (!bot.enabled) return false;
+		if (params.automationId) return state.automations.some((auto) => auto.id === params.automationId && auto.enabled);
+		if (params.triggerKind === "look_around") return bot.lookAround?.enabled === true;
+		if (params.triggerKind === "memory_upkeep") return bot.memoryUpkeep?.enabled ?? DEFAULT_BOT_MEMORY_UPKEEP_CONFIG.enabled;
+		if (params.room) return (bot.chatrooms ?? []).some((room) => normalizeChatroomKey(room) === params.room!.room);
+		return true;
+	}
+
+	/** Ends a run that waits and is not in the hands of this daemon. */
+	#dropQueuedRun(state: MaterializedBotState, run: BotRunRecord): void {
+		run.status = "stopped";
+		run.finishedAt = this.#nowMs();
+		const extras = this.#runExtras.get(run.id);
+		if (extras) delete extras.start;
+		this.#persistRuns(state, run);
+		this.#broadcastRunUpdated(run);
+		void this.#syncRunPatch(state.bot.id, run);
+	}
+
+	/**
+	 * Starts the runs that waited for a worker when the daemon before ended. Only this node does: a room's message that the
+	 * server sends again finds its run on the disk. It runs after a sync, when it is known what the owner has turned off.
+	 */
+	#resumeQueuedRuns(state: MaterializedBotState): void {
+		const { bot } = state;
+		// The oldest first, as they were waiting.
+		for (const run of state.runs.filter((item) => item.status === "queued" && !this.#activeRuns.has(item.id)).reverse()) {
+			const extras = this.#runExtras.get(run.id);
+			if (extras?.deliveryId) {
+				if (this.#nowMs() - run.startedAt > WEBHOOK_KEPT_MS) this.#dropQueuedRun(state, run);
+				continue;
+			}
+			// Without it nobody can tell whether the run had begun (`#reportCutOffRuns`).
+			if (!extras?.start) continue;
+			const { on, ...start } = extras.start;
+			const auto = state.automations.find((item) => item.id === start.automationId);
+			if ((start.automationId && !auto) || (on && !this.#isOn(state, start))) {
+				this.#dropQueuedRun(state, run);
+				continue;
+			}
+			const { handle } = this.#startBotRun(
+				state,
+				{
+					...start,
+					// The owner may have changed the task or taken a permission away.
+					permissionMode: start.triggerKind === "look_around" ? "read-only" : (auto?.permissionMode ?? bot.permissionMode),
+					...(auto
+						? { prompt: (start.ownPrompt ? "" : auto.prompt.trim()) || start.prompt, cwd: auto.cwd ?? undefined, maxTurns: auto.maxTurns ?? start.maxTurns }
+						: {}),
+				},
+				{ resumed: run },
+			);
+			if (start.room) void this.#postAtEnd(bot.id, handle);
+		}
 	}
 
 	#resolveBotCwd(
@@ -2511,25 +2886,15 @@ export class BotManager {
 		};
 	}
 
+	/** `resumed` is a queued run from before a restart, which goes on under its id. */
 	#startBotRun(
 		state: MaterializedBotState,
-		params: {
-			triggerKind: BotTriggerKind;
-			triggerRef?: string;
-			triggerSummary?: string;
-			automationId?: string;
-			jobKey?: string;
-			permissionMode: BotPermissionMode;
-			prompt: string;
-			cwd?: string;
-			maxTurns: number;
-			untrustedPayload: boolean;
-			externalSignal?: AbortSignal;
-		},
+		params: RunParams,
+		options: { resumed?: BotRunRecord; externalSignal?: AbortSignal } = {},
 	): { run: BotRunRecord; handle: ActiveRunHandle } {
-		const runId = `run_${randomBytes(8).toString("hex")}`;
-		const startedAt = this.#nowMs();
-		const run: BotRunRecord = {
+		const { resumed, externalSignal } = options;
+		const runId = resumed?.id ?? `run_${randomBytes(8).toString("hex")}`;
+		const run: BotRunRecord = resumed ?? {
 			id: runId,
 			botId: state.bot.id,
 			...(params.automationId ? { automationId: params.automationId } : {}),
@@ -2537,30 +2902,35 @@ export class BotManager {
 			triggerKind: params.triggerKind,
 			...(params.triggerRef ? { triggerRef: sanitizeLabel(params.triggerRef, 256, params.triggerKind) } : {}),
 			permissionMode: params.permissionMode,
-			status: "running",
-			startedAt,
+			status: "queued",
+			startedAt: this.#nowMs(),
 		};
+		run.permissionMode = params.permissionMode;
+		this.#runExtras.set(runId, {
+			// A webhook comes again with its payload, so its prompt is not kept.
+			...(params.deliveryId ? { deliveryId: params.deliveryId } : { start: { ...params, on: this.#isOn(state, params) } }),
+			...(params.webhook ? { webhook: params.webhook } : {}),
+			...(params.again ? { again: params.again } : {}),
+		});
 
-		state.runs.unshift(run);
-		if (state.runs.length > MAX_LOCAL_RUNS) state.runs.length = MAX_LOCAL_RUNS;
+		if (!resumed) {
+			state.runs.unshift(run);
+			for (const old of state.runs.splice(MAX_LOCAL_RUNS)) this.#runExtras.delete(old.id);
+			// The due time is taken now, or a restart would run it once more.
+			this.#noteLastRun(state, params, run.startedAt);
+		}
+		if (params.room && !this.#owedPosts(state).some((owed) => owed.runId === runId)) {
+			state.extraFields[OWED_POSTS_FIELD] = [...this.#owedPosts(state), { runId, ...params.room }];
+		}
 		this.#persistRuns(state, run);
+		this.#persistBotFiles(state);
 		this.#broadcastRunUpdated(run);
 
 		const controller = new AbortController();
-		if (params.externalSignal) {
-			if (params.externalSignal.aborted) controller.abort(params.externalSignal.reason);
-			else params.externalSignal.addEventListener("abort", () => controller.abort(params.externalSignal!.reason), { once: true });
+		if (externalSignal) {
+			if (externalSignal.aborted) controller.abort(externalSignal.reason);
+			else externalSignal.addEventListener("abort", () => controller.abort(externalSignal.reason), { once: true });
 		}
-
-		const { cwd, allowManagedBotWorkspace } = this.#resolveBotCwd(state, params.cwd);
-		const metadata = this.#buildSessionMetadata(state, {
-			triggerKind: params.triggerKind,
-			permissionMode: params.permissionMode,
-			...(params.triggerSummary ? { triggerSummary: params.triggerSummary } : {}),
-			untrustedPayload: params.untrustedPayload,
-			runId,
-			...(params.automationId ? { automationId: params.automationId } : {}),
-		});
 
 		const handle: ActiveRunHandle = {
 			runId,
@@ -2575,9 +2945,20 @@ export class BotManager {
 			await this.#syncRunCreate(state.bot.id, run);
 			let result: BotRunExecutionResult;
 			try {
+				// Inside the run, so that a folder it may not use ends the run as failed and not as running for ever.
+				const { cwd, allowManagedBotWorkspace } = this.#resolveBotCwd(state, params.cwd);
+				const metadata = this.#buildSessionMetadata(state, {
+					triggerKind: params.triggerKind,
+					permissionMode: params.permissionMode,
+					...(params.triggerSummary ? { triggerSummary: params.triggerSummary } : {}),
+					untrustedPayload: params.untrustedPayload,
+					runId,
+					...(params.automationId ? { automationId: params.automationId } : {}),
+				});
 				if (controller.signal.aborted) {
 					result = { ok: false, aborted: true, error: "stopped" };
 				} else if (this.#options.runExecutor) {
+					this.#beginRun(run, params, controller);
 					result = await this.#options.runExecutor({
 						bot: { ...state.bot },
 						run: { ...run },
@@ -2603,6 +2984,7 @@ export class BotManager {
 						allowManagedBotWorkspace,
 						maxTurns: params.maxTurns,
 						signal: controller.signal,
+						begin: () => this.#beginRun(run, params, controller),
 					});
 				}
 			} catch (error) {
@@ -2613,41 +2995,46 @@ export class BotManager {
 				};
 			}
 
+			// Only an abort by the owner (or a bot that was moved or paused) has a reason other than the daemon's stop.
+			const abortReason = controller.signal.aborted ? (controller.signal.reason as Error).message : SHUTDOWN_REASON;
+			// It has done nothing yet: it stays as it is on the disk, for the next daemon.
+			if (this.#disposed && run.status === "queued" && abortReason === SHUTDOWN_REASON) return { ...run };
+
 			const finishedAt = this.#nowMs();
 			run.finishedAt = finishedAt;
+			const extras = this.#runExtras.get(runId);
+			if (extras) delete extras.start;
 			if (result.sessionId && !run.sessionId && isSafeId(result.sessionId)) run.sessionId = result.sessionId;
 			const rawBranch = (result.workerBranch || handle.workerBranch)?.trim();
 			if (rawBranch && isSafeBranch(rawBranch)) run.workerBranch = rawBranch;
-			if (result.aborted || controller.signal.aborted) {
+			if (this.#disposed && !result.ok && abortReason === SHUTDOWN_REASON) {
+				run.status = "failed";
+				run.error = INTERRUPTED_ERROR;
+			} else if (result.aborted || controller.signal.aborted) {
 				run.status = "stopped";
 				if (result.error) run.error = truncateUtf8(result.error, MAX_SUMMARY_BYTES);
 			} else if (result.ok) {
 				run.status = "succeeded";
-				if (result.summary) run.summary = truncateUtf8(result.summary, MAX_SUMMARY_BYTES);
+				if (result.summary) run.summary = botRunSummary(result.summary);
+				if (result.summary && params.room) this.#runExtras.set(runId, { answer: keptAnswer(result.summary) });
 			} else {
 				run.status = "failed";
 				run.error = truncateUtf8(result.error || "bot run failed", MAX_SUMMARY_BYTES);
 			}
 
-			// Update local automation / built-in job lastRunAt & lastStatus
-			if (params.automationId) {
-				const auto = state.automations.find((a) => a.id === params.automationId);
-				if (auto) {
-					auto.lastRunAt = finishedAt;
-					auto.lastStatus = run.status;
-				}
-			} else if (params.triggerKind === "look_around" && state.bot.lookAround) {
-				state.bot.lookAround = { ...state.bot.lookAround, lastRunAt: finishedAt };
-			} else if (params.triggerKind === "memory_upkeep") {
-				state.bot.memoryUpkeep = { ...(state.bot.memoryUpkeep ?? {}), lastRunAt: finishedAt };
-			}
-
-			if (this.#bots.get(state.bot.id) === state) {
-				this.#persistRuns(state, run);
-				this.#persistBotFiles(state);
+			// A sync while the run worked has put a new state in the place of `state`.
+			const live = this.#bots.get(state.bot.id);
+			if (live?.runs.includes(run)) {
+				this.#noteLastRun(live, params, finishedAt, run.status);
+				this.#persistRuns(live, run);
+				this.#persistBotFiles(live);
+				this.#noteTaskEnd(live, run);
 			}
 			this.#broadcastRunUpdated(run);
-			await this.#syncRunPatch(state.bot.id, run);
+			await Promise.all([this.#syncRunPatch(state.bot.id, run), this.#failureSends]);
+			// The app lists the deliveries with how they ended.
+			if (params.again && run.status === "succeeded") await this.#ackDelivery(params.again.deliveryId, "acked");
+			else if (params.again && run.status === "failed") await this.#ackDelivery(params.again.deliveryId, "failed", run.error ?? undefined);
 			return this.#runWireSnapshot(run) ?? { ...run };
 		})().finally(() => {
 			if (this.#activeRuns.get(runId) === handle) {
@@ -2657,6 +3044,41 @@ export class BotManager {
 
 		this.#activeRuns.set(runId, handle);
 		return { run: { ...run }, handle };
+	}
+
+	/** Notes when the automation or the built-in job of `params` ran last. */
+	#noteLastRun(state: MaterializedBotState, params: RunParams, lastRunAt: number, lastStatus?: BotRunRecord["status"]): void {
+		if (params.automationId) {
+			const auto = state.automations.find((item) => item.id === params.automationId);
+			if (auto) Object.assign(auto, { lastRunAt, ...(lastStatus ? { lastStatus } : {}) });
+		} else if (params.triggerKind === "look_around" && state.bot.lookAround) {
+			state.bot.lookAround = { ...state.bot.lookAround, lastRunAt };
+		} else if (params.triggerKind === "memory_upkeep") {
+			state.bot.memoryUpkeep = { ...(state.bot.memoryUpkeep ?? {}), lastRunAt };
+		}
+	}
+
+	/**
+	 * The moment a run begins: its worker is there and the prompt goes out next. This is on the disk before that, also for
+	 * a loss of power, so that a run that may have done something never runs again. If it cannot be written, nothing goes out.
+	 */
+	#beginRun(run: BotRunRecord, params: RunParams, controller: AbortController): void {
+		const state = this.#bots.get(run.botId);
+		const extras = this.#runExtras.get(run.id);
+		if (state && extras?.start?.on && !this.#isOn(state, params)) controller.abort(new Error("turned off while it waited"));
+		if (!state || controller.signal.aborted || this.#disposed) throw new Error("stopped before it began");
+		if (extras) delete extras.start;
+		run.status = "running";
+		const db = this.#openDb(true)!;
+		this.#ensureStatements(db);
+		db.exec("PRAGMA synchronous = FULL");
+		try {
+			this.#stmtUpsertRun!.run(run.id, run.botId, this.#runRow(run), run.startedAt);
+		} finally {
+			db.exec("PRAGMA synchronous = NORMAL");
+		}
+		this.#broadcastRunUpdated(run);
+		void this.#syncRunPatch(run.botId, run);
 	}
 
 	async #executeRunInAgentHost(
@@ -2670,6 +3092,7 @@ export class BotManager {
 			allowManagedBotWorkspace: boolean;
 			maxTurns: number;
 			signal: AbortSignal;
+			begin: () => void;
 		},
 	): Promise<BotRunExecutionResult> {
 		const defaultModel = parseDefaultModel(state.bot.defaultModel);
@@ -2686,26 +3109,51 @@ export class BotManager {
 			...(defaultModel.provider ? { provider: defaultModel.provider } : {}),
 			...(defaultModel.model ? { model: defaultModel.model } : {}),
 			...(state.bot.defaultThinking ? { thinking: state.bot.defaultThinking } : {}),
+			// Returns at once and lets the session wait for its worker; otherwise a full machine fails the run.
+			deferHydration: true,
 		});
 
 		handle.agentId = spawned.agent.agentId;
 		run.sessionId = spawned.agent.sessionId;
-		if (this.#bots.get(state.bot.id) === state) {
-			this.#persistRuns(state, run);
-		}
+		if (this.#bots.has(state.bot.id) && !this.#disposed) this.#persistRuns(state, run);
 		this.#broadcastRunUpdated(run);
 		void this.#syncRunPatch(state.bot.id, run);
 
+		const stopWaiting = () => {
+			try {
+				this.#agents.stop(spawned.agent.agentId, "SIGTERM");
+			} catch (error) {
+				this.#log(`bots: could not stop the waiting session of ${run.id}: ${error instanceof Error ? error.message : String(error)}`);
+			}
+		};
 		try {
+			opts.signal.addEventListener("abort", stopWaiting, { once: true });
+			try {
+				if (opts.signal.aborted) stopWaiting();
+				await this.#agents.wakeSession(spawned.agent.sessionId);
+			} catch (error) {
+				// The owner stopped the session itself, not its run.
+				if (error instanceof NodeError && /stopped while queued$/.test(error.message)) return { ok: false, aborted: true, error: "stopped" };
+				throw error;
+			} finally {
+				opts.signal.removeEventListener("abort", stopWaiting);
+			}
+			opts.begin();
 			const outcome = await this.#agents.runPromptToCompletion(
 				spawned.agent.agentId,
 				{ message: opts.prompt },
 				opts.signal,
 			);
+			const record = this.#agents.catalogRecords().find((item) => item.agentId === spawned.agent.agentId);
+			const end = outcome.ok && record?.sessionFile ? await readRunEnd(record.sessionFile, record.leafId) : undefined;
+			const problem = end && this.#runEndProblem(end, opts.maxTurns);
+			if (problem) return { ok: false, sessionId: spawned.agent.sessionId, ...problem };
+			// `outcome.summary` passes over an answer whose line in the session is too long, and takes the one before.
+			const summary = end?.longText ?? outcome.summary;
 			return {
 				ok: outcome.ok,
 				sessionId: spawned.agent.sessionId,
-				...(outcome.summary ? { summary: outcome.summary } : {}),
+				...(summary ? { summary } : {}),
 				...(outcome.error ? { error: outcome.error } : {}),
 				...(outcome.aborted ? { aborted: true } : {}),
 			};
@@ -2714,6 +3162,287 @@ export class BotManager {
 			// so they do not hold ~300 MB RAM for 15 minutes, and ring-buffer completed automated run catalog rows.
 			await this.#agents.hibernateWorker(spawned.agent.agentId).catch(() => {});
 			this.#agents.pruneAutomatedBotSessions();
+		}
+	}
+
+	/**
+	 * A session that goes idle did not always do its work: the provider may have refused it, or the limit of turns
+	 * stopped it. Only its last answer says so.
+	 */
+	#runEndProblem(end: RunEnd, maxTurns: number): { error: string; aborted?: true } | undefined {
+		if (end.stopReason === "error") return { error: end.error || "the model provider answered with an error" };
+		if (end.stopReason !== "aborted" && end.stopReason !== "toolUse") return undefined;
+		if (end.turns >= maxTurns) return { error: `Bot run reached its maxTurns limit (${maxTurns}).` };
+		// Stopped in the session itself. A last tool call without an abort is a tool that ends the work.
+		return end.stopReason === "aborted" ? { error: "stopped", aborted: true } : undefined;
+	}
+
+	// -----------------------------------------------------------------------------------------------------------
+	// Tasks that failed, were cut off, or were missed: one entry in "Needs you" for each task and kind, with a count
+
+	/** The task `run` belongs to; none for a chatroom, or a run without a task. */
+	#taskOf(state: MaterializedBotState, run: Pick<BotRunRecord, "automationId" | "triggerKind"> & { id?: string }): BotTask | undefined {
+		if (run.triggerKind === "look_around") return { key: LOOK_AROUND_JOB_KEY, name: "Look around", triggerKind: "look_around" };
+		if (run.triggerKind === "memory_upkeep") return { key: MEMORY_UPKEEP_JOB_KEY, name: "Memory upkeep", triggerKind: "memory_upkeep" };
+		const auto = state.automations.find((item) => item.id === run.automationId);
+		if (run.triggerKind === "webhook") {
+			// An automation may have a schedule beside its webhook; what the one lost, the other does not make good.
+			if (auto) return { key: `webhook:${auto.id}`, name: auto.name, triggerKind: "webhook", automationId: auto.id };
+			const webhook = run.id && !run.automationId ? this.#runExtras.get(run.id)?.webhook : undefined;
+			return webhook && { key: `webhook:${webhook.id}`, name: webhook.name, triggerKind: "webhook" };
+		}
+		if (!auto || (auto.triggerKind !== "cron" && auto.triggerKind !== "interval" && auto.triggerKind !== "once")) return undefined;
+		return { key: auto.id, name: auto.name, triggerKind: auto.triggerKind, automationId: auto.id };
+	}
+
+	#noteTaskEnd(state: MaterializedBotState, run: BotRunRecord): void {
+		const extras = this.#runExtras.get(run.id);
+		if (extras?.again) {
+			const { needId, deliveryId } = extras.again;
+			const need = state.needs.find((item) => item.id === needId && item.status === "open");
+			// The owner has dismissed it meanwhile.
+			if (!need) return;
+			if (run.status === "succeeded") this.#changeFailure(state, need, { done: deliveryId });
+			else if (run.status === "failed") this.#changeFailure(state, need, { failed: run });
+			return;
+		}
+		const task = this.#taskOf(state, run);
+		if (!task) return;
+		if (run.status === "failed") {
+			const delivery = extras?.deliveryId && extras.webhook?.expiresAt ? { id: extras.deliveryId, expiresAt: extras.webhook.expiresAt } : undefined;
+			this.#noteFailure(state, task, "failed", { count: 1, lastAt: run.finishedAt ?? run.startedAt, reason: ownerReason(run.error), runId: run.id, ...(delivery ? { delivery } : {}) });
+		} else if (run.status === "succeeded" && task.triggerKind !== "webhook") {
+			// A later run of a schedule makes good what an earlier one lost. One of a webhook had another event.
+			for (const need of state.needs) {
+				if (need.status !== "open" || botNeedFailure(need)?.task !== task.key) continue;
+				need.status = "resolved";
+				need.resolution = "The task ran again and succeeded.";
+				need.resolvedAt = this.#nowMs();
+				this.#saveFailure(state, need);
+				this.#sendFailure(state.bot.id, need);
+			}
+		}
+	}
+
+	/**
+	 * What a Run again of a webhook changes in its entry: `started` names the run, `done` takes a delivery off and lowers the count, `failed` says
+	 * when and why it failed now, `without` is a delivery whose payload is gone, so that only Dismiss is left for it.
+	 */
+	#changeFailure(state: MaterializedBotState, need: BotNeedRecord, change: { started: string } | { done: string } | { failed: BotRunRecord } | { without: string }): void {
+		const failure = { ...botNeedFailure(need)! };
+		if ("started" in change) failure.againRunId = change.started;
+		const off = "done" in change ? change.done : "without" in change ? change.without : undefined;
+		if (off) failure.deliveries = failure.deliveries?.filter((item) => item.id !== off);
+		let shown = "failed" in change ? change.failed : undefined;
+		if ("done" in change) {
+			failure.count--;
+			// The entry tells of the newest event that is still lost.
+			const lost = new Set(failure.deliveries?.map((item) => item.id));
+			shown = state.runs.find((run) => run.status === "failed" && lost.has(this.#deliveryOf(run) ?? ""));
+		}
+		if (failure.count === 0) {
+			need.status = "resolved";
+			need.resolution = "It ran again and succeeded.";
+			need.resolvedAt = this.#nowMs();
+		} else {
+			if (shown) {
+				failure.lastAt = shown.finishedAt ?? shown.startedAt;
+				need.body = ownerReason(shown.error);
+				need.runId = shown.id;
+			}
+			need.title = need.title.replace(/ failed(?: \d+\+? times)?$/, ` ${failedTimes(failure.count)}`);
+			need.metadata = { failure };
+		}
+		this.#saveFailure(state, need);
+		this.#sendFailure(state.bot.id, need);
+	}
+
+	#noteFailure(
+		state: MaterializedBotState,
+		task: BotTask,
+		kind: BotNeedFailure["kind"],
+		what: { count: number; lastAt: number; reason: string; runId?: string; delivery?: { id: string; expiresAt: number } },
+	): void {
+		const isOpen = (item: BotNeedRecord) => {
+			const failure = botNeedFailure(item);
+			return item.status === "open" && failure?.task === task.key && failure.kind === kind;
+		};
+		const existing = state.needs.find(isOpen);
+		const before = existing && botNeedFailure(existing)!;
+		const count = (before?.count ?? 0) + what.count;
+		const deliveries = [...(what.delivery ? [what.delivery] : []), ...(before?.deliveries ?? [])]
+			.sort((a, b) => b.expiresAt - a.expiresAt)
+			.slice(0, LIMITS.maxBotFailureDeliveries);
+		const failure: BotNeedFailure = {
+			kind,
+			task: task.key,
+			triggerKind: task.triggerKind,
+			...(task.automationId ? { automationId: task.automationId } : {}),
+			count,
+			lastAt: what.lastAt,
+			...(deliveries.length > 0 ? { deliveries } : {}),
+		};
+		const says = kind === "failed" ? failedTimes(count) : count === 1 ? "missed a run" : `missed ${times(count)} runs`;
+		const need: BotNeedRecord = existing ?? {
+			id: `need_${randomBytes(8).toString("hex")}`,
+			botId: state.bot.id,
+			hostNodeId: this.#nodeId(),
+			kind: "suggestion",
+			title: "",
+			status: "open",
+			createdAt: this.#nowMs(),
+		};
+		need.title = `${task.name} ${says}`;
+		need.body = what.reason;
+		need.metadata = { failure };
+		if (what.runId) need.runId = what.runId;
+		if (!existing) {
+			state.needs.unshift(need);
+			if (state.needs.length > MAX_LOCAL_NEEDS) state.needs.length = MAX_LOCAL_NEEDS;
+		}
+		this.#saveFailure(state, need);
+		this.#sendFailure(state.bot.id, need, existing ? () => this.#noteFailure(this.#requireBot(state.bot.id), task, kind, what) : undefined);
+	}
+
+	#saveFailure(state: MaterializedBotState, need: BotNeedRecord): void {
+		this.#persistNeeds(state, [need]);
+		state.bot.openNeedsCount = state.needs.filter((item) => item.status === "open").length;
+		this.#persistBotFiles(state);
+		this.#broadcastNeedUpdated(need);
+		this.#broadcastBotUpdated(state);
+	}
+
+	/**
+	 * Hands an entry to the server, which gets it anew when it does not have it. What does not arrive goes with the next
+	 * sync (`#resendFailures`). `again` notes a failure in a new entry when the owner has dismissed this one meanwhile.
+	 */
+	#sendFailure(botId: string, need: BotNeedRecord, again?: () => void): void {
+		const sent = { ...need };
+		this.#failureSends = this.#failureSends
+			.then(async () => {
+				const path = `/api/node/sync/bots/${encodeURIComponent(botId)}/needs`;
+				const { title, body, metadata, resolution } = sent;
+				const answer = (await this.#nodeSyncPost(
+					`${path}/${encodeURIComponent(sent.id)}`,
+					// An open entry goes without its status, or it would open one that the owner has dismissed.
+					{ title, body, metadata, ...(sent.status === "open" ? {} : { status: sent.status, resolution }) },
+					"PATCH",
+				)) as { need?: { status?: unknown } } | undefined;
+				if (!answer) {
+					await this.#syncNeedCreate(botId, sent);
+					return;
+				}
+				const status = answer.need?.status;
+				const state = this.#bots.get(botId);
+				const current = state?.needs.find((item) => item.id === sent.id);
+				if (!state || !current || current.status !== "open" || (status !== "dismissed" && status !== "resolved")) return;
+				current.status = status;
+				current.resolvedAt = this.#nowMs();
+				this.#saveFailure(state, current);
+				again?.();
+			})
+			.catch((error) => {
+				this.#log(`bots: could not send the entry ${sent.id} of ${botId}: ${error instanceof Error ? error.message : String(error)}`);
+			});
+	}
+
+	/** Waits until no entry of a failed task is on its way to the server (tests). */
+	async failuresSent(): Promise<void> {
+		let sends: Promise<void>;
+		do {
+			sends = this.#failureSends;
+			await sends;
+		} while (sends !== this.#failureSends);
+	}
+
+	/** Only the bot's node writes these entries, so its own is right, unless the owner has closed the server's. */
+	#failureIsNewer(local: BotNeedRecord, server: BotNeedRecord): boolean {
+		const mine = botNeedFailure(local);
+		if (!mine || server.status !== "open") return false;
+		const theirs = botNeedFailure(server);
+		return local.status !== "open" || mine.count !== theirs?.count || mine.lastAt !== theirs.lastAt || mine.deliveries?.length !== theirs.deliveries?.length;
+	}
+
+	#resendFailures(state: MaterializedBotState, onServer: readonly BotNeedRecord[]): void {
+		const byId = new Map(onServer.map((need) => [need.id, need]));
+		for (const need of state.needs) {
+			const failure = botNeedFailure(need);
+			if (!failure) continue;
+			const server = byId.get(need.id);
+			if (server ? this.#failureIsNewer(need, server) : need.status === "open") this.#sendFailure(state.bot.id, need);
+		}
+	}
+
+	#scheduleWatch(state: MaterializedBotState): ScheduleWatch | undefined {
+		return state.extraFields[SCHEDULE_WATCH_FIELD] as ScheduleWatch | undefined;
+	}
+
+	#settleDueTime(job: ScheduledBotJob, dueMs: number): void {
+		const state = this.#bots.get(job.botId);
+		const watch = state && this.#scheduleWatch(state);
+		if (!watch) return;
+		state.extraFields[SCHEDULE_WATCH_FIELD] = { ...watch, tasks: { ...watch.tasks, [job.jobKey]: dueMs } };
+		this.#persistBotFiles(state);
+	}
+
+	/** A run that still says "running" but is none of this daemon's was cut off with the daemon before. */
+	#reportCutOffRuns(state: MaterializedBotState): void {
+		const watch = this.#scheduleWatch(state);
+		// Older nodes left runs that had ended as "running": nothing from before the record is reported.
+		if (!watch) return;
+		// The oldest first, so that an entry has the time of the newest.
+		for (const run of [...state.runs].reverse()) {
+			if ((run.status !== "running" && run.status !== "queued") || this.#activeRuns.has(run.id) || run.startedAt < watch.from) continue;
+			// A webhook's run that waits is started by its delivery.
+			if (run.status === "queued" && this.#runExtras.get(run.id)?.deliveryId) continue;
+			run.status = "failed";
+			run.error = INTERRUPTED_ERROR;
+			run.finishedAt = run.startedAt;
+			this.#persistRuns(state, run);
+			this.#broadcastRunUpdated(run);
+			void this.#syncRunPatch(state.bot.id, run);
+			const task = run.triggerKind === "webhook" ? undefined : this.#taskOf(state, run)?.key;
+			const settled = task !== undefined && state.runs.some((other) => other.status === "succeeded" && other.startedAt > run.startedAt && this.#taskOf(state, other)?.key === task);
+			if (!settled) this.#noteTaskEnd(state, run);
+		}
+	}
+
+	/**
+	 * Notes the due times that passed while the machine was off. It runs only after a sync, when it is known what the owner
+	 * has turned off meanwhile. A run that works now settles its task: it ends as a success or as a failure of its own.
+	 */
+	#reportMissedRuns(state: MaterializedBotState): void {
+		const { bot } = state;
+		const now = this.#nowMs();
+		const watch = this.#scheduleWatch(state);
+		state.extraFields[SCHEDULE_WATCH_FIELD] = { from: watch?.from ?? now, until: now, tasks: {} } satisfies ScheduleWatch;
+		this.#persistBotFiles(state);
+		if (!watch) return;
+		for (const job of this.scheduler.listJobs(bot.id)) {
+			// Nobody waits for the upkeep of the memory; the next night does it.
+			if (!job.enabled || job.triggerKind === "memory_upkeep") continue;
+			if (this.scheduler.isRunning(bot.id, job.jobKey) || this.#hasActiveRunForJob(bot.id, job.jobKey)) continue;
+			const auto = state.automations.find((item) => item.id === job.automationId);
+			const lastStart = state.runs.find((run) => this.#taskOf(state, run)?.key === job.jobKey)?.startedAt;
+			// Each change by the owner sets `updatedAt`, also turning on: what was due before it may have been turned off.
+			const since = Math.max(
+				watch.tasks[job.jobKey] ?? watch.until,
+				job.lastRunAtMs ?? 0,
+				lastStart ?? 0,
+				auto?.updatedAt ?? 0,
+				bot.updatedAt,
+				bot.hostMovedAt ?? 0,
+				job.createdAtMs,
+			);
+			let missed: ReturnType<typeof missedRuns>;
+			try {
+				missed = missedRuns(job, since, now);
+			} catch (error) {
+				this.#log(`bots: cannot tell the missed runs of ${bot.id}/${job.jobKey}: ${error instanceof Error ? error.message : String(error)}`);
+				continue;
+			}
+			const task = missed && this.#taskOf(state, { automationId: job.automationId, triggerKind: job.triggerKind });
+			if (missed && task) this.#noteFailure(state, task, "missed", { count: missed.count, lastAt: missed.lastMs, reason: MISSED_REASON });
 		}
 	}
 
@@ -2806,7 +3535,7 @@ export class BotManager {
 		await this.scheduler.dispose();
 		const running = [...this.#activeRuns.values()];
 		for (const active of running) {
-			active.controller.abort(new Error("daemon shutting down"));
+			active.controller.abort(new Error(SHUTDOWN_REASON));
 			if (active.agentId) {
 				try {
 					this.#agents.stop(active.agentId, "SIGTERM");

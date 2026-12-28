@@ -189,6 +189,7 @@ describe("Wave 2: additive v1 node.sqlite objects & rollback compatibility", () 
 		const legacyDb = new DatabaseSync(home.db);
 		legacyDb.exec(`
 			CREATE TABLE sessions (agent_id TEXT PRIMARY KEY, record_json TEXT NOT NULL, updated_at INTEGER NOT NULL);
+			INSERT INTO sessions VALUES ('old', '{}', 10);
 			CREATE TABLE session_index (session_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, kind TEXT NOT NULL, session_file TEXT);
 			PRAGMA user_version = 1;
 		`);
@@ -200,6 +201,7 @@ describe("Wave 2: additive v1 node.sqlite objects & rollback compatibility", () 
 		const uv = (db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
 		expect(uv).toBe(NODE_DB_SCHEMA_VERSION);
 		expect(uv).toBe(1);
+		expect(db.prepare("SELECT completed_turn FROM sessions WHERE agent_id = 'old'").get()).toEqual({ completed_turn: 0 });
 
 		const objects = db
 			.prepare(

@@ -12,6 +12,8 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
 	CAPABILITIES,
+	LATEX_CAPABILITY,
+	LATEX_FOLDER_CAPABILITY,
 	LIMITS,
 	maxInnerJsonForFrame,
 	parseClientMessage,
@@ -21,7 +23,9 @@ import {
 	SETUP_ROLE,
 	timing,
 	utf8Length,
+	type ChannelCloseCode,
 	type Checkout,
+	type ClientKey,
 	type ClientRole,
 	type NodeEvent,
 	type NodeMessage,
@@ -37,26 +41,31 @@ import { AgentManager, type AgentManagerOptions } from "./agent.ts";
 import { AutoUpgradeManager, type AutoUpgradeManagerOptions } from "./auto-upgrade.ts";
 import { BotManager, type BotManagerOptions } from "./bot.ts";
 import { BrowserManager, type BrowserManagerOptions } from "./browser.ts";
-import { Checkouts, place, type CheckoutList, type Placement } from "./checkouts.ts";
+import { Checkouts, inside, place, type CheckoutList, type Placement } from "./checkouts.ts";
 import { collectDiagnostics } from "./diagnostics.ts";
 import { asNodeError, NodeError } from "./errors.ts";
 import { FffHost } from "./fff-host.ts";
+import { LocalReview } from "./local-review.ts";
 import { Files } from "./files.ts";
+import { LatexService, type LatexServiceOptions } from "./latex/service.ts";
 import { LspManager, type LspManagerOptions } from "./lsp.ts";
 import { LspInstaller, type LspInstallerOptions } from "./lsp-installer.ts";
 import { MemoryBudget } from "./memory.ts";
 import { ModelsManager, type ModelsManagerOptions } from "./models.ts";
-import { BUILD_NUMBER, LSP_ENABLED, LSP_PLATFORM_SUPPORTED, projectCapabilities, VERSION, type Paths } from "./paths.ts";
+import { BUILD_NUMBER, LATEX_SUPPORTED, LSP_ENABLED, LSP_PLATFORM_SUPPORTED, projectCapabilities, VERSION, type Paths } from "./paths.ts";
+import { PairTokens } from "./pair-tokens.ts";
 import { RtcManager, type RtcManagerOptions, type RtcPeer } from "./rtc.ts";
 import { checkLinuxLinger, detectServicePlatform, type LingerStatus } from "./service.ts";
 import { account, spawnCommand, spawnEnv, SpawnError, type Account } from "./spawn.ts";
 import {
 	allowPending,
 	loadConfig,
+	loadIdentity,
 	readClients,
 	readPending,
 	removeClient,
 	saveConfig,
+	upsertClient,
 	type Config,
 } from "./store.ts";
 import { processCwd, processCwds, Terminal, TerminalInputDeduper } from "./terminal.ts";
@@ -66,6 +75,7 @@ import { performUpgrade, spawnDetachedUpgradeSupervisor } from "./upgrade.ts";
 export interface Peer {
 	readonly name: string;
 	readonly closed: boolean;
+	readonly isLocal?: boolean;
 	readonly channelId?: string;
 	readonly clientFingerprint?: string;
 	readonly clientLabel?: string;
@@ -122,10 +132,13 @@ export interface DaemonOptions {
 	paths: Paths;
 	nodeId?: () => string;
 	nodeName?: () => string | undefined;
+	nodeFingerprint?: () => string | undefined;
 	lastHubPongAt?: () => number;
 	rttMs?: () => number | undefined;
 	maxFrameBytes?: () => number | undefined;
 	onClientsChanged?: (removedFingerprint?: string) => void;
+	onPairApproved?: (pid: string, client: ClientKey) => void;
+	onPairRejected?: (pid: string, code: ChannelCloseCode) => void;
 	log?: (line: string) => void;
 	account?: Account;
 	/** Optional overrides for tests. */
@@ -137,6 +150,7 @@ export interface DaemonOptions {
 	/** Test/E2E override for the compile-time `LSP_ENABLED` release-freeze gate (always `false` on win32). */
 	enableLsp?: boolean;
 	lspOptions?: Partial<LspManagerOptions>;
+	latexOptions?: Partial<LatexServiceOptions>;
 	lspInstallerOptions?: Partial<LspInstallerOptions>;
 	autoUpgradeOptions?: Partial<AutoUpgradeManagerOptions>;
 	/** Override independent upgrade supervisor dispatch (defaults to detached `runtime/supervisor.mjs`). */
@@ -176,6 +190,7 @@ export class Daemon {
 	readonly account: Account;
 	readonly memoryBudget: MemoryBudget;
 	readonly files: Files;
+	readonly review: LocalReview;
 	readonly checkouts: Checkouts;
 	readonly fffHost: FffHost;
 	readonly agents: AgentManager;
@@ -185,7 +200,9 @@ export class Daemon {
 	readonly rtc: RtcManager;
 	readonly lsp: LspManager | undefined;
 	readonly lspInstaller: LspInstaller | undefined;
+	readonly latex: LatexService | undefined;
 	readonly autoUpgrade: AutoUpgradeManager;
+	readonly pairTokens = new PairTokens();
 	#lspEnabled: boolean;
 	#terminals = new Map<string, Pty>();
 	#peers = new Set<Peer>();
@@ -229,6 +246,19 @@ export class Daemon {
 			log: this.#log,
 		});
 
+		this.review = new LocalReview({
+			nodeHome: this.paths.home,
+			userHome: this.account.home,
+			uploadsDir: this.paths.uploads,
+			files: this.files,
+			changed: (path) => { this.#broadcast({ type: "review.changed", path }); },
+			log: this.#log,
+			resident: (tree) => this.agents.residentConversation(tree),
+			activity: (agentId) => this.agents.reviewActivity(agentId),
+			inUse: (tree, agentId) => this.agents.usesDirectory(tree, agentId)
+				|| [...this.#terminals.values()].some(pty => !pty.terminal.exited && inside(pty.liveCwd ?? pty.realCwd, tree)),
+		});
+
 		this.checkouts = new Checkouts({
 			config: () => this.config(),
 			save: (config) => saveConfig(this.paths, config),
@@ -258,6 +288,7 @@ export class Daemon {
 				: undefined;
 
 		this.agents = new AgentManager({
+			review: this.review,
 			paths: this.paths,
 			config: () => this.config(),
 			place: (realCwd) => place(realCwd, this.checkouts.list.checkouts),
@@ -275,6 +306,7 @@ export class Daemon {
 			memoryBudget: this.memoryBudget,
 			...(onMemoryPressure ? { onMemoryPressure } : {}),
 		});
+
 
 		this.bots = new BotManager({
 			paths: this.paths,
@@ -353,6 +385,16 @@ export class Daemon {
 			}
 		}
 
+		if (LATEX_SUPPORTED) {
+			this.latex = new LatexService({
+				directory: this.paths.latexDir,
+				toolsDirectory: this.paths.toolsTectonicDir,
+				pathPolicy: { nodeHome: this.paths.home, uploadsDir: this.paths.uploads, userHome: this.account.home },
+				log: this.#log,
+				...options.latexOptions,
+			});
+		}
+
 		this.autoUpgrade = new AutoUpgradeManager({
 			paths: this.paths,
 			config: () => this.config(),
@@ -364,7 +406,8 @@ export class Daemon {
 				this.liveTerminals === 0 &&
 				this.rtc.stats().activeCount === 0 &&
 				!this.browser.hasActiveSession() &&
-				!this.lspInstaller?.hasActiveInstall(),
+				!this.lspInstaller?.hasActiveInstall() &&
+				!this.latex?.active,
 			isUpgradeInFlight: () => this.#upgradeInFlight,
 			acquireUpgradeLock: () => {
 				if (this.#upgradeInFlight) return false;
@@ -458,7 +501,7 @@ export class Daemon {
 			activeRuns: this.agents.activeRunCount(),
 			protocolVersion: PROTOCOL_VERSION,
 			role: "admin",
-			capabilities: projectCapabilities(CAPABILITIES, this.#lspEnabled),
+			capabilities: [...projectCapabilities(CAPABILITIES, this.#lspEnabled), ...(this.latex ? [LATEX_CAPABILITY, LATEX_FOLDER_CAPABILITY] : [])],
 			limits: {
 				maxRecordBytes: LIMITS.maxRecordBytes,
 				maxSnapshotBytes: LIMITS.maxSnapshotBytes,
@@ -490,6 +533,7 @@ export class Daemon {
 		this.models.cancelPeer(peer);
 		this.agents.detachPeer(peer);
 		this.lsp?.detachPeer(peer);
+		this.latex?.detachPeer(peer);
 		this.files.closePeer(peer);
 	}
 
@@ -568,6 +612,16 @@ export class Daemon {
 		else peer.send(message);
 	}
 
+	/** Broadcasts encrypted pairing lifecycle events (`clients.pair_requested`, `clients.pair_resolved`) to all open authorized peers. */
+	broadcastPairEvent(event: Extract<NodeEvent, { type: "clients.pair_requested" | "clients.pair_resolved" }>): void {
+		this.#broadcast(event);
+	}
+
+	/** Broadcasts an additive `clients.changed` notification to all open authorized peers. */
+	broadcastClientsChanged(): void {
+		this.#broadcast({ type: "clients.changed" });
+	}
+
 	/** Sends to every peer; to an attached one through its terminal queue, so it stays ordered with output. */
 	#broadcast(message: NodeEvent, pty?: Pty, exclude?: Peer): number {
 		let delivered = 0;
@@ -582,8 +636,79 @@ export class Daemon {
 	// -----------------------------------------------------------------------------------------------------------
 	// Messages
 
+	/** Single removal path used by both web `clients.remove` and CLI `local.clients_remove` over the socket. */
+	removeClientByPrefix(prefixOrFingerprint: string): ClientKey {
+		const removed = removeClient(this.paths, prefixOrFingerprint);
+		this.onClientRevoked(removed.fingerprint, "clients.remove");
+		const cancelledPids = this.pairTokens.cancelForClient(removed.fingerprint);
+		this.#options.onClientsChanged?.(removed.fingerprint);
+		for (const pid of cancelledPids) {
+			this.#options.onPairRejected?.(pid, "client_removed");
+			this.#broadcast({ type: "clients.pair_resolved", pid, outcome: "cancelled" });
+		}
+		this.broadcastClientsChanged();
+		return removed;
+	}
+
+	/** Handles local-only Unix socket commands (never reachable by remote E2E channels). */
+	#handleLocalControl(peer: Peer, value: unknown): boolean {
+		if (!peer.isLocal || !value || typeof value !== "object") return false;
+		const msg = value as Record<string, unknown>;
+		const type = typeof msg.type === "string" ? msg.type : "";
+		if (!type.startsWith("local.")) return false;
+		const id = typeof msg.id === "string" ? msg.id : "";
+		if (!id) return true;
+
+		void (async (): Promise<NodeMessage> => {
+			try {
+				if (type === "local.pair_create") {
+					const nodeId = this.#options.nodeId?.();
+					if (!nodeId || nodeId === "local") {
+						throw new NodeError("not_ready", "daemon is not online with a server (run `pika-node status` or `pika-node join <url>` first)");
+					}
+					const token = this.pairTokens.createDirect();
+					const nodeFingerprint = this.#options.nodeFingerprint?.() ?? (await loadIdentity(this.paths)).fingerprint;
+					return {
+						type: "reply",
+						id,
+						result: {
+							pid: token.pid,
+							secret: token.secret,
+							nodeId,
+							nodeFingerprint,
+							remainingMs: token.remainingMs,
+						},
+					};
+				}
+				if (type === "local.pair_status") {
+					const pid = typeof msg.pid === "string" ? msg.pid : "";
+					if (!pid) throw new NodeError("invalid", "pid is required");
+					return { type: "reply", id, result: { status: this.pairTokens.getStatus(pid) ?? null } };
+				}
+				if (type === "local.pair_cancel") {
+					const pid = typeof msg.pid === "string" ? msg.pid : "";
+					if (!pid) throw new NodeError("invalid", "pid is required");
+					const { changed } = this.pairTokens.cancel(pid);
+					return { type: "reply", id, result: { cancelled: changed } };
+				}
+				if (type === "local.clients_remove") {
+					const prefix = typeof msg.prefix === "string" ? msg.prefix : "";
+					if (!prefix) throw new NodeError("invalid", "fingerprint prefix is required");
+					const client = mapNotFound(() => this.removeClientByPrefix(prefix));
+					return { type: "reply", id, result: { client, removed: true } };
+				}
+				throw new NodeError("unsupported", `unknown local request ${type}`);
+			} catch (error) {
+				const failure = asNodeError(error);
+				return { type: "reply", id, error: { code: failure.code, message: failure.message } };
+			}
+		})().then((reply) => peer.send(reply));
+		return true;
+	}
+
 	/** Handles one inner message from a peer (already decrypted and JSON-parsed). */
 	handle(peer: Peer, value: unknown): void {
+		if (this.#handleLocalControl(peer, value)) return;
 		const parsed = parseClientMessage(value);
 		if (!parsed.ok) {
 			if (parsed.id) {
@@ -690,7 +815,11 @@ export class Daemon {
 
 			// Clients allowlist (every allowlisted client has unified owner privileges; `role` defaults to `"admin"` on the wire)
 			case "clients.list":
-				return { clients: readClients(this.paths).clients, pending: readPending(this.paths) };
+				return {
+					clients: readClients(this.paths).clients,
+					pending: readPending(this.paths),
+					pairRequests: this.pairTokens.listPendingRequests(),
+				};
 			case "clients.allow":
 				return mapNotFound(() => {
 					const client = allowPending(this.paths, request.fingerprint, Date.now(), {
@@ -698,15 +827,69 @@ export class Daemon {
 						...(request.label ? { label: request.label } : {}),
 					});
 					this.#options.onClientsChanged?.();
+					this.broadcastClientsChanged();
 					return { client };
 				});
 			case "clients.remove":
 				return mapNotFound(() => {
-					const removed = removeClient(this.paths, request.fingerprint);
-					this.onClientRevoked(removed.fingerprint, "clients.remove");
-					this.#options.onClientsChanged?.(removed.fingerprint);
+					this.removeClientByPrefix(request.fingerprint);
 					return { removed: true };
 				});
+			case "clients.pair_create": {
+				const { token, replacedPid } = this.pairTokens.createConfirm(peer.clientFingerprint);
+				if (replacedPid) {
+					this.#options.onPairRejected?.(replacedPid, "pair_denied");
+					this.#broadcast({ type: "clients.pair_resolved", pid: replacedPid, outcome: "cancelled" });
+				}
+				const nodeFingerprint = this.#options.nodeFingerprint?.() ?? (await loadIdentity(this.paths)).fingerprint;
+				return {
+					pid: token.pid,
+					secret: token.secret,
+					nodeFingerprint,
+					remainingMs: token.remainingMs,
+				};
+			}
+			case "clients.pair_cancel": {
+				const { changed } = this.pairTokens.cancel(request.pid);
+				this.#options.onPairRejected?.(request.pid, "pair_denied");
+				if (changed) {
+					this.#broadcast({ type: "clients.pair_resolved", pid: request.pid, outcome: "cancelled" });
+				}
+				return { cancelled: changed };
+			}
+			case "clients.pair_approve": {
+				let writeFailed = false;
+				let client: ClientKey;
+				try {
+					client = this.pairTokens.approve(request.pid, request.checkCode, (entry) => {
+						try {
+							return upsertClient(this.paths, entry);
+						} catch (error) {
+							writeFailed = true;
+							throw error;
+						}
+					});
+				} catch (error) {
+					if (writeFailed) {
+						this.#options.onPairRejected?.(request.pid, "closed");
+						this.#broadcast({ type: "clients.pair_resolved", pid: request.pid, outcome: "cancelled" });
+					}
+					throw error;
+				}
+				this.#options.onClientsChanged?.();
+				this.broadcastClientsChanged();
+				this.#broadcast({ type: "clients.pair_resolved", pid: request.pid, outcome: "approved" });
+				this.#options.onPairApproved?.(request.pid, client);
+				return { client };
+			}
+			case "clients.pair_deny": {
+				const { changed } = this.pairTokens.deny(request.pid);
+				this.#options.onPairRejected?.(request.pid, "pair_denied");
+				if (changed) {
+					this.#broadcast({ type: "clients.pair_resolved", pid: request.pid, outcome: "denied" });
+				}
+				return { denied: changed };
+			}
 
 			// Checkouts & worktrees
 			case "checkouts.list":
@@ -772,6 +955,8 @@ export class Daemon {
 				return { agent: this.agents.respond(request.agentId, request.requestId, request.response) };
 			case "agent.archive":
 				return { agent: await this.agents.archive(request) };
+			case "agent.dismiss_interruption":
+				return { agent: this.agents.dismissInterruption(request.agentId) };
 			case "agent.resume":
 				return { agent: await this.agents.resume(request.sessionId) };
 			case "agent.delete":
@@ -791,6 +976,8 @@ export class Daemon {
 				return await this.bots.sync(request);
 			case "bot.run.trigger":
 				return this.bots.triggerRun(request);
+			case "bot.webhook.run_again":
+				return await this.bots.runWebhookAgain(request);
 			case "bot.run.stop":
 				return this.bots.stopRun(request);
 			case "bot.runs.list":
@@ -953,6 +1140,18 @@ export class Daemon {
 				}
 				return await this.lsp.request(peer, request);
 			}
+
+			case "review.list":
+			case "review.set":
+				return this.review.request(request);
+
+			case "latex.status":
+			case "latex.put":
+			case "latex.compile":
+			case "latex.compileFolder":
+			case "latex.read":
+				if (!this.latex) throw new NodeError("unsupported", "LaTeX is not available on this machine");
+				return await this.latex.request(peer, request);
 
 			default:
 				return this.files.request(peer, request);
@@ -1581,12 +1780,12 @@ export class Daemon {
 
 	async shutdown(): Promise<void> {
 		this.#cwdDisposed = true;
+		this.pairTokens.clear();
 		this.autoUpgrade.stop();
 		if (this.#cwdTimer) clearTimeout(this.#cwdTimer);
 		clearInterval(this.#pongCheckTimer);
 		this.checkouts.dispose();
 		if (this.#pumpTimer) clearTimeout(this.#pumpTimer);
-		this.files.shutdown();
 		this.browser.dispose();
 		this.rtc.dispose();
 		const botsDone = this.bots.dispose();
@@ -1602,7 +1801,9 @@ export class Daemon {
 			this.#terminals.delete(pty.id);
 			pty.terminal.dispose();
 		}
-		await Promise.allSettled([botsDone, agentsDone, modelsDone, lspDone, this.fffHost.dispose()]);
+		await Promise.allSettled([botsDone, agentsDone, modelsDone, lspDone, this.latex?.dispose(), this.fffHost.dispose()]);
+		await this.review.close();
+		this.files.shutdown();
 	}
 }
 

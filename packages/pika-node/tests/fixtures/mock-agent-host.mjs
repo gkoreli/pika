@@ -187,6 +187,24 @@ function handlePrompt(text, reqId) {
 		reply({ entryId: entry.id, leafId });
 		return;
 	}
+	if (text.startsWith("TURN ")) {
+		// A whole turn as the real worker tells it: "TURN stop", "TURN aborted", "TURN error <the provider's words>".
+		const [, stopReason, errorMessage] = /^TURN (\S+) ?(.*)$/.exec(text);
+		send({ type: "status", runState: "running", leafId });
+		send({ type: "status", runState: "idle", leafId, turnEnd: { stopReason, ...(errorMessage ? { errorMessage } : {}) } });
+		reply({ leafId });
+		armIdleHibernate();
+		return;
+	}
+	if (text.startsWith("TURN_ASKS ")) {
+		const id = text.slice("TURN_ASKS ".length).trim();
+		pendingUi = { id, inTurn: true };
+		send({ type: "status", runState: "running", leafId });
+		send({ type: "ui_request", request: { id, method: "input", title: "Which one?", createdAt: Date.now() } });
+		send({ type: "status", runState: "waiting_input", leafId });
+		reply({ leafId });
+		return;
+	}
 	if (text.startsWith("STAY_RUNNING")) {
 		send({ type: "status", runState: "running", leafId, activeDescendants });
 		if (reqId) send({ type: "command_reply", reqId, ok: true, data: { leafId } });
@@ -303,11 +321,18 @@ process.on("message", (msg) => {
 			tools: ["read", "bash", "mcp", "codemode", "tool_search"],
 			chdirDisabled: Boolean(process.chdir.disabled),
 		});
+		// As the relay module of a real worker does, so that a message of another agent can reach it.
+		if (process.env.PIKA_TEST_MOCK_RELAY) send({ type: "relay.connect", handleId: `relay-${process.pid}`, hello: {} });
 		if (msg.initialPrompt) {
 			handlePrompt(String(msg.initialPrompt.message || ""), null);
 		} else {
 			armIdleHibernate();
 		}
+		return;
+	}
+
+	if (msg.type === "relay.frame") {
+		handlePrompt(String(msg.frame.text), undefined);
 		return;
 	}
 
@@ -374,6 +399,10 @@ process.on("message", (msg) => {
 			send({ type: "command_reply", reqId, ok: true, data: { action: "stop", stopped: true, scope: target.kind } });
 			return;
 		}
+		if (cmd.type === "new_session" && cmd.parentSession === "REFUSED_BY_AN_EXTENSION") {
+			send({ type: "command_reply", reqId, ok: true, data: { cancelled: true, sessionId: currentSessionId, sessionFile, leafId } });
+			return;
+		}
 		if (cmd.type === "new_session" || cmd.type === "fork") {
 			const next = rotateSession();
 			send({ type: "status", runState: "idle", sessionId: next.sessionId, sessionFile: next.sessionFile, leafId, activeDescendants });
@@ -398,6 +427,7 @@ process.on("message", (msg) => {
 	if (msg.type === "ui_response") {
 		if (pendingUi && pendingUi.id === msg.requestId) {
 			const fromInitial = Boolean(pendingUi.fromInitialPrompt);
+			if (pendingUi.inTurn) send({ type: "status", runState: "running", leafId, activeDescendants });
 			pendingUi = null;
 			send({ type: "event", event: { type: "turn_end", agentId: init.agentId, response: msg.response }, leafId });
 			send({ type: "status", runState: "idle", leafId, activeDescendants });

@@ -759,6 +759,9 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 			command: { type: "prompt", message: "hello live transcript" },
 		});
 		const settledAgent = await turnIdle;
+		expect(agent.completedTurn).toBe(0);
+		expect(settledAgent.completedTurn).toBe(1);
+		expect(readSessionRows(env.home).find((a) => a.agent_id === agent.agentId)?.completed_turn).toBe(1);
 
 		expect(sawAgentEndBeforeAssistant).toBe(false);
 		expect(appendedDuringTurn.some((e) => e.role === "user")).toBe(true);
@@ -804,6 +807,8 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 				m.type === "agent.status" &&
 				(m.agent as AgentInfo).agentId === agent.agentId &&
 				(m.agent as AgentInfo).runState === "idle" &&
+				// The initial wake also emits idle, before it processes the prompt.
+				(m.agent as AgentInfo).leafId !== settledAgent.leafId &&
 				(m.agent as AgentInfo).model === "test-small",
 			15_000,
 			"woken agent settled with updated model",
@@ -813,6 +818,7 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 			command: { type: "prompt", message: "wake after hibernated model switch" },
 		});
 		const woken = (await wakeIdle).agent as AgentInfo;
+		expect(woken.completedTurn).toBe(2);
 		expect(woken.model).toBe("test-small");
 		expect(woken.serviceTier).toBe("fast");
 		expect(env.daemon.agents.liveCount).toBe(1);

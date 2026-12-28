@@ -61,6 +61,8 @@ import {
 	type BotToolsConfig,
 	type BotTriggerKind,
 	type Checkout,
+	type FailedTurn,
+	type InterruptedByRestart,
 	type NodeEvent,
 	type NodeWorkerDiagnostic,
 	type OrchestrationBoardCard,
@@ -75,11 +77,15 @@ import {
 	PREWARM_IDLE_HIBERNATE_MS,
 	type HostConfigPayload,
 	type ParentToWorkerMessage,
+	type TurnEnd,
 	type WorkerInitMessage,
 	type WorkerToParentMessage,
 } from "./agent-host.ts";
 import { extractBranchContextDetails } from "./agent-telemetry.ts";
+import { turnFailureReason } from "./bot-failure.ts";
 import { inside, place, resolveDirectoryProjectIdentity, type Placement } from "./checkouts.ts";
+import { openToolCalls, parseStoredActivity, toolsLine, waitingLine, type StoredActivity } from "./cut-off.ts";
+import type { LocalReview } from "./local-review.ts";
 import { NodeError } from "./errors.ts";
 import { FffHost } from "./fff-host.ts";
 import { MemoryBudget, triggerAsyncAvailMemRefresh } from "./memory.ts";
@@ -91,7 +97,7 @@ import { deriveProjectIdentity } from "./repository.ts";
 import {
 	buildBranchOrder,
 	invalidateSessionFileIndex,
-	makeOversizedEntryStub,
+	toWireSessionEntry,
 	MAX_SESSION_JSONL_LINE_BYTES,
 	normalizeAgentSessionName,
 	readLatestAssistantTextAsync,
@@ -116,6 +122,8 @@ const MAX_AGENT_REPLY_WIRE_BYTES = producerJsonBudgetForFrame();
 const REPLY_WRAPPER_OVERHEAD_BYTES = 160;
 const ATTACH_MIN_ENTRIES_HEADROOM_BYTES = 256 * 1024;
 const MAX_COMPLETED_AUTOMATED_BOT_RUNS = 64;
+/** The daemon's end cuts these off: a turn, a question that is open (`waiting_input` is one, too), a place in the queue. */
+const CUT_OFF_STATES: ReadonlySet<string> = new Set<AgentRunState>(["running", "waiting_approval", "waiting_input", "queued"]);
 const CATALOG_COALESCE_FLUSH_MS = 250;
 const PROJECT_PROBE_CONCURRENCY = 4;
 const DELETE_SCAN_CONCURRENCY = 8;
@@ -174,8 +182,11 @@ function compactAgentInfo(info: AgentInfo, maxBytes: number): AgentInfo {
 		pinned: info.pinned,
 		generation: info.generation,
 		leafId: info.leafId,
+		completedTurn: info.completedTurn ?? 0,
+		...(info.failedTurn ? { failedTurn: info.failedTurn } : {}),
 		pendingRequests: [],
 		...(info.kind ? { kind: info.kind } : {}),
+		...(info.interruptedByRestart ? { interruptedByRestart: info.interruptedByRestart } : {}),
 	};
 }
 
@@ -184,6 +195,7 @@ function agentListPriority(session: ManagedSession): number {
 	const isLiveOrActive =
 		session.worker !== undefined ||
 		session.attachments.size > 0 ||
+		session.interruptedByRestart !== undefined ||
 		(session.record.runState !== "hibernated" && session.exited === undefined);
 	return isLiveOrActive ? 0 : 1;
 }
@@ -241,6 +253,7 @@ export interface BotWorkerBridge {
 }
 
 export interface AgentManagerOptions {
+	review?: LocalReview;
 	paths: Paths;
 	config: () => Config;
 	place: (realCwd: string) => Placement | undefined;
@@ -283,6 +296,9 @@ export interface SessionIndexEntry {
 }
 
 export interface CatalogAgentRecord {
+	completedTurn?: number;
+	/** The last of these that ended with an error. */
+	failedTurn?: FailedTurn;
 	agentId: string;
 	sessionId: string;
 	rootSessionId: string;
@@ -340,6 +356,8 @@ interface LiveWorker {
 	prewarmedOnly: boolean;
 	deferredHydration: boolean;
 	pendingInitialPrompt: boolean;
+	/** The worker said that it runs, and has not come to rest since. A question in between does not end the turn. */
+	inTurn: boolean;
 	extensionErrorEmitted: boolean;
 	hostExitEmitted: boolean;
 	initErrorMessage?: string;
@@ -381,6 +399,69 @@ interface QueuedHydration {
 interface PersistedTelemetrySummary {
 	telemetry?: AgentTelemetrySnapshot;
 	contextUsage?: AgentContextUsage;
+}
+
+/** Last 64 accepted client `messageId`s with their answers remembered per agent in `sessions.message_ids_json`. */
+export const MAX_REMEMBERED_MESSAGE_IDS = 64;
+
+interface RememberedMessageEntry {
+	id: string;
+	response: AgentCommandResponse;
+	spawn?: {
+		clientNonce?: string;
+		attached?: boolean;
+		promptAccepted: true;
+	};
+}
+
+function parseRememberedMessages(raw: string | null | undefined): Map<string, RememberedMessageEntry> {
+	const out = new Map<string, RememberedMessageEntry>();
+	if (!raw) return out;
+	try {
+		const parsed = JSON.parse(raw) as unknown;
+		if (!Array.isArray(parsed)) return out;
+		for (const item of parsed) {
+			if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+			const rec = item as Record<string, unknown>;
+			if (typeof rec.id !== "string" || !rec.id) continue;
+			const resp = rec.response;
+			if (!resp || typeof resp !== "object" || Array.isArray(resp)) continue;
+			const respRec = resp as Record<string, unknown>;
+			if (typeof respRec.command !== "string") continue;
+			const response: AgentCommandResponse = {
+				command: respRec.command,
+				...(respRec.data && typeof respRec.data === "object" && !Array.isArray(respRec.data)
+					? { data: respRec.data as Record<string, unknown> }
+					: {}),
+			};
+			let spawn: RememberedMessageEntry["spawn"];
+			if (rec.spawn && typeof rec.spawn === "object" && !Array.isArray(rec.spawn)) {
+				const sp = rec.spawn as Record<string, unknown>;
+				if (sp.promptAccepted === true) {
+					spawn = {
+						...(typeof sp.clientNonce === "string" ? { clientNonce: sp.clientNonce } : {}),
+						...(sp.attached === true ? { attached: true } : {}),
+						promptAccepted: true,
+					};
+				}
+			}
+			if (out.has(rec.id)) out.delete(rec.id);
+			out.set(rec.id, { id: rec.id, response, ...(spawn ? { spawn } : {}) });
+			while (out.size > MAX_REMEMBERED_MESSAGE_IDS) {
+				const oldest = out.keys().next().value;
+				if (oldest === undefined) break;
+				out.delete(oldest);
+			}
+		}
+	} catch {
+		return new Map();
+	}
+	return out;
+}
+
+function serializeRememberedMessages(map: Map<string, RememberedMessageEntry>): string | null {
+	if (map.size === 0) return null;
+	return JSON.stringify([...map.values()]);
 }
 
 function stripTransientChatrooms(telemetry: AgentTelemetrySnapshot | undefined): AgentTelemetrySnapshot | undefined {
@@ -430,6 +511,12 @@ interface ManagedSession {
 	attachments: Set<AgentPeer>;
 	eventSeq: number;
 	exited?: { code: number | null; signal: string | null };
+	/**
+	 * A restart cut the agent off, and the owner has not acted on it yet: only what they write (`command`) or dismiss
+	 * ends it. `record.runState` stays the true state, so another agent may wake this one; `#shownState` lays the
+	 * interruption over it while it rests.
+	 */
+	interruptedByRestart?: InterruptedByRestart;
 	contextUsage?: AgentContextUsage;
 	telemetry?: AgentTelemetrySnapshot;
 	workspaceRooms?: string[];
@@ -443,6 +530,8 @@ interface ManagedSession {
 	prewarmPromoted?: boolean;
 	cancelled?: boolean;
 	servicePids: Set<number>;
+	rememberedMessages: Map<string, RememberedMessageEntry>;
+	inFlightMessages: Map<string, Promise<{ response: AgentCommandResponse; agent?: AgentInfo }>>;
 }
 
 function normalizeAgentKind(kind: unknown): AgentKind {
@@ -521,6 +610,8 @@ export class AgentManager {
 	#stmtSelectLineageByParent: StatementSync | undefined;
 	#stmtDeleteLineageBySession: StatementSync | undefined;
 	#dirtySessions = new Set<string>();
+	/** Marked while loading and not yet on the disk (`#saveCutOffs`). */
+	readonly #unsavedCutOffs: ManagedSession[] = [];
 	#deletedSessions = new Set<string>();
 	#dirtyIndex = new Set<string>();
 	#deletedIndex = new Set<string>();
@@ -543,6 +634,11 @@ export class AgentManager {
 	#sessions = new Map<string, ManagedSession>();
 	#bySessionId = new Map<string, ManagedSession>();
 	#sessionIndex = new Map<string, SessionIndexEntry>();
+	#inFlightSpawnsByAgentId = new Map<string, { messageId?: string; promise: Promise<Results["agent.spawn"]> }>();
+	#inFlightSpawnsByMessageId = new Map<
+		string,
+		{ agentId: string; kind: "agent" | "bot"; botId?: string; promise: Promise<Results["agent.spawn"]> }
+	>();
 	#hydrationQueue: QueuedHydration[] = [];
 	#browserLeases = new Map<string, unknown>();
 	#desktopLease: unknown = undefined;
@@ -608,7 +704,139 @@ export class AgentManager {
 			attachments: new Set(),
 			eventSeq: 0,
 			servicePids: new Set(),
+			rememberedMessages: new Map(),
+			inFlightMessages: new Map(),
 		};
+	}
+
+	#rememberMessage(session: ManagedSession, entry: RememberedMessageEntry): void {
+		if (session.rememberedMessages.has(entry.id)) {
+			session.rememberedMessages.delete(entry.id);
+		}
+		session.rememberedMessages.set(entry.id, entry);
+		while (session.rememberedMessages.size > MAX_REMEMBERED_MESSAGE_IDS) {
+			const oldest = session.rememberedMessages.keys().next().value;
+			if (oldest === undefined) break;
+			session.rememberedMessages.delete(oldest);
+		}
+	}
+
+	#commandReply(session: ManagedSession, response: AgentCommandResponse): { response: AgentCommandResponse; agent?: AgentInfo } {
+		const responseBytes = utf8Length(JSON.stringify(response));
+		const maxAgentBytes = Math.max(2_048, MAX_AGENT_REPLY_WIRE_BYTES - REPLY_WRAPPER_OVERHEAD_BYTES - responseBytes - 64);
+		return { response, agent: compactAgentInfo(this.#info(session), maxAgentBytes) };
+	}
+
+	#spawnReplayResult(
+		peer: AgentPeer | undefined,
+		session: ManagedSession,
+		entry: RememberedMessageEntry,
+		params: { autoAttach?: boolean; clientNonce?: string },
+	): Results["agent.spawn"] {
+		const attached = Boolean(params.autoAttach && peer);
+		if (attached && peer) session.attachments.add(peer);
+		const clientNonce = entry.spawn?.clientNonce ?? params.clientNonce;
+		return {
+			agent: this.#info(session),
+			...(clientNonce ? { clientNonce } : {}),
+			...(attached || entry.spawn?.attached ? { attached: true } : {}),
+			promptAccepted: true,
+			...(session.availableCommands ? { availableCommands: session.availableCommands } : {}),
+		};
+	}
+
+	#joinExistingSpawn(
+		peer: AgentPeer | undefined,
+		scope: { kind: "agent" | "bot"; botId?: string },
+		params: { agentId?: string; autoAttach?: boolean; clientNonce?: string; initialPrompt?: AgentInitialPrompt },
+	): Promise<Results["agent.spawn"]> | undefined {
+		const messageId = params.initialPrompt?.messageId;
+		const requestedAgentId = params.agentId;
+		const matchesScope = (kind: AgentKind, botId?: string): boolean =>
+			kind === scope.kind && (scope.kind !== "bot" || botId === scope.botId);
+
+		if (messageId) {
+			const inFlightByMsg = this.#inFlightSpawnsByMessageId.get(messageId);
+			if (inFlightByMsg) {
+				if (
+					(requestedAgentId && requestedAgentId !== inFlightByMsg.agentId) ||
+					!matchesScope(inFlightByMsg.kind, inFlightByMsg.botId)
+				) {
+					throw new NodeError("conflict", `messageId ${messageId} conflicts with in-flight spawn`);
+				}
+				return inFlightByMsg.promise.then((result) => {
+					const session = this.#sessions.get(result.agent.agentId);
+					if (session && params.autoAttach && peer) {
+						session.attachments.add(peer);
+						return { ...result, agent: this.#info(session), attached: true };
+					}
+					return session ? { ...result, agent: this.#info(session) } : result;
+				});
+			}
+		}
+
+		if (requestedAgentId) {
+			if (this.#inFlightSpawnsByAgentId.has(requestedAgentId)) {
+				throw new NodeError("conflict", `agent ${requestedAgentId} already exists`);
+			}
+			const existing = this.#sessions.get(requestedAgentId);
+			if (existing) {
+				if (messageId && matchesScope(normalizeAgentKind(existing.record.kind), existing.record.botId)) {
+					const remembered = existing.rememberedMessages.get(messageId);
+					if (remembered?.spawn) {
+						return Promise.resolve(this.#spawnReplayResult(peer, existing, remembered, params));
+					}
+				}
+				throw new NodeError("conflict", `agent ${requestedAgentId} already exists`);
+			}
+		}
+
+		if (messageId) {
+			for (const existing of this.#sessions.values()) {
+				const remembered = existing.rememberedMessages.get(messageId);
+				if (!remembered?.spawn) continue;
+				if (
+					(requestedAgentId && requestedAgentId !== existing.record.agentId) ||
+					!matchesScope(normalizeAgentKind(existing.record.kind), existing.record.botId)
+				) {
+					throw new NodeError("conflict", `messageId ${messageId} already belongs to another agent`);
+				}
+				return Promise.resolve(this.#spawnReplayResult(peer, existing, remembered, params));
+			}
+		}
+
+		return undefined;
+	}
+
+	async #runReservedSpawn(
+		resolvedAgentId: string,
+		scope: { kind: "agent" | "bot"; botId?: string },
+		messageId: string | undefined,
+		run: () => Promise<Results["agent.spawn"]>,
+	): Promise<Results["agent.spawn"]> {
+		let promise!: Promise<Results["agent.spawn"]>;
+		promise = (async () => {
+			try {
+				return await run();
+			} finally {
+				const byAgent = this.#inFlightSpawnsByAgentId.get(resolvedAgentId);
+				if (byAgent?.promise === promise) this.#inFlightSpawnsByAgentId.delete(resolvedAgentId);
+				if (messageId) {
+					const byMsg = this.#inFlightSpawnsByMessageId.get(messageId);
+					if (byMsg?.promise === promise) this.#inFlightSpawnsByMessageId.delete(messageId);
+				}
+			}
+		})();
+		this.#inFlightSpawnsByAgentId.set(resolvedAgentId, { ...(messageId ? { messageId } : {}), promise });
+		if (messageId) {
+			this.#inFlightSpawnsByMessageId.set(messageId, {
+				agentId: resolvedAgentId,
+				kind: scope.kind,
+				...(scope.botId ? { botId: scope.botId } : {}),
+				promise,
+			});
+		}
+		return await promise;
 	}
 
 	#broadcastStatus(session: ManagedSession, availableCommands?: AgentSlashCommand[]): void {
@@ -683,8 +911,8 @@ export class AgentManager {
 				archived, pinned, generation, leaf_id, provider, model, thinking, service_tier,
 				context_window, session_file, workspace_id, project_key, project_name, project_root,
 				conversation_tools_json, bot_id, bot_permission_mode, bot_trigger_kind, bot_tools_json,
-				run_state, telemetry_summary_json, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				run_state, telemetry_summary_json, activity_json, message_ids_json, completed_turn, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(agent_id) DO UPDATE SET
 				session_id = excluded.session_id,
 				root_session_id = excluded.root_session_id,
@@ -714,6 +942,9 @@ export class AgentManager {
 				bot_tools_json = excluded.bot_tools_json,
 				run_state = excluded.run_state,
 				telemetry_summary_json = excluded.telemetry_summary_json,
+				activity_json = excluded.activity_json,
+				message_ids_json = excluded.message_ids_json,
+				completed_turn = excluded.completed_turn,
 				created_at = excluded.created_at,
 				updated_at = excluded.updated_at
 		`);
@@ -848,6 +1079,9 @@ export class AgentManager {
 			bot_tools_json: string | null;
 			run_state: string;
 			telemetry_summary_json: string | null;
+			activity_json: string | null;
+			message_ids_json: string | null;
+			completed_turn: number;
 			created_at: number;
 			updated_at: number;
 		}
@@ -908,6 +1142,7 @@ export class AgentManager {
 				pinned: row.pinned === 1,
 				generation: typeof row.generation === "number" ? row.generation : 1,
 				leafId: row.leaf_id ?? null,
+				completedTurn: row.completed_turn,
 				...(row.provider ? { provider: row.provider } : {}),
 				...(row.model ? { model: row.model } : {}),
 				...(row.thinking ? { thinking: row.thinking } : {}),
@@ -931,14 +1166,32 @@ export class AgentManager {
 						}),
 				createdAt: typeof row.created_at === "number" ? row.created_at : Date.now(),
 				updatedAt: typeof row.updated_at === "number" ? row.updated_at : Date.now(),
-				// No workers survive a daemon restart; previously active runs become hibernated/interrupted.
+				// No workers survive a daemon restart. What was cut off is told apart from what had finished below.
 				runState: row.run_state === "interrupted" ? "interrupted" : "hibernated",
 			};
 
 			const session = this.#makeSession(normalized, resolvedKind === "agent" ? this.#options.place(normalized.realCwd) : undefined);
+			session.rememberedMessages = parseRememberedMessages(row.message_ids_json);
 			const summary = parseTelemetrySummary(row.telemetry_summary_json);
 			if (summary.telemetry) session.telemetry = summary.telemetry;
 			if (summary.contextUsage) session.contextUsage = summary.contextUsage;
+			let activity: StoredActivity | undefined;
+			try {
+				activity = parseStoredActivity(row.activity_json, normalized.generation);
+			} catch (error) {
+				this.#options.log(`unreadable activity_json of ${normalized.agentId}: ${errMsg(error)}`);
+			}
+			if (activity?.failedTurn) session.record.failedTurn = activity.failedTurn;
+			if (!isAutoBot && (CUT_OFF_STATES.has(row.run_state) || activity?.background)) {
+				// The daemon had no time to say it: a crash, a power cut, a SIGKILL. The last thing written is the last sign of life.
+				const written = normalized.sessionFile && existsSync(normalized.sessionFile) ? Math.round(statSync(normalized.sessionFile).mtimeMs) : 0;
+				const at = Math.min(Date.now(), Math.max(normalized.updatedAt, written));
+				this.#markCutOff(session, row.run_state, activity?.waiting, at);
+				this.#unsavedCutOffs.push(session);
+			} else if (activity?.interrupted) {
+				session.interruptedByRestart = activity.interrupted;
+				session.record.runState = "hibernated";
+			}
 
 			this.#sessions.set(normalized.agentId, session);
 			for (const sid of sessionIds) {
@@ -946,6 +1199,8 @@ export class AgentManager {
 				this.#setIndexEntry(sid, normalized.agentId, resolvedKind, sid === normalized.sessionId ? normalized.sessionFile : undefined, false);
 			}
 		}
+
+		this.#nameRestart(this.#unsavedCutOffs);
 
 		// Re-link any sessionIndex entries pointing to loaded sessions
 		for (const [sid, entry] of this.#sessionIndex.entries()) {
@@ -989,11 +1244,78 @@ export class AgentManager {
 			kind === "bot" ? (r.botPermissionMode ?? null) : null,
 			kind === "bot" ? (r.botTriggerKind ?? null) : null,
 			kind === "bot" && r.botTools ? JSON.stringify(r.botTools) : null,
-			r.runState,
+			this.#shownState(session),
 			serializeTelemetrySummary(session),
+			this.#serializeActivity(session),
+			serializeRememberedMessages(session.rememberedMessages),
+			r.completedTurn ?? 0,
 			r.createdAt,
 			r.updatedAt,
 		);
+	}
+
+	/** Kept with every write, so that also a daemon that is killed can say afterwards what it cut off. */
+	#serializeActivity(session: ManagedSession): string | null {
+		const { generation } = session.record;
+		const request = session.pendingRequests.values().next().value;
+		const activity: StoredActivity = {
+			generation,
+			...(request ? { waiting: waitingLine(request) } : {}),
+			...(!this.#disposed && session.worker && session.worker.activeDescendants > 0 ? { background: true } : {}),
+			...(session.interruptedByRestart ? { interrupted: session.interruptedByRestart } : {}),
+			...(session.record.failedTurn ? { failedTurn: session.record.failedTurn } : {}),
+		};
+		return Object.keys(activity).length > 1 ? JSON.stringify(activity) : null;
+	}
+
+	/**
+	 * Marks a session that worked or waited for the owner as cut off by the end of the daemon. A run of a bot is left
+	 * out: its own record (`bot_runs`) tells how it ended.
+	 */
+	#markCutOff(session: ManagedSession, runState: string, waiting: string | undefined, at: number): void {
+		const doing = this.#describeCutOff(session, runState, waiting);
+		session.interruptedByRestart = { at, ...(doing ? { doing } : {}) };
+		session.pendingRequests.clear();
+		session.record.runState = "hibernated";
+		session.record.updatedAt = at;
+	}
+
+	/** Tells the agents that one restart cut off apart from those of another, and how many they are: the owner gets one alert. */
+	#nameRestart(sessions: readonly ManagedSession[]): void {
+		const restart = { id: newId(), agents: Math.max(1, sessions.filter((session) => !session.record.archived).length) };
+		for (const session of sessions) session.interruptedByRestart = { ...session.interruptedByRestart!, restart };
+	}
+
+	/**
+	 * Loading does not write: a second daemon that finds the first one alive has loaded, too, and must leave its rows
+	 * alone. Whoever is asked for the agents serves the node, and what it tells must be the same after the next start.
+	 */
+	#saveCutOffs(): void {
+		if (this.#unsavedCutOffs.length === 0) return;
+		for (const session of this.#unsavedCutOffs.splice(0)) if (this.#sessions.has(session.record.agentId)) this.#markSessionDirty(session.record.agentId);
+		this.#flushDirtyCatalog();
+	}
+
+	/** What the owner is told: an interruption they have not acted on, unless the agent works or asks right now. */
+	#shownState(session: ManagedSession): AgentRunState {
+		const { runState } = session.record;
+		return session.interruptedByRestart && (runState === "idle" || runState === "hibernated") ? "interrupted" : runState;
+	}
+
+	#describeCutOff(session: ManagedSession, runState: string, waiting: string | undefined): string | undefined {
+		if (runState === "queued") return "Waiting for its turn to start";
+		if (runState === "waiting_approval") return waiting ?? "Waiting for your approval";
+		if (runState === "waiting_input") return waiting ?? "Waiting for your answer";
+		if (runState !== "running") return "Working in the background";
+		const file = session.record.sessionFile;
+		// The file comes with the first answer.
+		if (!file || !existsSync(file)) return "Working on an answer";
+		try {
+			return toolsLine(openToolCalls(file)) ?? "Working on an answer";
+		} catch (error) {
+			this.#options.log(`cannot read what ${session.record.agentId} was doing: ${errMsg(error)}`);
+			return undefined;
+		}
 	}
 
 	#scheduleCatalogFlush(session?: ManagedSession): void {
@@ -1108,6 +1430,30 @@ export class AgentManager {
 		return rotated;
 	}
 
+	residentConversation(tree: string): string | undefined {
+		for (const { record } of this.#sessions.values()) {
+			if (inside(record.cwd, tree)) return record.name ? `${record.name} (${record.agentId})` : record.agentId;
+		}
+		return undefined;
+	}
+
+	/** A resident host may refresh its own folder. Its children and services may still be writing there. */
+	reviewActivity(agentId: string) {
+		const session = this.#sessions.get(agentId);
+		const worker = session?.worker;
+		return {
+			hostPid: worker?.pid,
+			background: !!session?.servicePids.size ||
+				(!!worker && (worker.activeDescendants > 0 || worker.activeOneShotProcesses > 0 || worker.activeServiceProcesses > 0)),
+		};
+	}
+
+	usesDirectory(tree: string, agentId?: string): boolean {
+		const agent = agentId ? this.#sessions.get(agentId) : undefined;
+		if (agent?.worker && (agent.record.runState !== "idle" || agent.worker.activeDescendants > 0 || agent.worker.activeOneShotProcesses > 0)) return true;
+		return this.residentConversation(tree) !== undefined;
+	}
+
 	catalogRecords(): CatalogAgentRecord[] {
 		return [...this.#sessions.values()].map((s) => this.#recordSnapshot(s));
 	}
@@ -1180,6 +1526,7 @@ export class AgentManager {
 
 	#info(session: ManagedSession): AgentInfo {
 		const r = session.record;
+		const runState = this.#shownState(session);
 		const kind = normalizeAgentKind(r.kind);
 		const isBot = kind === "bot";
 		const activeDescendants = session.worker ? Math.max(0, Math.floor(session.worker.activeDescendants)) : 0;
@@ -1191,11 +1538,13 @@ export class AgentManager {
 			rootSessionId: r.rootSessionId,
 			cwd: r.cwd,
 			...(safeName ? { name: safeName } : {}),
-			runState: r.runState,
+			runState,
 			archived: r.archived,
 			pinned: r.pinned,
 			generation: r.generation,
 			leafId: r.leafId,
+			completedTurn: r.completedTurn ?? 0,
+			...(r.failedTurn ? { failedTurn: r.failedTurn } : {}),
 			pendingRequests: [...session.pendingRequests.values()],
 			...(session.worker ? { pid: session.worker.pid } : {}),
 			createdAt: r.createdAt,
@@ -1206,6 +1555,7 @@ export class AgentManager {
 			...(r.serviceTier ? { serviceTier: r.serviceTier } : {}),
 			...(r.sessionFile ? { sessionFile: r.sessionFile } : {}),
 			...(session.exited ? { exited: session.exited } : {}),
+			...(runState === "interrupted" && session.interruptedByRestart ? { interruptedByRestart: session.interruptedByRestart } : {}),
 			...(!isBot && session.placed
 				? { checkoutId: session.placed.checkoutId, worktreePath: session.placed.worktreePath }
 				: {}),
@@ -1225,6 +1575,7 @@ export class AgentManager {
 	}
 
 	list(options: { includeArchived?: boolean } = {}): { agents: AgentInfo[]; truncated?: boolean } {
+		this.#saveCutOffs();
 		const includeArchived = options.includeArchived === true;
 		const sorted = [...this.#sessions.values()]
 			.filter((s) => includeArchived || !s.record.archived)
@@ -1695,6 +2046,7 @@ export class AgentManager {
 			cleanEnv[k] = v;
 		}
 		cleanEnv.PI_CODING_AGENT_DIR = this.#options.paths.agentDir;
+		cleanEnv.PIKA_AGENT_SESSION = "1";
 
 		const sessionKind: AgentKind = normalizeAgentKind(session.record.kind);
 		const isBot = sessionKind === "bot";
@@ -1745,6 +2097,7 @@ export class AgentManager {
 			prewarmedOnly,
 			deferredHydration: Boolean(options.deferredHydration),
 			pendingInitialPrompt: Boolean(options.initialPrompt),
+			inTurn: false,
 			extensionErrorEmitted: false,
 			hostExitEmitted: false,
 			lastIdleAt: Date.now(),
@@ -1835,6 +2188,7 @@ export class AgentManager {
 		};
 
 		const init: WorkerInitMessage = {
+			fileReview: this.#options.review !== undefined,
 			type: "init",
 			agentId: session.record.agentId,
 			sessionId: session.record.sessionId,
@@ -2109,6 +2463,7 @@ export class AgentManager {
 				this.#markIndexDeleted(sid);
 			}
 			this.#sessions.delete(session.record.agentId);
+			this.#options.review?.release(session.record.agentId);
 			this.#markSessionDeleted(session.record.agentId);
 			this.#options.broadcast({ type: "agent.removed", agentId: session.record.agentId });
 			this.#options.relayBridge?.onAgentRemoved?.(session.record.agentId);
@@ -2185,6 +2540,36 @@ export class AgentManager {
 		});
 		this.#broadcastStatus(session);
 		this.#options.onChanged?.();
+	}
+
+	/** A turn came to its end. One that the owner aborted is not finished; one that failed is, and says so. */
+	#countTurn(session: ManagedSession, end: TurnEnd | undefined): void {
+		if (this.#disposed || end?.stopReason === "aborted") return;
+		const turn = (session.record.completedTurn ?? 0) + 1;
+		session.record.completedTurn = turn;
+		if (end?.stopReason !== "error") return;
+		const reason = turnFailureReason(end.errorMessage);
+		session.record.failedTurn = { turn, ...(reason ? { reason } : {}) };
+	}
+
+	/** The turns of an agent that has a row but is not loaded, because newer ones fill the catalog. */
+	#storedTurns(agentId: string): Pick<CatalogAgentRecord, "completedTurn" | "failedTurn"> {
+		const row = this.#openDb(false)?.prepare("SELECT completed_turn, activity_json FROM sessions WHERE agent_id = ?").get(agentId) as
+			| { completed_turn: number; activity_json: string | null }
+			| undefined;
+		if (!row) return {};
+		let failedTurn: FailedTurn | undefined;
+		try {
+			failedTurn = parseStoredActivity(row.activity_json, 0)?.failedTurn;
+		} catch (error) {
+			this.#options.log(`unreadable activity_json of ${agentId}: ${errMsg(error)}`);
+		}
+		return { completedTurn: row.completed_turn, ...(failedTurn ? { failedTurn } : {}) };
+	}
+
+	/** The daemon stops and has marked this session: what its worker still says on the way out is not news. */
+	#cutOffNow(session: ManagedSession): boolean {
+		return this.#disposed && session.interruptedByRestart !== undefined;
 	}
 
 	#preemptDreamPeers(cwd: string, excludeAgentId?: string): void {
@@ -2389,7 +2774,7 @@ export class AgentManager {
 				const rotated = this.#recordSessionLink(session, msg.sessionId || session.record.sessionId, msg.sessionFile);
 				session.record.leafId = msg.leafId ?? session.record.leafId;
 				const nameChanged = this.#applyWorkerMetadata(session, worker, msg);
-				session.record.runState = worker.pendingInitialPrompt ? "running" : "idle";
+				if (!this.#cutOffNow(session)) session.record.runState = worker.pendingInitialPrompt ? "running" : "idle";
 				worker.resolveReady();
 				if (rotated || nameChanged) {
 					this.#persistSessionNow(session);
@@ -2491,7 +2876,16 @@ export class AgentManager {
 			}
 			case "status": {
 				const prev = session.record.runState;
-				const next = msg.runState as AgentRunState;
+				const busy = worker.activeDescendants > 0 || worker.activeOneShotProcesses > 0;
+				// A worker that is told to stop reports idle on its way out: it did not finish.
+				const next = this.#cutOffNow(session) ? prev : (msg.runState as AgentRunState);
+				// Count completions even with no browser attached. Repeated idle
+				// statuses, metadata edits, sleep and wake must not advance it.
+				if (next === "running") worker.inTurn = true;
+				else if (next === "idle" && worker.inTurn) {
+					worker.inTurn = false;
+					this.#countTurn(session, msg.turnEnd);
+				}
 				session.record.runState = next;
 				session.record.leafId = msg.leafId;
 				const rotated = msg.sessionId ? this.#recordSessionLink(session, msg.sessionId, msg.sessionFile) : false;
@@ -2503,6 +2897,9 @@ export class AgentManager {
 					this.#notifyRunWaitersRunning(session.record.agentId);
 				} else if (next === "idle") {
 					worker.lastIdleAt = Date.now();
+					if ((prev !== "idle" || busy) && !worker.activeDescendants && !worker.activeOneShotProcesses) {
+						this.#options.review?.release(session.record.agentId);
+					}
 					if (prev === "running" || prev === "waiting_input" || prev === "waiting_approval") {
 						worker.pendingInitialPrompt = false;
 						if (normalizeAgentKind(session.record.kind) === "agent") {
@@ -2525,6 +2922,7 @@ export class AgentManager {
 			}
 			case "ui_request": {
 				session.pendingRequests.set(msg.request.id, msg.request);
+				this.#persistSessionNow(session);
 				this.#broadcastStatus(session);
 				return;
 			}
@@ -2556,6 +2954,15 @@ export class AgentManager {
 				if (!pending) return;
 				if (msg.ok && msg.result) pending.resolve(msg.result);
 				else pending.reject(new NodeError(msg.code ?? "io", msg.message ?? "agent.context_details failed"));
+				return;
+			}
+			case "review.call": {
+				const { agentId, sessionId } = session.record;
+				const check = this.#options.review?.call(agentId, sessionId, msg.request, session.record.name) ?? Promise.resolve(undefined);
+				void check.then(
+					reason => this.#sendToWorker(worker, { type: "review.reply", callId: msg.callId, reason }),
+					error => this.#sendToWorker(worker, { type: "review.reply", callId: msg.callId, reason: `Review: ${errMsg(error)}` }),
+				);
 				return;
 			}
 			case "fff.call": {
@@ -2767,6 +3174,7 @@ export class AgentManager {
 
 		if (session.worker !== worker) return;
 		session.worker = undefined;
+		this.#options.review?.release(session.record.agentId);
 		// Prune dead detached service PIDs so exited PIDs cannot accumulate or collide on OS PID reuse.
 		for (const pid of [...session.servicePids]) {
 			try {
@@ -2885,17 +3293,15 @@ export class AgentManager {
 			if (safeEvent.type === "entry_appended" && safeEvent.entry && typeof safeEvent.entry === "object") {
 				const rawEntry = safeEvent.entry as { id?: unknown; type?: unknown; parentId?: unknown };
 				if (typeof rawEntry.id === "string" && typeof rawEntry.type === "string") {
-					const rawEntryJson = JSON.stringify(rawEntry);
 					safeEvent = {
 						type: "entry_appended",
 						agentId: session.record.agentId,
-						entry: makeOversizedEntryStub(
-							rawEntry.id,
-							rawEntry.type,
-							typeof rawEntry.parentId === "string" ? rawEntry.parentId : null,
-							rawEntryJson,
-							Buffer.byteLength(rawEntryJson, "utf8"),
-						),
+						entry: toWireSessionEntry({
+							...rawEntry,
+							id: rawEntry.id,
+							type: rawEntry.type,
+							parentId: typeof rawEntry.parentId === "string" ? rawEntry.parentId : null,
+						}),
 					};
 				}
 			} else if (safeEvent.type === "extension_error" || safeEvent.type === "error" || safeEvent.type === "notify") {
@@ -2936,14 +3342,12 @@ export class AgentManager {
 					: undefined;
 				let stubEntry: AgentAttachEntry | undefined;
 				if (rawEntry && typeof rawEntry.id === "string" && typeof rawEntry.type === "string") {
-					const rawEntryJson = JSON.stringify(rawEntry);
-					stubEntry = makeOversizedEntryStub(
-						rawEntry.id,
-						rawEntry.type,
-						typeof rawEntry.parentId === "string" ? rawEntry.parentId : null,
-						rawEntryJson,
-						Buffer.byteLength(rawEntryJson, "utf8"),
-					);
+					stubEntry = toWireSessionEntry({
+						...rawEntry,
+						id: rawEntry.id,
+						type: rawEntry.type,
+						parentId: typeof rawEntry.parentId === "string" ? rawEntry.parentId : null,
+					});
 				}
 				const rawMsg = safeEvent.message && typeof safeEvent.message === "object"
 					? (safeEvent.message as { role?: unknown })
@@ -3069,6 +3473,21 @@ export class AgentManager {
 		const normalizedLanguage = normalizeAgentLanguage(params.language);
 		if (normalizedLanguage) session.initialLanguage = normalizedLanguage;
 		if (setup.botMetadata) session.botMetadata = setup.botMetadata;
+		const initialMessageId = params.initialPrompt?.messageId;
+		const spawnRememberEntry: RememberedMessageEntry | undefined = initialMessageId
+			? {
+					id: initialMessageId,
+					response: { command: "prompt" },
+					spawn: {
+						...(params.clientNonce ? { clientNonce: params.clientNonce } : {}),
+						...(attached ? { attached: true } : {}),
+						promptAccepted: true,
+					},
+				}
+			: undefined;
+		if (deferHydration && spawnRememberEntry) {
+			this.#rememberMessage(session, spawnRememberEntry);
+		}
 		this.#sessions.set(setup.agentId, session);
 		this.#recordSessionLink(session, setup.sessionId);
 		if (attached && peer) session.attachments.add(peer);
@@ -3103,14 +3522,34 @@ export class AgentManager {
 			};
 		}
 
+		let resolveInitialCmd: ((value: { response: AgentCommandResponse; agent?: AgentInfo }) => void) | undefined;
+		let rejectInitialCmd: ((error: unknown) => void) | undefined;
+		if (initialMessageId) {
+			const cmdPromise = new Promise<{ response: AgentCommandResponse; agent?: AgentInfo }>((res, rej) => {
+				resolveInitialCmd = res;
+				rejectInitialCmd = rej;
+			});
+			// Prevent unhandled rejection when no concurrent `agent.command` is awaiting this promise.
+			cmdPromise.catch(() => {});
+			session.inFlightMessages.set(initialMessageId, cmdPromise);
+		}
+
 		try {
 			await this.#ensureHydrated(session, hydrateOpts);
 		} catch (error) {
+			if (initialMessageId) session.inFlightMessages.delete(initialMessageId);
 			if (error instanceof NodeError && error.code === "busy_queued") {
+				if (spawnRememberEntry) {
+					this.#rememberMessage(session, spawnRememberEntry);
+					this.#persistSessionNow(session);
+				}
+				rejectInitialCmd?.(error);
 				broadcastCreated(this.#info(session));
 				throw error;
 			}
+			rejectInitialCmd?.(error);
 			this.#sessions.delete(setup.agentId);
+			this.#options.review?.release(setup.agentId);
 			this.#bySessionId.delete(setup.sessionId);
 			this.#sessionIndex.delete(setup.sessionId);
 			this.#markSessionDeleted(setup.agentId);
@@ -3118,6 +3557,13 @@ export class AgentManager {
 			setup.onFailCleanup?.();
 			this.#flushDirtyCatalog();
 			throw error;
+		}
+
+		if (spawnRememberEntry && initialMessageId) {
+			this.#rememberMessage(session, spawnRememberEntry);
+			this.#persistSessionNow(session);
+			session.inFlightMessages.delete(initialMessageId);
+			resolveInitialCmd?.(this.#commandReply(session, spawnRememberEntry.response));
 		}
 
 		const info = this.#info(session);
@@ -3155,47 +3601,49 @@ export class AgentManager {
 				allowManagedBotWorkspace: true,
 			});
 		}
+		const spawnScope = { kind: "agent" as const };
+		const joined = this.#joinExistingSpawn(peer, spawnScope, base);
+		if (joined) return await joined;
 		const resolvedAgentId = base.agentId ?? newId();
-		if (base.agentId && this.#sessions.has(base.agentId)) {
-			throw new NodeError("conflict", `agent ${base.agentId} already exists`);
-		}
 		if (this.#interactiveCatalogCount() >= this.maxCatalogAgents) {
 			throw new NodeError("limit", `at most ${this.maxCatalogAgents} catalog agents`);
 		}
-		const cwd = profile.cwd;
-		assertAllowedNodePath(cwd, {
-			nodeHome: this.#options.paths.home,
-			uploadsDir: this.#options.paths.uploads,
-			...(this.#options.userHome ? { userHome: this.#options.userHome } : {}),
-		});
-		let stat;
-		try {
-			stat = statSync(cwd);
-		} catch {
-			throw new NodeError("not_found", `no directory ${cwd}`);
-		}
-		if (!stat.isDirectory()) throw new NodeError("not_a_directory", `${cwd} is not a directory`);
+		return await this.#runReservedSpawn(resolvedAgentId, spawnScope, base.initialPrompt?.messageId, async () => {
+			const cwd = profile.cwd;
+			assertAllowedNodePath(cwd, {
+				nodeHome: this.#options.paths.home,
+				uploadsDir: this.#options.paths.uploads,
+				...(this.#options.userHome ? { userHome: this.#options.userHome } : {}),
+			});
+			let stat;
+			try {
+				stat = statSync(cwd);
+			} catch {
+				throw new NodeError("not_found", `no directory ${cwd}`);
+			}
+			if (!stat.isDirectory()) throw new NodeError("not_a_directory", `${cwd} is not a directory`);
 
-		const realCwd = safeRealpath(cwd);
+			const realCwd = safeRealpath(cwd);
 
-		const project = await resolveDirectoryProjectIdentity(realCwd, this.#nodeId());
-		return this.#spawnSession(
-			peer,
-			{
-				kind: "agent",
-				agentId: resolvedAgentId,
-				sessionId: `sess_${randomBytes(12).toString("hex")}`,
-				cwd,
-				realCwd,
-				placed: this.#options.place(realCwd),
-				extraRecord: {
-					projectKey: project.projectKey,
-					projectName: project.projectName,
-					projectRoot: project.projectRoot,
+			const project = await resolveDirectoryProjectIdentity(realCwd, this.#nodeId());
+			return this.#spawnSession(
+				peer,
+				{
+					kind: "agent",
+					agentId: resolvedAgentId,
+					sessionId: `sess_${randomBytes(12).toString("hex")}`,
+					cwd,
+					realCwd,
+					placed: this.#options.place(realCwd),
+					extraRecord: {
+						projectKey: project.projectKey,
+						projectName: project.projectName,
+						projectRoot: project.projectRoot,
+					},
 				},
-			},
-			base,
-		);
+				base,
+			);
+		});
 	}
 
 	/** Spawns a managed `"bot"` Pi RPC session with `resolveBotManifest` and `BotHostBridge` injected. */
@@ -3223,55 +3671,57 @@ export class AgentManager {
 			deferHydration?: boolean;
 		},
 	): Promise<Results["agent.spawn"]> {
+		const spawnScope = { kind: "bot" as const, botId: params.botId };
+		const joined = this.#joinExistingSpawn(peer, spawnScope, params);
+		if (joined) return await joined;
 		const resolvedAgentId = params.agentId ?? newId();
-		if (params.agentId && this.#sessions.has(params.agentId)) {
-			throw new NodeError("conflict", `agent ${params.agentId} already exists`);
-		}
 		const resolvedTriggerKind = params.botTriggerKind ?? params.botMetadata.triggerKind;
 		const isAutoBot = resolvedTriggerKind !== undefined && resolvedTriggerKind !== "chat";
 		if (!isAutoBot && this.#interactiveCatalogCount() >= this.maxCatalogAgents) {
 			throw new NodeError("limit", `at most ${this.maxCatalogAgents} catalog agents`);
 		}
-		if (!params.allowManagedBotWorkspace) {
-			assertAllowedNodePath(params.cwd, {
-				nodeHome: this.#options.paths.home,
-				uploadsDir: this.#options.paths.uploads,
-				...(this.#options.userHome ? { userHome: this.#options.userHome } : {}),
-			});
-		} else if (!existsSync(params.cwd)) {
-			mkdirSync(params.cwd, { recursive: true, mode: 0o700 });
-			chmodSync(params.cwd, 0o700);
-		}
-		let stat;
-		try {
-			stat = statSync(params.cwd);
-		} catch {
-			throw new NodeError("not_found", `no directory ${params.cwd}`);
-		}
-		if (!stat.isDirectory()) throw new NodeError("not_a_directory", `${params.cwd} is not a directory`);
+		return await this.#runReservedSpawn(resolvedAgentId, spawnScope, params.initialPrompt?.messageId, async () => {
+			if (!params.allowManagedBotWorkspace) {
+				assertAllowedNodePath(params.cwd, {
+					nodeHome: this.#options.paths.home,
+					uploadsDir: this.#options.paths.uploads,
+					...(this.#options.userHome ? { userHome: this.#options.userHome } : {}),
+				});
+			} else if (!existsSync(params.cwd)) {
+				mkdirSync(params.cwd, { recursive: true, mode: 0o700 });
+				chmodSync(params.cwd, 0o700);
+			}
+			let stat;
+			try {
+				stat = statSync(params.cwd);
+			} catch {
+				throw new NodeError("not_found", `no directory ${params.cwd}`);
+			}
+			if (!stat.isDirectory()) throw new NodeError("not_a_directory", `${params.cwd} is not a directory`);
 
-		const realCwd = safeRealpath(params.cwd);
-		return this.#spawnSession(
-			peer,
-			{
-				kind: "bot",
-				agentId: resolvedAgentId,
-				sessionId: `sess_${randomBytes(12).toString("hex")}`,
-				cwd: params.cwd,
-				realCwd,
-				placed: undefined,
-				extraRecord: {
-					botId: params.botId,
-					botPermissionMode: params.botPermissionMode,
-					botTriggerKind: resolvedTriggerKind,
-					...(params.botTools ? { botTools: { ...params.botTools } } : {}),
+			const realCwd = safeRealpath(params.cwd);
+			return this.#spawnSession(
+				peer,
+				{
+					kind: "bot",
+					agentId: resolvedAgentId,
+					sessionId: `sess_${randomBytes(12).toString("hex")}`,
+					cwd: params.cwd,
+					realCwd,
+					placed: undefined,
+					extraRecord: {
+						botId: params.botId,
+						botPermissionMode: params.botPermissionMode,
+						botTriggerKind: resolvedTriggerKind,
+						...(params.botTools ? { botTools: { ...params.botTools } } : {}),
+					},
+					botMetadata: params.botMetadata,
+					...(params.botTools ? { botTools: params.botTools } : {}),
+					...(params.maxTurns ? { maxTurns: params.maxTurns } : {}),
 				},
-				botMetadata: params.botMetadata,
-				...(params.botTools ? { botTools: params.botTools } : {}),
-				...(params.maxTurns ? { maxTurns: params.maxTurns } : {}),
-			},
-			params,
-		);
+				params,
+			);
+		});
 	}
 
 	/**
@@ -3286,6 +3736,7 @@ export class AgentManager {
 			this.#disposed ||
 			session.record.archived ||
 			session.record.runState !== "hibernated" ||
+			session.interruptedByRestart ||
 			session.evictPromise
 		) {
 			return { status: "skipped_state", agentId };
@@ -3363,7 +3814,7 @@ export class AgentManager {
 					entries: [],
 					hasMoreBefore: false,
 					resync: false,
-					runState: session.record.runState,
+					runState: this.#shownState(session),
 					pendingRequests,
 					...(agent ? { agent } : {}),
 					...(availableCommands ? { availableCommands } : {}),
@@ -3476,7 +3927,7 @@ export class AgentManager {
 			entries,
 			hasMoreBefore,
 			resync,
-			runState: session.record.runState,
+			runState: this.#shownState(session),
 			pendingRequests,
 			...(finalMeta.agent ? { agent: finalMeta.agent } : {}),
 			...(finalMeta.availableCommands ? { availableCommands: finalMeta.availableCommands } : {}),
@@ -3679,8 +4130,45 @@ export class AgentManager {
 		}
 	}
 
+	/** A command from an app, so the act of the owner. Other agents and the daemon itself wake a worker by other ways. */
 	async command(agentId: string, command: AgentCommand): Promise<{ response: AgentCommandResponse; agent?: AgentInfo }> {
 		const session = this.#requireAgent(agentId);
+		const messageId =
+			(command.type === "prompt" || command.type === "steer" || command.type === "follow_up") && command.messageId
+				? command.messageId
+				: undefined;
+		if (messageId) {
+			const remembered = session.rememberedMessages.get(messageId);
+			if (remembered) {
+				return this.#commandReply(session, remembered.response);
+			}
+			const inFlight = session.inFlightMessages.get(messageId);
+			if (inFlight) {
+				const res = await inFlight;
+				return this.#sessions.has(agentId) ? this.#commandReply(session, res.response) : res;
+			}
+			let runPromise!: Promise<{ response: AgentCommandResponse; agent?: AgentInfo }>;
+			runPromise = (async () => {
+				try {
+					return await this.#executeCommand(agentId, session, command, messageId);
+				} finally {
+					if (session.inFlightMessages.get(messageId) === runPromise) {
+						session.inFlightMessages.delete(messageId);
+					}
+				}
+			})();
+			session.inFlightMessages.set(messageId, runPromise);
+			return await runPromise;
+		}
+		return await this.#executeCommand(agentId, session, command, undefined);
+	}
+
+	async #executeCommand(
+		agentId: string,
+		session: ManagedSession,
+		command: AgentCommand,
+		messageId: string | undefined,
+	): Promise<{ response: AgentCommandResponse; agent?: AgentInfo }> {
 		session.cancelled = false;
 		const isConfigCommand =
 			command.type === "set_model" || command.type === "set_thinking_level" || command.type === "set_service_tier";
@@ -3770,15 +4258,51 @@ export class AgentManager {
 		if (!worker) throw new NodeError("exited", `agent ${agentId} worker is not running`);
 		worker.prewarmedOnly = false;
 
-		const response = await this.#sendWorkerRequest<AgentCommandResponse>(
-			worker,
-			"cmd",
-			(reqId) => ({ type: "command", reqId, command }),
-			{ command: command.type, timeoutError: `agent command ${command.type} timed out` },
-		);
-		const responseBytes = utf8Length(JSON.stringify(response));
-		const maxAgentBytes = Math.max(2_048, MAX_AGENT_REPLY_WIRE_BYTES - REPLY_WRAPPER_OVERHEAD_BYTES - responseBytes - 64);
-		return { response, agent: compactAgentInfo(this.#info(session), maxAgentBytes) };
+		// What the owner writes, Continue among it, ends an interruption; a setting or an abort does not. A new session
+		// does, too, but only once it has begun: an extension may refuse it.
+		const before = session.interruptedByRestart;
+		const ended =
+			command.type === "prompt" || command.type === "steer" || command.type === "follow_up" ? session.interruptedByRestart : undefined;
+		if (ended) {
+			session.interruptedByRestart = undefined;
+			this.#markSessionDirty(agentId);
+		}
+		let response: AgentCommandResponse;
+		try {
+			response = await this.#sendWorkerRequest<AgentCommandResponse>(
+				worker,
+				"cmd",
+				(reqId) => ({ type: "command", reqId, command }),
+				{ command: command.type, timeoutError: `agent command ${command.type} timed out` },
+			);
+		} catch (error) {
+			// The words did not arrive. A stop of the daemon meanwhile has written a newer interruption, which stays.
+			if (ended && !session.interruptedByRestart) {
+				session.interruptedByRestart = ended;
+				this.#markSessionDirty(agentId);
+				if (!this.#disposed) {
+					this.#flushDirtyCatalog();
+					this.#broadcastStatus(session);
+				}
+			}
+			throw error;
+		}
+		const left = command.type === "new_session" && response.data?.cancelled === false && before !== undefined;
+		// A stop of the daemon meanwhile has written a newer one, which stays.
+		if (left && session.interruptedByRestart === before) {
+			session.interruptedByRestart = undefined;
+			this.#markSessionDirty(agentId);
+		}
+		if (messageId) {
+			this.#rememberMessage(session, { id: messageId, response });
+			this.#persistSessionNow(session);
+		} else if (ended || left) {
+			this.#flushDirtyCatalog();
+		}
+		if (ended || left) {
+			this.#broadcastStatus(session);
+		}
+		return this.#commandReply(session, response);
 	}
 
 	respond(agentId: string, requestId: string, response: AgentUIResponse): AgentInfo {
@@ -3791,6 +4315,23 @@ export class AgentManager {
 		const info = this.#info(session);
 		this.#options.broadcast({ type: "agent.status", agent: info });
 		return info;
+	}
+
+	/** The owner has seen the interruption and wants nothing done: the agent then sleeps like a finished one. */
+	dismissInterruption(agentId: string): AgentInfo {
+		const session = this.#requireAgent(agentId);
+		// Gone already when another window was faster.
+		if (session.interruptedByRestart) {
+			session.interruptedByRestart = undefined;
+			if (session.record.runState === "interrupted") {
+				session.record.runState = "hibernated";
+				session.exited = undefined;
+			}
+			this.#persistSessionNow(session);
+			this.#broadcastStatus(session);
+			this.#options.onChanged?.();
+		}
+		return this.#info(session);
 	}
 
 	async archive(params: { agentId: string; archived: boolean; pinned?: boolean }): Promise<AgentInfo> {
@@ -3887,6 +4428,8 @@ export class AgentManager {
 				pinned: false,
 				generation: 0,
 				leafId: null,
+				// The server remembers how far the owner has read, so the count must go on where it was.
+				...this.#storedTurns(agentId),
 				sessionFile,
 				...(project ? { projectKey: project.projectKey, projectName: project.projectName, projectRoot: project.projectRoot } : {}),
 				createdAt: now,
@@ -4029,6 +4572,7 @@ export class AgentManager {
 					removedConversationDirs.add(session.record.cwd);
 				}
 				this.#sessions.delete(session.record.agentId);
+				this.#options.review?.release(session.record.agentId);
 				this.#markSessionDeleted(session.record.agentId);
 				this.#options.broadcast({ type: "agent.removed", agentId: session.record.agentId });
 				this.#options.relayBridge?.onAgentRemoved?.(session.record.agentId);
@@ -4189,6 +4733,21 @@ export class AgentManager {
 
 	async shutdown(): Promise<void> {
 		this.#disposed = true;
+		// First, and on the disk at once: the workers get 3 s to go, and an upgrade may kill the daemon before that.
+		const now = Date.now();
+		const cutOff: ManagedSession[] = [];
+		for (const session of this.#sessions.values()) {
+			const { runState } = session.record;
+			const background = (session.worker?.activeDescendants ?? 0) > 0;
+			if (isAutomatedBotRecord(session.record) || !(CUT_OFF_STATES.has(runState) || (background && runState !== "interrupted"))) continue;
+			const request = session.pendingRequests.values().next().value;
+			this.#markCutOff(session, runState, request && waitingLine(request), now);
+			this.#markSessionDirty(session.record.agentId);
+			cutOff.push(session);
+		}
+		this.#nameRestart(cutOff);
+		this.#flushDirtyCatalog();
+		for (const session of cutOff) this.#broadcastStatus(session);
 		for (const q of this.#hydrationQueue.splice(0)) {
 			q.reject(new NodeError("exited", "daemon shutting down"));
 		}

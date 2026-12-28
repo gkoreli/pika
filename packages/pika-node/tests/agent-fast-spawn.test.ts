@@ -26,7 +26,7 @@ import {
 } from "../src/agent-host.ts";
 import { Daemon } from "../src/daemon.ts";
 import { NODE_DB_SCHEMA_VERSION, openNodeDb } from "../src/node-db.ts";
-import { LSP_ENABLED, LSP_PLATFORM_SUPPORTED, projectCapabilities } from "../src/paths.ts";
+import { LATEX_SUPPORTED, LSP_ENABLED, LSP_PLATFORM_SUPPORTED, projectCapabilities } from "../src/paths.ts";
 import {
 	createDaemonTestEnv,
 	readSessionRows,
@@ -80,13 +80,13 @@ describe("Phase 4 agent.fast_spawn, atomic_config, non-blocking maintenance, and
 			| undefined;
 		expect(welcome?.protocolVersion).toBe(PROTOCOL_VERSION);
 		expect(PROTOCOL_VERSION).toBe(1);
-		expect(welcome?.capabilities).toEqual(projectCapabilities(CAPABILITIES, LSP_ENABLED && LSP_PLATFORM_SUPPORTED));
+		expect(welcome?.capabilities).toEqual([...projectCapabilities(CAPABILITIES, LSP_ENABLED && LSP_PLATFORM_SUPPORTED), ...(LATEX_SUPPORTED ? ["latex", "latex-folder"] : [])]);
 		expect(welcome?.capabilities).toContain("agent");
 
 		// Explicit `enableLsp: false` cleanly omits `"lsp"` while keeping all other capabilities intact.
 		const noLspDaemon = new Daemon({ paths: env.home, enableLsp: false });
 		try {
-			expect(noLspDaemon.welcome().capabilities).toEqual(projectCapabilities(CAPABILITIES, false));
+			expect(noLspDaemon.welcome().capabilities).toEqual([...projectCapabilities(CAPABILITIES, false), ...(LATEX_SUPPORTED ? ["latex", "latex-folder"] : [])]);
 			expect(noLspDaemon.welcome().capabilities).not.toContain("lsp");
 		} finally {
 			await noLspDaemon.shutdown();

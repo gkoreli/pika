@@ -21,6 +21,7 @@ import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { gzip } from "node:zlib";
 import type { DaemonIngestIpcBridge, DaemonIngestStatus } from "@pika/agent-modules/host-context";
+import { redactPairLinks, redactPairLinksBytes } from "@pika/protocol/protocol";
 import { VERSION } from "./paths.ts";
 import type { ServerConfig } from "./store.ts";
 
@@ -75,6 +76,8 @@ export interface StageLineRequest {
 	offset: number;
 	path: string;
 	rawBytes: number;
+	/** Redacted UTF-8 wire bytes ready to upload; when present, sent directly instead of raw disk bytes. */
+	body?: Buffer;
 }
 
 export interface IngestTransport {
@@ -143,7 +146,7 @@ interface Stream {
 }
 
 interface BatchStream extends IngestStreamWire {
-	pendingStage?: { path: string; offset: number; rawBytes: number };
+	pendingStage?: { path: string; diskOffset: number; diskBytes: number };
 	docHashes?: { goal?: string; plan?: string };
 }
 
@@ -152,6 +155,15 @@ interface Batch {
 	ends: Map<string, number>;
 	units: number;
 	first?: { key: string; offset: number; hasDocsOnly?: boolean };
+}
+
+/**
+ * Scrubs pair links directly on a raw staged line slice; `redactPairLinksBytes` preserves exact
+ * byte length so `body.length === rawSlice.length` even on invalid UTF-8 slices.
+ */
+function scrubStagedSliceSameBytes(rawSlice: Buffer): Buffer {
+	const scrubbed = redactPairLinksBytes(rawSlice);
+	return scrubbed === rawSlice ? rawSlice : Buffer.from(scrubbed.buffer, scrubbed.byteOffset, scrubbed.byteLength);
 }
 
 type Outcome = "progress" | "retry" | "stop";
@@ -717,11 +729,12 @@ export class IngestService {
 				};
 				continue;
 			}
-			const content = await readFile(filePath, "utf8").catch(() => undefined);
-			if (content === undefined) {
+			const rawContent = await readFile(filePath, "utf8").catch(() => undefined);
+			if (rawContent === undefined) {
 				delete docStats[field];
 				continue;
 			}
+			const content = redactPairLinks(rawContent);
 			const byteLen = Buffer.byteLength(content, "utf8");
 			if (byteLen > MAX_INLINE_HERDER_DOC_BYTES) {
 				if (!this.#parked.has(parkName)) {
@@ -817,6 +830,25 @@ export class IngestService {
 					this.#noteError(errorText(error));
 				}
 			}));
+	}
+
+	/** Whether the server has acknowledged all of a session's file. It waits for that, but no longer than `ms`. */
+	async waitUploaded(sessionId: string, ms: number): Promise<boolean> {
+		const deadline = Date.now() + ms;
+		const key = `session:${sessionId}`;
+		await this.ready;
+		for (;;) {
+			const state = this.#streams.get(key)?.state ?? (await this.store.findStream(key));
+			if (state?.stopped) return false;
+			if (state && state.length > 0) {
+				const info = await stat(state.path).catch(ignoreMissing);
+				// Without its file nothing more of it can come.
+				if (!info || state.length >= info.size) return true;
+			}
+			if (this.#closed || this.isHalted || Date.now() >= deadline) return false;
+			this.poke(0);
+			await new Promise((resolve) => setTimeout(resolve, 100).unref());
+		}
 	}
 
 	async drain(ms: number): Promise<void> {
@@ -919,12 +951,12 @@ export class IngestService {
 			let docHashes: { goal?: string; plan?: string } | undefined;
 			let extraBytes = 0;
 			if (stream.pendingDocs?.goal && stream.pendingDocs.goal.sha256 !== acked.goal) {
-				goalMd = stream.pendingDocs.goal.content;
+				goalMd = redactPairLinks(stream.pendingDocs.goal.content);
 				docHashes = { ...docHashes, goal: stream.pendingDocs.goal.sha256 };
 				extraBytes += jsonBytes(goalMd) + 16;
 			}
 			if (stream.pendingDocs?.plan && stream.pendingDocs.plan.sha256 !== acked.plan) {
-				planMd = stream.pendingDocs.plan.content;
+				planMd = redactPairLinks(stream.pendingDocs.plan.content);
 				docHashes = { ...docHashes, plan: stream.pendingDocs.plan.sha256 };
 				extraBytes += jsonBytes(planMd) + 16;
 			}
@@ -933,7 +965,7 @@ export class IngestService {
 
 		const pushStream = (
 			stream: Stream,
-			to: number,
+			end: number,
 			sentBytes: number,
 			units: number,
 			fields: Pick<BatchStream, "lines" | "pendingStage">,
@@ -951,7 +983,7 @@ export class IngestService {
 				...(docs.planMd !== undefined ? { planMd: docs.planMd } : {}),
 				...(docs.docHashes ? { docHashes: docs.docHashes } : {}),
 			});
-			batch.ends.set(state.key, to);
+			batch.ends.set(state.key, end);
 			const hasDocsOnly = fields.lines.length === 0 && !fields.pendingStage && Boolean(docs.docHashes);
 			add(sentBytes, { key: state.key, offset: state.length, ...(hasDocsOnly ? { hasDocsOnly: true } : {}) }, units);
 		};
@@ -1027,7 +1059,14 @@ export class IngestService {
 							state.length + measured.totalBytes,
 							overhead + 256,
 							1,
-							{ lines: [], pendingStage: { path: state.path, offset: state.length, rawBytes: measured.totalBytes } },
+							{
+								lines: [],
+								pendingStage: {
+									path: state.path,
+									diskOffset: state.length,
+									diskBytes: measured.totalBytes,
+								},
+							},
 							docs,
 						);
 					return;
@@ -1053,14 +1092,15 @@ export class IngestService {
 			const taken: string[] = [];
 			let end = state.length;
 			let bytes = overhead;
-			for (const line of lines) {
-				const lineBytes = jsonBytes(line) + 1;
+			for (const rawLine of lines) {
+				const scrubbed = redactPairLinks(rawLine);
+				const lineBytes = jsonBytes(scrubbed) + 1;
 				if (!room(bytes + lineBytes) || batch.units + taken.length >= this.#maxUnits || (this.#oneItem && taken.length)) {
 					break;
 				}
-				taken.push(line);
+				taken.push(scrubbed);
 				bytes += lineBytes;
-				end += Buffer.byteLength(line, "utf8") + 1;
+				end += Buffer.byteLength(rawLine, "utf8") + 1;
 			}
 			if (taken.length) {
 				pushStream(stream, end, bytes, taken.length, { lines: taken }, docs);
@@ -1068,17 +1108,25 @@ export class IngestService {
 			}
 			const first = lines[0];
 			if (first !== undefined) {
-				const firstJsonBytes = overhead + jsonBytes(first) + 1;
+				const scrubbedFirst = redactPairLinks(first);
+				const firstJsonBytes = overhead + jsonBytes(scrubbedFirst) + 1;
 				if (BATCH_OVERHEAD + firstJsonBytes > MAX_BATCH_BYTES) {
-					const wireBytes = Buffer.byteLength(first, "utf8") + 1;
-					if (wireBytes <= maxStaged) {
+					const diskBytes = Buffer.byteLength(first, "utf8") + 1;
+					if (diskBytes <= maxStaged) {
 						solo ??= async () =>
 							pushStream(
 								stream,
-								state.length + wireBytes,
+								state.length + diskBytes,
 								overhead + 256,
 								1,
-								{ lines: [], pendingStage: { path: state.path, offset: state.length, rawBytes: wireBytes } },
+								{
+									lines: [],
+									pendingStage: {
+										path: state.path,
+										diskOffset: state.length,
+										diskBytes,
+									},
+								},
 								docs,
 							);
 					} else {
@@ -1097,7 +1145,7 @@ export class IngestService {
 							state.length + Buffer.byteLength(first, "utf8") + 1,
 							firstJsonBytes,
 							1,
-							{ lines: [first] },
+							{ lines: [scrubbedFirst] },
 							docs,
 						);
 					return;
@@ -1194,6 +1242,25 @@ export class IngestService {
 
 	#putStageLine(req: StageLineRequest): Promise<{ status: number; text: string; computedSha256?: string }> {
 		if (this.#options.transport) return this.#options.transport.stageLine(req);
+		if (req.body !== undefined) {
+			const digest = createHash("sha256").update(req.body).digest("hex");
+			return this.#httpSend({
+				url: `${req.url.replace(/\/+$/, "")}/api/node/ingest/stage-line`,
+				method: "PUT",
+				headers: {
+					Authorization: `Bearer ${req.token}`,
+					"Content-Type": "application/octet-stream",
+					"Content-Length": req.body.length,
+					"X-Pika-Stream-Key": req.streamKey,
+					"X-Pika-Offset": String(req.offset),
+				},
+				onEnd: () => digest,
+				write: (request) => {
+					request.end(req.body);
+					return undefined;
+				},
+			});
+		}
 		const hash = createHash("sha256");
 		let digested = false;
 		return this.#httpSend({
@@ -1227,6 +1294,24 @@ export class IngestService {
 		});
 	}
 
+	async #readScrubbedStagedSlice(path: string, offset: number, diskBytes: number): Promise<Buffer> {
+		const handle = await open(path, "r");
+		try {
+			const rawBuf = Buffer.allocUnsafe(diskBytes);
+			let filled = 0;
+			while (filled < diskBytes) {
+				const { bytesRead } = await handle.read(rawBuf, filled, diskBytes - filled, offset + filled);
+				if (bytesRead <= 0) break;
+				filled += bytesRead;
+			}
+			const slice = filled === diskBytes ? rawBuf : rawBuf.subarray(0, filled);
+			// Scrub directly on raw bytes and preserve exact byte length via trailing spaces before `\n`.
+			return scrubStagedSliceSameBytes(slice);
+		} finally {
+			await handle.close();
+		}
+	}
+
 	async #stageStream(server: ServerConfig, stream: BatchStream): Promise<Outcome | undefined> {
 		const pending = stream.pendingStage!;
 		const cacheKey = `${stream.key}:${stream.offset}`;
@@ -1234,13 +1319,15 @@ export class IngestService {
 		if (!staged) {
 			let res: { status: number; text: string; computedSha256?: string };
 			try {
+				const body = await this.#readScrubbedStagedSlice(pending.path, pending.diskOffset, pending.diskBytes);
 				res = await this.#putStageLine({
 					url: server.url,
 					token: server.credential,
 					streamKey: stream.key,
-					offset: stream.offset,
+					offset: pending.diskOffset,
 					path: pending.path,
-					rawBytes: pending.rawBytes,
+					rawBytes: body.length,
+					body,
 				});
 			} catch (error) {
 				return this.#closed ? "stop" : this.#retryError(`stage-line failed: ${errorText(error)}`);
@@ -1269,7 +1356,7 @@ export class IngestService {
 							if (!info) return "progress";
 							const measured = await measureNextLine(target.state.path, target.state.length, info.size, maxStaged);
 							if (measured.kind === "incomplete") return "progress";
-							if (measured.kind === "line" && measured.totalBytes !== pending.rawBytes) {
+							if (measured.kind === "line" && measured.totalBytes !== pending.diskBytes) {
 								return "progress";
 							}
 						}
@@ -1518,9 +1605,9 @@ export class IngestService {
 			this.#strikes.delete(`line:${item.key}:${item.offset}`);
 			this.#stagedCache.delete(`${item.key}:${item.offset}`);
 			const reported = lengths[item.key]?.length;
-			const length = typeof reported === "number" ? reported : batch.ends.get(item.key)!;
-			if (length !== stream.state.length) progressed = true;
-			stream.state.length = length;
+			const end = typeof reported === "number" ? reported : batch.ends.get(item.key)!;
+			if (end !== stream.state.length) progressed = true;
+			stream.state.length = end;
 			stream.lastActivityAt = Date.now();
 			stream.gapRetries = 0;
 			stream.stagedRetries = 0;

@@ -412,7 +412,7 @@ describe("ModelsManager", () => {
 		const status = await models.status();
 		const openaiStatus = status.providers.find((p) => p.providerId === "openai");
 		expect(openaiStatus?.models).toEqual([
-			{ id: "gpt-4.1", name: "GPT-4.1", reasoning: false, contextWindow: 1_047_576 },
+			{ id: "gpt-4.1", name: "GPT-4.1", reasoning: false, thinkingLevels: ["off"], contextWindow: 1_047_576 },
 			{ id: "bad-zero-ctx", name: "Zero Ctx" },
 		]);
 
@@ -430,7 +430,7 @@ describe("ModelsManager", () => {
 			expect(Object.keys(provider).sort()).toEqual(["configured", "models", "name", "providerId"]);
 		}
 		expect(catalog.providers[0]?.models).toEqual([
-			{ id: "claude-sonnet-4-5", name: "Claude Sonnet 4.5", reasoning: true, contextWindow: 200_000 },
+			{ id: "claude-sonnet-4-5", name: "Claude Sonnet 4.5", reasoning: true, thinkingLevels: ["off", "minimal", "low", "medium", "high"], contextWindow: 200_000 },
 		]);
 		expect(JSON.stringify(catalog)).not.toContain("secret-should-never-appear-in-catalog");
 		expect(JSON.stringify(catalog)).not.toContain("authTypes");

@@ -10,6 +10,7 @@
  *   events with per-session coalescing (~1 s) and immediate flush on hibernate/shutdown.
  * - Unsubscribes room wakeups on `agent.archive({ archived: true })` unless `pinned === true`.
  */
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
 import type { DaemonAgentHttpResponse } from "@pika/agent-modules/host-context";
@@ -38,6 +39,8 @@ export const BOARD_UPDATE_THROTTLE_MS = 1_000;
 const MAX_CHATROOM_SENDER_CHARS = 128;
 const MAX_CHATROOM_PREVIEW_CHARS = 160;
 const MANAGED_ROOM_RE = /^#?(?:ws|proj)-/i;
+/** `clientId` of a bot's post: the server answers `sent` only to a post that has one. */
+const BOT_POST_PREFIX = "bot-room-";
 const TERMINAL_WS_CODES = new Set([4401, 4403, 4410]);
 
 function clampUtf8(text: string, maxBytes: number): string {
@@ -1116,6 +1119,7 @@ export class RelayV2Client {
 	sendRoomMessage(params: { fromSessionId: string; room: string; text: string; replyTo?: string }): boolean {
 		return this.sendRaw({
 			type: "send",
+			clientId: `${BOT_POST_PREFIX}${randomUUID()}`,
 			fromSessionId: params.fromSessionId,
 			room: params.room,
 			text: params.text,
@@ -1139,6 +1143,10 @@ export class RelayV2Client {
 			return;
 		}
 		if (frame.type === "session.upsert.ok" || frame.type === "session.remove.ok") {
+			return;
+		}
+		if (frame.type === "sent" && typeof frame.clientId === "string" && frame.clientId.startsWith(BOT_POST_PREFIX)) {
+			if (frame.status === "rejected") this.#log(`relay: the server refused a post of a bot to a room: ${String(frame.reason)}`);
 			return;
 		}
 		if (frame.type !== "message" && frame.type !== "deliver") {
