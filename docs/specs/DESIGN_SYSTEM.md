@@ -1,167 +1,200 @@
-# Pika Design System — Graphite Flat Compact
+# Design of the web interface
 
-Single canonical visual language for Pika across Workspace (`Agent`, `Code`, `Writing`, `Browser`, `Desktop`, `Conversations`, `Chatrooms`), Archive/Trace, Settings, Dialogs, and Desktop chrome.
+These are the decisions that the code does not show, or that are easy to get wrong.
+They hold for the whole app in the browser and on the desktop. The documentation site has its own, [DESIGN.md](DESIGN.md).
+Exact values are in `apps/web/src/styles.css`. Protocols and engines are in [NODE.md](NODE.md) and [SPEC.md](SPEC.md).
 
-Architecture and interaction workflows live in [DESIGN.workspace.v2.md](DESIGN.workspace.v2.md) and [DESIGN.workspace.md](DESIGN.workspace.md). All **visual tokens, surface ownership rules, typography, radii, elevation, and component primitives** are governed here and enforced by `tests/design-system-gate.test.ts` (`pnpm run test:gates`).
+## Principles
 
----
+- The work fills the window. Panes lie flat beside each other, parted by one thin line.
+- No box in a box. Rows, buttons and badges inside a pane have no border of their own.
+- The interface is neutral. Colour says a state, never decoration. Logos, signs of file types and charts are the exceptions.
+- Every fact has one home. Do not show it a second time because there is room.
+- Nothing moves under the pointer, and nothing moves while the owner writes or drags.
+- What cannot apply is left out. A control stays disabled only when its reason teaches something, and then it says the reason.
+- Errors say what happened, in the place where it happened. Never open something blank instead.
+- One filled button on a screen at most: the decision that is due now. `Send` does not count.
 
-## 1. Visual Identity
+## Scales and colours
 
-- **Palette Temperature — Subtle Warm Graphite:** Eliminates cold blue-slate sterility while staying strictly neutral enough for Monaco syntax highlighting, ANSI terminals, Diff greens/reds, and macOS native chrome.
-- **Flat Tiled Architecture (Zero Boxed Cards):** Full-bleed edge-to-edge split panes (`0px` outer panes separated by crisp 1px hairlines) and symmetrical recessed side rails (left sidebar + optional right Inspector rail using identical `bg-sidebar` material and 1px border hairlines).
-- **95% Monochrome Accent:** Primary CTAs, active selections, and focus rings use high-contrast Graphite Ink (`#1c1b1a` light / `#f5f4ef` dark). Decorative brand purple/blue fills are retired.
-- **Color Means State:** Saturated hue is reserved exclusively for real semantic state (`blue` running, `green` online/done, `amber` needs approval/attention, `red` error/destructive) and Trace record-kind / model badges.
-- **Borderless Interior Discipline:** Outer containers carry a single clean 1px border; interior controls, toolbar buttons, list rows, and badges default to **borderless** surfaces separated by whitespace and whisper-light hover/active fills (`bg-hover` / `bg-soft`). Never build box-in-box wireframes or stack borders inside borders.
-- **Compact High-Density Layout:** `28px` standard control and nav-row height, `44px` calm top chrome strip, tight vertical rhythm, crisp scannable metadata with tabular numbers.
+### Sizes
 
----
+The scales are closed. A size outside them is a mistake, not a variant.
 
-## 2. Surface Ownership Table (Single Home Per Datum)
+| What | Sizes in px |
+| --- | --- |
+| Text | 12, 13, 15, 18, 24, without letter spacing |
+| Icons | 14 beside text and for states, 16 in navigation and bars |
+| Corners | 4 for small parts, 6 for controls and rows, 12 for what floats and for the composer |
+| Controls | 24 inside a card, 28 elsewhere |
+| Bars | 44 |
 
-Every session datum has **one primary home**. Never duplicate live status, mode, context percentage, or changed-file counts across multiple simultaneously visible surfaces.
+- The tab strip of a split is 36, because every stacked group would lose the height again. Status lines and the heads of terminal panes are 24 or 28.
+- 12 is for facts about a thing, 13 for labels and controls, 15 for reading.
+- Headings are 24, 18 and 15 in documents and the large conversation, and 18, 15 and 13 in the docked one. Code in a conversation is 13, and 12 in the docked one.
+- `Send` and `Stop` are round in every composer, and so are chips. Other buttons are not.
+- Icons are line icons of one set. No emoji and no Unicode signs as icons.
+- Numbers that change have digits of equal width.
 
-| Datum | Primary Home | Secondary / On-Demand Home | Forbidden Duplication |
-| --- | --- | --- | --- |
-| **Thread Title & Run Status** | Top Chrome Strip (`Chrome.tsx`): pure identity breadcrumb (`Title \| Branch`) on the left; `AgentStatusBadge` in the right cluster before action controls (`Idle` hidden, `Hibernated` quiet sleep icon + hover tooltip, active/alert states full glyph + label) | Left Sidebar row glyph | Never wedge status between Title and Branch, never show noisy `Idle` prose in top chrome, and never repeat `Status` inside the right Inspector card |
-| **Worktree / Node Place** | Top Chrome Strip (`Chrome.tsx`, borderless ghost trigger) | Draft thread header | Never repeat cwd/branch in composer toolbar |
-| **Active Model, Effort, Tier & Mode (`Goal` / `Herder` / `Swarm` / Bot permission)** | Bottom `ComposerDock` borderless toolbar | Model Picker popover | Never repeat `Mode` inside the right Inspector card |
-| **Context Window % & Telemetry (`tok/s`, `TTFT`, cost, tools)** | Integrated `30px` top hairline status strip inside `.surface-composer` (`HudBezel`, single-layer card, absent on empty drafts) | Five separate hover-to-peek / click-to-pin `.surface-popover` cards (Performance Waterfall, Context Breakdown, Tool Stats, split Token Breakdown, split Cost Breakdown) | Never merge Token/Cost into Context, never duplicate `%` in the bottom-right composer toolbar, and never repeat `Context` in the Inspector |
-| **Changed Files** | Floating Right Inspector card (`Changes` section) when open; otherwise compact `ComposerDock` review strip when closed | Code Mode Left Sidebar (`Changes`) | Never show `ChangesReviewBar` in `ComposerDock` while the right Inspector card is open |
-| **Active Operational Entities (Chatrooms, Subagents, Council, Tasks/Herder/Processes)** | Floating Right Inspector card (`FloatingHighlightsCard`, compact top-right frosted card sized to content, closed by default; quiet activity dot on `[◨]` toggle when active) | Read-only `DescendantInspector` on row click | Never stretch full-height as a heavy side rail or repeat session Overview rows |
-| **Code Mode Bottom Status Line & LSP Status (`CodeStatusBar` + `LspStatusPill`)** | Compact `24px` bottom status line in Code Mode (`CodeStatusBar`: Git branch, changed count, clickable `⊗ / ⚠` diagnostics, inline `LspStatusPill` on left; `Ln / Col`, indentation, encoding, EOL, language on right); `TabStrip` inline pill only for non-Code splits | On-demand `.surface-popover` menu opening upward (Install / Trust / Re-check / Claim / Reconnect / Restart / Fix with Agent) | Never duplicate LSP status simultaneously in Top Chrome Strip and Bottom Status Line, and never repeat LSP state inside the sidebar |
-| **LSP References & Peek Drawer (`LspReferenceDrawer`)** | Compact floating top-right `.surface-inspector` card over Code Mode canvas (closed by default, never shifting the editor) | Row click lazily opens target `FileTab` or read-only `LspTargetTab` | Never mount Monaco's native embedded PeekZoneWidget alongside Pika's drawer |
-| **Read-Only External / Stdlib Target (`LspTargetTab` / `LspTargetView`)** | Ephemeral Code Mode tab (`kind: "lsp-target"`) with compact `32px` read-only banner + real 1-based gutter offsets | Auto-forgotten on close, never persisted to `localStorage` | Never register read-only stdlib buffers as editable `pika-node://` LSP bindings |
+### Colours
 
----
+| Colour | Means |
+| --- | --- |
+| Amber | Waits for the owner, or needs attention |
+| Blue | Running, a link to a file or a place in the app, a search hit, focus, selection |
+| Green | Added, done, online |
+| Red | Removed, failed, or an action that destroys |
 
-## 3. Typography
+- Amber also marks that the owner controls a browser or a desktop: the agent is paused there until the owner gives it back, so something does wait.
+- Colour never stands alone. Every state also has its own shape or word.
+- The current row has a neutral fill, a chosen picture, theme or colour a ring in ink. A blue ring is the focus.
+- A web link in prose is ink with an underline. Only links into the app are blue.
+- All agents have the same circle, so the name stands beside it or in the label of the control.
+- Text has a contrast of at least 4.5 on every ground it stands on, in both themes.
 
-Two-voice desktop typography: **SF Pro Text / SF Pro Display** for UI chrome (placed ahead of `-apple-system` so Chromium/Electron selects true optical `400 / 500 / 600` cuts instead of collapsing Medium into Regular, with `-0.006em` Apple HIG tracking) paired with self-hosted **Google Sans** for reading prose and composer content (`-0.004em` tracking, `1.6` line-height, SIL OFL 1.1 offline in `apps/web/src/assets/fonts/` — zero external CDN requests), plus theme-aware macOS font smoothing (`auto` CoreText stem darkening in light mode, `antialiased` in dark mode). Code and terminal surfaces always use self-hosted **Google Sans Code**.
+### Surfaces and motion
 
-| Role | Token | Font Stack |
+- Only the composer, what floats and the card in use have a shadow. Their edge is a border, never a ring inside the shadow, or it is double.
+- Glass is only on the floating inspector cards.
+- No gradients. The one exception is the fade at the upper and lower edge of the large transcript: it says that the text goes on.
+- No labels in capitals, and no spinners. Only the ring that is the sign of a state turns, and it stands still under reduced motion.
+- Only an open card of a document has a coloured edge.
+
+## The window
+
+### Sidebar
+
+- There is one sidebar. Never add a second rail of icons.
+- From top to bottom: the places of the app, the list of the present view, `Fleet` and `Settings`. Only the list scrolls.
+- Every place has its icon and its name. A place that the server does not offer is left out.
+- In `Documents` the list holds the words that lead through the open document: headings, files, elements, views, columns.
+- It never holds the pictures or the tools of a document. Adding, renaming and deleting a listed file belong to the list. Slides and diagrams have none.
+- The columns of a table are names that lead to the column, without switches. Hidden ones are one row that opens the panel for them.
+- In a text, an amber number marks a heading under which a change waits.
+- A view without a list leaves the middle empty, without a heading.
+- `Needs you` stands on top of the agents in every grouping, five rows at most, the longest wait first.
+- It is the one place of the sidebar with a ground of colour: light amber, and only while something waits.
+- A row of an agent is one line: state, name, time, and in a wide sidebar the machine or project. The tooltip has the rest.
+- An agent that stops working keeps its section for a moment, because it may only retry.
+- While the pointer is over the list, rows keep their places. An agent opened from `Done` stays there until another is opened.
+- `Fleet` shows one fact, the most urgent one.
+- While the sidebar is hidden, its button has an amber dot if something waits.
+
+### Bar
+
+- Left is what is open, right is what can be done with it. The state of the thread stands first at the right.
+- The state never stands between the title and the branch, and `Idle` is not shown.
+- One button shows the present mode and opens the others. There is no row of modes.
+- Changing the mode never resets the thread, open files or terminals.
+- `Browser` and `Desktop` have their controls in this bar and no second toolbar.
+- `Code` and tables have a status line at the bottom. The language server shows there in `Code`, else in the tab strip, never in this bar or the sidebar.
+
+### Docked agent
+
+- It is the same thread as in `Agent`, only narrower, with the full composer. Both speakers share the left edge.
+- It stands beside every mode but `Agent`. There the inspector card floats instead, closed until the owner opens it.
+- It is 340 wide and can be dragged. It has the ground of the page; the turns of the owner have a quiet fill.
+- In `Documents` its header is level with the bar. Elsewhere it stands under the bar.
+
+### When it gets narrow
+
+- Window from 1400: the sidebar is 240 wide; below it is 208, and the strip of pictures gets narrower too.
+- Window of 1280 and less: the sidebar is 184. A width that the owner dragged stays at every size.
+- There the strip folds to a small column while the docked agent is shown, and comes back when the agent goes.
+- There the cards of a document become marks at the edge. They also do in a wider window where the canvas would get too small beside the docked agent, and in a text whose view is under 816.
+- There the bar of a document loses the way back while the sidebar is shown, except when edits would be lost.
+- When the owner opens `History` and the canvas would keep less than 460, the docked agent gives way until it closes. Slides and diagrams need 560, Typst source beside its pages 720.
+- Canvas under 640, with its strip: `History` lies over it.
+
+The bar of a document gives up, in this order:
+
+1. `Current | Proposed` goes into the menu of `Direct` or `Review`, as soon as a long title keeps less than 320 or "Saved" would be cut.
+2. The controls of the type get a second row of 44. Below 900 this and the first step happen at once, except in a text.
+3. Below 560, who is here and "Saved" go. What needs attention never goes.
+
+Typst, LaTeX and web pages keep one row down to 800. They first leave out who is here, then cut the title.
+
+## Where each fact stands
+
+| Fact | Its one home | Not in |
 | --- | --- | --- |
-| **UI Chrome** | `--font-sans` | `"SF Pro Text", "SF Pro", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif` |
-| **Reading Prose & Composer Content** | `--font-reading` | `"Google Sans", "PingFang SC", "Hiragino Sans GB", "SF Pro Text", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif` |
-| **UI Display Headings (`16px+`)** | `--font-display` | `"SF Pro Display", "SF Pro", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Segoe UI", Roboto, sans-serif` |
-| **Code, Paths, Branches, Terminal** | `--font-mono` | `"Google Sans Code", "Symbols Nerd Font Mono", ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace` |
-| **Brand Wordmark** | `--font-brand` | `"Aileron", "Google Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif` |
+| State of the thread | Bar, or the head of the docked agent, and the sign in its sidebar row | Inspector |
+| Folder and branch | Bar; in a draft, its head | Composer |
+| Model, effort and mode | Controls of the composer | Inspector |
+| Use of the context | Strip on top of the large composer; controls of the docked one | Both at once, inspector |
+| Changed files | Inspector in `Agent`, sidebar in `Code` and `Writing` | Composer |
+| Subagents, councils, rooms, processes | Inspector | Sidebar |
+| Open comments and changes | Cards; their numbers in the bar | `History`, a panel |
 
-### Strict Integer Type Scale (6 steps)
+## Documents
 
-| Step | Size | Line Height | Usage |
-| --- | --- | --- | --- |
-| `micro` | `11px` | `1.35` | Badges, counts, timestamps, shortcut `kbd` hints, diff counters |
-| `meta` | `12px` | `1.4` | Section headers (`Projects`, `Chatrooms`, `Changes`, `Inspector`), top-strip status/branch, `Thought` disclosures, `59 files changed / Review`, quiet `4%` ring |
-| `ui` | `13px` | `1.45` | Native macOS desktop UI chrome (`SF Pro Text`): sidebar rows (`New thread`, `Active fleet`, threads), search inputs, primary composer toolbar controls (`Grok 4.7`, `High`, `Interactive`), inspector item rows, buttons |
-| `title` | `14px` | `1.35` | Chrome anchor titles (`Agents`, `Conversations`, top-strip thread title, dialog titles) |
-| `reading` | `14px` | `1.65` | Primary reading content (`Google Sans` + `PingFang SC`): assistant prose, user prompt bubbles (`1.55` lh), composer prompt textarea (`1.55` lh); paired with `0.86em` (`~12px`) inline code chips and `12px` code blocks |
-| `display` | `16px+` | `1.25` | Markdown headings (`h1–h3`), top-level page titles, and empty-state headers |
+- `Direct`: the edit of an agent is in the document at once and waits for `Keep` or `Revert`.
+- `Review`: nothing goes in before the owner accepts it. The edit is a proposal, and `Proposed` shows the document with all that fit together, read only.
 
-**Zero off-scale micro sizes:** Never introduce `9px`, `9.5px`, `10px`, `10.5px`, `11.5px`, `12.5px`, or `13.5px` in redesigned workspace components (ratchet-enforced by `tests/design-system-gate.test.ts`). Use `tabular-nums` (`tnum`) exclusively on counts, durations, costs, and timestamps.
+### Comments, changes and proposals
 
----
+- Only the words are marked in the text. Buttons, names and times stand on the card, so the paragraph does not grow.
+- Old words are red and struck, new words are green.
+- Applied is solid, proposed is dashed, in the text and at the edge of the card.
+- Words with an open comment have an amber ground, whoever has to answer. The mark at the edge says who.
+- Comments, changes and proposals share one column of cards at the right. There is no panel for them.
+- In a text a card stands at the height of its words. Other views have the column beside the canvas.
+- A card does not repeat words that the paragraph shows.
+- It shows old and new text only where the paragraph cannot: slides, diagrams, web pages, tables, a proposal that is out of date.
+- Cards beside their words that are too close form a stack with a count and arrows, at the place of the first.
+- Caret or pointer on the words brings their card to the front. A card in which somebody writes stays in front.
+- Without room for the column there is one mark at the edge for each stack, with the number of its cards. It opens the card.
+- A mark is amber while it waits for the owner and neutral while it waits for an agent. Dashed means not sent.
+- A card that appears by itself never closes the docked agent and never moves the document. A text keeps the room for cards free before the first one comes.
+- After a decision, the next step goes on from the same place in the document.
+- `History` holds versions, and decisions on proposals with `Undo`, never open changes.
 
-## 4. Color, Ink Contrast Ladder & Single-Layer Lines
+### Pictures and previews
 
-One unified token set in `apps/web/src/styles.css` (`@theme` and `[data-theme="dark"]`). Workspace `--ws-*` utilities in `apps/web/src/nodes/chrome/workspace.css` alias directly to these tokens so Workspace, Dialogs, Menus, Archive, and Settings share one palette.
+- Slides of a deck and pages of a diagram stand in a strip beside the canvas, under the bar.
+- An amber dot on a picture says that comments or changes wait there.
+- The owner's choice to hide the strip is remembered. Folding for the agent does not change that choice.
+- While the source has an error, the last good pages stay and the bar says so.
+- `Fix with agent` fills the composer and sends nothing.
 
-| Level | Semantic Role | Light (`:root`) | Dark (`[data-theme="dark"]`) |
-| --- | --- | --- | --- |
-| `shell` (`--color-sidebar` / `--ws-shell`) | Recessed app chrome, Activity Rail, contextual left sidebar | `#f5f5f3` | `#141413` |
-| `card` (`--color-soft` / `--ws-card`) | Secondary recessed fills, subtle table headers, settled rows | `#fbfbfa` | `#1b1b19` |
-| `canvas` (`--color-page` / `--ws-inset`) | Main document sheet, thread stream, editor canvas | `#ffffff` | `#171715` |
-| `raised` (`--color-raised` / `--ws-pill`) | Composer container, inputs, secondary buttons, active sidebar pill | `#ffffff` | `#242421` |
-| `float` (`--color-float`) | Context menus, popovers, dialogs, floating pills | `#ffffff` | `#20201d` |
+## Conversations and the composer
 
-### 3-Step Ink Contrast Ladder & Single-Layer Hairlines
+- In the large conversation, thinking and tool calls fold into one closed row that says what runs. The docked one shows the last few calls. Errors stay visible in red.
+- A request of an agent is a card in the thread, never a dialog.
+- A new agent starts as a draft in a tab, never in a dialog.
+- While a turn runs, a draft goes out as `Steer` or `Follow up`. Without a draft the button is `Stop`.
+- After a crash the owner presses `Continue`. Open tool calls are never repeated by themselves.
+- What the agent will see of the present view stands as chips above the text. Every chip can be removed, and a picture of a page or screen is added only when the owner takes it.
+- Context goes into the message, never into the system prompt, or the prompt cache is lost.
+- Council members and Herder steps are read only. A running subagent can be steered, but has no full composer. None of them stands in the sidebar.
+- `Stop` for a council or a Herder run stands at its head, not at each member or step.
+- `Browser` and `Desktop` open to look only. `Hand Back & Continue` ends control and tells the agent to go on.
+- In a cloud conversation, `Memory` excludes `Web` and `MCP` for good, so a dialog asks before `Web` or `MCP` closes it.
+- In a diff, `Keep` marks a part as seen and writes nothing. `Revert` writes the old lines.
+- Review notes on a diff gather across files and go out as one message.
 
-| Token | Light | Dark | Role |
-| --- | --- | --- | --- |
-| `--color-ink` | `#171716` | `#f0efe9` | Solid primary prose, thread titles, active controls |
-| `--color-muted` | `#57544f` | `#a6a39b` | Clearly legible secondary metadata, labels, inactive nav items |
-| `--color-subtle` | `#827e78` | `#7d7a72` | Calm tertiary hints, timestamps, section headers |
-| `--color-line` | `#e7e6e2` | `#2a2a27` | Structural hairlines (top strip, sidebar, docked inspector, section dividers) |
-| `--color-line-strong` | `#d8d6d0` | `#383733` | Interactive container borders (composer, inputs, secondary buttons) |
-| `--color-menu-line` | `rgb(28 27 25 / 0.09)` | `rgb(248 246 240 / 0.10)` | Single crisp 1px outer border for floating popovers, menus, dialogs |
+### Terminals
 
-### Monochrome Accent & Semantic Status
+- A terminal in a tab has no toolbar: its actions stand in the tab strip and in the menu of the tab. Panes of a split and the drawer in `Code` have one small row.
+- Notes float over it and take no room, or the program inside would be resized.
+- A pane closes when its program ends. The pane of a setup script stays, so that a failure can be read, and offers what comes next.
 
-| Token | Light | Dark | Usage |
-| --- | --- | --- | --- |
-| `--color-accent` | `#1c1b1a` | `#f5f4ef` | Primary CTA background, active indicators, keyboard focus rings |
-| `--color-on-accent` | `#ffffff` | `#141413` | Text/icons on `--color-accent` |
-| `--color-accent-soft` | `rgb(28 27 25 / 0.08)` | `rgb(245 244 239 / 0.14)` | Subtle focus halo, selection tint, highlighted rows |
-| `--color-menu-hi` | `rgb(28 27 25 / 0.065)` | `rgb(248 246 240 / 0.085)` | Menu item hover/focus highlight (strictly neutral) |
-| `--color-blue` / `-glyph` | `#2563eb` | `#68aaf7` | Running agent, active streaming, inspector activity dot |
-| `--color-green` / `-glyph` | `#167a3e` | `#52d183` | Online node, completed run, git additions |
-| `--color-yellow` / `-glyph` | `#b45309` | `#f5ba42` | Needs approval / attention, warnings |
-| `--color-red` / `-glyph` | `#c82c23` | `#f6796d` | Error, failed command, destructive action |
+## Keyboard, menus and dialogs
 
----
+- Everything works without a pointer. The focus ring shows for the keyboard only.
+- Shortcuts are in `apps/web/src/nodes/keys.ts`; add them there, so that the owner can change them and the terminal keeps its keys. Keys inside a document stay with its editor.
+- In a list, arrows move without opening. In a card, `Alt+↓` and `Alt+↑` go to the next and previous change; in the text they move the paragraph.
+- Dividers take focus and move with the arrow keys.
+- A tooltip is not a name. Every button with only an icon has its own label for screen readers.
+- A dialog starts in its first field, a confirmation on `Cancel`.
+- A press outside closes a dialog, and counts as `Cancel` in a confirmation. Escape does nothing while an action runs.
+- What destroys something asks first or offers `Undo`, and says what stays.
 
-## 5. Geometry, Shadow-vs-Border Separation & Canonical Surfaces
+## How to check
 
-### Proportional Radii (`4 / 6 / 12 / 14px`)
-
-Corner radii scale proportionally with container size to preserve optical concentricity across nested elements:
-
-| Tier | Token | Value | Usage |
-| --- | --- | --- | --- |
-| `pane` | — | `0px` | Split panes, main canvas sheet, left sidebar |
-| `xs` | `--radius-xs` | `4px` | Status badges, `kbd` keys, inline code chips, mini icon controls |
-| `sm` | `--radius-sm` | `6px` | Buttons, inputs, search bars, sidebar nav rows, inspector rows, menu items, toolbar ghost controls |
-| `md` | `--radius-md` | `12px` | Composer container (`.surface-composer`), floating right Inspector card (`.surface-inspector`), embedded cards |
-| `lg` | `--radius-lg` | `14px` | Floating overlays (`.surface-popover`), Model Picker, dialogs, context popovers |
-| `pill` | `9999px` | `9999px` | Live status dots, circular send/stop buttons, floating `Jump to bottom` chip |
-
-### Strict Shadow-vs-Border Separation Rule
-
-**NEVER embed `0 0 0 1px` border rings inside ANY `--shadow-*` or `--ws-*-shadow` token.**
-
-Borders belong exclusively to `border` (`1px solid var(--color-line-strong)` or `var(--color-menu-line)`). Box shadows draw **ambient lift only**. Combining a `0 0 0 1px` shadow ring with a CSS `border` creates a muddy 2px double-stroke halo — this invariant is enforced permanently by `tests/design-system-gate.test.ts`.
-
-| Shadow Token | Light | Dark |
-| --- | --- | --- |
-| `--shadow-composer` (`--shadow-hud`) | `0 2px 10px -2px rgb(28 27 25 / 0.05), 0 1px 2px rgb(28 27 25 / 0.03)` | `0 4px 16px -4px rgb(0 0 0 / 0.36), 0 1px 2px rgb(0 0 0 / 0.24)` |
-| `--shadow-popover` (`--shadow-hud-float`) | `0 12px 32px -8px rgb(28 27 25 / 0.14), 0 2px 8px -2px rgb(28 27 25 / 0.06)` | `0 18px 42px -10px rgb(0 0 0 / 0.62), 0 2px 8px -2px rgb(0 0 0 / 0.35)` |
-| `--shadow-float` | `0 12px 28px -8px rgb(28 27 25 / 0.12), 0 2px 6px -2px rgb(28 27 25 / 0.05)` | `0 16px 36px -10px rgb(0 0 0 / 0.56), 0 2px 6px -2px rgb(0 0 0 / 0.3)` |
-
-### Reusable Semantic Surface Classes (`@layer components` in `styles.css`)
-
-- **`.surface-composer`**: `rounded-[var(--radius-md)]` (`12px`), `1px solid var(--color-line-strong)`, `bg-raised`, `shadow-[var(--shadow-composer)]`, crisp `focus-within` ink hairline (`25%`).
-- **`.surface-popover`**: `rounded-[var(--radius-lg)]` (`14px`), `1px solid var(--color-menu-line)`, `bg-float`, `shadow-[var(--shadow-popover)]`.
-- **`.surface-inspector`**: compact floating top-right panel (`rounded-[var(--radius-md)]` `12px`, single `1px solid var(--color-menu-line)`, frosted `bg-float` with `backdrop-filter: blur(12px)`, ambient `var(--shadow-float)`).
-
-### Control Heights & Shell Geometry
-
-- **Control heights:** `compact` `24px` (`h-6`), `standard` `28px` (`h-7`), `prominent` `32px` (`h-8`).
-- **Far-Left Activity Rail:** `56px` wide, `40×40px` mode buttons, `20px` icons (`1.65px` stroke).
-- **Contextual Left Sidebar:** `272px` default width (`220–420px` resizable), recessed `bg-sidebar`, `border-r border-line`.
-- **Floating Right Session Inspector Card:** `256px` width (`w-[256px] surface-inspector`, `top-3 right-3`, auto-height capped to `calc(100% - 24px)` of the transcript viewport so it never collides with `ComposerDock` or shifts prose), closed by default (`highlightsOpen: false`), toggled via `[◨]` in the top strip.
-- **Top Chrome Strip:** `44px` height (`h-11`), hairline `border-b border-line`, unified `rounded-[6px]` `h-7` ghost controls, borderless inline status indicator.
-- **Icons & Motion:** Two-tier icon system — **Lucide** (`lucide-react`, uniform `1.55px` `absoluteStrokeWidth` via `apps/web/src/components/icons.tsx`) for all high-frequency `11–16px` UI controls, paired with **Kubai-style layered Graphite icons** (`apps/web/src/components/KubaiIcons.tsx`) for the 5 Activity Rail domains (`20px`) and empty-state/onboarding focal heroes (`32–48px`); `120ms` micro-interactions, `180ms` panel transitions; respect `prefers-reduced-motion`.
-
----
-
-## 6. Component Primitives (`apps/web/src/components/ui-shadcn/`)
-
-All new and updated UI surfaces must use these primitives or match their exact token contract:
-
-- **`Button`**: `rounded-[6px]`, `h-7` default (`h-6` sm / `h-8` md). Flat hairline `outline` (zero drop shadow), monochrome Graphite Ink `default` (`bg-accent text-on-accent`), neutral `ghost`, error `destructive`.
-- **`Input`**: `rounded-[6px]`, `h-7`, crisp 1px hairline border (`border-line-strong`), flat `bg-raised`.
-- **`Dialog` / `AlertDialog` / `Popover`**: `.surface-popover` (`rounded-[14px]`, `bg-float`, single `border-menu-line`, `--shadow-popover`).
-- **`DropdownMenu` / Context Menu**: `.surface-popover` container, `p-1`, `h-[26px]` borderless items with `rounded-[6px]` neutral hover highlight (`--color-menu-hi`), soft red hover on destructive items.
-- **`Badge`**: `rounded-[4px]`, `text-[11px]`, tabular numbers.
-- **`Composer` (Agent & Conversations)**: `.surface-composer` (`rounded-[12px]`, single `border-line-strong`, `bg-raised`, `--shadow-composer`, borderless bottom toolbar).
-
----
-
-## 7. Closed-Loop Design Fidelity Workflow
-
-Static mockups hide real-world failure modes (long custom gateway model labels, empty-state voids, stacked borders, scroll-state edge cases). Every UI craft change follows a closed-loop verification workflow:
-
-1. **Real-CSS Dev Studio (`/__design`):** Prototype and inspect components inside the Vite dev studio route (`/__design`) using the real compiled `styles.css` + `workspace.css` tokens — never isolated mock CSS.
-2. **Real Messy Fixtures:** Verify every component against realistic edge-case fixtures: unmatched custom gateway models (e.g., `Grok 4.7 @ 500k`), long worktree names, empty threads (verifying zero false-positive `Jump to bottom`), active subagents/processes, and both Light + Dark themes.
-3. **Playwright Visual Screenshot Check:** Capture live desktop/light/dark screenshots via Playwright and inspect pixel-level alignment, border weight, typography hierarchy, and resting-state calm before shipping.
-4. **Automated Ratchet Gate (`pnpm run test:gates`):** Run `tests/design-system-gate.test.ts` to guarantee zero `0 0 0 1px` shadow rings, intact semantic surface classes + proportional radii, and zero off-scale micro typography regressions.
+- Build from `apps/web/src/components/ui-shadcn/`. Do not write a menu, a popover or the frame of a dialog by hand, and add no second library for them.
+- Look at it in `/__design` of the dev server, and at documents in `/__documents/text`, with the real styles.
+- Use untidy content: long names, Chinese text, an empty list, many agents, a failure.
+- Take screenshots in light and dark, at 1440, 1280 and a narrower width, with the docked agent open and closed.
+- Run `pnpm run test:gates`. It counts sizes outside the scales; the numbers in its baseline may only fall.
+- When a decision changes, change its line here in the same commit.

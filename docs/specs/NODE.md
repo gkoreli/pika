@@ -21,11 +21,12 @@ Layers, outside in:
 
 - **Client identity:** a P-256 ECDSA key pair per browser profile. WebCrypto generates it with `extractable: false`, and the UI stores the `CryptoKey` objects in IndexedDB. Its **fingerprint** is the lowercase hex SHA-256 of the public key's SPKI DER (64 characters).
 - **Node identity:** a P-256 ECDSA key pair per node in `~/.pika-node/identity.json` (mode 0600; the private key is a JWK). Its fingerprint is computed the same way.
-- **Allowlist:** a node accepts a channel only from a client key listed in `$PIKA_NODE_HOME/node.sqlite`'s `clients` table (see "Enrolment"). Live changes from the CLI or Electron Desktop are detected via `PRAGMA data_version` and in-process `onClientsChanged` callbacks (replacing legacy 1 s `statSync` polling). Removing a key immediately closes that key's open channels with `client_removed`. A corrupt database or unknown future `PRAGMA user_version > 1` fails closed and denies every client until fixed.
-- **Pinning:** the browser pins each node's public key by node id. It pins only after the user has confirmed the node fingerprint (see "Enrolment"). A later handshake signed by any other key fails with `node_key_changed`, and the client sends nothing on that channel. **A client never sends an inner message to a node it has not pinned.**
-- **What the server sees:** node ids, channel ids, presence, frame sizes and timing, the handshake's public keys and signatures, and the record ciphertext. It never sees terminal input or output, file contents, paths, or pane status.
+- **Allowlist:** a node accepts a channel only from a client key listed in `$PIKA_NODE_HOME/node.sqlite`'s `clients` table (see "Enrolment"). Live changes from the CLI or Electron Desktop are detected via `PRAGMA data_version` and in-process `onClientsChanged` callbacks (replacing legacy 1 s `statSync` polling). Removing a key immediately closes that key's open channels with `client_removed` and cancels the invite it made or is waiting on. A corrupt database or unknown future `PRAGMA user_version > 1` fails closed and denies every client until fixed.
+- **Pinning:** the browser pins each node's public key by node id. It pins only after the node's key has matched the full 256-bit fingerprint in a pair link, or after the user has confirmed the node fingerprint by eye (see "Enrolment"). A later handshake signed by any other key fails with `node_key_changed`, and the client sends nothing on that channel. **A client never sends an inner message to a node it has not pinned.**
+- **Pair secrets:** a pair link carries a one-time 128-bit secret and the node's fingerprint after the `#`, which browsers do not send. The node keeps the secret only in the daemon's memory, never in `node.sqlite`; a restart ends every link. The link itself exists outside the daemon: in the terminal that printed it, for about 2 s in a mode-`0600` redirect file under `run/` when the command opens a browser (so it is not in `argv`), and for at most 5 min in the tab's `sessionStorage` when the owner has to sign in first.
+- **What the server sees:** node ids, channel ids, presence, frame sizes and timing, the handshake's public keys and signatures, a pair link's id and proof, and the record ciphertext. It never sees a pair secret, the check digits, terminal input or output, file contents, paths, or pane status.
 - **What a compromised server can do:** drop, delay, or reorder traffic, which closes the channel; list nodes and when they are online; and refuse service.
-- **Limit of option B, stated plainly:** the UI's JavaScript comes from the pika server. An actively compromised server can serve modified JavaScript. While the owner has that page open, the modified code can use the stored non-extractable private key without exporting it, open channels, and type into every node that allowlists that browser. Option B protects against a leaked database or backup, a passive observer, and a server that is broken into but does not change the UI. It does not protect against an attacker who controls the server while the owner uses it. Option A (a client the server does not serve) closes that gap and needs no change to the protocol. Until then, keep nodes whose compromise would matter (shared servers) off the allowlist of any browser, and reach them only with `ssh <node> pika-node attach`.
+- **Limit of option B, stated plainly:** the UI's JavaScript comes from the pika server. An actively compromised server can serve modified JavaScript. While the owner has that page open, the modified code can use the stored non-extractable private key without exporting it, open channels, type into every node that allowlists that browser, and invite and allow another browser there. Option B protects against a leaked database or backup, a passive observer, and a server that is broken into but does not change the UI. It does not protect against an attacker who controls the server while the owner uses it. Option A (a client the server does not serve) closes that gap and needs no change to the protocol. Until then, keep nodes whose compromise would matter (shared servers) off the allowlist of any browser, and reach them only with `ssh <node> pika-node attach`.
 
 ### Server hardening & unified `pkn_` credentials (v2)
 
@@ -63,6 +64,7 @@ Layers, outside in:
 | Upload | ≤ 256 MiB total; chunks ≤ 512 KiB |
 | Watches per channel | 64 |
 | Pending enrolments per node | 16, each expiring after 10 min |
+| Pair links and invites | expire after 5 min by the daemon's monotonic clock; at most 8 open links (the oldest is cancelled) and 1 invite per node |
 | Bridge socket line | ≤ 1 MiB |
 | Resident `agent-host` workers (`maxHostWorkers`) | 32 (FIFO `busy_queued` above 32 or under RAM pressure) |
 | Catalog agents per node (`maxCatalogAgents`) | 512 |
@@ -132,7 +134,7 @@ Inside a channel, `body` is one of:
 | --- | --- | --- |
 | `hs1` | client → node | `v: 1`, `clientKey` (SPKI), `eph` (raw uncompressed P-256 point, 65 bytes), `label?` (≤ 64 characters, e.g. "Firefox on mbp") |
 | `hs2` | node → client | `v: 1`, `nodeKey` (SPKI), `eph`, `sig` (ECDSA P-256/SHA-256, IEEE P1363, 64 bytes) |
-| `hs3` | client → node | `sig` |
+| `hs3` | client → node | `sig`, `pair?: { pid, proof }` (`proof = HMAC-SHA-256(secret, "pika-node/1 pair" ‖ th)`, only with a pair link) |
 | `hs_error` | node → client | `code`, `fingerprint?` (the client's, for `client_not_allowed`) |
 | `rec` | both | `n` (record number, integer ≥ 0), `ct` (ciphertext and 16-byte tag) |
 
@@ -142,9 +144,9 @@ Inside a channel, `body` is one of:
 2. The node checks `v`. If the version is unsupported, it sends `hs_error` `unsupported_version` and closes. Otherwise it generates its own ephemeral key and computes the transcript hash
    `th = SHA-256(lp("pika-node/1 handshake") ‖ lp(channel) ‖ lp(node) ‖ lp(clientKey) ‖ lp(clientEph) ‖ lp(label or "") ‖ lp(nodeKey) ‖ lp(nodeEph))`,
    where `lp(x)` is a 4-byte big-endian length followed by the bytes (strings as UTF-8). It then sends `hs2` with `sig = Sign(nodePriv, "pika-node/1 node-sig" ‖ th)`.
-3. The client verifies `sig` against `nodeKey`, then compares `nodeKey`'s fingerprint with its pin for `node`. With no pin, it continues only to enrol (see below). It sends `hs3` with `sig = Sign(clientPriv, "pika-node/1 client-sig" ‖ th)`.
-4. The node verifies the signature against `clientKey` and then checks the allowlist. A client that is not allowed gets `hs_error` `client_not_allowed` with its fingerprint, is recorded as a pending enrolment, and the channel closes with `client_not_allowed`. A bad signature closes with `handshake_failed`.
-5. Both sides derive `shared = ECDH(eph, peerEph)` (256 bits). From it they derive `kc2n = HKDF-SHA-256(shared, salt = th, info = "pika-node/1 c2n")` and `kn2c` (with info `"pika-node/1 n2c"`), each an AES-256-GCM key. The node's first record is the inner `welcome`, which also confirms the keys.
+3. The client verifies `sig` against `nodeKey`, then compares `nodeKey`'s fingerprint with its pin for `node`. With a pair link, it first compares that fingerprint with the link's in constant time and stops with `node_key_mismatch` before it sends `hs3`. With neither, it continues only to enrol (see below). It sends `hs3` with `sig = Sign(clientPriv, "pika-node/1 client-sig" ‖ th)`.
+4. The node verifies the signature against `clientKey` and then checks the allowlist. A client that is not allowed but sent `pair` is handled as in "Enrolment"; any other gets `hs_error` `client_not_allowed` with its fingerprint, is recorded as a pending enrolment, and the channel closes with `client_not_allowed`. A bad signature closes with `handshake_failed`.
+5. Both sides derive `shared = ECDH(eph, peerEph)` (256 bits). From it they derive `kc2n = HKDF-SHA-256(shared, salt = th, info = "pika-node/1 c2n")` and `kn2c` (with info `"pika-node/1 n2c"`), each an AES-256-GCM key. The node's first record is the inner `welcome`, or `hs_wait` while an invite waits for approval; it also confirms the keys.
 
 `channel` and `node` are the server-assigned ids, so a transcript cannot be replayed into another channel or node. Both signatures cover both identities and both ephemeral keys.
 
@@ -158,22 +160,45 @@ The receiver requires `n` to equal the next expected number. A smaller `n` is `r
 
 ### Enrolment (adding a client key to a node)
 
+A browser is added with a pair link, `<origin><base>/pair/<nodeId>#<pid>.<secret>.<node fingerprint, base64url>[.c]` (`pid` 6 and `secret` 16 random bytes; `.c` marks an invite). Nodes that can do this list `pair-v2` in `welcome.capabilities`. The page removes the fragment from the address bar and uses the link only when the user presses **Connect**. "Paste link" takes the same link on another origin.
+
+**Link from the node, `pika-node pair`:**
+
+1. The command asks the running daemon for a link over `daemon.sock` (§5), prints it, and opens it in the default browser unless `--no-open` is given or the session has no display or runs over ssh; `--qr` also prints a QR code. The origin is `--url` or the configured server address, never one that the server announces. Inside an agent session or without a terminal it refuses, unless `--print-link` is given.
+2. After Connect, the browser checks the node key against the link and sends the proof. If the proof is right, the node stores the key in `clients`, ends the link, and sends `welcome`; the browser pins the node. The command prints the browser's label and exits. Ctrl-C cancels the link.
+
+`pika-node join` prints such a link when it ends, under the same conditions.
+
+**Invite from an allowed browser, "Add browser" in Settings → Nodes:**
+
+1. The browser calls `clients.pair_create` and shows the link, built with its own origin, as a QR code. A node has one invite at a time: a new one cancels the last, including a browser that waits on it.
+2. The new browser opens the link, and after Connect sends the proof. The node draws 4 random digits, sends them to it in the encrypted `hs_wait`, and to every open channel in `clients.pair_requested`. The channel stays unopened until the invite ends.
+3. The user compares the digits on both screens and presses **Allow** (`clients.pair_approve` with the digits) or **Deny**. Only Allow stores the key and sends `welcome`.
+
+A link works once. A wrong proof ends it. A second browser with a right proof ends an invite for both (`pair_token_conflict`). An invite also ends when the waiting browser leaves. A browser that is already allowed connects normally and ends the link it brought.
+
+**By fingerprint**, for nodes without `pair-v2` and as the manual way on every node:
+
 1. The UI opens a channel to a node it has not pinned. If the client is not allowed yet, the node answers `client_not_allowed` and stores `{ fingerprint, publicKey, label, at }` in `node.sqlite`'s `pending_clients` table (at most 16 entries, the oldest replaced first; each expires after 10 min).
 2. The UI shows both fingerprints and the command to run: `pika-node clients add <first 32 hex characters of the client fingerprint>`.
 3. On the node, `pika-node clients add <prefix>` (prefix ≥ 20 hex characters) moves the one pending entry that matches into `node.sqlite`'s `clients` table. It refuses when no entry matches or more than one does. It prints the client label, the full client fingerprint, and the node fingerprint.
 4. The user confirms in the UI that the node fingerprint printed by the command matches the one shown. Only then does the UI pin the node key and open a new channel.
-5. If the handshake succeeds without a pin (the key was allowed earlier, for example through another browser profile with the same key, or after the browser lost its pins), the UI still requires step 4 before it sends any inner message.
+5. If the handshake succeeds without a pin (the key was allowed earlier, for example through another browser profile with the same key, or after the browser lost its pins), the UI still requires step 4 before it sends any inner message. A pair link replaces that step.
 
 Other commands: `pika-node clients` (or `clients list`) lists allowed and pending keys, `pika-node clients remove <prefix>` revokes a key, and `pika-node identity` (alias `fingerprint`) prints the node fingerprint. See §8 for the rest. Fingerprints are displayed as 8 groups of 4 hex characters (the first 32), and compared in full by code.
 
-Allowlisted clients live in `$PIKA_NODE_HOME/node.sqlite` (`clients(fingerprint, public_key, label, added_at, role, extras_json)` and `pending_clients(fingerprint, public_key, label, at)`, mode `0600`, `PRAGMA user_version = 1`). A pending entry is created only after a valid `hs3` signature, so the server cannot add keys whose private half it does not hold. Even so, a compromised server can plant its own key as a pending entry. It cannot make the user's command match that entry without a 2⁸⁰ prefix collision.
+Allowlisted clients live in `$PIKA_NODE_HOME/node.sqlite` (`clients(fingerprint, public_key, label, added_at, role, extras_json)` and `pending_clients(fingerprint, public_key, label, at)`, mode `0600`, `PRAGMA user_version = 1`). A pending entry is created only after a valid `hs3` signature, so the server cannot add keys whose private half it does not hold. Even so, a compromised server can plant its own key as a pending entry. It cannot make the user's command match that entry without a 2⁸⁰ prefix collision. For a node with `pair-v2` the UI therefore shows only the command for a pending entry; `clients.allow` still accepts one.
+
+Pair links are replaced by `[REDACTED]` in what the daemon uploads from sessions and in `node.diagnostics`. The server's redaction rules (`crates/edge-store/src/redact/rules.rs`) replace the part after `#` by `[REDACTED:TOKEN]` too, but only in a link as it is written above, in text or in a JSON string. They do not cover a code without its link, a link whose `#` or slashes are encoded (`%23`, `&#35;`), one that is wrapped over lines or split, or one that is cut inside its secret. The raw log of a Pika terminal (`logs/<terminalId>.log`) is not redacted.
+
+**Unproven:** whether a browser crash leaves the secret on that machine's disk; pairing with a real phone; the 5 minutes across a machine's sleep; a daemon killed in the middle of a pairing; pairing against the published older daemon; and pairing through the server on Cloudflare.
 
 ### Unified allowlisted client privileges (`role` wire compatibility)
 
 Pika is a single-owner system where any allowlisted client already holds interactive shell (`term.*`), filesystem (`fs.*`), and agent execution (`agent.*`) access on the node. Accordingly, **every allowlisted client key in `$PIKA_NODE_HOME/node.sqlite` has unified full owner privileges** — the hard security boundaries are the E2E allowlist itself (`clients` table + immediate `client_removed` revocation + fail-closed on DB errors), the `$PIKA_NODE_HOME` / `~/.pi/agent` path-deny policy, and explicit per-node opt-in policies such as `config.desktop = "control"` for interactive `DesktopTab` input.
 
 For N/N-1 wire and SQLite compatibility (`COMPATIBILITY.md`), `clients.role` (`"admin" | "member"`) and `welcome.role` remain present:
-- New client approvals (`clients.allow`, `pika-node clients add`, `pika-node join`, Desktop local bootstrap) store `role: "admin"`.
+- New client approvals (pair links, `clients.pair_approve`, `clients.allow`, `pika-node clients add`, `pika-node join`, Desktop local bootstrap) store `role: "admin"`.
 - The daemon treats every allowlisted row (including legacy `"member"` rows in existing `node.sqlite` files) as fully authorized and emits `welcome.role: "admin"`.
 - Interactive `DesktopTab` control (`rtc.control({ mode: "interactive" })` and `rtc.clipboard`) continues to require explicit `config.desktop === "control"` opt-in on the node.
 
@@ -185,7 +210,7 @@ Requests are `{ type, id, ...params }`. The node answers each with exactly one `
 
 ### Terminals
 
-`TerminalInfo = { terminalId, title, cwd, cols, rows, pid, createdAt, argv: string[], exited?: { code: number | null, signal: string | null }, label?, checkoutId?, worktreePath?, role? }`. `checkoutId` and `worktreePath` place the terminal in a checkout and one of its worktrees (see "Checkouts"). `role` says why the daemon started the terminal: `"setup"` for a `worktree.create` setup script; absent for every terminal a client asked for (`term.create` takes no role). It is 1–32 characters, and clients treat a value they do not know as absent, so a later daemon may add roles. Every channel sees it, in `term.list`, `term.created`, and the replies; Workspace keeps a setup terminal's pane open after it exits (`DESIGN.workspace.md`).
+`TerminalInfo = { terminalId, title, cwd, cols, rows, pid, createdAt, argv: string[], exited?: { code: number | null, signal: string | null }, label?, checkoutId?, worktreePath?, role? }`. `checkoutId` and `worktreePath` place the terminal in a checkout and one of its worktrees (see "Checkouts"). `role` says why the daemon started the terminal: `"setup"` for a `worktree.create` setup script; absent for every terminal a client asked for (`term.create` takes no role). It is 1–32 characters, and clients treat a value they do not know as absent, so a later daemon may add roles. Every channel sees it, in `term.list`, `term.created`, and the replies; Workspace keeps a setup terminal's pane open after it exits (`DESIGN_SYSTEM.md`, "Terminals").
 
 | Request | Params | Result |
 | --- | --- | --- |
@@ -244,15 +269,7 @@ Events:
 
 A node reports **checkouts**, never projects. A checkout is one copy of a repository on the node (its git common dir) with its worktrees, or a plain folder. The **project** is derived above the node: the pika server computes a key from each checkout's `repository` (or its `project` name and the node id), so clones of one remote on several nodes, or twice on one node, fall under one project (`SPEC.md`, "Workspace"). Nothing about projects is stored on a node.
 
-**How the web client builds the rail (Projects view):**
-1. **Node**, from the server's `nodes` frame.
-2. **Project:** the node's checkouts grouped by key. The client sends `POST {base}/api/v1/workspace/project-keys` (legacy alias `api/v1/deck/project-keys`) one item per checkout (`{ repository, project: checkout.project, node }`) and groups by the answered key; a checkout whose key is `null` is a project of its own (keyed by node and checkout `id`). The heading is the server's name for the key (`GET {base}/api/v1/workspace/projects`) when set, else the first checkout's `name` (by the list order); collapsed state comes from the server too.
-3. **Checkout:** one block per checkout of the project. Its `path` (home as `~`) is shown only when the node has two or more checkouts of the same key; otherwise the project heading stands for it.
-4. **Worktree cards:** `checkout.worktrees` in order, the main worktree first, `branch` (else the short `head`, marked detached) as the card's meta line. A `folder` checkout has one card for its own `path`.
-5. **Agent rows:** each terminal under the card whose `(checkoutId, worktreePath)` it carries; a terminal with neither goes under the node's "Other" card.
-6. **Split layouts** are keyed by `node + checkoutId + worktreePath` and kept in the browser.
-
-The inbox view (Needs you, Failed, Done, Working, Quiet) is unchanged; its row meta uses the project heading and the worktree's branch.
+**Project keys:** the web client sends `POST {base}/api/v1/workspace/project-keys` (legacy alias `api/v1/deck/project-keys`) one item per checkout (`{ repository, project: checkout.project, node }`) and groups by the answered key; a checkout whose key is `null` is a project of its own (keyed by node and checkout `id`). The server's name for a key comes from `GET {base}/api/v1/workspace/projects`. The rules for the sidebar are in [DESIGN_SYSTEM.md](DESIGN_SYSTEM.md), "Sidebar".
 
 ```
 Checkout         = { id, kind: "git" | "folder", path, commonDir?, repository?, project, name, named?: true,
@@ -397,14 +414,18 @@ Bridges cancelable `ModelRuntime.login(providerId, authType, AuthInteraction)` i
 
 | Request | Params | Result |
 | --- | --- | --- |
-| `clients.list` | — | `{ clients: ClientKey[], pending: PendingClient[] }` |
+| `clients.list` | — | `{ clients: ClientKey[], pending: PendingClient[], pairRequests?: PendingPairRequest[] }` |
 | `clients.allow` | `fingerprint`, `role?: "admin" \| "member"` (defaults to `"admin"`), `label?` | `{ client: ClientKey }` |
 | `clients.remove` | `fingerprint` | `{ removed?: boolean }` |
+| `clients.pair_create` | — | `{ pid, secret, nodeFingerprint, remainingMs }` |
+| `clients.pair_approve` | `pid`, `checkCode` (4 digits) | `{ client: ClientKey }` |
+| `clients.pair_deny` / `clients.pair_cancel` | `pid` | `{ denied?: boolean }` / `{ cancelled?: boolean }` |
 | `node.upgrade` | `version?`, `force?: boolean`, `drainTimeoutSec?` (default `300`) | `{ status: "upgrading" \| "up_to_date" \| "drained" \| "aborted", currentVersion, targetVersion?, buildNumber?, activeRuns?, message? }` |
 | `node.upgrade_status` | `checkNow?: boolean` | `NodeUpgradeStatusResult` (current/available/staged build, `managedRuntime`, `autoUpgradeEnabled`, rollback status) |
 | `node.upgrade_config` | `autoUpgrade?: boolean`, `checkIntervalMinutes?` (`15..10080`) | `NodeUpgradeStatusResult` |
 | `node.diagnostics` | `includeLogs?: boolean` | `NodeDiagnosticsResult` |
 
+- **Pairing events:** `clients.pair_requested { pid, label, checkCode, remainingMs }` and `clients.pair_resolved { pid, outcome: "approved" | "denied" | "conflict" | "expired" | "cancelled" }` go to every open channel. `clients.changed {}` tells every channel that is still allowed to ask `clients.list` again, when a key is allowed or removed or a request becomes pending; one change may send it more than once. A key that another process allows or removes is noticed with the next message or handshake, at the latest at the 20 s heartbeat; a label that it changes is not announced. The label comes from the browser itself and proves nothing.
 - **Bounded monotonic `node.upgrade` & idle auto-upgrade:** fetches release manifests strictly from an independent release origin (default GitHub Releases `DEFAULT_RELEASE_URL`; **strictly rejects any origin matching `PIKA_URL`**), verifies an embedded Ed25519 publisher signature + artifact SHA-256 + **strictly increasing `buildNumber`** (downgrade protection), drains active runs up to `drainTimeoutSec` (default `300 s`, aborting cleanly unless `force: true`), and atomically flips the runtime symlink via independent `upgrade-supervisor.mjs` with automatic rollback on failed boot. When `config.autoUpgrade.enabled` is on for a managed `$PIKA_NODE_HOME/runtime/` install, the daemon periodically checks the manifest (`If-None-Match`), pre-stages verified releases in the background, activates **only when strictly idle** (zero active runs, live terminals, RTC/Browser sessions, or LSP installs), skips builds that previously rolled back (until manually retried or superseded), and never auto-switches unmanaged developer checkouts.
 - **Scrubbed `node.diagnostics` (RFC-006):** returns OS/arch, Node/daemon versions, uptime, daemon RSS, `$PIKA_NODE_HOME` + checkout `statfs` `disks[]` (`lowSpace: true` below `10%` free), per-session `workers[]` (`rootSessionId`, `pid`, `rssBytes`, `heapUsedBytes`, `runState`, `uptimeMs`), `activeProcessesCount`, `rttMs`, `iceCandidateType`, `rtcP2pBytes`, `rtcTurnBytes`, `rawSdkDeltas`, and `coalescedWsFrames`. When `includeLogs: true`, includes `daemon.log` + worker `stderr` redacted of secrets (`pkn_`, `pko_`, `pkt_`, `Bearer`, API keys) and capped at **`<= 64 KiB` / `<= 100` lines**.
 
@@ -434,11 +455,11 @@ Pooled per-`(projectRoot, serverId)` language-server manager (`LspManager`) and 
 
 - **Requests:** `lsp.status`, `lsp.open`, `lsp.change`, `lsp.save`, `lsp.close`, `lsp.request` (`hover`, `definition`, `typeDefinition`, `references`, `completion`, `completionResolve`, `signatureHelp`, `codeAction`), `lsp.read_target`, plus `admin`-only `lsp.restart`, `lsp.trust_root`, `lsp.config_set`, `lsp.install`, `lsp.install_cancel`, and `lsp.uninstall`.
 - **Notices & Events:** `lsp.focus`, `lsp.cancel`; events `lsp.state`, `lsp.diagnostics`, and `lsp.doc_state` are emitted strictly to peers that have interacted with `lsp.*` (so `N-1` peers receive zero unprompted LSP traffic).
-- **Isolation & durability:** Direct detached LSP spawns paired with minimal `fd 3` `lsp-watchdog.mjs` (`<= 800 ms` `-pgid` teardown), host-boot-scoped `<serverId>/.leases/v1-*` durable leases, interruption-closed `.promote.json` generation swaps, and additive `version: 1` `config.json` `lsp` settings.
+- **Isolation & durability:** Direct detached LSP spawns paired with minimal `fd 3` `lsp-watchdog.mjs` (`<= 800 ms` `-pgid` teardown), in-memory leases that keep a server generation in use from being swept, atomic swaps of the `current` symlink between generations, and additive `version: 1` `config.json` `lsp` settings.
 
 ## 5. Local Unix socket (`daemon.sock`)
 
-The daemon listens on `$PIKA_NODE_HOME/run/daemon.sock` (directory mode `0700`, admitting only the owning user). Each line is one JSON object (NDJSON), ≤ 1 MiB; a longer line closes the socket. The legacy terminal bridge socket role (`role: "bridge"`) and OSC 7501 parsing were removed; `daemon.sock` serves local idle probes (`@pika/node/setup` / `drain-probe.ts`, reading `welcome.version`, `welcome.buildNumber`, and `welcome.activeRuns` for fail-closed upgrade/restart confirmation) and `pika-node attach` (§6).
+The daemon listens on `$PIKA_NODE_HOME/run/daemon.sock` (directory mode `0700`, admitting only the owning user). Each line is one JSON object (NDJSON), ≤ 1 MiB; a longer line closes the socket. The legacy terminal bridge socket role (`role: "bridge"`) and OSC 7501 parsing were removed; `daemon.sock` serves local idle probes (`@pika/node/setup` / `drain-probe.ts`, reading `welcome.version`, `welcome.buildNumber`, and `welcome.activeRuns` for fail-closed upgrade/restart confirmation), `pika-node attach` (§6), and the CLI's `local.pair_create`, `local.pair_status`, `local.pair_cancel`, and `local.clients_remove`, which no channel can call.
 
 ## 6. ssh fallback
 
@@ -462,7 +483,7 @@ The daemon listens on `$PIKA_NODE_HOME/run/daemon.sock` (directory mode `0700`, 
 | 4429 | too many nodes, sockets, or channels |
 | 4503 | nodes turned off |
 
-**Channel close codes** (`close.code`, `hs_error.code`): `closed` (normal), `node_offline`, `client_gone`, `unknown_node`, `too_many_channels`, `handshake_timeout`, `handshake_failed`, `unsupported_version`, `client_not_allowed`, `client_removed`, `node_key_changed` (client side), `replay`, `out_of_order`, `decrypt_failed`, `rekey_required`, `too_large`, `protocol_error`.
+**Channel close codes** (`close.code`, `hs_error.code`): `closed` (normal), `node_offline`, `client_gone`, `unknown_node`, `too_many_channels`, `handshake_timeout`, `handshake_failed`, `unsupported_version`, `client_not_allowed`, `client_removed`, `node_key_changed` (client side), `node_key_mismatch` (client side, pair link), `pair_token_invalid`, `pair_token_expired`, `pair_token_used`, `pair_token_conflict`, `pair_denied`, `replay`, `out_of_order`, `decrypt_failed`, `rekey_required`, `too_large`, `protocol_error`.
 
 **Inner error codes:** `invalid` (bad params), `unsupported` (unknown request type), `not_found`, `exists`, `conflict`, `too_large`, `permission_denied`, `forbidden` (insufficient `role` or denied sensitive path), `is_a_directory`, `not_a_directory`, `outside_roots`, `exited` (the terminal has exited), `busy` (live terminals use the worktree), `busy_queued` (`MAX_HOST_WORKERS = 32` or low-RAM queue), `origin_unavailable` (`agent.resume` missing/mismatched local `.jsonl`), `limit` (too many terminals, watches, or uploads), `io` (any other OS error, with its `errno` name in `message`).
 
@@ -474,7 +495,7 @@ The daemon listens on `$PIKA_NODE_HOME/run/daemon.sock` (directory mode `0700`, 
   - **Linux:** `systemd --user` unit (`Restart=always`), checking `loginctl show-user $USER -p Linger` and surfacing `loginctl enable-linger` guidance in Workspace when `Linger=no`.
   - **Windows:** Task Scheduler (`schtasks /SC ONLOGON`).
   - **Container / headless fallback:** reports container foreground mode (`pika-node run`).
-- **Commands:** `start` (detached; waits until the socket answers), `stop` (SIGTERM: disposes workers and hangs up PTYs, then exits), `status` (exit 3 when not running), `run` (foreground), `attach` (§6; starts the daemon when none runs), `clients [list|add|remove]`, `identity` / `fingerprint`, `join <url>` (reads `pkt_<secret>.<adminSpkiSha256>` from prompt/stdin, never `argv`), `server <url>` (credential on stdin or `PIKA_NODE_CREDENTIAL`), `server clear`, `service install [--dry-run]`, `upgrade [--force]` (Ed25519 + monotonic `buildNumber` from independent release origin), and `config set desktop <off|view|control>`.
+- **Commands:** `start` (detached; waits until the socket answers), `stop` (SIGTERM: disposes workers and hangs up PTYs, then exits), `status` (exit 3 when not running), `run` (foreground), `attach` (§6; starts the daemon when none runs), `pair [--no-open] [--qr] [--url <origin>] [--print-link]`, `clients [list|add|remove]`, `identity` / `fingerprint`, `join <url> [--no-service] [--print-link]` (reads `pkt_<secret>.<adminSpkiSha256>` from prompt/stdin, never `argv`), `server <url>` (credential on stdin or `PIKA_NODE_CREDENTIAL`), `server clear`, `service install [--dry-run]`, `upgrade [--force]` (Ed25519 + monotonic `buildNumber` from independent release origin), and `config set desktop <off|view|control>`.
 - **Lifetime:** the daemon never exits on its own, with or without terminals or agents; only `stop` (or SIGTERM/SIGINT) ends it. It ignores SIGHUP and logs uncaught exceptions so one bad handler does not kill running sessions.
 - **Files:** `$PIKA_NODE_HOME` (default `~/.pika-node/`, mode `0700`) holds `node.sqlite` (`0600`, WAL, `node:sqlite`, `PRAGMA user_version = 1`, fail-closed on `user_version > 1` — consolidating `clients`, `pending_clients`, `sessions`, `session_index`, `bots`, `bot_automations`, `bot_runs`, `bot_needs`, `relay_dedupe`, and `sync_state`), `config.json` (`0600`, `version: 1`, including `desktop: "off" | "view" | "control"`, `buildNumber`, `releaseUrl`), `identity.json` (`0600`), `agent/auth.json` (`0600`, `proper-lockfile` guarded), `bots/<botId>/{SOUL.md,MEMORY.md,workspace/}`, `conversations/`, `pika/` (daemon-owned ingest per-stream cursors), `daemon.log`, `logs/<terminalId>.log`, `tools/lsp/` (managed LSP generations, `.leases/`, `.watchdog/`), `uploads/`, and `run/` (mode `0700`): `daemon.sock`, `daemon.pid`, `state.json`, `pending-upgrade.json`, `upgrade-result.json`, and `leases/{desktop.json, browser-<sessionId>.json}`.
 - **Socket bind:** a socket file nobody answers on is stale and is replaced under `run/daemon.sock.lock`, so two daemons starting at once cannot both bind; a daemon that finds another one answering exits.
