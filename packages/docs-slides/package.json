@@ -1,0 +1,31 @@
+{
+	"name": "@pika/docs-slides",
+	"version": "0.9.1",
+	"private": true,
+	"description": "Slide document type: model, text layout, SVG renderer, agent interface, and PPTX export. No DOM required.",
+	"type": "module",
+	"license": "MIT",
+	"exports": {
+		".": "./src/index.ts",
+		"./pdf": "./src/pdf/deck.ts",
+		"./pptx": "./src/pptx/index.ts",
+		"./render": "./src/raster/index.ts"
+	},
+	"scripts": {
+		"test": "vitest run",
+		"typecheck": "tsc -p tsconfig.json"
+	},
+	"dependencies": {
+		"@pika/docs-canvas": "workspace:*",
+		"@pika/documents": "workspace:*",
+		"canvaskit-wasm": "0.40.0",
+		"fflate": "^0.8.2",
+		"yjs": "catalog:"
+	},
+	"devDependencies": {
+		"@fontsource/arimo": "5.3.1",
+		"@types/node": "catalog:",
+		"typescript": "catalog:",
+		"vitest": "catalog:"
+	}
+}
