@@ -4,7 +4,7 @@ import type { KeyStore, PinnedNode } from "../identity";
 import { OptimisticLedger } from "../optimistic-ledger";
 import type { LearnedSlashCommandsStore } from "../slash-commands";
 import type { NodeSocket, SocketCloseInfo } from "../socket";
-import type { LocalNodeTrustProvider, LocalTrustInfo, NodeEntry, NodesSnapshot, NodeView } from "./types";
+import type { LocalNodeTrustProvider, LocalTrustInfo, NodeEntry, NodeLink, NodesSnapshot, NodeView } from "./types";
 
 /** Channel closes after which the page opens a new channel on its own; any other close waits for the user. */
 export const TRANSIENT_CLOSE_CODES: ReadonlySet<string> = new Set(["disconnected", "node_offline", "client_gone"]);
@@ -51,6 +51,7 @@ export function createNodeEntry(): NodeEntry {
 		magpieQuotaCache: new Map(),
 		botRuns: new Map(),
 		botNeeds: new Map(),
+		pairRequests: [],
 		epoch: 0,
 		handshakeRetries: 0,
 		appendedSinceLruCheck: 0,
@@ -84,7 +85,8 @@ export async function bootstrapLocalTrust(
 
 /** Auto-pins a locally trusted desktop node on first sight and persists the TOFU pin. */
 export function maybeAutoPinLocalNode(entry: NodeEntry, info: NodeInfo, localTrust: LocalTrustInfo | undefined, store: KeyStore): void {
-	if (!entry.pin && localTrust && info.publicKey && info.publicKey === localTrust.nodePublicKey) {
+	// The desktop app has just put this key on the local node's list again, so an earlier removal no longer holds.
+	if ((!entry.pin || entry.pin.removed) && localTrust && info.publicKey && info.publicKey === localTrust.nodePublicKey) {
 		const pin: PinnedNode = {
 			node: info.id,
 			fingerprint: localTrust.nodeFingerprint,
@@ -115,7 +117,7 @@ export function buildConfirmedPin(node: string, entry: NodeEntry, socket: NodeSo
  * `handshakeRetries` if the node reconnected with a newer `connectedAt` after a handshake timeout.
  */
 export function shouldAutoConnectNode(entry: NodeEntry, info: NodeInfo): boolean {
-	if (!entry.pin || !info.online) return false;
+	if (!entry.pin || entry.pin.removed || !info.online) return false;
 	const link = entry.link;
 	const reconnectedAfterHandshakeTimeout =
 		link.kind === "closed" &&
@@ -125,12 +127,21 @@ export function shouldAutoConnectNode(entry: NodeEntry, info: NodeInfo): boolean
 	if (reconnectedAfterHandshakeTimeout) {
 		entry.handshakeRetries = 0;
 	}
+	// A node that was stopped says goodbye with "closed". Once it is connected anew, so is the channel.
+	const restarted = link.kind === "closed" && link.code === "closed" && info.connectedAt !== undefined && info.connectedAt !== entry.lastAttemptConnectedAt;
 	return (
 		link.kind === "idle" ||
 		reconnectedAfterHandshakeTimeout ||
+		restarted ||
 		(link.kind === "refused" && TRANSIENT_CLOSE_CODES.has(link.code)) ||
 		(link.kind === "closed" && TRANSIENT_CLOSE_CODES.has(link.code))
 	);
+}
+
+/** The channel is not there now and comes back by itself (`shouldAutoConnectNode`). Any other end needs the owner. */
+export function comesBack(link: NodeLink): boolean {
+	if (link.kind === "closed" || link.kind === "refused") return TRANSIENT_CLOSE_CODES.has(link.code) || (link.kind === "closed" && link.code === "closed");
+	return link.kind === "idle" || link.kind === "opening" || link.kind === "handshaking";
 }
 
 /** Clears stale runtime state for a node omitted from an authoritative server list while retaining its TOFU pin. */
@@ -172,6 +183,8 @@ export function resetRevokedNodeEntry(
 	entry.bots = undefined;
 	entry.botRuns = new Map();
 	entry.botNeeds = new Map();
+	entry.pairRequests = [];
+	entry.justPairedAt = undefined;
 	entry.error = undefined;
 	entry.errorRequestId = undefined;
 	entry.cachedView = undefined;
@@ -185,7 +198,8 @@ function nodeInfoEqual(a: NodeInfo, b: NodeInfo): boolean {
 			a.online === b.online &&
 			a.host === b.host &&
 			a.connectedAt === b.connectedAt &&
-			a.lastSeenAt === b.lastSeenAt)
+			a.lastSeenAt === b.lastSeenAt &&
+			a.documentAccess === b.documentAccess)
 	);
 }
 
@@ -214,11 +228,17 @@ export function buildNodesSnapshot(params: {
 		}
 	}
 	const spki = identity ? (identitySpki ?? toBase64Url(identity.spki)) : undefined;
+	const pins: PinnedNode[] = [];
+	for (const entry of entries.values()) {
+		if (entry.pin) pins.push(entry.pin);
+	}
 	return {
+		nodesListed: authoritative === true,
 		status,
 		...(failure ? { failure } : {}),
 		...(fatalClose ? { fatalClose } : {}),
 		...(identity && spki ? { fingerprint: identity.fingerprint, spki } : {}),
+		...(pins.length > 0 ? { pins } : {}),
 		nodes: [...online.values()].map((info) => {
 			const entry = getEntry(info.id);
 			const learned = learnedCommands.forNode(info.id);
@@ -229,6 +249,7 @@ export function buildNodesSnapshot(params: {
 			const checkoutsTruncated = entry.checkouts ? Boolean(entry.checkoutsTruncated) : undefined;
 			const botRuns = entry.botRuns.size > 0 ? entry.botRuns : undefined;
 			const botNeeds = entry.botNeeds.size > 0 ? entry.botNeeds : undefined;
+			const pairRequests = entry.pairRequests.length > 0 ? entry.pairRequests : undefined;
 
 			const cached = entry.cachedView;
 			if (
@@ -252,15 +273,19 @@ export function buildNodesSnapshot(params: {
 				cached.capabilities === capabilities &&
 				cached.view.bots === entry.bots &&
 				cached.view.botRuns === botRuns &&
-				cached.view.botNeeds === botNeeds
+				cached.view.botNeeds === botNeeds &&
+				cached.view.pairRequests === pairRequests &&
+				cached.view.justPairedAt === entry.justPairedAt &&
+				Boolean(cached.view.legacyEnrolRequested) === Boolean(entry.legacyEnrolRequested)
 			) {
 				return cached.view;
 			}
 
+			const displayName = entry.pin?.nameLocked && entry.pin.name.trim() ? sanitize(entry.pin.name) : sanitize(info.name);
 			const cleanInfo =
-				cached && nodeInfoEqual(cached.sourceInfo, info)
+				cached && nodeInfoEqual(cached.sourceInfo, info) && cached.view.info.name === displayName
 					? cached.view.info
-					: { ...info, name: sanitize(info.name), ...(info.host ? { host: sanitize(info.host) } : {}) };
+					: { ...info, name: displayName, ...(info.host ? { host: sanitize(info.host) } : {}) };
 
 			const view: NodeView = {
 				info: cleanInfo,
@@ -282,6 +307,9 @@ export function buildNodesSnapshot(params: {
 				...(entry.bots ? { bots: entry.bots } : {}),
 				...(botRuns ? { botRuns } : {}),
 				...(botNeeds ? { botNeeds } : {}),
+				...(pairRequests ? { pairRequests } : {}),
+				...(entry.justPairedAt !== undefined ? { justPairedAt: entry.justPairedAt } : {}),
+				...(entry.legacyEnrolRequested ? { legacyEnrolRequested: true } : {}),
 			};
 			entry.cachedView = { sourceInfo: info, view, learned, capabilities, listed, agentsListed, agentsTruncated };
 			return view;

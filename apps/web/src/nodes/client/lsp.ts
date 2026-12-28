@@ -4,8 +4,6 @@
  *   `NodeChannel.requestCancelable` with `"lsp_transport_timeout"` so `#requests` never leaks.
  * - Separated `callerSignal` abort (rejects caller immediately + sends `lsp.cancel({ requestId })`)
  *   while keeping `expiryController` armed until daemon settlement.
- * - Send-bound `<= 1.0 MiB` pre-WebSocket outer byte scheduler whose credits release STRICTLY
- *   in `sendPromise.catch(() => {}).finally(...)` (or channel close), never on premature RPC expiry.
  * - Concurrency caps (`<= 8` in-flight `lsp.request`, `<= 1` unacked `lsp.change` per binding; `lsp.close` bypasses).
  * - Runtime reply validation via `@pika/protocol` `parseLspReply` & `parseLspMethodResult`.
  */
@@ -48,7 +46,7 @@ export interface LspClientChannelLike {
 		type: K,
 		params: Requests[K],
 		signal?: AbortSignal,
-	): { requestId: string; promise: Promise<Results[K]>; sendPromise: Promise<void> };
+	): { requestId: string; promise: Promise<Results[K]> };
 	notify(notice: Extract<import("../contract").Notice, { type: "lsp.focus" | "lsp.cancel" }>): Promise<void>;
 	onEvent(listener: (event: NodeEvent) => void): () => void;
 	onState?(listener: (state: { kind: string }) => void): () => void;
@@ -57,7 +55,6 @@ export interface LspClientChannelLike {
 export interface NodeLspClientOptions {
 	defaultTimeoutMs?: number;
 	restartTimeoutMs?: number;
-	maxOutboundBytes?: number;
 	maxInFlightRequests?: number;
 }
 
@@ -84,7 +81,6 @@ export interface NodeLspSnapshot {
 
 const DEFAULT_RPC_TIMEOUT_MS = 15_000;
 const RESTART_RPC_TIMEOUT_MS = 35_000;
-const MAX_OUTBOUND_BYTES = 1024 * 1024; // 1.0 MiB
 const MAX_INFLIGHT_REQUESTS = 8;
 
 const ADMIN_RECONCILE_TYPES = new Set<LspRequestType>([
@@ -140,13 +136,7 @@ export class NodeLspClient {
 	#unsubState: (() => void) | undefined;
 	#defaultTimeoutMs: number;
 	#restartTimeoutMs: number;
-	#maxOutboundBytes: number;
 	#maxInFlightRequests: number;
-
-	// Send-bound pre-WebSocket outbound byte scheduler (`<= 1.0 MiB`)
-	#channelEpoch = 0;
-	#outboundBytesInFlight = 0;
-	#outboundWaiters: Array<{ bytes: number; grant: () => void; reject: (err: Error) => void }> = [];
 
 	// Concurrency gates
 	#inFlightLspRequests = 0;
@@ -180,7 +170,6 @@ export class NodeLspClient {
 		this.nodeId = nodeId;
 		this.#defaultTimeoutMs = options.defaultTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS;
 		this.#restartTimeoutMs = options.restartTimeoutMs ?? RESTART_RPC_TIMEOUT_MS;
-		this.#maxOutboundBytes = options.maxOutboundBytes ?? MAX_OUTBOUND_BYTES;
 		this.#maxInFlightRequests = options.maxInFlightRequests ?? MAX_INFLIGHT_REQUESTS;
 		this.#snapshot = this.#buildSnapshot();
 		if (channel) this.setChannel(channel);
@@ -196,10 +185,6 @@ export class NodeLspClient {
 
 	get connected(): boolean {
 		return this.#connected;
-	}
-
-	get outboundBytesInFlight(): number {
-		return this.#outboundBytesInFlight;
 	}
 
 	get inFlightRequestCount(): number {
@@ -275,12 +260,6 @@ export class NodeLspClient {
 		const changed = this.#connected || this.#supported || this.#serversByKey.size > 0 || this.#installProgress.size > 0;
 		this.#connected = false;
 		this.#supported = false;
-		// Advance channel epoch so late `sendPromise` settlements from the old channel cannot subtract from a new channel's budget!
-		this.#channelEpoch++;
-		this.#outboundBytesInFlight = 0;
-		for (const w of this.#outboundWaiters.splice(0)) {
-			w.reject(new Error("LSP channel closed"));
-		}
 		this.#inFlightLspRequests = 0;
 		this.#inFlightChangeByBinding.clear();
 		this.#pendingFocusByBinding.clear();
@@ -305,11 +284,6 @@ export class NodeLspClient {
 		this.#connected = Boolean(isReady);
 		this.#supported = supported;
 		if (!isReady && prevConnected) {
-			this.#channelEpoch++;
-			this.#outboundBytesInFlight = 0;
-			for (const w of this.#outboundWaiters.splice(0)) {
-				w.reject(new Error("LSP channel closed"));
-			}
 			this.#inFlightLspRequests = 0;
 			this.#inFlightChangeByBinding.clear();
 			this.#serversByKey.clear();
@@ -395,71 +369,10 @@ export class NodeLspClient {
 		for (const listener of [...this.#storeListeners]) listener();
 	}
 
-	/** Charges an external preview `fs.read` or arbitrary payload against the shared `<= 1.0 MiB` outbound byte budget. */
-	async chargeOutboundBytes<T>(estimatedBytes: number, run: () => Promise<T>): Promise<T> {
-		const release = await this.#acquireOutboundBytes(Math.max(0, estimatedBytes));
-		try {
-			return await run();
-		} finally {
-			release();
-		}
-	}
-
-	async #acquireOutboundBytes(bytes: number, signal?: AbortSignal): Promise<() => void> {
-		const charge = Math.max(0, Math.min(bytes, this.#maxOutboundBytes));
-		if (signal?.aborted) {
-			throw makeAbortError();
-		}
-		if (this.#outboundBytesInFlight + charge > this.#maxOutboundBytes && this.#outboundBytesInFlight > 0) {
-			await new Promise<void>((resolveWait, rejectWait) => {
-				const entry = {
-					bytes: charge,
-					grant: () => {
-						signal?.removeEventListener("abort", onAbort);
-						resolveWait();
-					},
-					reject: (err: Error) => {
-						signal?.removeEventListener("abort", onAbort);
-						rejectWait(err);
-					},
-				};
-				const onAbort = () => {
-					const idx = this.#outboundWaiters.indexOf(entry);
-					if (idx >= 0) this.#outboundWaiters.splice(idx, 1);
-					rejectWait(makeAbortError());
-				};
-				signal?.addEventListener("abort", onAbort, { once: true });
-				this.#outboundWaiters.push(entry);
-			});
-		}
-		const epoch = this.#channelEpoch;
-		this.#outboundBytesInFlight += charge;
-		let released = false;
-		return () => {
-			if (released) return;
-			released = true;
-			if (this.#channelEpoch !== epoch) return;
-			this.#outboundBytesInFlight = Math.max(0, this.#outboundBytesInFlight - charge);
-			this.#drainOutboundWaiters();
-		};
-	}
-
-	#drainOutboundWaiters(): void {
-		while (this.#outboundWaiters.length > 0) {
-			const head = this.#outboundWaiters[0]!;
-			if (this.#outboundBytesInFlight + head.bytes > this.#maxOutboundBytes && this.#outboundBytesInFlight > 0) {
-				break;
-			}
-			this.#outboundWaiters.shift();
-			head.grant();
-		}
-	}
-
 	/**
 	 * Core transport wrapper covering ALL 13 `lsp.*` request RPCs:
 	 * - Independent `expiryController` (aborts with `"lsp_transport_timeout"` to evict `NodeChannel.#requests`).
 	 * - Separated `callerSignal` abort (rejects caller immediately + emits `lsp.cancel({ requestId })`).
-	 * - Releases `<= 1.0 MiB` outbound byte credits STRICTLY on `sendPromise` settlement (never premature expiry!).
 	 * - Runtime-validates every reply via `parseLspReply`.
 	 */
 	async #callRpc<K extends LspRequestType>(
@@ -479,33 +392,16 @@ export class NodeLspClient {
 		if (options.callerSignal?.aborted) {
 			throw makeAbortError();
 		}
-		const estimatedBytes = utf8Length(JSON.stringify({ type, id: "r000000", ...params })) + 96;
-		const releaseBytes = await this.#acquireOutboundBytes(estimatedBytes, options.callerSignal);
-
-		// Re-check channel & caller abort after byte wait
-		if (this.#channel !== channel || !this.#supported) {
-			releaseBytes();
-			throw new NodeRequestError({ code: "exited", message: "LSP channel disconnected" });
-		}
-		if (options.callerSignal?.aborted) {
-			releaseBytes();
-			throw makeAbortError();
-		}
 
 		const timeoutMs = options.timeoutMs ?? (type === "lsp.restart" ? this.#restartTimeoutMs : this.#defaultTimeoutMs);
 		const expiryController = new AbortController();
 		let expired = false;
 
-		const { requestId, promise: transportPromise, sendPromise } = channel.requestCancelable(
+		const { requestId, promise: transportPromise } = channel.requestCancelable(
 			type,
 			params,
 			expiryController.signal,
 		);
-
-		// CRITICAL INVARIANT: Release outbound byte budget STRICTLY when `sendPromise` settles (zero unhandledRejection)!
-		void sendPromise.catch(() => {}).finally(() => {
-			releaseBytes();
-		});
 
 		const timer = setTimeout(() => {
 			expired = true;

@@ -1,7 +1,11 @@
+import { conflictsIn, merge, pick } from "@pika/docs-text/merge";
 import { type DiffMode, type DiffSource, diffSpec } from "./changes";
+import { recordTheirsChosen } from "../documents/fileRemarks";
 import { NodeRequestError } from "./channel";
 import type { NodeLspClient } from "./client/lsp";
 import type { Expected, Stat } from "./contract";
+import { type DocumentTab, DocumentSync, type Keeping, type UndoStep } from "./document-sync";
+import { spliceRaw, toLf } from "./document-text";
 import { baseName, decodeText, type NodeFiles, normalizePosixPath } from "./files";
 
 /**
@@ -47,9 +51,21 @@ export type TabBody =
 /** The file on the node no longer matches what this tab last read or wrote. */
 export type DiskChange =
 	/** A save was refused: the file changed since it was read. `stat` is absent when the file is gone. */
-	| { kind: "conflict"; stat?: Stat; text?: string; hasLeadingBom?: boolean }
+	| { kind: "conflict"; stat?: Stat; text?: string; hasLeadingBom?: boolean; branch?: string | null }
 	/** The watch saw other content while the buffer had edits. */
-	| { kind: "changed"; stat: Stat; text?: string; hasLeadingBom?: boolean }
+	| {
+			kind: "changed";
+			stat: Stat;
+			text?: string;
+			hasLeadingBom?: boolean;
+			/**
+			 * Document tabs: why this is not merged, though it might be. `branch`: the text was typed on another branch, or
+			 * nobody can tell. `sent`: the file may have had the text already, and others took it out again.
+			 */
+			why?: "branch" | "sent";
+			/** The branch that is there now (null: no repository); absent when git does not tell. */
+			branch?: string | null;
+	  }
 	| { kind: "deleted" };
 
 export interface Reveal {
@@ -63,6 +79,8 @@ export interface FileTab {
 	kind: "file";
 	key: string;
 	path: string;
+	/** The file behind a symbolic link, when the path leads through one. */
+	realPath?: string;
 	name: string;
 	body: TabBody;
 	saving: boolean;
@@ -87,7 +105,17 @@ export interface FileTab {
 	activeLoadId?: number;
 	/** True while `#load` or `reload()` is awaiting watch setup / `files.read`. */
 	loadInFlight: boolean;
+	/** Set once the document editor has shown the file: it then saves on a pause and merges (`DocumentSync`). */
+	document?: DocumentTab;
+	/** The node was downgraded, so this is saved by hand now. The record that has the text from before. */
+	keptId?: string;
+	/** Edits made while the node was too old to tell on which branch. */
+	unsure?: true;
+	/** What the owner chose for this tab; `documentViewOf` decides without a choice. */
+	view?: FileViewKind;
 }
+
+export type FileViewKind = "document" | "code";
 
 export interface DiffTab {
 	kind: "diff";
@@ -134,6 +162,10 @@ export type EditorTab = FileTab | DiffTab | LspTargetTab;
 
 export interface EditorSnapshot {
 	tabs: readonly EditorTab[];
+	/** The node is not connected now. */
+	offline?: true;
+	/** The node is too old for files that save by themselves: Markdown opens as code. */
+	codeOnly?: true;
 }
 
 export type SaveResult = "saved" | "conflict" | "failed" | "skipped";
@@ -181,6 +213,12 @@ interface WatchRegistration {
 	ready: Promise<boolean>;
 }
 
+export interface FilePlace {
+	/** One object for all nodes of an account; `scope` names the server and the account in it. */
+	account: { readonly scope: string };
+	node: string;
+}
+
 export interface EditorStoreOptions {
 	echoWindowMs?: number;
 	now?: () => number;
@@ -188,6 +226,10 @@ export interface EditorStoreOptions {
 	maxHydratedTabs?: number;
 	/** Optional save-completion listener (fired only when the owning live tab incarnation still matches). */
 	onDidSave?: (event: DidSaveEvent) => void;
+	/** Where text of document tabs is kept that is not saved yet. */
+	kept?: Keeping;
+	/** The account and the node that the files belong to. */
+	place?: FilePlace;
 }
 
 /**
@@ -198,6 +240,7 @@ export interface EditorStoreOptions {
 export class EditorStore {
 	#files: NodeFiles | undefined;
 	#tabs: EditorTab[] = [];
+	#tabsByKey = new Map<string, EditorTab>();
 	#watches = new Map<string, WatchRegistration>();
 	#echo = new Map<string, Echo>();
 	#reverifyAfterLoad = new Set<string>();
@@ -210,6 +253,7 @@ export class EditorStore {
 	#diffRuns = new Map<string, number>();
 	#listeners = new Set<() => void>();
 	#didSaveListeners = new Set<(event: DidSaveEvent) => void>();
+	#disposeListeners = new Set<() => void>();
 	#snapshot: EditorSnapshot = { tabs: [] };
 	#echoWindowMs: number;
 	#now: () => number;
@@ -218,14 +262,50 @@ export class EditorStore {
 	#lru = new Set<string>();
 	/** Currently visible/active tab keys that must never be dehydrated by LRU eviction. */
 	#pinnedKeys: ReadonlySet<string> = new Set();
+	/** Ref-counted folder holds separate from `#pinnedKeys`: held keys are never dehydrated or swept. */
+	#holds = new Map<object, Set<string>>();
+	/** Keys currently open in any workspace layout (synced from workspace sweep). */
+	#workspaceKeys: ReadonlySet<string> = new Set();
+	/** Tabs watched externally (e.g. by folder directory watches) that skip per-file `fs.watch`. */
+	#externalWatchKeys = new Set<string>();
+	#kept: Keeping | undefined;
+	#stopKept: (() => void) | undefined;
+	#codeOnly = false;
+	#documents: DocumentSync;
 	/** Awaitable barrier for the latest `setFiles()` channel verification pass. */
 	#verifyBarrier: Promise<void> = Promise.resolve();
 
+	readonly place: FilePlace | undefined;
+
 	constructor(options: EditorStoreOptions = {}) {
+		this.place = options.place;
 		this.#echoWindowMs = options.echoWindowMs ?? ECHO_WINDOW_MS;
 		this.#now = options.now ?? Date.now;
 		this.#maxHydratedTabs = Math.max(1, options.maxHydratedTabs ?? MAX_HYDRATED_EDITOR_TABS);
 		if (options.onDidSave) this.#didSaveListeners.add(options.onDidSave);
+		this.#kept = options.kept;
+		this.#documents = new DocumentSync({
+			kept: options.kept,
+			onTheirsChosen: (path, words) => recordTheirsChosen(this, path, words),
+			files: () => this.#files,
+			tab: (key) => {
+				const tab = this.tab(key);
+				return tab?.kind === "file" ? tab : undefined;
+			},
+			replace: (key, change) => this.#replace(key, change),
+			watch: (path) => (this.#externalWatchKeys.has(fileKey(path)) ? Promise.resolve(false) : (this.#watch(path)?.ready ?? Promise.resolve(false))),
+			saved: (tab, submitted, stat) =>
+				this.#emitDidSave({
+					path: tab.path,
+					tabIncarnation: tab.tabIncarnation,
+					submittedLocalRevision: submitted.revision,
+					submittedText: submitted.text,
+					submittedHasLeadingBom: submitted.hasLeadingBom,
+					currentLocalRevision: tab.localRevision,
+					stat,
+				}),
+		});
+		this.#stopKept = options.kept?.texts.subscribe(() => this.#bringKept());
 	}
 
 	subscribe = (listener: () => void): (() => void) => {
@@ -250,7 +330,7 @@ export class EditorStore {
 	}
 
 	tab(key: string): EditorTab | undefined {
-		return this.#tabs.find((tab) => tab.key === key);
+		return this.#tabsByKey.get(key);
 	}
 
 	/** Marks `key` as most-recently-used so LRU dehydration preserves recently visited tabs. */
@@ -266,6 +346,105 @@ export class EditorStore {
 			if (this.tab(key)) this.#touch(key);
 		}
 		this.#evictOverflow();
+	}
+
+	/** Tracks which keys are currently open in workspace layouts so releasing a folder hold never closes a workspace tab. */
+	setWorkspaceKeys(keys: ReadonlySet<string>): void {
+		this.#workspaceKeys = new Set(keys);
+	}
+
+	/** Ref-counted hold on folder tab keys: held keys are never dehydrated or swept, and dropped non-workspace keys close immediately. */
+	holdKeys(owner: object, keys: Iterable<string>): void {
+		const prev = this.#holds.get(owner);
+		const next = new Set(keys);
+		if (next.size === 0) this.#holds.delete(owner);
+		else this.#holds.set(owner, next);
+		if (prev) {
+			for (const key of prev) {
+				if (!next.has(key)) this.#releaseKey(key);
+			}
+		}
+	}
+
+	/** Releases all folder holds owned by `owner`, closing non-workspace keys and re-arming per-file watches on workspace-open keys. */
+	releaseHolds(owner: object): void {
+		const prev = this.#holds.get(owner);
+		if (!prev) return;
+		this.#holds.delete(owner);
+		for (const key of prev) this.#releaseKey(key);
+	}
+
+	isHeld(key: string): boolean {
+		for (const held of this.#holds.values()) {
+			if (held.has(key)) return true;
+		}
+		return false;
+	}
+
+	heldKeysOf(owner: object): readonly string[] {
+		const held = this.#holds.get(owner);
+		return held ? [...held] : [];
+	}
+
+	/** Returns dirty held `FileTab`s; when `forKey` is provided, returns dirty sibling tabs sharing a hold owner with `forKey` (excluding `forKey`). */
+	dirtyHeldTabs(forKey?: string): readonly FileTab[] {
+		const candidateKeys = new Set<string>();
+		for (const held of this.#holds.values()) {
+			if (forKey !== undefined && !held.has(forKey)) continue;
+			for (const key of held) {
+				if (forKey === undefined || key !== forKey) candidateKeys.add(key);
+			}
+		}
+		const dirty: FileTab[] = [];
+		for (const key of candidateKeys) {
+			const tab = this.tab(key);
+			if (tab?.kind === "file" && isDirty(tab)) dirty.push(tab);
+		}
+		return dirty;
+	}
+
+	hasDirtyHeldTabs(forKey?: string): boolean {
+		return this.dirtyHeldTabs(forKey).length > 0;
+	}
+
+	/** Triggers concurrent disk verification across `keys`; each file emits as soon as its read settles so live edits never overwrite unseen disk changes. */
+	async checkFiles(keys: readonly string[]): Promise<void> {
+		const docKeys: string[] = [];
+		const plainPaths: string[] = [];
+		for (const key of keys) {
+			const tab = this.tab(key);
+			if (tab?.kind !== "file") continue;
+			if (tab.document) docKeys.push(key);
+			else if (tab.body.kind === "text") plainPaths.push(tab.path);
+		}
+		const tasks: Promise<unknown>[] = [];
+		if (docKeys.length > 0) tasks.push(this.#documents.checkMany(docKeys));
+		for (const path of plainPaths) tasks.push(this.#verify(path));
+		await Promise.allSettled(tasks);
+	}
+
+	/** Settles live git branch metadata on clean open document tabs immediately (used before Review decisions). */
+	async syncBranches(keys: readonly string[]): Promise<void> {
+		const docKeys = keys.filter((key) => {
+			const tab = this.tab(key);
+			return tab?.kind === "file" && Boolean(tab.document);
+		});
+		if (docKeys.length > 0) await this.#documents.syncBranches(docKeys);
+	}
+
+	#releaseKey(key: string): void {
+		if (this.isHeld(key)) return;
+		if (!this.#workspaceKeys.has(key)) {
+			this.close(key);
+			return;
+		}
+		if (this.#externalWatchKeys.delete(key)) {
+			this.#documents.setExternalWatch(key, false);
+		}
+		const tab = this.tab(key);
+		if (tab?.kind === "file" && tab.body.kind === "text" && !this.#watches.has(tab.path)) {
+			this.#watch(tab.path);
+		}
 	}
 
 	/**
@@ -292,6 +471,7 @@ export class EditorStore {
 		this.#echo.clear();
 		this.#reverifyAfterLoad.clear();
 		this.#files = files;
+		if (files) this.#codeOnly = !files.safeWrite;
 		this.#tabs = this.#tabs.map((tab) => {
 			if (tab.kind !== "file") return tab;
 			const next: FileTab = {
@@ -302,23 +482,34 @@ export class EditorStore {
 			};
 			delete next.activeWriteId;
 			delete next.activeLoadId;
+			if (this.#codeOnly && next.document) {
+				// It saved by itself on a newer node. Now it is an ordinary file, saved when the owner asks for it.
+				next.keptId = this.#documents.forget(next);
+				delete next.document;
+			}
+			if (this.#codeOnly) next.unsure = true;
 			return next;
 		});
+		this.#rebuildTabIndex();
 		this.#emit();
+		const documents = this.#documents.connect();
 		if (!files) {
 			this.#verifyBarrier = Promise.resolve();
 			return this.#verifyBarrier;
 		}
-		const tasks: Promise<unknown>[] = [];
+		const tasks: Promise<unknown>[] = [documents];
 		for (const tab of [...this.#tabs]) {
 			if (tab.kind === "lsp-target") continue;
 			if (tab.kind === "diff") {
 				tasks.push(this.refreshDiff(tab.key));
 				continue;
 			}
+			if (tab.document) continue;
 			if (tab.body.kind === "text") {
-				const watch = this.#watch(tab.path);
-				if (watch) tasks.push(watch.ready);
+				if (!this.#externalWatchKeys.has(tab.key)) {
+					const watch = this.#watch(tab.path);
+					if (watch) tasks.push(watch.ready);
+				}
 				tasks.push(this.#verify(tab.path));
 			} else if (tab.body.kind === "loading" || tab.body.kind === "failed") {
 				tasks.push(this.#load(tab.path));
@@ -329,17 +520,24 @@ export class EditorStore {
 		return barrier;
 	}
 
-	/** Opens `path` in a tab, and reveals `at` when given. */
-	async open(rawPath: string, at?: { line?: number; column?: number }): Promise<void> {
+	/** Opens `path` in a tab, and reveals `at` when given. Pass `externalWatch: true` for folder-managed tabs watched via parent directories. */
+	async open(rawPath: string, options?: { line?: number; column?: number; externalWatch?: boolean }): Promise<void> {
 		const path = normalizePosixPath(rawPath);
 		const key = fileKey(path);
-		const reveal = at?.line ? { line: at.line, column: at.column ?? 1, serial: ++this.#serial } : undefined;
+		const reveal = options?.line ? { line: options.line, column: options.column ?? 1, serial: ++this.#serial } : undefined;
 		const existing = this.tab(key);
 		if (existing) {
+			if (!options?.externalWatch && this.#externalWatchKeys.delete(key)) {
+				this.#documents.setExternalWatch(key, false);
+				if (existing.kind === "file" && existing.body.kind === "text" && !this.#watches.has(path)) {
+					this.#watch(path);
+				}
+			}
 			this.#touch(key);
 			if (reveal) this.#replace(key, { reveal });
 			return;
 		}
+		if (options?.externalWatch) this.#externalWatchKeys.add(key);
 		const newTab: FileTab = {
 			kind: "file",
 			key,
@@ -357,6 +555,7 @@ export class EditorStore {
 			...(reveal ? { reveal } : {}),
 		};
 		this.#tabs = [...this.#tabs, newTab];
+		this.#tabsByKey.set(key, newTab);
 		this.#touch(key);
 		this.#evictOverflow(key);
 		this.#emit();
@@ -422,6 +621,7 @@ export class EditorStore {
 		};
 		if (!existing) {
 			this.#tabs = [...this.#tabs, loadingTab];
+			this.#tabsByKey.set(key, loadingTab);
 			this.#touch(key);
 			this.#evictOverflow(key);
 			this.#emit();
@@ -510,6 +710,7 @@ export class EditorStore {
 			};
 			if (from) tab.from = from;
 			this.#tabs = [...this.#tabs, tab];
+			this.#tabsByKey.set(key, tab);
 			this.#touch(key);
 			this.#evictOverflow(key);
 			this.#emit();
@@ -594,17 +795,127 @@ export class EditorStore {
 		this.#emit();
 	}
 
-	/** The buffer's content after a local editor edit (already single-BOM-stripped). */
-	edit(key: string, text: string): void {
+	/**
+	 * The buffer's content after a local editor edit (already single-BOM-stripped). Monaco gives every line the same end;
+	 * a file that saves by itself keeps the ends it has, as the owner asked for no such change.
+	 */
+	edit(key: string, edited: string, undo?: UndoStep, step?: number): void {
 		const tab = this.tab(key);
-		if (tab?.kind !== "file" || tab.body.kind !== "text" || tab.body.text === text) return;
+		if (tab?.kind !== "file" || tab.body.kind !== "text") return;
+		const text = tab.document ? spliceRaw(tab.body.text, edited) : edited;
+		if (tab.body.text === text) return;
 		this.#touch(key);
 		this.#replace(key, {
 			body: { ...tab.body, text },
-			saveError: undefined,
+			// Where it saves by itself, a failed write is not over with the next letter.
+			...(tab.document ? {} : { saveError: undefined }),
 			mutationEpoch: tab.mutationEpoch + 1,
 			localRevision: tab.localRevision + 1,
+			...this.#documents.edited(tab, text, { ...(undo ? { undo } : {}), ...(step === undefined ? {} : { step }) }),
 		});
+	}
+
+	// --- The document editor on a file ---------------------------------------------------------------------------
+
+	setView(key: string, view: FileViewKind): void {
+		if (this.tab(key)?.kind === "file") this.#replace(key, { view });
+	}
+
+	/** The document editor shows the file: from now on it saves on a pause and merges what others write. */
+	openDocument(key: string, options?: { externalWatch?: boolean; branchRoot?: string }): void {
+		const tab = this.tab(key);
+		if (this.#codeOnly || tab?.kind !== "file") return;
+		if (options?.externalWatch) this.#externalWatchKeys.add(key);
+		const externalWatch = Boolean(options?.externalWatch || this.#externalWatchKeys.has(key));
+		if (tab.document) {
+			this.#documents.open(key, { unsure: tab.unsure, externalWatch, ...(options?.branchRoot !== undefined ? { branchRoot: options.branchRoot } : {}) });
+			return;
+		}
+		// Without edits its text was saved or given up by hand: first, or it would be brought back.
+		if (!isDirty(tab)) this.#dropKept(tab, false);
+		this.#documents.open(key, { unsure: tab.unsure, externalWatch, ...(options?.branchRoot !== undefined ? { branchRoot: options.branchRoot } : {}) });
+		// Otherwise the text has a new record now, and the old one goes when that is stored.
+		if (isDirty(tab)) void this.#documents.stored(key).then(() => this.#dropKept(tab, false));
+	}
+
+	/** The page may go: what is not saved is written without waiting for a pause. */
+	saveDocuments(): void {
+		for (const tab of this.#tabs) if (tab.kind === "file" && tab.document && isDirty(tab)) void this.#documents.save(tab.key);
+	}
+
+	/** Takes unsaved text out again that was brought back. */
+	takeOutRestored(key: string): void {
+		this.#documents.takeOut(key);
+	}
+
+	/** Gives up the unsaved text of a document tab (and any non-workspace held siblings), before the tab is closed. */
+	discardUnsaved(key: string): void {
+		const tab = this.tab(key);
+		if (tab?.kind === "file") this.#dropKept(tab, false);
+		this.#documents.discard(key);
+		for (const sibling of this.dirtyHeldTabs(key)) {
+			if (!this.#workspaceKeys.has(sibling.key)) {
+				this.#dropKept(sibling, false);
+				this.#documents.discard(sibling.key);
+			}
+		}
+	}
+
+	/** The owner has seen that text is back. */
+	seenRestored(key: string): void {
+		const tab = this.tab(key);
+		if (tab?.kind === "file" && tab.document) this.#replace(key, { document: { ...tab.document, restored: undefined } });
+	}
+
+	/** Drops what is kept of a tab that is saved by hand, and with `saved` every record whose text that has. */
+	#dropKept({ key, path, realPath, keptId }: FileTab, saved: string | false): void {
+		const kept = this.#kept;
+		if (!kept) return;
+		if (keptId !== undefined) {
+			void kept.texts.discard(keptId);
+			this.#replace(key, { keptId: undefined });
+		}
+		if (saved === false) return;
+		const plain = toLf(saved);
+		for (const { id, base, text } of kept.texts.leftOn(kept.node, path, realPath ?? path)) {
+			const parts = merge(toLf(base), toLf(text), plain);
+			if (id !== keptId && conflictsIn(parts) === 0 && pick(parts, "mine") === plain) void kept.texts.discard(id);
+		}
+	}
+
+	/** Files that are open and have unsaved text from before, in the code view too: it came from a file that saves by itself. */
+	#bringKept(): void {
+		const kept = this.#kept;
+		if (!kept || this.#codeOnly || !this.#files) return;
+		for (const tab of [...this.#tabs]) {
+			if (tab.kind !== "file" || tab.body.kind !== "text" || !kept.texts.hasLeft(kept.node, tab.path, tab.realPath ?? tab.path)) continue;
+			// Edits in a file that is saved by hand are not saved for the owner.
+			if (!tab.document && isDirty(tab)) continue;
+			this.openDocument(tab.key);
+			this.#documents.bring(tab.key);
+		}
+	}
+
+	/** The text in the document editor, which ends every line with "\n"; the file keeps the line ends it has. */
+	editDocument(key: string, text: string, undo?: UndoStep, step?: number): void {
+		const tab = this.tab(key);
+		if (tab?.kind === "file" && tab.body.kind === "text") this.edit(key, spliceRaw(tab.body.text, text), undo, step);
+	}
+
+	/** An input method composes in the tab: saving and merging wait. */
+	holdDocument(key: string, on: boolean): void {
+		const tab = this.tab(key);
+		if (tab?.kind === "file" && tab.document) this.#documents.hold(key, on);
+	}
+
+	/** Accepts changes of others. */
+	keepMarks(key: string, ids: readonly string[]): void {
+		this.#documents.keep(key, ids);
+	}
+
+	/** Takes changes of others out of the file again. */
+	undoMarks(key: string, ids: readonly string[]): void {
+		this.#documents.undo(key, ids);
 	}
 
 	/**
@@ -622,12 +933,18 @@ export class EditorStore {
 			saveError: undefined,
 			mutationEpoch: tab.mutationEpoch + 1,
 			localRevision: tab.localRevision + 1,
+			...this.#documents.edited(tab, bodyText, { own: true, hasLeadingBom }),
 		});
 	}
 
 	/** Writes the buffer if the file is still as last read or written. */
+	documentComposing(key: string): boolean {
+		return this.#documents.composing(key);
+	}
+
 	async save(key: string): Promise<SaveResult> {
 		const tab = this.tab(key);
+		if (tab?.kind === "file" && tab.document) return this.#documents.save(key);
 		if (tab?.kind !== "file" || tab.body.kind !== "text" || tab.saving) return "skipped";
 		const expected: Expected =
 			tab.disk?.kind === "deleted" ? { absent: true } : { mtimeMs: tab.body.stat.mtimeMs, size: tab.body.stat.size };
@@ -637,6 +954,7 @@ export class EditorStore {
 	/** Writes the buffer over whatever the file now is. */
 	async overwrite(key: string): Promise<SaveResult> {
 		const tab = this.tab(key);
+		if (tab?.kind === "file" && tab.document) return this.#documents.settle(key, "mine");
 		if (tab?.kind !== "file" || tab.body.kind !== "text" || tab.saving) return "skipped";
 		const stat = tab.disk && tab.disk.kind !== "deleted" ? tab.disk.stat : undefined;
 		return this.#write(
@@ -653,6 +971,12 @@ export class EditorStore {
 	async reload(key: string): Promise<void> {
 		const tab = this.tab(key);
 		if (tab?.kind !== "file") return;
+		if (tab.document) {
+			if (tab.disk) await this.#documents.settle(key, "theirs");
+			else await this.#documents.check(key);
+			return;
+		}
+		this.#dropKept(tab, false);
 		this.#replace(key, { disk: undefined, compare: false, saveError: undefined });
 		await this.#load(tab.path, true);
 	}
@@ -706,7 +1030,18 @@ export class EditorStore {
 		}
 	}
 
+	onDispose(listener: () => void): () => void {
+		this.#disposeListeners.add(listener);
+		return () => {
+			this.#disposeListeners.delete(listener);
+		};
+	}
+
 	dispose(): void {
+		for (const listener of [...this.#disposeListeners]) listener();
+		this.#disposeListeners.clear();
+		this.#stopKept?.();
+		this.#documents.dispose();
 		for (const entry of this.#watches.values()) entry.stop();
 		this.#watches.clear();
 		for (const echo of this.#echo.values()) clearTimeout(echo.timer);
@@ -715,6 +1050,9 @@ export class EditorStore {
 		this.#diffRuns.clear();
 		this.#lru.clear();
 		this.#pinnedKeys = new Set();
+		this.#holds.clear();
+		this.#workspaceKeys = new Set();
+		this.#externalWatchKeys.clear();
 		this.#listeners.clear();
 		this.#didSaveListeners.clear();
 	}
@@ -724,25 +1062,42 @@ export class EditorStore {
 		this.#lru.add(key);
 	}
 
+	#isHeldOnly(tab: EditorTab): boolean {
+		return this.isHeld(tab.key) && !this.#workspaceKeys.has(tab.key);
+	}
+
 	#canDehydrate(tab: EditorTab, protectKey?: string): boolean {
-		if (protectKey === tab.key || this.#pinnedKeys.has(tab.key)) return false;
+		if (protectKey === tab.key || this.#pinnedKeys.has(tab.key) || this.isHeld(tab.key)) return false;
 		if (isDirty(tab)) return false;
 		if (tab.kind === "file" && (tab.saving || tab.loadInFlight || tab.disk !== undefined || tab.compare)) return false;
+		// Its marks live only here, and the owner has not decided on them.
+		if (tab.kind === "file" && tab.document?.marks.length) return false;
 		return true;
+	}
+
+	#rebuildTabIndex(): void {
+		this.#tabsByKey.clear();
+		for (const tab of this.#tabs) this.#tabsByKey.set(tab.key, tab);
 	}
 
 	#removeTab(tab: EditorTab): void {
 		this.#tabs = this.#tabs.filter((item) => item.key !== tab.key);
+		this.#tabsByKey.delete(tab.key);
 		this.#lru.delete(tab.key);
 		this.#diffRuns.delete(tab.key);
-		if (tab.kind === "file") this.#reverifyAfterLoad.delete(tab.path);
+		this.#externalWatchKeys.delete(tab.key);
+		if (tab.kind === "file") {
+			this.#reverifyAfterLoad.delete(tab.path);
+			this.#documents.forget(tab);
+		}
 		// A file tab and a diff of it share the path's watch; read-only `lsp-target` tabs never watch disk.
 		if (tab.kind !== "lsp-target" && !this.#tabs.some((other) => watchesDisk(other, tab.path))) this.#unwatch(tab.path);
 	}
 
 	#evictOverflow(protectKey?: string): void {
 		let evicted = false;
-		while (this.#tabs.length > this.#maxHydratedTabs) {
+		let counted = this.#tabs.reduce((n, tab) => n + (this.#isHeldOnly(tab) ? 0 : 1), 0);
+		while (counted > this.#maxHydratedTabs) {
 			let victim: EditorTab | undefined;
 			for (const candidateKey of this.#lru) {
 				const candidate = this.tab(candidateKey);
@@ -757,6 +1112,7 @@ export class EditorStore {
 			}
 			if (!victim) break;
 			this.#removeTab(victim);
+			counted--;
 			evicted = true;
 		}
 		if (evicted && !protectKey) this.#emit();
@@ -802,19 +1158,23 @@ export class EditorStore {
 
 		// Start `fs.watch` and await `watch.ready` BEFORE `files.read` so edits between watch and read are never missed.
 		let watchOk = false;
-		const watch = this.#watch(path);
-		if (watch) {
-			watchOk = await watch.ready;
-			const mid = this.tab(key);
-			if (this.#files !== files || mid?.kind !== "file" || mid.tabIncarnation !== capturedIncarnation || mid.activeLoadId !== myLoadId) {
-				return;
+		if (!this.#externalWatchKeys.has(key)) {
+			const watch = this.#watch(path);
+			if (watch) {
+				watchOk = await watch.ready;
+				const mid = this.tab(key);
+				if (this.#files !== files || mid?.kind !== "file" || mid.tabIncarnation !== capturedIncarnation || mid.activeLoadId !== myLoadId) {
+					return;
+				}
+				if (!watchOk && mid.watched) this.#replace(key, { watched: false });
 			}
-			if (!watchOk && mid.watched) this.#replace(key, { watched: false });
 		}
 
 		let body: TabBody;
+		let realPath: string | undefined;
 		try {
 			const read = await files.read(path);
+			({ realPath } = read);
 			if (read.encoding === "utf8") {
 				const { hasLeadingBom, bodyText } = splitLeadingBom(read.data);
 				body = {
@@ -853,6 +1213,7 @@ export class EditorStore {
 
 		this.#replace(key, {
 			body,
+			realPath,
 			loadInFlight: false,
 			activeLoadId: undefined,
 			mutationEpoch: tab.mutationEpoch + 1,
@@ -866,6 +1227,7 @@ export class EditorStore {
 		} else if (hadDeferredChange) {
 			void this.#verify(path);
 		}
+		this.#bringKept();
 	}
 
 	async #write(tab: FileTab, expected: Expected): Promise<SaveResult> {
@@ -923,7 +1285,8 @@ export class EditorStore {
 					stat,
 				},
 			});
-			if (!this.#watches.has(op.path)) this.#watch(op.path);
+			this.#dropKept(current, op.submittedText);
+			if (!this.#watches.has(op.path) && !this.#externalWatchKeys.has(op.key)) this.#watch(op.path);
 			this.#emitDidSave({
 				path: op.path,
 				tabIncarnation: op.tabIncarnation,
@@ -1027,6 +1390,8 @@ export class EditorStore {
 		for (const tab of this.#tabs) if (tab.kind === "diff" && watchesDisk(tab, path)) void this.refreshDiff(tab.key);
 		const fileTab = this.tab(fileKey(path));
 		if (fileTab?.kind !== "file") return;
+		// These save while the person types: a window for the echo would hide what others write meanwhile.
+		if (fileTab.document) return void this.#documents.check(fileTab.key);
 		if (fileTab.loadInFlight) {
 			this.#reverifyAfterLoad.add(path);
 			return;
@@ -1091,9 +1456,10 @@ export class EditorStore {
 		if (read.stat.hash !== undefined && read.stat.hash === tab.body.stat.hash) {
 			this.#replace(key, {
 				body: { ...tab.body, stat: read.stat },
+				realPath: read.realPath,
 				...(tab.disk?.kind === "changed" || tab.disk?.kind === "deleted" ? { disk: undefined } : {}),
 			});
-			if (!this.#watches.has(path)) this.#watch(path);
+			if (!this.#watches.has(path) && !this.#externalWatchKeys.has(key)) this.#watch(path);
 			return "verified";
 		}
 		const parsed = read.encoding === "utf8" ? splitLeadingBom(read.data) : undefined;
@@ -1107,6 +1473,7 @@ export class EditorStore {
 					hasLeadingBom: parsed.hasLeadingBom,
 					savedHasLeadingBom: parsed.hasLeadingBom,
 				},
+				realPath: read.realPath,
 				disk: undefined,
 				compare: false,
 				mutationEpoch: tab.mutationEpoch + 1,
@@ -1116,6 +1483,7 @@ export class EditorStore {
 			// A refused save stays a conflict: the banner keeps saying the save was not written.
 			const kind = tab.disk?.kind === "conflict" ? "conflict" : "changed";
 			this.#replace(key, {
+				realPath: read.realPath,
 				disk: {
 					kind,
 					stat: read.stat,
@@ -1123,7 +1491,7 @@ export class EditorStore {
 				},
 			});
 		}
-		if (!this.#watches.has(path)) this.#watch(path);
+		if (!this.#watches.has(path) && !this.#externalWatchKeys.has(key)) this.#watch(path);
 		return "verified";
 	}
 
@@ -1132,20 +1500,19 @@ export class EditorStore {
 	}
 
 	#replace(key: string, change: Partial<FileTab> | Partial<DiffTab> | Partial<LspTargetTab>): void {
-		let found = false;
-		this.#tabs = this.#tabs.map((tab) => {
-			if (tab.key !== key) return tab;
-			found = true;
-			const next = { ...tab, ...change } as EditorTab;
-			for (const [name, value] of Object.entries(change))
-				if (value === undefined) delete (next as unknown as Record<string, unknown>)[name];
-			return next;
-		});
-		if (found) this.#emit();
+		const existing = this.#tabsByKey.get(key);
+		if (!existing) return;
+		const next = { ...existing, ...change } as EditorTab;
+		for (const [name, value] of Object.entries(change))
+			if (value === undefined) delete (next as unknown as Record<string, unknown>)[name];
+		this.#tabsByKey.set(key, next);
+		this.#tabs = this.#tabs.map((tab) => (tab.key === key ? next : tab));
+		if (next.kind === "file" && next.document) this.#documents.changed(next);
+		this.#emit();
 	}
 
 	#emit(): void {
-		this.#snapshot = { tabs: this.#tabs };
+		this.#snapshot = { tabs: this.#tabs, ...(this.#files ? {} : { offline: true as const }), ...(this.#codeOnly ? { codeOnly: true as const } : {}) };
 		for (const listener of this.#listeners) listener();
 	}
 

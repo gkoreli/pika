@@ -1,12 +1,15 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { useApi } from "../lib/api";
 import { withBase } from "../lib/base";
 import { useDesktop } from "../lib/desktop";
+import { connectionIsBack } from "../lib/late";
 import { shortUserAgent } from "../lib/devices";
 import { indexedDbName, readStorageBase } from "../lib/storage";
 import { NodesClient, type NodesClientOptions } from "./client";
 import { createDevLatencySocketFactory } from "./dev-latency";
+import { EditorStores } from "./editor-stores";
 import { IndexedDbKeyStore } from "./identity";
+import { MessageDraftsProvider } from "./MessageDraftsProvider";
 import { nodeSocketUrl, type WebSocketLike } from "./socket";
 import { RecentTerminals } from "./workspace/recent";
 import { WorkspaceHub } from "./workspace/store";
@@ -19,6 +22,7 @@ export interface WorkspaceRuntime {
 	ensureClient: () => void;
 	hub: WorkspaceHub;
 	recentTerminals: RecentTerminals;
+	editors: EditorStores;
 }
 
 const WorkspaceRuntimeContext = createContext<WorkspaceRuntime | null>(null);
@@ -33,6 +37,31 @@ export function WorkspaceRuntimeProvider({ children }: { children: ReactNode }) 
 	const clientRef = useRef<NodesClient | null>(null);
 	const configKey = `${api.origin}|${api.base}`;
 	const activeKeyRef = useRef<string>(configKey);
+	// The address of the API names the server and, in its base path, the user, as for cloud documents.
+	const scope = new URL(api.url(""), window.location.href).href;
+	const editors = useMemo(() => new EditorStores(scope), [scope]);
+	// Declared before the client's own effects: on the way out the tabs still have a channel to write to.
+	useEffect(() => () => editors.dispose(), [editors]);
+	useEffect(() => editors.follow(client), [editors, client]);
+	useEffect(() => {
+		if (!client) return;
+		let open = client.getSnapshot().status === "open";
+		return client.subscribe(() => {
+			const was = open;
+			open = client.getSnapshot().status === "open";
+			if (open && !was) connectionIsBack();
+		});
+	}, [client]);
+	const unsaved = useSyncExternalStore(editors.subscribeDirty, editors.getDirty);
+	useEffect(() => {
+		if (!unsaved) return;
+		const warn = (event: BeforeUnloadEvent) => {
+			event.preventDefault();
+			editors.save();
+		};
+		window.addEventListener("beforeunload", warn);
+		return () => window.removeEventListener("beforeunload", warn);
+	}, [editors, unsaved]);
 
 	useEffect(() => {
 		if (activeKeyRef.current !== configKey && clientRef.current) {
@@ -79,8 +108,12 @@ export function WorkspaceRuntimeProvider({ children }: { children: ReactNode }) 
 		void next.start();
 	}, [api.base, api.origin, desktop.bridge, desktop.config?.basePath, desktop.config?.clientName, factory]);
 
-	const value = useMemo<WorkspaceRuntime>(() => ({ client, ensureClient, hub, recentTerminals }), [client, ensureClient, hub, recentTerminals]);
-	return <WorkspaceRuntimeContext.Provider value={value}>{children}</WorkspaceRuntimeContext.Provider>;
+	const value = useMemo<WorkspaceRuntime>(() => ({ client, ensureClient, hub, recentTerminals, editors }), [client, ensureClient, hub, recentTerminals, editors]);
+	return (
+		<WorkspaceRuntimeContext.Provider value={value}>
+			<MessageDraftsProvider>{children}</MessageDraftsProvider>
+		</WorkspaceRuntimeContext.Provider>
+	);
 }
 
 export function EnsureWorkspaceRuntime({ children }: { children: ReactNode }) {

@@ -308,7 +308,7 @@ export function CloneCheckoutDialog({
 										disabled={busy}
 										autoFocus
 										aria-invalid={Boolean(firstFieldError(field.state.meta.errors)) || undefined}
-										className="font-mono text-[12px]"
+										className="font-mono text-ui"
 										data-clone-url=""
 									/>
 								</FormField>
@@ -358,7 +358,7 @@ export function CloneCheckoutDialog({
 										placeholder="main"
 										disabled={busy}
 										aria-invalid={Boolean(firstFieldError(field.state.meta.errors)) || undefined}
-										className="font-mono text-[12px]"
+										className="font-mono text-ui"
 										data-clone-branch=""
 									/>
 								</FormField>
@@ -391,7 +391,7 @@ export function CloneCheckoutDialog({
 							</form.Field>
 							<form.Field name="initGit">
 								{(field) => (
-									<label htmlFor={initGitId} className="flex w-fit cursor-pointer items-center gap-2 text-[13px] text-ink">
+									<label htmlFor={initGitId} className="flex w-fit cursor-pointer items-center gap-2 text-ui text-ink">
 										<Checkbox
 											id={initGitId}
 											checked={field.state.value}
@@ -408,7 +408,7 @@ export function CloneCheckoutDialog({
 						</>
 					)}
 					{error && (
-						<p role="alert" className="text-[13px] text-red" data-clone-error="">
+						<p role="alert" className="text-talk text-red" data-clone-error="">
 							{error}
 						</p>
 					)}

@@ -7,6 +7,7 @@ import { getDesktopBridge, useDesktop } from "../../lib/desktop";
 import { DEVICE_NAME_RULE, isValidDeviceName } from "../../lib/devices";
 import { formatDateTime, formatRelative } from "../../lib/format";
 import { indexedDbName, readStorageBase } from "../../lib/storage";
+import { hasDocumentsFeature, useHealth } from "../../lib/relay";
 import type { NodeSummary } from "../../lib/types";
 import { AddNodeModal } from "../../nodes/AddNodeModal";
 import { CloneCheckoutDialog } from "../../nodes/CloneCheckoutDialog";
@@ -115,7 +116,8 @@ export function NodesSettingsSection({
 	const [renameError, setRenameError] = useState<string | null>(null);
 	const [renameBusy, setRenameBusy] = useState(false);
 	const [savingAccess, setSavingAccess] = useState<Readonly<Record<string, boolean>>>({});
-	const [clientsOpen, setClientsOpen] = useState(false);
+	const [savingDocuments, setSavingDocuments] = useState<Readonly<Record<string, boolean>>>({});
+	const documentsEnabled = hasDocumentsFeature(useHealth().data);
 	const [providersOpen, setProvidersOpen] = useState(false);
 	const [lspOpen, setLspOpen] = useState(false);
 	const [confirmRevoke, setConfirmRevoke] = useState(false);
@@ -181,7 +183,6 @@ export function NodesSettingsSection({
 		setRenaming(false);
 		setRenameError(null);
 		setConfirmRevoke(false);
-		setClientsOpen(false);
 		setProvidersOpen(false);
 		setLspOpen(false);
 	}, [selectedNodeId]);
@@ -224,12 +225,29 @@ export function NodesSettingsSection({
 		}
 	};
 
+	const setDocumentAccess = async (node: NodeSummary, documentAccess: boolean) => {
+		setSavingDocuments((prev) => ({ ...prev, [node.id]: documentAccess }));
+		try {
+			const allowed = (await api.patchNode(node.id, { documentAccess })).documentAccess === true;
+			queryClient.setQueryData<{ items: NodeSummary[]; restricted: boolean }>(NODES_QUERY_KEY, (prev) =>
+				prev ? { ...prev, items: prev.items.map((i) => (i.id === node.id ? { ...i, documentAccess: allowed } : i)) } : prev,
+			);
+			notify("green", allowed ? `Agents on ${node.name} can now use documents.` : `Agents on ${node.name} can no longer use documents.`);
+		} catch (cause) {
+			notify("red", `Could not update document access for ${node.name}: ${errorMessage(cause)}`);
+			if (cause instanceof ApiError && cause.status === 404) void queryClient.invalidateQueries({ queryKey: NODES_QUERY_KEY });
+		} finally {
+			setSavingDocuments(({ [node.id]: _done, ...rest }) => rest);
+		}
+	};
+
 	const saveRename = async (node: NodeSummary) => {
 		if (!isValidDeviceName(renameDraft) || renameBusy) return;
 		setRenameBusy(true);
 		setRenameError(null);
 		try {
 			const result = await api.patchNode(node.id, { name: renameDraft.trim() });
+			client?.renamePinnedNode(node.id, result.name);
 			setRenaming(false);
 			notify("green", `Renamed ${node.name} to ${result.name}.`);
 			void queryClient.invalidateQueries();
@@ -309,6 +327,7 @@ export function NodesSettingsSection({
 
 	if (activeNode) {
 		const channelLabel = formatChannelLabel(activeLive?.link.kind, activeNode.online, "Connected");
+		const documentsChecked = savingDocuments[activeNode.id] ?? activeNode.documentAccess === true;
 		const readChecked = savingAccess[activeNode.id] ?? activeNode.readAccess === true;
 		const magpieOverride = magpieCache?.nodeOverrides?.[activeNode.id]?.baseUrl;
 		const magpieDisplay = magpieOverride ? magpieOverride : magpieCache?.baseUrl ? `Inherits ${magpieCache.baseUrl}` : "Inherits fleet gateway";
@@ -318,11 +337,11 @@ export function NodesSettingsSection({
 		return (
 			<section data-nodes-fleet-section="" data-node-detail={activeNode.id}>
 				<div className="border-b border-line pb-4">
-					<nav aria-label="Breadcrumb" className="flex items-center gap-1.5 text-[12px] text-muted">
-						<button type="button" onClick={() => setSelectedNodeId(null)} data-node-detail-back="" className="hover:text-ink hover:underline underline-offset-2">
+					<nav aria-label="Breadcrumb" className="flex items-center gap-1.5 text-meta text-muted">
+						<button type="button" onClick={() => setSelectedNodeId(null)} data-node-detail-back="" className="hover:text-ink hover:underline underline-offset-2 max-sm:inline-flex max-sm:h-11 max-sm:items-center">
 							Nodes
 						</button>
-						<Icon name="chevronRight" size={12} className="text-subtle" />
+						<Icon name="chevronRight" size={14} className="text-subtle" />
 						<span className="font-medium text-ink">{activeNode.name}</span>
 					</nav>
 
@@ -361,14 +380,14 @@ export function NodesSettingsSection({
 										}}
 										title="Cancel rename"
 										aria-label="Cancel rename"
-										className="inline-flex size-6 items-center justify-center rounded-[4px] text-muted hover:bg-hover hover:text-ink"
+										className="inline-flex size-6 items-center justify-center rounded-xs text-muted hover:bg-hover hover:text-ink"
 									>
-										<Icon name="close" size={13} />
+										<Icon name="close" size={14} />
 									</button>
 								</form>
 							) : (
 								<>
-									<h2 className="truncate text-[16px] font-semibold tracking-[-0.015em] text-ink">{activeNode.name}</h2>
+									<h2 className="truncate text-heading font-semibold text-ink">{activeNode.name}</h2>
 									{!restricted && (
 										<button
 											type="button"
@@ -380,9 +399,9 @@ export function NodesSettingsSection({
 											title={`Rename ${activeNode.name}`}
 											aria-label={`Rename ${activeNode.name}`}
 											data-rename-node-btn={activeNode.id}
-											className="inline-flex size-6 items-center justify-center rounded-[4px] text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
+											className="inline-flex size-6 items-center justify-center rounded-xs text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
 										>
-											<Icon name="pencil" size={13} />
+											<Icon name="pencil" size={14} />
 										</button>
 									)}
 								</>
@@ -391,14 +410,14 @@ export function NodesSettingsSection({
 						<Pill tone={activeNode.online ? "green" : "neutral"}>{channelLabel}</Pill>
 					</div>
 
-					{renaming && !isValidDeviceName(renameDraft) && <p className="mt-1.5 text-[12px] text-red">{DEVICE_NAME_RULE}</p>}
+					{renaming && !isValidDeviceName(renameDraft) && <p className="mt-1.5 text-meta text-red">{DEVICE_NAME_RULE}</p>}
 					{renameError && (
-						<p role="alert" className="mt-1.5 text-[12px] text-red">
+						<p role="alert" className="mt-1.5 text-meta text-red">
 							{renameError}
 						</p>
 					)}
 
-					<div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-muted">
+					<div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-meta text-muted">
 						{(activeNode.host || activeNode.lastHost) && <span className="font-mono">{activeNode.host || activeNode.lastHost}</span>}
 						{activeLive?.info.version && <span className="font-mono">{activeLive.info.version}</span>}
 						<span className="inline-flex items-center gap-1 font-mono" data-node-id={activeNode.id}>
@@ -409,17 +428,17 @@ export function NodesSettingsSection({
 								title={copiedId ? "Copied" : "Copy node ID"}
 								aria-label={`Copy ID of ${activeNode.name}`}
 								data-copy-node-id=""
-								className="inline-flex size-5 items-center justify-center rounded-[3px] text-subtle hover:bg-hover hover:text-ink"
+								className="inline-flex size-5 items-center justify-center rounded-xs text-subtle hover:bg-hover hover:text-ink"
 							>
-								<Icon name={copiedId ? "check" : "copy"} size={11} />
+								<Icon name={copiedId ? "check" : "copy"} size={14} />
 							</button>
 						</span>
 						<span className="inline-flex items-center gap-1 tnum" title={lastSeen.full}>
-							<Icon name="clock" size={12} />
+							<Icon name="clock" size={14} />
 							<span>{lastSeen.relative}</span>
 						</span>
 						{nodeFingerprint && (
-							<span className="font-mono text-[11px] text-subtle" title={`Node key fingerprint: ${nodeFingerprint}`}>
+							<span className="font-mono text-meta text-subtle" title={`Node key fingerprint: ${nodeFingerprint}`}>
 								{nodeFingerprint.slice(0, 14)}…
 							</span>
 						)}
@@ -430,7 +449,7 @@ export function NodesSettingsSection({
 
 				<div className="mt-6 space-y-8">
 					<div>
-						<h3 className="text-[14px] font-semibold text-ink">Permissions &amp; routing</h3>
+						<h3 className="text-ui font-semibold text-ink">Permissions &amp; routing</h3>
 						<div className="mt-3 border-t border-line">
 							{!restricted && (
 								<SettingRow
@@ -448,14 +467,30 @@ export function NodesSettingsSection({
 									}
 								/>
 							)}
+							{!restricted && documentsEnabled && activeNode.documentAccess !== undefined && (
+								<SettingRow
+									title="Agents can use documents"
+									description="Off by default. Allows agents on this node to read, create, and edit all your documents and to answer comments."
+									right={
+										<div data-document-access={documentsChecked ? "on" : "off"}>
+											<Switch
+												checked={documentsChecked}
+												disabled={savingDocuments[activeNode.id] !== undefined}
+												aria-label={`Agents can use documents on ${activeNode.name}`}
+												onCheckedChange={(next) => void setDocumentAccess(activeNode, next)}
+											/>
+										</div>
+									}
+								/>
+							)}
 							<SettingRow
 								title="Magpie Gateway URL"
-								description={<span className="block truncate font-mono text-[12px] text-muted">{magpieDisplay}</span>}
+								description={<span className="block truncate font-mono text-meta text-muted">{magpieDisplay}</span>}
 								right={
 									onEditMagpieOverrides && (
 										<Button type="button" variant="outline" onClick={onEditMagpieOverrides} data-node-jump-magpie="">
 											<span>Models</span>
-											<Icon name="arrowRight" size={12} />
+											<Icon name="arrowRight" size={14} />
 										</Button>
 									)
 								}
@@ -463,34 +498,35 @@ export function NodesSettingsSection({
 						</div>
 					</div>
 
-					<div>
-						<h3 className="text-[14px] font-semibold text-ink">Management</h3>
-						<div className="mt-3 border-t border-line">
-							<div className="border-b border-line py-2.5">
-								<SettingsDisclosure
-									open={clientsOpen}
-									onToggle={() => setClientsOpen((o) => !o)}
-									title="Authorized clients"
-									badge={<span className="text-[12px] text-muted">E2E allowlist</span>}
-									buttonAttrs={{ "data-toggle-node-clients": "" }}
-									panelAttrs={{ "data-node-clients-container": "" }}
-								>
-									{activeConnected && client ? (
-										<NodeClientsPanel nodeId={activeNode.id} nodeName={activeNode.name} client={client} clientRole={client.clientRole(activeNode.id)} />
-									) : (
-										<p className="py-1 text-[12px] text-muted">
-											Connect this node over an active E2E channel in Workspace to inspect authorized client keys.
-										</p>
-									)}
-								</SettingsDisclosure>
+					<div data-node-clients-container="">
+						{activeConnected && client ? (
+							<NodeClientsPanel
+								nodeId={activeNode.id}
+								nodeName={activeNode.name}
+								client={client}
+								clientRole={client.clientRole(activeNode.id)}
+								supportsPairV2={Boolean(activeLive && nodeHasCapability(activeLive, "pair-v2"))}
+								embedded
+							/>
+						) : (
+							<div>
+								<h3 className="text-ui font-semibold text-ink">Authorized browsers</h3>
+								<p className="mt-1 text-meta text-muted">
+									Connect this node over an active E2E channel in Workspace to manage authorized browsers or add another browser.
+								</p>
 							</div>
+						)}
+					</div>
 
+					<div>
+						<h3 className="text-ui font-semibold text-ink">Management</h3>
+						<div className="mt-3 border-t border-line">
 							<div className="border-b border-line py-2.5">
 								<SettingsDisclosure
 									open={providersOpen}
 									onToggle={() => setProvidersOpen((o) => !o)}
 									title="Direct model providers"
-									badge={<span className="text-[12px] text-muted">Local OAuth / API keys</span>}
+									badge={<span className="text-meta text-muted">Local OAuth / API keys</span>}
 									buttonAttrs={{ "data-toggle-node-providers": "" }}
 									panelAttrs={{ "data-node-providers-container": "" }}
 								>
@@ -505,7 +541,7 @@ export function NodesSettingsSection({
 											onFeedback={onFeedback}
 										/>
 									) : (
-										<p className="py-1 text-[12px] text-muted">
+										<p className="py-1 text-meta text-muted">
 											Connect this node over an active E2E channel to manage direct per-node provider logins.
 										</p>
 									)}
@@ -518,7 +554,7 @@ export function NodesSettingsSection({
 									onToggle={() => setLspOpen((o) => !o)}
 									title="Language servers (LSP)"
 									badge={
-										<span className="text-[12px] text-muted">
+										<span className="text-meta text-muted">
 											{activeConnected && activeLive && !nodeHasCapability(activeLive, "lsp")
 												? "Upgrade required"
 												: "Code intelligence"}
@@ -538,12 +574,12 @@ export function NodesSettingsSection({
 												{...(onFeedback ? { onFeedback } : {})}
 											/>
 										) : (
-											<p className="py-1 text-[12px] text-muted" data-node-lsp-upgrade-hint="">
+											<p className="py-1 text-meta text-muted" data-node-lsp-upgrade-hint="">
 												Upgrade pika-node to enable LSP language intelligence.
 											</p>
 										)
 									) : (
-										<p className="py-1 text-[12px] text-muted">
+										<p className="py-1 text-meta text-muted">
 											Connect this node over an active E2E channel to manage language servers.
 										</p>
 									)}
@@ -569,11 +605,11 @@ export function NodesSettingsSection({
 									right={
 										<div className="flex shrink-0 flex-wrap items-center gap-1.5">
 											<Button type="button" variant="outline" onClick={() => setDiagnosticsNode(activeNode)} data-diagnostics-node={activeNode.id}>
-												<Icon name="pulse" size={13} />
+												<Icon name="pulse" size={14} />
 												<span>Diagnostics</span>
 											</Button>
 											<Button type="button" variant="outline" onClick={() => setCloneNode(activeNode)} data-clone-node={activeNode.id}>
-												<Icon name="branch" size={13} />
+												<Icon name="branch" size={14} />
 												<span>Clone</span>
 											</Button>
 										</div>
@@ -585,7 +621,7 @@ export function NodesSettingsSection({
 
 					{!restricted && (
 						<div>
-							<h3 className="text-[14px] font-semibold text-red">Danger zone</h3>
+							<h3 className="text-ui font-semibold text-red">Danger zone</h3>
 							<div className="mt-3 border-t border-line">
 								<SettingRow
 									title="Revoke node"
@@ -604,7 +640,7 @@ export function NodesSettingsSection({
 												data-revoke-node-btn={activeNode.id}
 												className="text-red hover:bg-red-soft hover:text-red"
 											>
-												<Icon name="trash" size={13} />
+												<Icon name="trash" size={14} />
 												<span>Revoke</span>
 											</Button>
 										)
@@ -613,7 +649,7 @@ export function NodesSettingsSection({
 									{confirmRevoke && (
 										<div className="mt-3" data-revoke-node-confirm="">
 											<Callout tone="red" title={`Revoke ${activeNode.name}?`}>
-												<p className="text-[12px] text-muted">
+												<p className="text-meta text-muted">
 													Node ID <code className="code-chip">{activeNode.id}</code> will lose access immediately.
 												</p>
 												<div className="mt-2.5 flex items-center gap-1.5">
@@ -644,7 +680,7 @@ export function NodesSettingsSection({
 			{showLingerBanner && (
 				<div className="mb-4" data-linger-banner="">
 					<Callout tone="yellow" title="Linux user linger is disabled (Linger=no)">
-						<p className="text-[12px]">
+						<p className="text-meta">
 							Systemd user services stop when you log out unless linger is enabled. Run{" "}
 							<code className="code-chip">loginctl enable-linger $USER</code> so <code className="code-chip">pika-node</code> stays online in the background.
 						</p>
@@ -656,10 +692,10 @@ export function NodesSettingsSection({
 
 			<div className="flex flex-wrap items-center justify-between gap-2">
 				<div>
-					<h2 id="nodes-fleet-title" className="text-[14px] font-semibold text-ink">
+					<h2 id="nodes-fleet-title" className="text-ui font-semibold text-ink">
 						Paired fleet
 					</h2>
-					<p className="mt-0.5 text-[12px] text-muted tnum">
+					<p className="mt-0.5 text-meta text-muted tnum">
 						{items.length > 0
 							? `${onlineCount} of ${items.length} ${items.length === 1 ? "node" : "nodes"} online · click a node to manage permissions, clients, or tools.`
 							: "Machines paired to your Pika account automatically pull synced Magpie settings on connect."}
@@ -668,11 +704,11 @@ export function NodesSettingsSection({
 				{restricted && desktopBridge && manageInBrowserUrl ? (
 					<Button type="button" variant="outline" onClick={() => void desktopBridge.openExternal(manageInBrowserUrl)} data-settings-manage-nodes-web="">
 						<span>Manage in Browser</span>
-						<Icon name="external" size={12} />
+						<Icon name="external" size={14} />
 					</Button>
 				) : !restricted ? (
-					<Button type="button" onClick={() => (workspace?.onAddNode ? workspace.onAddNode() : setAddNodeOpen(true))} data-settings-add-node="" data-add-node-btn="">
-						<Icon name="plus" size={13} />
+					<Button type="button" onClick={() => (workspace?.onAddNode ? workspace.onAddNode() : setAddNodeOpen(true))} className="max-sm:h-11" data-settings-add-node="" data-add-node-btn="">
+						<Icon name="plus" size={14} />
 						<span>Add Node</span>
 					</Button>
 				) : null}
@@ -681,7 +717,7 @@ export function NodesSettingsSection({
 			{restricted && (
 				<div className="mt-3" data-nodes-fleet-token-notice="">
 					<Callout tone="neutral">
-						<p className="text-[12px] text-muted">
+						<p className="text-meta text-muted">
 							This server version requires interactive browser sign-in to add, rename, or revoke machines. Live fleet presence is shown below; manage nodes
 							{desktopBridge && manageInBrowserUrl ? (
 								<>
@@ -734,18 +770,18 @@ export function NodesSettingsSection({
 										<span className={cx("size-1.5 shrink-0 rounded-full", node.online ? "bg-green" : "bg-subtle/45")} title={node.online ? "Online" : "Offline"} />
 										<div className="min-w-0 flex-1">
 											<div className="flex items-center gap-1.5">
-												<span className="truncate text-[13px] font-medium text-ink">{node.name}</span>
+												<span className="truncate text-ui font-medium text-ink">{node.name}</span>
 												{node.readAccess && (
 													<span className="inline-flex items-center text-subtle" title="Agents can read trajectories">
-														<Icon name="eye" size={12} />
+														<Icon name="eye" size={14} />
 													</span>
 												)}
 											</div>
-											<div className="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-subtle tnum">
+											<div className="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-meta text-subtle tnum">
 												{(node.host || node.lastHost) && <span className="truncate font-mono">{node.host || node.lastHost}</span>}
 												{live?.info.version && <span className="font-mono">{live.info.version}</span>}
 												<span className="inline-flex items-center gap-1" title={lastSeen.full ? `Last seen ${lastSeen.full}` : undefined}>
-													<Icon name="clock" size={11} />
+													<Icon name="clock" size={14} />
 													<span>{lastSeen.relative}</span>
 												</span>
 											</div>

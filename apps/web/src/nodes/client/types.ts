@@ -13,9 +13,11 @@ import type {
 	BotRecord,
 	BotRunRecord,
 	Checkout,
+	ClientPairHandshake,
 	MagpieQuotaReport,
 	NodeInfo,
 	OrchestrationStateSnapshot,
+	PendingPairRequest,
 	Requests,
 	Results,
 	ServiceTier,
@@ -192,6 +194,12 @@ export interface AgentThreadState {
 	compacting?: boolean;
 }
 
+/** Live `confirm_on_approver` pair request enriched with a local monotonic expiry deadline. */
+export interface LivePairRequest extends PendingPairRequest {
+	/** Local `performance.now()` deadline computed from `remainingMs`; `undefined` when only a past wall-clock date was seen. */
+	expiresMono?: number;
+}
+
 export interface NodeView {
 	info: NodeInfo;
 	pin?: PinnedNode;
@@ -233,6 +241,12 @@ export interface NodeView {
 	botRuns?: ReadonlyMap<string, readonly BotRunRecord[]>;
 	/** Live Bot `Needs you` items keyed by `botId`, updated via `bot.needs.list` / `bot.need.updated` / `bot.needs.resolve`. */
 	botNeeds?: ReadonlyMap<string, readonly BotNeedRecord[]>;
+	/** Live `confirm_on_approver` pair requests awaiting 4-digit check-code approval on this node. */
+	pairRequests?: readonly LivePairRequest[];
+	/** Transient epoch ms set when this browser just completed pairing with this node via a pair link. */
+	justPairedAt?: number;
+	/** True only after the user explicitly chooses "Pair with fingerprint instead". */
+	legacyEnrolRequested?: boolean;
 }
 
 export interface NodesSnapshot {
@@ -242,7 +256,11 @@ export interface NodesSnapshot {
 	fingerprint?: string;
 	/** Base64url SPKI of this client's P-256 identity key. */
 	spki?: string;
+	/** The server has told which nodes there are, so one that is not in `nodes` is gone. */
+	nodesListed?: boolean;
 	nodes: NodeView[];
+	/** All pinned machines known to this browser (kept even if a server omits a node from `nodes`). */
+	pins?: readonly PinnedNode[];
 }
 
 export interface LocalNodeTrustProvider {
@@ -311,6 +329,14 @@ export interface PendingSpawnRecord {
 
 export interface NodeEntry {
 	pin?: PinnedNode;
+	/** Machine name displayed to the owner on the Connect screen; kept in `pin.name` after pairing completes. */
+	pendingPairName?: string;
+	/** Queued pair-v2 handshake waiting for the control socket to finish opening. */
+	pendingPairConnect?: ClientPairHandshake;
+	/** True while the active channel was initiated by `connectWithPairLink` (prevents transient auto-reconnect from overwriting the pair close code). */
+	activePairAttempt?: boolean;
+	/** True only after the user explicitly chooses "Pair with fingerprint instead" (`client.pair()`). */
+	legacyEnrolRequested?: boolean;
 	link: NodeLink;
 	channel?: NodeChannel;
 	/** The ready channel's file layer, made on first use. */
@@ -373,6 +399,10 @@ export interface NodeEntry {
 	botRuns: Map<string, BotRunRecord[]>;
 	/** Live Bot needs keyed by `botId`, newest first. */
 	botNeeds: Map<string, BotNeedRecord[]>;
+	/** Live pending 4-digit pair approval requests on this node. */
+	pairRequests: PendingPairRequest[];
+	/** Transient timestamp when this node was just paired via `connectWithPairLink`. */
+	justPairedAt?: number;
 	/** Authoritative server-confirmed checkouts. */
 	rawCheckouts?: Checkout[];
 	/** Projected checkouts (`rawCheckouts` + `OptimisticLedger`). */

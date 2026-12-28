@@ -8,6 +8,7 @@ import { BUTTON, cx } from "../components/ui";
 import { ApiError, useApi } from "../lib/api";
 import { normalizeBase, withBase } from "../lib/base";
 import { formatWait } from "../lib/format";
+import { clearMemoryPendingPair, clearPendingPair } from "../nodes/pair";
 
 /** The browser's location; tests replace `replace`. */
 export const browserLocation = { replace: (url: string) => window.location.replace(url) };
@@ -90,6 +91,8 @@ export function LoginPage() {
 			}
 			navigate(nextTarget, { replace: true });
 		} catch (cause) {
+			clearPendingPair();
+			clearMemoryPendingPair();
 			setError(loginErrorMessage(cause));
 			setBusy(false);
 		}
@@ -105,20 +108,20 @@ export function LoginPage() {
 		<main className="flex min-h-full flex-col items-center justify-center bg-sidebar px-6 py-12 text-ink">
 			<form
 				onSubmit={(event) => void submit(event)}
-				className="w-full max-w-[360px] rounded-lg border border-line-strong bg-raised px-6 py-6 shadow-float"
+				className="w-full max-w-[360px] rounded-md border border-line-strong bg-raised px-6 py-6 shadow-float"
 				aria-label="Sign in"
 			>
 				<div className="flex flex-col items-center text-center">
 					<div className="flex items-center gap-2.5">
 						<PikaLogo size={32} className="shrink-0" />
-						<span className="font-brand text-[21px] font-semibold tracking-[-0.015em] text-ink" aria-hidden="true">
+						<span className="font-brand text-title font-semibold text-ink" aria-hidden="true">
 							pika
 						</span>
 					</div>
-					<h1 className="mt-4 text-[18px] leading-snug font-semibold tracking-[-0.015em]">Sign in to pika</h1>
-					<p className="mt-1 text-[13px] text-muted">This server is password protected.</p>
+					<h1 className="mt-4 text-heading font-semibold">Sign in to pika</h1>
+					<p className="mt-1 text-talk text-muted">This server is password protected.</p>
 				</div>
-				<label className="mt-5 block text-[13px] font-medium text-ink" htmlFor="pika-password">
+				<label className="mt-5 block text-ui font-medium text-ink" htmlFor="pika-password">
 					Password
 				</label>
 				<input
@@ -128,21 +131,21 @@ export function LoginPage() {
 					autoFocus
 					value={password}
 					onChange={(event) => setPassword(event.target.value)}
-					className="mt-1.5 h-9 w-full rounded-[5px] border border-line-strong bg-page px-3 text-[13.5px] text-ink transition-colors duration-150 outline-none focus:border-accent"
+					className="mt-1.5 h-7 w-full rounded-sm border border-line-strong bg-page px-3 text-ui text-ink transition-colors duration-150 outline-none focus:border-blue-glyph"
 				/>
 				{error && (
-					<div role="alert" className="mt-2 text-[13px] text-red">
+					<div role="alert" className="mt-2 text-ui text-red">
 						{error}
 					</div>
 				)}
-				<button type="submit" disabled={busy || password === ""} className={cx(BUTTON.primary, "mt-4 h-9 w-full justify-center")}>
+				<button type="submit" disabled={busy || password === ""} className={cx(BUTTON.primary, "mt-4 h-7 w-full justify-center")}>
 					{busy ? "Signing in…" : "Continue"}
 				</button>
 			</form>
 			{gallery.data && (
 				<Link
 					to="/public"
-					className="mt-4 rounded-sm px-1 text-[13px] font-medium text-accent underline decoration-accent/35 underline-offset-[3px] hover:decoration-accent"
+					className="mt-4 rounded-sm px-1 text-ui font-medium text-accent underline decoration-accent/35 underline-offset-[3px] hover:decoration-accent"
 				>
 					Browse public trajectories
 				</Link>

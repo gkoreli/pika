@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import { Icon } from "../components/icons";
+import { Icon, uiIcon } from "../components/icons";
 import { Callout, cx } from "../components/ui";
 import { Button } from "../components/ui-shadcn/button";
 import { Input } from "../components/ui-shadcn/input";
@@ -196,8 +196,8 @@ export function ModelsPanel({ nodeId, nodeName, client, onChanged, embedded = fa
 			{!embedded && (
 				<div className="flex items-center justify-between gap-2">
 					<div>
-						<h3 className="text-[14px] font-semibold text-ink">Direct providers · {nodeName}</h3>
-						<p className="text-[12px] text-muted">Local OAuth or API-key credentials stored on this node over E2E RPC.</p>
+						<h3 className="text-ui font-semibold text-ink">Direct providers · {nodeName}</h3>
+						<p className="text-talk text-muted">Local OAuth or API-key credentials stored on this node over E2E RPC.</p>
 					</div>
 					<button
 						type="button"
@@ -205,18 +205,18 @@ export function ModelsPanel({ nodeId, nodeName, client, onChanged, embedded = fa
 						onClick={() => void loadStatus()}
 						title="Refresh providers"
 						aria-label="Refresh providers"
-						className="inline-flex size-6 items-center justify-center rounded-[4px] text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink disabled:opacity-50"
+						className="inline-flex size-6 items-center justify-center rounded-xs text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink disabled:opacity-50"
 					>
-						<Icon name="refresh" size={13} />
+						<Icon name="refresh" {...uiIcon(14)} />
 					</button>
 				</div>
 			)}
 
 			{error && (
 				<Callout tone="red">
-					<span className="text-[12px]">{error}</span>
+					<span className="text-meta">{error}</span>
 					{errorReqId && (
-						<span className="ml-2 font-mono text-[11px] text-muted" data-models-error-req-id={errorReqId}>
+						<span className="ml-2 font-mono text-meta text-muted" data-models-error-req-id={errorReqId}>
 							Request ID: {errorReqId}
 						</span>
 					)}
@@ -229,7 +229,7 @@ export function ModelsPanel({ nodeId, nodeName, client, onChanged, embedded = fa
 						tone={login.status === "error" ? "red" : login.status === "complete" ? "green" : "neutral"}
 						title={
 							<div className="flex items-center justify-between gap-2">
-								<span className="text-[12px] font-medium text-ink">
+								<span className="text-meta font-medium text-ink">
 									Login: {login.providerId} · <span className="capitalize">{login.status}</span>
 								</span>
 								{login.status === "running" ? (
@@ -245,7 +245,7 @@ export function ModelsPanel({ nodeId, nodeName, client, onChanged, embedded = fa
 						}
 					>
 						{login.events.length > 0 && (
-							<ul className="mt-1 space-y-1 text-[12px]">
+							<ul className="mt-1 space-y-1 text-meta">
 								{login.events.map((ev, index) => (
 									<li key={index} className="text-muted">
 										{ev.type === "auth_url" ? (
@@ -282,7 +282,7 @@ export function ModelsPanel({ nodeId, nodeName, client, onChanged, embedded = fa
 								}}
 								data-models-login-prompt={login.prompt.promptId}
 							>
-								<label htmlFor={promptInputId} className="w-full text-[12px] font-medium text-ink">
+								<label htmlFor={promptInputId} className="w-full text-ui font-medium text-ink">
 									{login.prompt.spec.message}
 								</label>
 								{login.prompt.spec.type === "select" ? (
@@ -328,9 +328,9 @@ export function ModelsPanel({ nodeId, nodeName, client, onChanged, embedded = fa
 
 			<div className="border-t border-line">
 				{loading ? (
-					<div className="py-3 text-[12px] text-muted">Loading providers…</div>
+					<div className="py-3 text-meta text-muted">Loading providers…</div>
 				) : providers.length === 0 ? (
-					<div className="py-3 text-[12px] text-muted">No model providers reported by this node.</div>
+					<div className="py-3 text-meta text-muted">No model providers reported by this node.</div>
 				) : (
 					providers.map((item) => {
 						const defaultAuth: ModelAuthType = item.authTypes.includes("oauth") ? "oauth" : (item.authTypes[0] ?? "api_key");
@@ -338,7 +338,7 @@ export function ModelsPanel({ nodeId, nodeName, client, onChanged, embedded = fa
 							<div
 								key={item.providerId}
 								data-model-provider={item.providerId}
-								className="flex items-center justify-between gap-3 border-b border-line py-2.5 text-[13px]"
+								className="flex items-center justify-between gap-3 border-b border-line py-2.5 text-ui"
 							>
 								<div className="min-w-0 flex-1">
 									<div className="flex items-center gap-2">
@@ -352,12 +352,12 @@ export function ModelsPanel({ nodeId, nodeName, client, onChanged, embedded = fa
 												className="inline-flex items-center text-subtle"
 												title={`Authenticated via ${item.activeType}`}
 											>
-												<Icon name={item.activeType === "oauth" ? "shield" : "key"} size={12} />
+												<Icon name={item.activeType === "oauth" ? "shield" : "key"} {...uiIcon(14)} />
 											</span>
 										)}
 									</div>
 									{item.models && item.models.length > 0 && (
-										<div className="mt-0.5 truncate pl-3.5 font-mono text-[11px] text-subtle">
+										<div className="mt-0.5 truncate pl-3.5 font-mono text-meta text-subtle">
 											{item.models
 												.slice(0, 4)
 												.map((m) => m.id)
@@ -375,9 +375,9 @@ export function ModelsPanel({ nodeId, nodeName, client, onChanged, embedded = fa
 												title={`Re-authenticate ${item.name || item.providerId}`}
 												aria-label={`Re-authenticate ${item.name || item.providerId}`}
 												data-provider-login={item.providerId}
-												className="inline-flex size-6 items-center justify-center rounded-[4px] text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink disabled:opacity-50"
+												className="inline-flex size-6 items-center justify-center rounded-xs text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink disabled:opacity-50"
 											>
-												<Icon name="refresh" size={13} />
+												<Icon name="refresh" {...uiIcon(14)} />
 											</button>
 											<button
 												type="button"
@@ -386,9 +386,9 @@ export function ModelsPanel({ nodeId, nodeName, client, onChanged, embedded = fa
 												title={`Log out ${item.name || item.providerId}`}
 												aria-label={`Log out ${item.name || item.providerId}`}
 												data-provider-logout={item.providerId}
-												className="inline-flex size-6 items-center justify-center rounded-[4px] text-muted transition-colors duration-[120ms] hover:bg-red-soft hover:text-red disabled:opacity-50"
+												className="inline-flex size-6 items-center justify-center rounded-xs text-muted transition-colors duration-[120ms] hover:bg-red-soft hover:text-red disabled:opacity-50"
 											>
-												<Icon name="signOut" size={13} />
+												<Icon name="signOut" {...uiIcon(14)} />
 											</button>
 										</>
 									) : (
@@ -399,7 +399,7 @@ export function ModelsPanel({ nodeId, nodeName, client, onChanged, embedded = fa
 											onClick={() => void startLogin(item.providerId, defaultAuth)}
 											data-provider-login={item.providerId}
 										>
-											<Icon name="logIn" size={13} />
+											<Icon name="logIn" {...uiIcon(14)} />
 											<span>Sign in</span>
 										</Button>
 									)}

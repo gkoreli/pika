@@ -1,25 +1,32 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { matchPath, Navigate, Outlet, useLocation, useNavigate } from "react-router";
 import { useApi } from "../lib/api";
 import { useDesktop } from "../lib/desktop";
-import { invalidateHealthCache } from "../lib/relay";
+import { latePart } from "../lib/onDemand";
+import { forgetDocuments, invalidateHealthCache, rememberDocuments, useHealth } from "../lib/relay";
 import { storageKey } from "../lib/storage";
 import type { Me } from "../lib/types";
 import { isWorkspacePath } from "../lib/workspaceMode";
+import { MessageDraftsProvider } from "../nodes/MessageDraftsProvider";
+import { stashPendingPair } from "../nodes/pair";
 
-const LazyWorkspaceRuntimeProvider = lazy(() =>
-	import("../nodes/runtime").then((module) => ({ default: module.WorkspaceRuntimeProvider })),
-);
+const LazyWorkspaceRuntimeProvider = latePart(() => import("../nodes/runtime").then((module) => module.WorkspaceRuntimeProvider), { name: "Workspace" });
 
 function needsWorkspaceRuntime(pathname: string): boolean {
-	return isWorkspacePath(pathname) || pathname === "/settings" || pathname.startsWith("/settings/");
+	return (
+		isWorkspacePath(pathname) ||
+		pathname === "/settings" ||
+		pathname.startsWith("/settings/") ||
+		pathname === "/pair" ||
+		pathname.startsWith("/pair/")
+	);
 }
 
 function WorkspaceRuntimeLoading() {
 	return (
 		<div className="flex h-full flex-col bg-page" aria-busy="true" aria-label="Loading workspace runtime" data-workspace="">
-			<div className="h-10 shrink-0 border-b border-line bg-sidebar" />
+			<div className="h-11 shrink-0 border-b border-line bg-sidebar" />
 		</div>
 	);
 }
@@ -39,7 +46,18 @@ export function needsLogin(me: Me | undefined): boolean {
 	return me?.authMode === "password" && !me.authenticated;
 }
 
-function loginPath(location: { pathname: string; search: string }): string {
+function stashPairFragmentIfPresent(location: { pathname: string; hash?: string }): string | undefined {
+	const pairNodeId = matchPath("/pair/:nodeId", location.pathname)?.params.nodeId;
+	if (!pairNodeId) return undefined;
+	const hash = location.hash || (typeof window !== "undefined" ? window.location.hash : "");
+	if (hash && hash !== "#") stashPendingPair(pairNodeId, hash);
+	return pairNodeId;
+}
+
+function loginPath(location: { pathname: string; search: string; hash?: string }): string {
+	const pairNodeId = matchPath("/pair/:nodeId", location.pathname)?.params.nodeId;
+	// NEVER put `location.hash` (or query params on `/pair/:nodeId`) into `?next=`, which is sent to the server.
+	if (pairNodeId) return `/login?next=${encodeURIComponent(`/pair/${pairNodeId}`)}`;
 	return `/login?next=${encodeURIComponent(location.pathname + location.search)}`;
 }
 
@@ -77,8 +95,16 @@ function GuestRedirect() {
 	const location = useLocation();
 	const home = location.pathname === "/";
 	const sessionId = matchPath("/s/:id", location.pathname)?.params.id;
+	const pairNodeId = matchPath("/pair/:nodeId", location.pathname)?.params.nodeId;
 	const gallery = useGalleryOpen(home);
 	const published = usePublishedSession(sessionId);
+	useLayoutEffect(() => {
+		if (pairNodeId) stashPairFragmentIfPresent(location);
+	}, [location, pairNodeId]);
+	if (pairNodeId) {
+		stashPairFragmentIfPresent(location);
+		return <Navigate to={loginPath(location)} replace />;
+	}
 	if (location.pathname === "/statistics") return <Navigate to={{ pathname: "/public/statistics", search: location.search }} replace />;
 	const probe = home ? gallery : sessionId !== undefined ? published : undefined;
 	if (probe?.isPending) return null;
@@ -126,6 +152,13 @@ export function AuthGate() {
 	}, [location]);
 	const isDesktop = Boolean(desktop.bridge) || api.desktopMode;
 	const me = useMe();
+	const health = useHealth();
+	// Only for a browser that may come in. A 401 of a proxy reloads the page and does not forget: it is only the server's address.
+	useEffect(() => {
+		if (!me.isFetched) return;
+		if (needsLogin(me.data)) forgetDocuments();
+		else if (health.data) rememberDocuments(api, health.data);
+	}, [api, health.data, me.data, me.isFetched]);
 
 	// Defer loading the 669 KB `nodes/` runtime chunk until a Workspace or Settings route is actually opened,
 	// then keep it mounted for the rest of the session so Dashboard <-> Workspace switches preserve live channels.
@@ -150,6 +183,7 @@ export function AuthGate() {
 				const mode = queryClient.getQueryData<Me>(ME_KEY)?.authMode;
 				if (mode === "proxy" || mode === "none") return reloadForProxy();
 				queryClient.setQueryData<Me>(ME_KEY, SIGNED_OUT);
+				stashPairFragmentIfPresent(locationRef.current);
 				navigate(loginPath(locationRef.current), { replace: true });
 			}),
 		[api, desktop, isDesktop, queryClient, navigate],
@@ -164,12 +198,18 @@ export function AuthGate() {
 	// Pages query the read API as they mount; before `me` first answers, a signed-out browser would get 401s.
 	if (!me.isFetched) return null;
 	if (needsLogin(me.data)) return isDesktop ? null : <GuestRedirect />;
-	if (!mountRuntime) return <Outlet />;
+	// Above the runtime: the chatrooms of the Dashboard have drafts too, and a message can be on its way while the runtime comes.
 	return (
-		<Suspense fallback={<WorkspaceRuntimeLoading />}>
-			<LazyWorkspaceRuntimeProvider>
+		<MessageDraftsProvider>
+			{mountRuntime ? (
+				<Suspense fallback={<WorkspaceRuntimeLoading />}>
+					<LazyWorkspaceRuntimeProvider>
+						<Outlet />
+					</LazyWorkspaceRuntimeProvider>
+				</Suspense>
+			) : (
 				<Outlet />
-			</LazyWorkspaceRuntimeProvider>
-		</Suspense>
+			)}
+		</MessageDraftsProvider>
 	);
 }

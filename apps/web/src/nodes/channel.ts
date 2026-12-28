@@ -12,6 +12,7 @@ import {
 	utf8Length,
 	type Body,
 	type ChannelBody,
+	type ClientPairHandshake,
 	type ClientPending,
 	type Identity,
 	type NodeEvent,
@@ -32,11 +33,13 @@ import type { ChannelRoute } from "./socket";
  */
 export type ChannelState =
 	| { kind: "handshaking" }
+	/** Pair-v2 `confirm_on_approver` flow: waiting for an authorized browser to confirm the node-drawn `checkCode`. */
+	| { kind: "awaiting_approval"; pid: string; checkCode: string; remainingMs: number; expiresMono: number; nodeFingerprint: string }
 	/** The node does not allow this client yet; show the enrolment command. */
 	| { kind: "enrol"; clientFingerprint: string; nodeFingerprint: string }
 	/** The node allows this client, but its key is not pinned: the user must confirm `nodeFingerprint` first. */
 	| { kind: "confirm"; nodeFingerprint: string; nodeKey: string; welcome: Welcome }
-	| { kind: "ready"; nodeFingerprint: string; welcome: Welcome }
+	| { kind: "ready"; nodeFingerprint: string; welcome: Welcome; nodeKey?: string; paired?: boolean }
 	/** Ended. `node_key_changed` carries both fingerprints. */
 	| { kind: "closed"; code: string; reason?: string; nodeFingerprint?: string; pinnedFingerprint?: string };
 
@@ -70,6 +73,8 @@ export interface ChannelOptions {
 	pinned?: string;
 	/** `hs1.label`, e.g. "Firefox 131 on macOS". */
 	label?: string;
+	/** Out-of-band pairing material carried from a one-time pair link `#fragment`. */
+	pair?: ClientPairHandshake;
 }
 
 /** The ids of every inner request; unique among the channel's open requests. */
@@ -159,20 +164,18 @@ export class NodeChannel {
 	}
 
 	/**
-	 * One request returning `{ requestId, promise, sendPromise }` immediately. When `signal` aborts, `promise` rejects once with an
+	 * One request returning `{ requestId, promise }` immediately. When `signal` aborts, `promise` rejects once with an
 	 * `AbortError` and any late reply for `requestId` is ignored cleanly without disturbing the channel.
-	 * `sendPromise` reflects `#seal` + `route.send` settlement so send-bound outbound byte schedulers release credits strictly on send completion.
 	 */
 	requestCancelable<K extends RequestType>(
 		type: K,
 		params: Requests[K],
 		signal?: AbortSignal,
-	): { requestId: string; promise: Promise<Results[K]>; sendPromise: Promise<void> } {
+	): { requestId: string; promise: Promise<Results[K]> } {
 		const id = `r${++requestIds}`;
 		if (signal?.aborted) {
-			return { requestId: id, promise: Promise.reject(makeAbortError(signal.reason)), sendPromise: Promise.resolve() };
+			return { requestId: id, promise: Promise.reject(makeAbortError(signal.reason)) };
 		}
-		let sendPromise!: Promise<void>;
 		const promise = new Promise<Results[K]>((resolve, reject) => {
 			let settled = false;
 			const cleanup = () => {
@@ -199,13 +202,12 @@ export class NodeChannel {
 				resolve: settleResolve,
 				reject: settleReject,
 			});
-			sendPromise = this.#seal({ type, id, ...params });
-			sendPromise.catch((error: unknown) => {
+			this.#seal({ type, id, ...params }).catch((error: unknown) => {
 				this.#requests.delete(id);
 				settleReject(error instanceof Error ? error : new Error(String(error)));
 			});
 		});
-		return { requestId: id, promise, sendPromise };
+		return { requestId: id, promise };
 	}
 
 	/** A message without a reply (`term.input`, `term.resize`). */
@@ -238,6 +240,10 @@ export class NodeChannel {
 
 	async #receive(raw: Body): Promise<void> {
 		if (this.#state.kind === "closed" || this.#state.kind === "enrol") return;
+		// Plaintext `hs_wait` is strictly forbidden: `hs_wait` MUST arrive inside an authenticated AES-GCM `rec`.
+		if (raw && typeof raw === "object" && (raw as { t?: unknown }).t === "hs_wait") {
+			throw new ChannelError("protocol_error", "plaintext hs_wait is rejected");
+		}
 		const parsed = parseChannelBody(raw);
 		if (!parsed.ok) {
 			if (parsed.reason === "invalid") throw new ChannelError("protocol_error", `invalid ${parsed.type ?? "channel"} body`);
@@ -261,7 +267,7 @@ export class NodeChannel {
 		if (!pending || this.#session) throw new ChannelError("protocol_error", "unexpected hs2");
 		this.#pending = undefined;
 		try {
-			const finished = await finishClientHandshake(pending, hs2, this.#options.pinned);
+			const finished = await finishClientHandshake(pending, hs2, this.#options.pinned, this.#options.pair);
 			this.#nodeFingerprint = finished.nodeFingerprint;
 			this.#session = finished.session;
 			this.#nodeKey = finished.nodeKey;
@@ -277,8 +283,48 @@ export class NodeChannel {
 		}
 	}
 
+	#hsWait(wait: { pid: string; checkCode: string; remainingMs?: number; expiresAt?: number }): void {
+		if (
+			this.#state.kind !== "handshaking" ||
+			!this.#options.pair ||
+			this.#options.pair.mode !== "confirm_on_approver" ||
+			wait.pid !== this.#options.pair.pid ||
+			!wait.checkCode ||
+			!this.#nodeFingerprint
+		) {
+			throw new ChannelError("protocol_error", "unexpected hs_wait");
+		}
+		clearTimeout(this.#handshakeTimer);
+		const maxWaitMs = timing.pairTokenTtlMs;
+		let remainingMs: number;
+		if (typeof wait.remainingMs === "number" && Number.isFinite(wait.remainingMs)) {
+			remainingMs = Math.min(Math.max(1_000, wait.remainingMs), maxWaitMs);
+		} else if (typeof wait.expiresAt === "number" && Number.isFinite(wait.expiresAt)) {
+			const diff = wait.expiresAt - Date.now();
+			// Never cut off early on a skewed local wall clock; let the node decide expiry.
+			remainingMs = diff > 0 ? Math.min(diff, maxWaitMs) : maxWaitMs;
+		} else {
+			remainingMs = maxWaitMs;
+		}
+		const expiresMono = performance.now() + remainingMs;
+		// Generous monotonic safety net; the node's own monotonic expiry closes first with `pair_token_expired`.
+		this.#handshakeTimer = setTimeout(() => {
+			if (this.#state.kind === "awaiting_approval") this.close("pair_token_expired");
+		}, maxWaitMs + 30_000);
+		// `checkCode` was drawn randomly by the node upon consuming `hs3` and delivered strictly inside this
+		// AES-256-GCM encrypted record (never in plaintext).
+		this.#setState({
+			kind: "awaiting_approval",
+			pid: wait.pid,
+			checkCode: wait.checkCode,
+			remainingMs,
+			expiresMono,
+			nodeFingerprint: this.#nodeFingerprint,
+		});
+	}
+
 	#hsError(code: string): void {
-		if (code === "client_not_allowed" && this.#nodeFingerprint) {
+		if (code === "client_not_allowed" && this.#nodeFingerprint && !this.#options.pair) {
 			this.#setState({ kind: "enrol", clientFingerprint: this.#options.identity.fingerprint, nodeFingerprint: this.#nodeFingerprint });
 			clearTimeout(this.#handshakeTimer);
 			// The node closes the channel itself; enrolment stays the state.
@@ -297,13 +343,28 @@ export class NodeChannel {
 			return;
 		}
 		const message = parsed.message;
-		if (this.#state.kind === "handshaking") {
+		if (this.#state.kind === "handshaking" && message.type === "hs_wait") {
+			this.#hsWait(message);
+			return;
+		}
+		if (this.#state.kind === "handshaking" || this.#state.kind === "awaiting_approval") {
 			if (message.type !== "welcome") throw new ChannelError("protocol_error", "the node's first record is not welcome");
 			if (message.node !== this.route.node) throw new ChannelError("protocol_error", "welcome names another node");
 			clearTimeout(this.#handshakeTimer);
 			const nodeFingerprint = this.#nodeFingerprint!;
-			if (this.#options.pinned === undefined) this.#setState({ kind: "confirm", nodeFingerprint, nodeKey: this.#nodeKey!, welcome: message });
-			else this.#setState({ kind: "ready", nodeFingerprint, welcome: message });
+			if (this.#options.pair !== undefined) {
+				this.#setState({
+					kind: "ready",
+					nodeFingerprint,
+					welcome: message,
+					...(this.#nodeKey ? { nodeKey: this.#nodeKey } : {}),
+					paired: true,
+				});
+			} else if (this.#options.pinned === undefined) {
+				this.#setState({ kind: "confirm", nodeFingerprint, nodeKey: this.#nodeKey!, welcome: message });
+			} else {
+				this.#setState({ kind: "ready", nodeFingerprint, welcome: message });
+			}
 			return;
 		}
 		// An unpinned channel decrypts nothing more than its welcome, and acts on nothing.

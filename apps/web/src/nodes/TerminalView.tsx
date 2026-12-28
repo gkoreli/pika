@@ -1,11 +1,12 @@
 import { Terminal, type Ghostty, type ILink, type ITerminalOptions, type ITheme, type SearchResults } from "@gkoreli/ghostty-vt-js";
 import { ChevronDown, ChevronUp, X } from "lucide-react";
 import { useEffect, useImperativeHandle, useRef, useState, type DragEvent, type ReactNode, type Ref } from "react";
+import { PlainInput } from "../components/PlainField";
 import { BUTTON, Callout, cx } from "../components/ui";
 import type { Theme } from "../lib/theme";
 import { AttachStream, type ScreenOp } from "./attach";
 import { NodeRequestError, type NodeChannel } from "./channel";
-import { blend, WORKSPACE_TOKENS } from "./chrome/tokens";
+import { selectionGround, WORKSPACE_TOKENS } from "./chrome/tokens";
 import { tip } from "./chrome/Tooltips";
 import { homePath, paneCwd } from "./client";
 import { LIMITS, type TerminalInfo } from "./contract";
@@ -32,7 +33,7 @@ const THEMES: Record<Theme, ITheme> = {
 		foreground: WORKSPACE_TOKENS.light.ink,
 		cursor: WORKSPACE_TOKENS.light.ink,
 		cursorAccent: WORKSPACE_TOKENS.light.ground,
-		selectionBackground: blend(WORKSPACE_TOKENS.light.accent, WORKSPACE_TOKENS.light.ground, 0.2),
+		selectionBackground: selectionGround("light"),
 		selectionForeground: WORKSPACE_TOKENS.light.ink,
 	},
 	dark: {
@@ -40,7 +41,7 @@ const THEMES: Record<Theme, ITheme> = {
 		foreground: WORKSPACE_TOKENS.dark.ink,
 		cursor: WORKSPACE_TOKENS.dark.ink,
 		cursorAccent: WORKSPACE_TOKENS.dark.ground,
-		selectionBackground: blend(WORKSPACE_TOKENS.dark.accent, WORKSPACE_TOKENS.dark.ground, 0.3),
+		selectionBackground: selectionGround("dark"),
 		selectionForeground: WORKSPACE_TOKENS.dark.ink,
 	},
 };
@@ -164,7 +165,7 @@ interface SizeView {
  * A new fit goes to the node only once no pointer is down (`resize-gate.ts`), so a divider drag sends one size, on
  * release.
  *
- * It has no toolbar: the whole box is the terminal (DESIGN.workspace.md, "Terminal chrome"). Its actions live in the
+ * It has no toolbar: the whole box is the terminal (DESIGN_SYSTEM.md, "Terminals"). Its actions live in the
  * tab strip and the tab's menu, which reach it through `ref` (`TerminalHandle`); what is only sometimes true floats
  * over the grid while it is: the find widget (top right), the grid's size for a moment after it changes, "Sized by
  * another window · Fit here" for a non-owner, an upload's progress or failure, the link under the pointer, and
@@ -807,7 +808,7 @@ export function TerminalView({
 			}}
 		>
 			{exited && (
-				<div className="flex shrink-0 items-center gap-2 border-b border-line bg-soft px-3 py-1 text-[12px]" data-terminal-exited="">
+				<div className="flex shrink-0 items-center gap-2 border-b border-line bg-soft px-3 py-1 text-meta" data-terminal-exited="">
 					<span className="min-w-0 flex-1">
 						Exited
 						{terminal.exited!.code !== null ? ` with code ${terminal.exited!.code}` : ""}
@@ -845,13 +846,13 @@ export function TerminalView({
 				{/* Everything below floats over the grid and takes no layout, so none of it changes the fit. */}
 				{search && (
 					<div
-						className="absolute top-2 right-4 z-10 flex h-8 max-w-[calc(100%-24px)] items-center gap-0.5 rounded-[6px] border border-menu-line bg-raised py-1 pr-1 pl-1 text-[12px] shadow-float"
+						className="absolute top-2 right-4 z-10 flex h-7 max-w-[calc(100%-24px)] items-center gap-0.5 rounded-sm border border-menu-line bg-raised pr-px pl-1 text-meta shadow-float"
 						role="search"
 						data-terminal-search=""
 					>
-						<input
+						<PlainInput
 							ref={searchInput}
-							className="h-6 w-[200px] min-w-0 shrink rounded-[4px] border border-line-strong bg-page px-1.5 text-[12px] outline-none focus:border-accent"
+							className="h-6 w-[200px] min-w-0 shrink rounded-xs border border-line-strong bg-page px-1.5 text-ui outline-none focus:border-blue-glyph"
 							aria-label="Find in the terminal"
 							placeholder="Find"
 							value={search.query}
@@ -898,7 +899,7 @@ export function TerminalView({
 				)}
 				{sizeHint && phase.kind === "live" && (
 					<div className="pointer-events-none absolute inset-0 flex items-center justify-center" aria-hidden="true">
-						<span className={cx(CHIP, "text-[13px] tabular-nums")} data-terminal-size="">
+						<span className={cx(CHIP, "text-ui tabular-nums")} data-terminal-size="">
 							{size.cols}×{size.rows}
 						</span>
 					</div>
@@ -958,7 +959,7 @@ export function TerminalView({
 				</div>
 				{dragging && (
 					<div
-						className="pointer-events-none absolute inset-2 flex items-center justify-center rounded-sm border-2 border-dashed border-accent bg-page/85 text-[14px] font-medium"
+						className="pointer-events-none absolute inset-2 flex items-center justify-center rounded-sm border-2 border-dashed border-accent bg-page/85 text-ui font-medium"
 						data-drop-target=""
 					>
 						Drop to upload, then paste the paths here
@@ -970,13 +971,13 @@ export function TerminalView({
 }
 
 /** A floating note over the grid: a raised sheet like the menus, in meta type. */
-const CHIP = "flex h-8 items-center rounded-[6px] border border-menu-line bg-raised px-2.5 text-[12px] text-ink shadow-float";
+const CHIP = "flex h-7 items-center rounded-sm border border-menu-line bg-raised px-2.5 text-meta text-ink shadow-float";
 
 function FindButton({ label, keys, onClick, disabled, data, children }: { label: string; keys: string; onClick: () => void; disabled?: boolean; data: string; children: ReactNode }) {
 	return (
 		<button
 			type="button"
-			className="flex size-6 shrink-0 items-center justify-center rounded-[4px] text-muted hover:bg-hover hover:text-ink disabled:opacity-40 disabled:hover:bg-transparent"
+			className="flex size-6 shrink-0 items-center justify-center rounded-xs text-muted hover:bg-hover hover:text-ink disabled:opacity-40 disabled:hover:bg-transparent"
 			onClick={onClick}
 			disabled={disabled}
 			aria-label={label}

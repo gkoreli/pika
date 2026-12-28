@@ -144,7 +144,8 @@ describe("loadHighlighter retry cache", () => {
 		const { loadHighlighter } = await import("../src/lib/highlight");
 		const firstError = await loadHighlighter().catch((error: unknown) => error);
 		expect(firstError).toBeInstanceOf(Error);
-		expect(String((firstError as Error & { cause?: unknown }).cause ?? firstError)).toContain("chunk load failed");
+		// What the owner is told, then what the import said, which vitest wraps once more.
+		expect(firstError).toMatchObject({ name: "LateError", cause: { cause: { message: "chunk load failed" } } });
 		expect(attempts).toBe(1);
 
 		const secondPromise = loadHighlighter();

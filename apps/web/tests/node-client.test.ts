@@ -120,6 +120,13 @@ describe("Deck client", () => {
 		expect(server.toServer).toEqual([]);
 	});
 
+	it("shows a node's changed document permission although nothing else about the node changed", async () => {
+		const { server, client } = await setup({ nodeList: () => [{ id: "node-1", name: "mac", online: false, documentAccess: false }] });
+		expect(node0(client).info.documentAccess).toBe(false);
+		server.socket!.onmessage?.({ data: JSON.stringify({ type: "nodes", items: [{ id: "node-1", name: "mac", online: false, documentAccess: true }] }) } as MessageEvent);
+		expect(node0(client).info.documentAccess).toBe(true);
+	});
+
 	it("enrols, confirms, pins, and then talks to the node on a new channel", async () => {
 		const { server, node, store, client: c } = await setup();
 		const fp = c.getSnapshot().fingerprint!;
@@ -333,6 +340,28 @@ describe("Deck client", () => {
 		connectedAt = 2_000;
 		server.socket!.emit({ type: "nodes", items: server.nodeList() });
 		await settle(40);
+		expect(link(c).kind).toBe("ready");
+	});
+
+	it("opens the channel again when a node that was stopped is back, and not before", async () => {
+		const { node, store, client: first } = await setup({ pair: true });
+		first.dispose();
+		let info: Record<string, unknown> = { online: true, connectedAt: 1_000 };
+		const { server, client: c } = await setup({ node, store, nodeList: () => [{ id: node.id, name: "node01", ...info }] });
+		expect(link(c).kind).toBe("ready");
+		const list = async () => {
+			server.socket!.emit({ type: "nodes", items: server.nodeList() });
+			await settle(40);
+		};
+		node.closeChannel("closed");
+		await settle();
+		await list();
+		expect(link(c)).toMatchObject({ kind: "closed", code: "closed" });
+		info = { online: false };
+		await list();
+		expect(link(c).kind).toBe("closed");
+		info = { online: true, connectedAt: 2_000 };
+		await list();
 		expect(link(c).kind).toBe("ready");
 	});
 

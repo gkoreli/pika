@@ -1,5 +1,5 @@
-import type { NodeChannel } from "./channel";
-import { fromBase64Url, LIMITS, type NodeEvent, type Requests, type RequestType, type Results } from "./contract";
+import { type NodeChannel, NodeRequestError } from "./channel";
+import { fromBase64Url, LATEX_LIMITS, LIMITS, type NodeEvent, type Requests, type RequestType, type Results, type Stat } from "./contract";
 
 /** `~` and `~/…` on the node, under its home; an absolute path as it is; anything else is undefined. */
 export function expandHome(path: string, home: string): string | undefined {
@@ -27,12 +27,35 @@ export type FilesChannel = Pick<NodeChannel, "request" | "onEvent">;
  */
 export class NodeFiles {
 	readonly channel: FilesChannel;
+	/** The node keeps symbolic links and accepts one of two writes at once: files may save by themselves. */
+	readonly safeWrite: boolean;
+	readonly fileReview: boolean;
+	/** The node supports Review on LaTeX/Typst folders (`review-folder` capability). */
+	readonly folderReview: boolean;
+	/** The node supports ranged binary reads (`fs.readBytes`) for Typst folder images and assets. */
+	readonly canReadBytes: boolean;
+	/** The node enforces the strict web-page allowlist (`fs.readBytes(..., webPage: true)`) and returns `realRoot` on `fs.list`. */
+	readonly canReadWebPage: boolean;
 	#watches = new Map<string, WatchEntry>();
 	#byId = new Map<string, string>();
 	#stop: () => void;
 
-	constructor(channel: FilesChannel) {
+	constructor(
+		channel: FilesChannel,
+		{
+			safeWrite = true,
+			fileReview = false,
+			folderReview = false,
+			canReadBytes = true,
+			canReadWebPage = false,
+		}: { safeWrite?: boolean; fileReview?: boolean; folderReview?: boolean; canReadBytes?: boolean; canReadWebPage?: boolean } = {},
+	) {
 		this.channel = channel;
+		this.safeWrite = safeWrite;
+		this.fileReview = fileReview;
+		this.folderReview = folderReview;
+		this.canReadBytes = canReadBytes;
+		this.canReadWebPage = canReadWebPage;
 		this.#stop = channel.onEvent((event) => this.#event(event));
 	}
 
@@ -46,6 +69,74 @@ export class NodeFiles {
 
 	read(path: string) {
 		return this.request("fs.read", { path });
+	}
+
+	/** Reads a binary file in chunks via `fs.readBytes`, enforcing `maxBytes` (default 20 MiB) and optional `root` confinement. Retries once if the file changes mid-read. */
+	async readBytes(path: string, options?: { root?: string; webPage?: boolean; maxBytes?: number }): Promise<{ bytes: Uint8Array; stat: Stat }> {
+		const maxBytes = Math.min(options?.maxBytes ?? LATEX_LIMITS.fileBytes, LATEX_LIMITS.fileBytes);
+		const chunkSize = LATEX_LIMITS.chunkBytes;
+		const tooLarge = () =>
+			new NodeRequestError({
+				code: "too_large",
+				message: `${baseName(path)} is larger than ${Math.max(1, Math.round(maxBytes / (1024 * 1024)))} MB and cannot be loaded here.`,
+			});
+
+		for (let attempt = 0; attempt < 2; attempt++) {
+			const chunks: Uint8Array[] = [];
+			let offset = 0;
+			let total = 0;
+			let firstStat: Stat | undefined;
+			let changedMidRead = false;
+
+			for (;;) {
+				const length = Math.min(chunkSize, Math.max(1, maxBytes - offset));
+				const res = await this.request("fs.readBytes", {
+					path,
+					offset,
+					length,
+					...(options?.root ? { root: options.root } : {}),
+					...(options?.webPage ? { webPage: true } : {}),
+				});
+				if (res.size > maxBytes) throw tooLarge();
+				if (!firstStat) {
+					firstStat = res.stat;
+				} else if (res.stat.size !== firstStat.size || res.stat.mtimeMs !== firstStat.mtimeMs) {
+					changedMidRead = true;
+					break;
+				}
+				const chunk = res.data.length === 0 ? new Uint8Array(0) : fromBase64Url(res.data);
+				if (!chunk) throw new Error(`${baseName(path)} returned invalid binary data from the node.`);
+				if (chunk.byteLength > 0) {
+					total += chunk.byteLength;
+					if (total > maxBytes) throw tooLarge();
+					chunks.push(chunk);
+					offset += chunk.byteLength;
+				}
+				if (res.eof || chunk.byteLength === 0) break;
+			}
+
+			if (changedMidRead) {
+				if (attempt === 0) continue;
+				throw new Error(`${path} changed while reading`);
+			}
+
+			const bytes =
+				chunks.length === 0
+					? new Uint8Array(0)
+					: chunks.length === 1
+						? chunks[0]!
+						: (() => {
+								const out = new Uint8Array(total);
+								let at = 0;
+								for (const chunk of chunks) {
+									out.set(chunk, at);
+									at += chunk.byteLength;
+								}
+								return out;
+							})();
+			return { bytes, stat: firstStat ?? { size: total, mtimeMs: 0 } };
+		}
+		throw new Error(`${path} changed while reading`);
 	}
 
 	search(params: Requests["fs.search"]) {

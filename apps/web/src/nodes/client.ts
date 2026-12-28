@@ -79,6 +79,7 @@ import {
 	DETACH_GRACE_MS,
 	EMPTY_CAPABILITIES,
 	type FetchMagpieQuotaOptions,
+	type LivePairRequest,
 	type LocalTrustInfo,
 	MAGPIE_QUOTA_CACHE_TTL_MS,
 	type NodeEntry,
@@ -90,9 +91,11 @@ import {
 	type SpawnAgentDetailedResult,
 	type SpawnPhase,
 } from "./client/types";
+import { resolvePairRequestDeadlineMono } from "./pair";
 import { generateUuidV7 } from "./client/uuidv7";
 import {
 	type AgentCommand,
+	sanitizeClientLabel,
 	type AgentCommandResponse,
 	type AgentContextCategory,
 	type AgentContextDetailsResult,
@@ -111,6 +114,7 @@ import {
 	type BrowserInputEvent,
 	type Checkout,
 	type CheckoutSettings,
+	type ClientPairHandshake,
 	type ClientRole,
 	type CloudConvStatus,
 	type Identity,
@@ -121,6 +125,7 @@ import {
 	type NodeEvent,
 	type NodeUpgradeResult,
 	type NodeUpgradeStatusResult,
+	type ParsedPairLink,
 	type Requests,
 	type RequestType,
 	type Results,
@@ -132,7 +137,7 @@ import {
 } from "./contract";
 import { NodeFiles } from "./files";
 import { NodeLspClient } from "./client/lsp";
-import { clientIdentity, webCryptoAvailable } from "./identity";
+import { clientIdentity, type PinnedNode, webCryptoAvailable } from "./identity";
 import {
 	type AgentMutationMeta,
 	agentLane,
@@ -219,6 +224,16 @@ export {
 	type StreamingMessageState,
 } from "./stream-store";
 
+function pairRequestsEqual(a: readonly LivePairRequest[], b: readonly LivePairRequest[]): boolean {
+	if (a.length !== b.length) return false;
+	for (let i = 0; i < a.length; i++) {
+		const x = a[i]!;
+		const y = b[i]!;
+		if (x.pid !== y.pid || x.label !== y.label || x.checkCode !== y.checkCode) return false;
+	}
+	return true;
+}
+
 /**
  * Workspace's state outside React: the client key, pins, the browser socket, and one channel per pinned node.
  * Channels open on their own only to pinned nodes; an unpinned node gets a channel only from `pair`.
@@ -281,6 +296,8 @@ export class NodesClient {
 			streamStore: this.#streamStore,
 			getEntry: (node) => this.#entry(node),
 			getChannel: (node) => this.channel(node),
+			getCapabilities: (node) => this.capabilities(node),
+			waitNodeReady: (node, deadlineMs) => this.#waitNodeReady(node, deadlineMs),
 			ask: (node, type, params) => this.#ask(node, type, params),
 			emit: () => this.#emit(),
 			emitWithStream: (notifiers) => this.#emitWithStream(notifiers),
@@ -511,7 +528,14 @@ export class NodesClient {
 		if (!entry || !channel) return undefined;
 		if (entry.files?.channel !== channel) {
 			entry.files?.dispose();
-			entry.files = new NodeFiles(channel);
+			const caps = this.capabilities(node);
+			entry.files = new NodeFiles(channel, {
+				safeWrite: caps.has("safe-write"),
+				fileReview: caps.has("file-review"),
+				folderReview: caps.has("review-folder"),
+				canReadBytes: caps.has("fs-read-bytes"),
+				canReadWebPage: caps.has("web-page-read"),
+			});
 		}
 		return entry.files;
 	}
@@ -543,7 +567,81 @@ export class NodesClient {
 	// --- Pairing & TOFU Pins ---------------------------------------------------------------------------------
 
 	pair(node: string): void {
+		const entry = this.#entry(node);
+		entry.legacyEnrolRequested = true;
+		// Asked for by the owner: after `clients add` this browser connects by itself again, also after a reload.
+		if (entry.pin?.removed) {
+			const { removed: _removed, ...pin } = entry.pin;
+			entry.pin = pin;
+			void this.#options.store.pin(pin).catch(() => {});
+		}
 		this.#connect(node);
+	}
+
+	/**
+	 * Opens a one-time pair-v2 channel carrying the out-of-band proof and full 256-bit expected node key pin.
+	 * MUST only be invoked from an explicit human gesture (`Connect` click), never automatically on mount.
+	 */
+	connectWithPairLink(parsed: ParsedPairLink, shownName?: string): void {
+		const entry = this.#entry(parsed.nodeId);
+		entry.pendingPairName = shownName?.trim() || undefined;
+		entry.activePairAttempt = true;
+		entry.legacyEnrolRequested = false;
+		const pair: ClientPairHandshake = {
+			pid: parsed.pid,
+			secret: parsed.secret,
+			expectedNodeFingerprintB64: parsed.nodeFingerprintB64,
+			mode: parsed.modeHint ?? "direct",
+		};
+		if (!this.#socket || !this.#identity || this.#socket.status !== "open") {
+			entry.pendingPairConnect = pair;
+			entry.link = { kind: "opening" };
+			entry.error = undefined;
+			entry.errorRequestId = undefined;
+			this.#emit();
+			return;
+		}
+		entry.pendingPairConnect = undefined;
+		this.#connect(parsed.nodeId, pair);
+	}
+
+	/** Updates this browser's pinned name for `node` when the owner explicitly renames the machine. */
+	renamePinnedNode(node: string, name: string): void {
+		const trimmed = name.trim();
+		if (!trimmed) return;
+		const entry = this.#entries.get(node);
+		if (!entry?.pin) return;
+		const updated: PinnedNode = { ...entry.pin, name: trimmed, nameLocked: true };
+		entry.pin = updated;
+		void this.#options.store.pin(updated).catch(() => {});
+		this.#emit();
+	}
+
+	/** Cancels an in-flight pair connection (including queued/opening ones) and returns the node to `idle`. */
+	cancelPairConnect(node: string): void {
+		const entry = this.#entries.get(node);
+		if (!entry) return;
+		entry.epoch++;
+		entry.pendingPairConnect = undefined;
+		entry.pendingPairName = undefined;
+		entry.activePairAttempt = false;
+		entry.legacyEnrolRequested = false;
+		this.#drop(entry, "closed");
+		entry.link = { kind: "idle" };
+		this.#emit();
+		if (entry.pin && this.#socket?.status === "open") {
+			queueMicrotask(() => {
+				if (!this.#disposed) this.#sync();
+			});
+		}
+	}
+
+	/** Clears the transient "This browser is now connected" banner flag for `node`. */
+	dismissJustPaired(node: string): void {
+		const entry = this.#entries.get(node);
+		if (!entry || entry.justPairedAt === undefined) return;
+		entry.justPairedAt = undefined;
+		this.#emit();
 	}
 
 	async confirmPin(node: string): Promise<void> {
@@ -808,10 +906,58 @@ export class NodesClient {
 		return this.#entries.get(node)?.cancelledSpawns.has(agentId) ?? false;
 	}
 
+	#waitNodeReady(node: string, deadlineMs: number): Promise<boolean> {
+		if (this.#disposed) return Promise.resolve(false);
+		if (this.channel(node) !== undefined) return Promise.resolve(true);
+		const remaining = deadlineMs - Date.now();
+		if (remaining <= 0) return Promise.resolve(false);
+		return new Promise<boolean>((resolve) => {
+			let settled = false;
+			let stop = () => {};
+			const finish = (ok: boolean) => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(timer);
+				stop();
+				resolve(ok);
+			};
+			const check = () => {
+				if (this.#disposed) return finish(false);
+				if (this.channel(node) !== undefined) finish(true);
+			};
+			const timer = setTimeout(() => finish(false), remaining);
+			stop = this.subscribe(check);
+			check();
+		});
+	}
+
 	async #spawnDetailed(node: string, params: AgentSpawnParams): Promise<SpawnAgentDetailedResult> {
-		const spawnChannel = this.channel(node);
+		let spawnChannel = this.channel(node);
 		const requestedId = params.agentId?.trim() || generateUuidV7();
-		const res = await this.#ask(node, "agent.spawn", { ...params, agentId: requestedId });
+		const deadline = Date.now() + 5 * 60_000;
+		let res: Results["agent.spawn"];
+		for (;;) {
+			spawnChannel = this.channel(node);
+			const idempotent = Boolean(params.initialPrompt?.messageId && this.hasCapability(node, "message-id"));
+			const sanitizedParams: AgentSpawnParams =
+				params.initialPrompt?.messageId && !idempotent
+					? {
+							...params,
+							initialPrompt: (() => {
+								const { messageId: _, ...rest } = params.initialPrompt;
+								return rest;
+							})(),
+						}
+					: params;
+			try {
+				res = await this.#ask(node, "agent.spawn", { ...sanitizedParams, agentId: requestedId });
+				break;
+			} catch (spawnError) {
+				if (!idempotent || !(spawnError instanceof ChannelClosed) || Date.now() >= deadline) throw spawnError;
+				const readyAgain = await this.#waitNodeReady(node, deadline);
+				if (!readyAgain || !this.hasCapability(node, "message-id") || Date.now() >= deadline) throw spawnError;
+			}
+		}
 		const entry = this.#entry(node);
 		const cleaned = cleanAgent(res.agent);
 		const cmds = extractAvailableCommands(res);
@@ -1140,6 +1286,26 @@ export class NodesClient {
 		return this.archiveAgent(node, agentId, projected?.archived ?? false, !(projected?.pinned ?? false));
 	}
 
+	/** An agent of the node, also an archived one, which the lists leave out; undefined when the node has it no more. */
+	async findAgent(node: string, agentId: string): Promise<AgentInfo | undefined> {
+		const known = this.#entry(node).agents.find((item) => item.agentId === agentId);
+		if (known) return known;
+		const { agents } = await this.#ask(node, "agent.list", { includeArchived: true });
+		const found = agents.find((item) => item.agentId === agentId);
+		if (!found) return undefined;
+		const cleaned = cleanAgent(found);
+		upsertAgentState(this.#reducerCtx, node, cleaned);
+		return cleaned;
+	}
+
+	/** Only for a node that offers `dismiss-interruption`. */
+	async dismissInterruption(node: string, agentId: string): Promise<AgentInfo> {
+		const { agent } = await this.#ask(node, "agent.dismiss_interruption", { agentId });
+		const cleaned = cleanAgent(agent);
+		upsertAgentState(this.#reducerCtx, node, cleaned);
+		return cleaned;
+	}
+
 	async resumeAgent(node: string, sessionId: string): Promise<AgentInfo> {
 		const { agent } = await this.#ask(node, "agent.resume", { sessionId });
 		const cleaned = cleanAgent(agent);
@@ -1224,6 +1390,13 @@ export class NodesClient {
 		return run;
 	}
 
+	/** Only where the node has `webhook-run-again`. */
+	async runBotWebhookAgain(node: string, params: Requests["bot.webhook.run_again"]): Promise<BotRunRecord> {
+		const { run } = await this.#ask(node, "bot.webhook.run_again", params);
+		this.#upsertBotRun(node, run);
+		return run;
+	}
+
 	async stopBotRun(node: string, botId: string, runId: string): Promise<boolean> {
 		const { ok } = await this.#ask(node, "bot.run.stop", { botId, runId });
 		return ok;
@@ -1293,14 +1466,116 @@ export class NodesClient {
 
 	// --- RFC-004 Clients, Models, Upgrade, Diagnostics -------------------------------------------------------
 
-	listClients(node: string): Promise<Results["clients.list"]> {
-		return this.#ask(node, "clients.list", {});
+	async listClients(node: string): Promise<Results["clients.list"]> {
+		const res = await this.#ask(node, "clients.list", {});
+		if (Array.isArray(res.pairRequests)) {
+			const entry = this.#entry(node);
+			const next: LivePairRequest[] = res.pairRequests.map((req) => {
+				const expiresMono = resolvePairRequestDeadlineMono(req);
+				return {
+					...req,
+					label: sanitize(req.label),
+					...(expiresMono !== undefined ? { expiresMono } : {}),
+				};
+			});
+			if (!pairRequestsEqual(entry.pairRequests, next)) {
+				entry.pairRequests = next;
+				this.#emit();
+			}
+		}
+		return res;
 	}
 	allowClient(node: string, params: Requests["clients.allow"]): Promise<Results["clients.allow"]> {
 		return this.#ask(node, "clients.allow", params);
 	}
-	removeClient(node: string, fingerprint: string): Promise<Results["clients.remove"]> {
-		return this.#ask(node, "clients.remove", { fingerprint });
+	async removeClient(node: string, fingerprint: string): Promise<Results["clients.remove"]> {
+		try {
+			return await this.#ask(node, "clients.remove", { fingerprint });
+		} catch (error) {
+			// Removing this very browser closes our own channel with `client_removed` before the reply arrives.
+			if (
+				fingerprint === this.#identity?.fingerprint &&
+				error instanceof ChannelClosed &&
+				error.code === "client_removed"
+			) {
+				return { removed: true };
+			}
+			throw error;
+		}
+	}
+	createPairInvite(node: string): Promise<Results["clients.pair_create"]> {
+		return this.#ask(node, "clients.pair_create", {});
+	}
+	cancelPairInvite(node: string, pid: string): Promise<Results["clients.pair_cancel"]> {
+		return this.#ask(node, "clients.pair_cancel", { pid });
+	}
+	async approvePairRequest(node: string, pid: string, checkCode: string): Promise<Results["clients.pair_approve"]> {
+		const res = await this.#ask(node, "clients.pair_approve", { pid, checkCode });
+		this.#removePairRequest(node, pid);
+		return res;
+	}
+	async denyPairRequest(node: string, pid: string): Promise<Results["clients.pair_deny"]> {
+		const res = await this.#ask(node, "clients.pair_deny", { pid });
+		this.#removePairRequest(node, pid);
+		return res;
+	}
+	/**
+	 * Finds other currently `ready` nodes where `fingerprint` is present in the node's allowlist,
+	 * for the inline multi-node revocation checkbox in Settings.
+	 */
+	async findClientOnOtherNodes(
+		excludeNodeId: string,
+		fingerprint: string,
+	): Promise<Array<{ nodeId: string; nodeName: string }>> {
+		const candidates: Array<{ nodeId: string; nodeName: string }> = [];
+		for (const [nodeId, entry] of this.#entries) {
+			if (nodeId === excludeNodeId || entry.link.kind !== "ready") continue;
+			const nodeName = this.#socket?.nodes.find((n) => n.id === nodeId)?.name ?? entry.pin?.name ?? nodeId;
+			candidates.push({ nodeId, nodeName: sanitize(nodeName) });
+		}
+		if (candidates.length === 0) return [];
+		const checks = await Promise.allSettled(
+			candidates.map(async (item) => {
+				const res = await this.listClients(item.nodeId);
+				return res.clients.some((c) => c.fingerprint === fingerprint) ? item : null;
+			}),
+		);
+		const matches: Array<{ nodeId: string; nodeName: string }> = [];
+		for (const outcome of checks) {
+			if (outcome.status === "fulfilled" && outcome.value) matches.push(outcome.value);
+		}
+		return matches;
+	}
+	/**
+	 * Removes `fingerprint` from each selected node, continuing past offline or failing nodes and reporting them cleanly.
+	 */
+	async removeClientAcrossNodes(
+		nodeIds: readonly string[],
+		fingerprint: string,
+	): Promise<{ removed: string[]; failed: Array<{ nodeId: string; nodeName: string; reason: string }> }> {
+		const removed: string[] = [];
+		const failed: Array<{ nodeId: string; nodeName: string; reason: string }> = [];
+		const results = await Promise.allSettled(
+			nodeIds.map(async (nodeId) => {
+				const nodeName = sanitize(this.#socket?.nodes.find((n) => n.id === nodeId)?.name ?? this.#entries.get(nodeId)?.pin?.name ?? nodeId);
+				if (!this.channel(nodeId)) {
+					return { nodeId, nodeName, ok: false as const, reason: "Offline" };
+				}
+				try {
+					await this.removeClient(nodeId, fingerprint);
+					return { nodeId, nodeName, ok: true as const };
+				} catch (error) {
+					return { nodeId, nodeName, ok: false as const, reason: messageOf(error) };
+				}
+			}),
+		);
+		for (const outcome of results) {
+			if (outcome.status === "fulfilled") {
+				if (outcome.value.ok) removed.push(outcome.value.nodeId);
+				else failed.push({ nodeId: outcome.value.nodeId, nodeName: outcome.value.nodeName, reason: outcome.value.reason });
+			}
+		}
+		return { removed, failed };
 	}
 	modelsStatus(node: string): Promise<Results["models.status"]> {
 		return this.#ask(node, "models.status", {});
@@ -1586,6 +1861,11 @@ export class NodesClient {
 		this.#emit();
 	}
 
+	/** What the server said about the size of a frame. Undefined before that. */
+	get maxFrameBytes(): number | undefined {
+		return this.#socket?.maxFrameBytes;
+	}
+
 	#entry(node: string): NodeEntry {
 		let entry = this.#entries.get(node);
 		if (!entry) {
@@ -1602,11 +1882,16 @@ export class NodesClient {
 		if (socket.status === "fatal") {
 			this.#fatalClose = socket.fatalClose;
 			this.#failure = formatFatalClose(socket.fatalClose);
+			for (const entry of this.#entries.values()) {
+				if (!entry.pendingPairConnect) continue;
+				entry.pendingPairConnect = undefined;
+				entry.link = { kind: "closed", code: "fatal" };
+			}
 		} else if (socket.status === "open") {
 			if (socket.nodesReceived) {
 				const listedIds = new Set(socket.nodes.map((n) => n.id));
 				for (const [id, entry] of this.#entries) {
-					if (listedIds.has(id)) continue;
+					if (listedIds.has(id) || entry.pendingPairConnect) continue;
 					resetRevokedNodeEntry(entry, {
 						drop: (e, code) => this.#drop(e, code),
 						clearPendingSpawns: (e) => clearPendingSpawns(e),
@@ -1617,6 +1902,12 @@ export class NodesClient {
 					});
 				}
 			}
+			for (const [id, entry] of this.#entries) {
+				if (!entry.pendingPairConnect || !this.#identity) continue;
+				const queued = entry.pendingPairConnect;
+				entry.pendingPairConnect = undefined;
+				this.#connect(id, queued);
+			}
 			for (const info of socket.nodes) {
 				const entry = this.#entry(info.id);
 				maybeAutoPinLocalNode(entry, info, this.#localTrust, this.#options.store);
@@ -1626,7 +1917,7 @@ export class NodesClient {
 		this.#emit();
 	}
 
-	#connect(node: string): void {
+	#connect(node: string, pair?: ClientPairHandshake): void {
 		const socket = this.#socket;
 		const identity = this.#identity;
 		if (!socket || !identity) return;
@@ -1644,7 +1935,12 @@ export class NodesClient {
 					route.close("closed");
 					return;
 				}
-				const channel = new NodeChannel(route, { identity, pinned: entry.pin?.fingerprint, label: this.#options.label });
+				const channel = new NodeChannel(route, {
+					identity,
+					pinned: entry.pin?.fingerprint,
+					label: this.#options.label,
+					...(pair ? { pair } : {}),
+				});
 				entry.channel = channel;
 				channel.onState((state) => this.#channelState(node, channel, state));
 				channel.onEvent((event) => this.#event(node, event));
@@ -1685,6 +1981,9 @@ export class NodesClient {
 		entry.files = undefined;
 		entry.lsp?.setChannel(undefined);
 		entry.magpieQuotaCache.clear();
+		if (entry.pairRequests.length > 0) entry.pairRequests = [];
+		entry.botRuns = new Map();
+		entry.botNeeds = new Map();
 		markThreadsDetached(entry);
 		if (code !== undefined) channel?.close(code);
 	}
@@ -1701,6 +2000,9 @@ export class NodesClient {
 				const afterEntryId = lastLoadedEntryId(entry.agentThreads.get(agentId));
 				void this.attachAgent(node, agentId, { ...(afterEntryId ? { afterEntryId } : {}) }).catch(() => {});
 			}
+		}
+		if (this.capabilities(node).has("pair-v2")) {
+			void this.listClients(node).catch(() => {});
 		}
 	}
 
@@ -1730,17 +2032,54 @@ export class NodesClient {
 	#channelState(node: string, channel: NodeChannel, state: ChannelState): void {
 		const entry = this.#entry(node);
 		if (entry.channel !== channel) return;
+		const prevLink = entry.link;
 		entry.link = state;
 		if (state.kind === "ready") {
 			entry.handshakeRetries = 0;
+			entry.activePairAttempt = false;
+			entry.legacyEnrolRequested = false;
+			if (state.paired && state.nodeKey) {
+				const hasShownName = Boolean(entry.pendingPairName);
+				const serverName = this.#socket?.nodes.find((item) => item.id === node)?.name;
+				const pinnedName = entry.pendingPairName ?? serverName ?? state.welcome.name ?? node;
+				const pin: PinnedNode = {
+					node,
+					fingerprint: state.nodeFingerprint,
+					publicKey: state.nodeKey,
+					name: pinnedName,
+					...(hasShownName ? { nameLocked: true } : {}),
+					pinnedAt: Date.now(),
+				};
+				entry.pendingPairName = undefined;
+				entry.pin = pin;
+				entry.justPairedAt = Date.now();
+				void this.#options.store.pin(pin).catch(() => {});
+			} else if (entry.pin?.removed) {
+				const { removed: _removed, ...rest } = entry.pin;
+				entry.pin = rest;
+				void this.#options.store.pin(rest).catch(() => {});
+			}
 			entry.lsp?.setChannel(channel);
 			this.#scheduleNodeStartupFetches(node, channel, entry);
 		}
+		if (
+			entry.pin &&
+			!entry.pin.removed &&
+			prevLink.kind === "ready" &&
+			state.kind === "closed" &&
+			state.code === "client_removed"
+		) {
+			const updated: PinnedNode = { ...entry.pin, removed: true };
+			entry.pin = updated;
+			void this.#options.store.pin(updated).catch(() => {});
+		}
 		if (state.kind === "closed") {
+			const wasPairAttempt = entry.activePairAttempt === true;
+			entry.activePairAttempt = false;
 			this.#drop(entry);
-			if (TRANSIENT_CLOSE_CODES.has(state.code)) {
+			if (!wasPairAttempt && TRANSIENT_CLOSE_CODES.has(state.code)) {
 				queueMicrotask(() => this.#sync());
-			} else if (state.code === "handshake_timeout" && entry.pin && !this.#disposed && entry.handshakeRetries < 2) {
+			} else if (!wasPairAttempt && state.code === "handshake_timeout" && entry.pin && !this.#disposed && entry.handshakeRetries < 2) {
 				const attempt = ++entry.handshakeRetries;
 				entry.retryTimer = setTimeout(() => {
 					entry.retryTimer = undefined;
@@ -1812,9 +2151,47 @@ export class NodesClient {
 			case "bot.need.updated":
 				this.#upsertBotNeed(node, event.need);
 				return;
+			case "clients.pair_requested": {
+				const expiresMono = resolvePairRequestDeadlineMono(event);
+				this.#upsertPairRequest(node, {
+					pid: event.pid,
+					label: sanitizeClientLabel(event.label),
+					checkCode: event.checkCode,
+					...(event.remainingMs !== undefined ? { remainingMs: event.remainingMs } : {}),
+					...(event.expiresAt !== undefined ? { expiresAt: event.expiresAt } : {}),
+					...(expiresMono !== undefined ? { expiresMono } : {}),
+					createdAt: Date.now(),
+				});
+				return;
+			}
+			case "clients.pair_resolved":
+				this.#removePairRequest(node, event.pid);
+				return;
 			default:
 				return;
 		}
+	}
+
+	#upsertPairRequest(node: string, request: LivePairRequest): void {
+		const entry = this.#entry(node);
+		const existingIdx = entry.pairRequests.findIndex((item) => item.pid === request.pid);
+		if (existingIdx >= 0) {
+			const next = [...entry.pairRequests];
+			next[existingIdx] = request;
+			entry.pairRequests = next;
+		} else {
+			// Append below existing requests so an older request's Allow button never shifts under the pointer.
+			entry.pairRequests = [...entry.pairRequests, request];
+		}
+		this.#emit();
+	}
+
+	#removePairRequest(node: string, pid: string): void {
+		const entry = this.#entries.get(node);
+		if (!entry) return;
+		if (!entry.pairRequests.some((item) => item.pid === pid)) return;
+		entry.pairRequests = entry.pairRequests.filter((item) => item.pid !== pid);
+		this.#emit();
 	}
 
 	#upsertBot(node: string, bot: BotRecord): void {

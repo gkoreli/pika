@@ -77,11 +77,11 @@ export function NodeDiagnosticsModal({ nodeId, nodeName, client, clientRole, onC
 
 	return (
 		<Dialog title={`Node Diagnostics · ${nodeName}`} onCancel={onClose} label="Node Diagnostics">
-			<div className="mt-3 space-y-4 text-[13px]" data-node-diagnostics-modal={nodeId}>
+			<div className="mt-3 space-y-4 text-ui" data-node-diagnostics-modal={nodeId}>
 				<div className="flex flex-wrap items-center justify-between gap-2">
 					<div className="flex flex-wrap items-center gap-2">
 						{requestId && (
-							<span className="rounded-sm bg-soft px-2 py-0.5 font-mono text-[11px] text-muted" data-diagnostics-request-id={requestId}>
+							<span className="rounded-sm bg-soft px-2 py-0.5 font-mono text-meta text-muted" data-diagnostics-request-id={requestId}>
 								Request ID: {requestId}
 							</span>
 						)}
@@ -93,7 +93,7 @@ export function NodeDiagnosticsModal({ nodeId, nodeName, client, clientRole, onC
 					</div>
 					<div className="flex items-center gap-2">
 						{isAdmin ? (
-							<label className="inline-flex cursor-pointer items-center gap-1.5 text-[12px] text-muted">
+							<label className="inline-flex cursor-pointer items-center gap-1.5 text-ui text-muted">
 								<input
 									type="checkbox"
 									checked={includeLogs}
@@ -103,11 +103,11 @@ export function NodeDiagnosticsModal({ nodeId, nodeName, client, clientRole, onC
 								Include redacted logs (&le; 64 KiB)
 							</label>
 						) : (
-							<span className="text-[11.5px] text-subtle" data-diagnostics-logs-locked="">
+							<span className="text-meta text-subtle" data-diagnostics-logs-locked="">
 								Log tails require admin role
 							</span>
 						)}
-						<button type="button" className={cx(BUTTON.secondary, "h-7 px-2 text-[12px]")} disabled={loading} onClick={() => void load(includeLogs)}>
+						<button type="button" className={cx(BUTTON.secondary, "h-7 px-2 text-ui")} disabled={loading} onClick={() => void load(includeLogs)}>
 							{loading ? "Loading…" : "Refresh"}
 						</button>
 					</div>
@@ -137,19 +137,19 @@ export function NodeDiagnosticsModal({ nodeId, nodeName, client, clientRole, onC
 						</div>
 
 						{coalescingRatio !== undefined && (
-							<div className="text-[12px] text-muted">
+							<div className="text-meta text-muted">
 								SDK delta coalescing ratio: <span className="font-mono text-ink">{coalescingRatio.toFixed(2)}×</span> (
 								{diagnostics.rawSdkDeltas} raw &rarr; {diagnostics.coalescedWsFrames} WS frames)
 							</div>
 						)}
 
 						<section>
-							<h3 className="mb-1.5 text-[12px] font-semibold uppercase tracking-wide text-muted">Disk Usage</h3>
+							<h3 className="mb-1.5 text-meta font-medium text-muted">Disk usage</h3>
 							{disks.length === 0 ? (
-								<p className="text-[12px] text-muted">No disk mounts reported.</p>
+								<p className="text-talk text-muted">No disk mounts reported.</p>
 							) : (
 								<div className="overflow-x-auto rounded-sm border border-line">
-									<table className="w-full border-collapse text-[12px]" data-diagnostics-disk="">
+									<table className="w-full border-collapse text-meta" data-diagnostics-disk="">
 										<thead>
 											<tr className="border-b border-line bg-soft text-left text-muted">
 												<th className="px-2 py-1">Path</th>
@@ -169,14 +169,14 @@ export function NodeDiagnosticsModal({ nodeId, nodeName, client, clientRole, onC
 						</section>
 
 						<section>
-							<h3 className="mb-1.5 text-[12px] font-semibold uppercase tracking-wide text-muted">
-								agent-host Workers ({diagnostics.workers.length})
+							<h3 className="mb-1.5 text-meta font-medium text-muted">
+								agent-host workers ({diagnostics.workers.length})
 							</h3>
 							{diagnostics.workers.length === 0 ? (
-								<p className="text-[12px] text-muted">No active agent-host workers.</p>
+								<p className="text-talk text-muted">No active agent-host workers.</p>
 							) : (
 								<div className="overflow-x-auto rounded-sm border border-line">
-									<table className="w-full border-collapse text-[12px]" data-diagnostics-workers="">
+									<table className="w-full border-collapse text-meta" data-diagnostics-workers="">
 										<thead>
 											<tr className="border-b border-line bg-soft text-left text-muted">
 												<th className="px-2 py-1">Agent / Session</th>
@@ -205,13 +205,13 @@ export function NodeDiagnosticsModal({ nodeId, nodeName, client, clientRole, onC
 						{isAdmin && diagnostics.logs && (
 							<section className="space-y-2" data-diagnostics-logs="">
 								<div className="flex items-center gap-2">
-									<h3 className="text-[12px] font-semibold uppercase tracking-wide text-muted">Redacted Log Tails</h3>
+									<h3 className="text-meta font-medium text-muted">Redacted log tails</h3>
 									{diagnostics.logs.truncated && <Pill tone="yellow">Truncated to &le; 64 KiB</Pill>}
 								</div>
 								{diagnostics.logs.daemonLog && (
 									<div>
-										<div className="mb-1 text-[11px] font-medium text-muted">daemon.log</div>
-										<pre className="max-h-40 overflow-auto rounded-sm border border-line bg-code p-2 font-mono text-[11px] whitespace-pre-wrap">
+										<div className="mb-1 text-meta font-medium text-muted">daemon.log</div>
+										<pre className="max-h-40 overflow-auto rounded-sm border border-line bg-code p-2 font-mono text-meta whitespace-pre-wrap">
 											{diagnostics.logs.daemonLog}
 										</pre>
 									</div>
@@ -219,8 +219,8 @@ export function NodeDiagnosticsModal({ nodeId, nodeName, client, clientRole, onC
 								{diagnostics.logs.workerStderr &&
 									Object.entries(diagnostics.logs.workerStderr).map(([workerId, stderr]) => (
 										<div key={workerId}>
-											<div className="mb-1 text-[11px] font-medium text-muted">worker stderr · {workerId}</div>
-											<pre className="max-h-40 overflow-auto rounded-sm border border-line bg-code p-2 font-mono text-[11px] whitespace-pre-wrap">
+											<div className="mb-1 text-meta font-medium text-muted">worker stderr · {workerId}</div>
+											<pre className="max-h-40 overflow-auto rounded-sm border border-line bg-code p-2 font-mono text-meta whitespace-pre-wrap">
 												{stderr}
 											</pre>
 										</div>
@@ -243,8 +243,8 @@ export function NodeDiagnosticsModal({ nodeId, nodeName, client, clientRole, onC
 function StatCell({ label, value }: { label: string; value: string }) {
 	return (
 		<div className="rounded-sm border border-line bg-raised px-2.5 py-1.5">
-			<div className="text-[11px] text-muted">{label}</div>
-			<div className="truncate font-mono text-[12.5px] font-medium text-ink">{value}</div>
+			<div className="text-meta text-muted">{label}</div>
+			<div className="truncate font-mono text-meta font-medium text-ink">{value}</div>
 		</div>
 	);
 }

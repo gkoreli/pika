@@ -1,9 +1,13 @@
 import { useState } from "react";
+import { useInRouterContext, useNavigate } from "react-router";
+import { PlainInput } from "../components/PlainField";
 import { BUTTON, Callout, cx, Dialog } from "../components/ui";
 import { ApiError, useApi } from "../lib/api";
 import { useCopyFeedback } from "../lib/clipboard";
 import { getDesktopBridge, useDesktop } from "../lib/desktop";
 import { shortUserAgent } from "../lib/devices";
+import { parsePairLink, type ParsedPairLink } from "./contract";
+import { setMemoryPendingPair } from "./pair";
 import { Sha256 } from "./sha256";
 
 /**
@@ -20,15 +24,87 @@ export interface AddNodeModalProps {
 	adminSpkiBytes?: Uint8Array;
 	serverUrl: string;
 	onClose: () => void;
+	onPairLink?: (parsed: ParsedPairLink) => void;
+}
+
+function JoinPairLinkStep({ onSubmit }: { onSubmit: (parsed: ParsedPairLink) => void }) {
+	const [value, setValue] = useState("");
+	const [error, setError] = useState<string | null>(null);
+
+	const handleContinue = () => {
+		const parsed = parsePairLink(value);
+		if (!parsed) {
+			setError("Paste the one-time pair link printed by pika-node join.");
+			return;
+		}
+		setError(null);
+		onSubmit(parsed);
+	};
+
+	return (
+		<form
+			className="border-t border-line pt-3 space-y-2"
+			onSubmit={(event) => {
+				event.preventDefault();
+				handleContinue();
+			}}
+			data-join-pair-link-step=""
+		>
+			<label htmlFor="join-pair-link-input" className="block text-meta text-muted">
+				3. Paste the one-time pair link printed by <code className="code-chip">pika-node join</code> to connect this browser
+			</label>
+			<div className="flex items-center gap-2">
+				<input
+					id="join-pair-link-input"
+					value={value}
+					onChange={(event) => {
+						setValue(event.target.value);
+						setError(null);
+					}}
+					placeholder="https://…/pair/node-id#…"
+					spellCheck={false}
+					autoComplete="off"
+					className="h-7 min-w-0 flex-1 rounded-xs border border-line-strong bg-raised px-2.5 font-mono text-meta text-ink outline-none focus:border-blue-glyph"
+					data-join-pair-link-input=""
+				/>
+				<button type="submit" className={BUTTON.primary} data-join-pair-link-submit="">
+					Continue
+				</button>
+			</div>
+			{error && (
+				<p role="alert" className="text-meta text-red">
+					{error}
+				</p>
+			)}
+		</form>
+	);
+}
+
+function RouterAwareJoinPairLinkStep({ onClose, onPairLink }: { onClose: () => void; onPairLink?: (parsed: ParsedPairLink) => void }) {
+	const navigate = useNavigate();
+	return (
+		<JoinPairLinkStep
+			onSubmit={(parsed) => {
+				onClose();
+				if (onPairLink) onPairLink(parsed);
+				else {
+					// Keep the pasted secret strictly in memory (never in `history.state`).
+					setMemoryPendingPair(parsed);
+					navigate(`/pair/${encodeURIComponent(parsed.nodeId)}`);
+				}
+			}}
+		/>
+	);
 }
 
 /**
  * "Add Node" modal: mints a single-use join ticket (`POST /api/v1/nodes/join-tickets`)
  * and locally appends `.${sha256_hex(adminSpki)}` so the enrolling node verifies this client's E2E key.
  */
-export function AddNodeModal({ adminSpki, adminSpkiBytes, serverUrl, onClose }: AddNodeModalProps) {
+export function AddNodeModal({ adminSpki, adminSpkiBytes, serverUrl, onClose, onPairLink }: AddNodeModalProps) {
 	const api = useApi();
 	const desktop = useDesktop();
+	const inRouter = useInRouterContext();
 	const desktopBridge = desktop.bridge ?? getDesktopBridge();
 	const [name, setName] = useState("");
 	const [busy, setBusy] = useState(false);
@@ -84,7 +160,7 @@ export function AddNodeModal({ adminSpki, adminSpkiBytes, serverUrl, onClose }: 
 
 	return (
 		<Dialog title="Add Node" onCancel={onClose} label="Add Node">
-			<div className="mt-3 space-y-3 text-[13px]" data-add-node-modal="">
+			<div className="mt-3 space-y-3 text-ui" data-add-node-modal="">
 				{!pinnedTicket ? (
 					<form
 						className="space-y-3"
@@ -97,16 +173,16 @@ export function AddNodeModal({ adminSpki, adminSpkiBytes, serverUrl, onClose }: 
 							Generate a one-time join ticket valid for 10 minutes. Run <code className="code-chip">pika-node join</code> on the machine you want to add and paste the ticket when prompted.
 						</p>
 						<div>
-							<label htmlFor="add-node-name" className="block text-[12px] text-muted">
+							<label htmlFor="add-node-name" className="block text-ui text-muted">
 								Optional node name
 							</label>
-							<input
+							<PlainInput
 								id="add-node-name"
 								value={name}
 								onChange={(event) => setName(event.target.value)}
 								placeholder="e.g. build-box-1"
 								spellCheck={false}
-								className="mt-1 h-7 w-full rounded-[4px] border border-line-strong bg-raised px-2.5 text-[13px] outline-none focus:border-accent focus:shadow-[0_0_0_2px_var(--color-accent-soft)]"
+								className="mt-1 h-7 w-full rounded-xs border border-line-strong bg-raised px-2.5 text-ui outline-none focus:border-blue-glyph focus:shadow-[0_0_0_2px_var(--color-blue-soft)]"
 							/>
 						</div>
 						{!adminSpkiBytes && (
@@ -121,7 +197,7 @@ export function AddNodeModal({ adminSpki, adminSpkiBytes, serverUrl, onClose }: 
 									<button
 										type="button"
 										onClick={() => void desktopBridge.openExternal(webNodesUrl)}
-										className={cx(BUTTON.secondary, "mt-2 h-7 px-2.5 text-[12px]")}
+										className={cx(BUTTON.secondary, "mt-2 h-7 px-2.5 text-ui")}
 										data-add-node-open-browser=""
 									>
 										Open Web Hub in Browser ↗
@@ -141,14 +217,14 @@ export function AddNodeModal({ adminSpki, adminSpkiBytes, serverUrl, onClose }: 
 				) : (
 					<div className="space-y-3" data-join-ticket-result="">
 						<div>
-							<div className="mb-1 text-[12px] text-muted">1. Install pika-node (first time on this Linux or macOS machine)</div>
+							<div className="mb-1 text-meta text-muted">1. Install pika-node (first time on this Linux or macOS machine)</div>
 							<div className="flex items-stretch rounded-sm border border-line bg-code">
-								<code className="min-w-0 flex-1 overflow-x-auto px-3 py-2 font-mono text-[12px] select-all" data-install-command="">
+								<code className="min-w-0 flex-1 overflow-x-auto px-3 py-2 font-mono text-meta select-all" data-install-command="">
 									{installCommand}
 								</code>
 								<button
 									type="button"
-									className="shrink-0 border-l border-line px-3 text-[12px] text-muted hover:text-ink"
+									className="shrink-0 border-l border-line px-3 text-ui text-muted hover:text-ink"
 									onClick={() => void copyInstall(installCommand)}
 									data-copy-install-command=""
 								>
@@ -157,16 +233,16 @@ export function AddNodeModal({ adminSpki, adminSpkiBytes, serverUrl, onClose }: 
 							</div>
 						</div>
 						<div>
-							<div className="mb-1 text-[12px] text-muted">
+							<div className="mb-1 text-meta text-muted">
 								2. Run this command and paste the ticket when prompted (installs the background service and starts the node automatically)
 							</div>
 							<div className="flex items-stretch rounded-sm border border-line bg-code">
-								<code className="min-w-0 flex-1 overflow-x-auto px-3 py-2 font-mono text-[12px] select-all" data-join-command="">
+								<code className="min-w-0 flex-1 overflow-x-auto px-3 py-2 font-mono text-meta select-all" data-join-command="">
 									{joinCommand}
 								</code>
 								<button
 									type="button"
-									className="shrink-0 border-l border-line px-3 text-[12px] text-muted hover:text-ink"
+									className="shrink-0 border-l border-line px-3 text-ui text-muted hover:text-ink"
 									onClick={() => void copyJoin(joinCommand)}
 									data-copy-join-command=""
 								>
@@ -175,24 +251,34 @@ export function AddNodeModal({ adminSpki, adminSpkiBytes, serverUrl, onClose }: 
 							</div>
 						</div>
 						<div>
-							<div className="mb-1 text-[12px] text-muted">One-time join ticket</div>
+							<div className="mb-1 text-meta text-muted">One-time join ticket</div>
 							<div className="flex items-stretch rounded-sm border border-line bg-code">
-								<code className="min-w-0 flex-1 overflow-x-auto px-3 py-2 font-mono text-[12px] break-all select-all" data-pinned-join-ticket="">
+								<code className="min-w-0 flex-1 overflow-x-auto px-3 py-2 font-mono text-meta break-all select-all" data-pinned-join-ticket="">
 									{pinnedTicket}
 								</code>
 								<button
 									type="button"
-									className="shrink-0 border-l border-line px-3 text-[12px] text-muted hover:text-ink"
+									className="shrink-0 border-l border-line px-3 text-ui text-muted hover:text-ink"
 									onClick={() => void copy(pinnedTicket)}
 									data-copy-join-ticket=""
 								>
 									{copied ? "Copied" : "Copy"}
 								</button>
 							</div>
-							{expiresAt && <div className="mt-1 text-[12px] text-muted">Expires at {expiresAt}</div>}
+							{expiresAt && <div className="mt-1 text-meta text-muted">Expires at {expiresAt}</div>}
 						</div>
+						{inRouter ? (
+							<RouterAwareJoinPairLinkStep onClose={onClose} {...(onPairLink ? { onPairLink } : {})} />
+						) : onPairLink ? (
+							<JoinPairLinkStep
+								onSubmit={(parsed) => {
+									onClose();
+									onPairLink(parsed);
+								}}
+							/>
+						) : null}
 						<div className="flex justify-end pt-2">
-							<button type="button" className={BUTTON.primary} onClick={onClose}>
+							<button type="button" className={BUTTON.secondary} onClick={onClose}>
 								Done
 							</button>
 						</div>

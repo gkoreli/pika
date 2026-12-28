@@ -26,6 +26,7 @@ import {
 } from "../contract";
 import { sanitizeSlashCommands } from "../slash-commands";
 import { deepValueEqual } from "../stream-store";
+import { extractOversizedUserStubText, isOversizedSessionEntry } from "../workspace/userEntryMedia";
 import type { AgentThreadState, NodeView, OptimisticUserPrompt, PaneSessionView } from "./types";
 
 export const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
@@ -218,7 +219,18 @@ export function reconcileOptimisticPromptsWithEntries(
 
 	for (let i = minStart; i < entries.length; i++) {
 		const entry = entries[i];
-		if (!entry || ("oversized" in entry && entry.oversized === true)) continue;
+		if (!entry) continue;
+		if (isOversizedSessionEntry(entry)) {
+			const stubText = extractOversizedUserStubText(entry);
+			if (stubText !== undefined) {
+				newUserEntries.push({
+					idx: i,
+					entryId: entry.id,
+					text: stubText.trim(),
+				});
+			}
+			continue;
+		}
 		const rec = entry as SessionEntryRecord;
 		const msg = asRecord(rec.message);
 		if (msg?.role === "user") {
@@ -634,6 +646,7 @@ export function cleanAgent(info: AgentInfo): AgentInfo {
 		activeDescendants,
 		botId,
 		botPermissionMode,
+		interruptedByRestart,
 		...rest
 	} = info;
 	const name = optTrimmed(rawName);
@@ -688,6 +701,9 @@ export function cleanAgent(info: AgentInfo): AgentInfo {
 		...(cleanBotId ? { botId: cleanBotId } : {}),
 		...(cleanBotPermissionMode ? { botPermissionMode: cleanBotPermissionMode } : {}),
 		...(cleanActiveDescendants !== undefined ? { activeDescendants: Math.floor(cleanActiveDescendants) } : {}),
+		...(interruptedByRestart
+			? { interruptedByRestart: { ...interruptedByRestart, ...(interruptedByRestart.doing ? { doing: sanitize(interruptedByRestart.doing) } : {}) } }
+			: {}),
 		pendingRequests: parsePendingRequests(info.pendingRequests),
 	};
 }
@@ -714,10 +730,18 @@ export function normalizeAgentModelProviders(result: Results["agent.models"]): R
 										}
 									: undefined;
 							const name = optSanitized(m.name);
+							const rawLevels = Array.isArray(m.thinkingLevels)
+								? m.thinkingLevels.filter(
+										(lvl): lvl is "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" =>
+											lvl === "off" || lvl === "minimal" || lvl === "low" || lvl === "medium" || lvl === "high" || lvl === "xhigh" || lvl === "max",
+									)
+								: undefined;
+							const thinkingLevels = rawLevels && rawLevels.length > 0 ? rawLevels : undefined;
 							return {
 								id: sanitize(m.id),
 								...(name !== undefined ? { name } : {}),
 								...(typeof m.reasoning === "boolean" ? { reasoning: m.reasoning } : {}),
+								...(thinkingLevels ? { thinkingLevels } : {}),
 								...(typeof m.contextWindow === "number" && Number.isFinite(m.contextWindow) && m.contextWindow > 0
 									? { contextWindow: Math.round(m.contextWindow) }
 									: {}),

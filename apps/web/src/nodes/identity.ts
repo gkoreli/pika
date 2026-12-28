@@ -1,5 +1,5 @@
 import { indexedDbName } from "../lib/storage";
-import { fingerprint, generateIdentity, type Identity } from "./contract";
+import { exportIdentity, fingerprint, generateIdentity, type Identity, importIdentity, type StoredIdentity } from "./contract";
 
 /** A node key the user confirmed (NODE.md, "Enrolment" step 4). */
 export interface PinnedNode {
@@ -10,6 +10,10 @@ export interface PinnedNode {
 	publicKey: string;
 	/** The node's name when it was pinned, for display. */
 	name: string;
+	/** Set when pinned via pair-v2 Connect or explicit Settings rename so server renames do not silently overwrite the shown name. */
+	nameLocked?: boolean;
+	/** Set when the authenticated node reported this browser removed/not allowed; suppresses background auto-connect until re-paired. */
+	removed?: boolean;
 	pinnedAt: number;
 }
 
@@ -17,6 +21,8 @@ export interface PinnedNode {
 export interface KeyStore {
 	loadIdentity(): Promise<Identity | undefined>;
 	saveIdentity(identity: Identity): Promise<void>;
+	/** Fallback for browsers (e.g. WebKit builds without CryptoKey structured clone) when `saveIdentity` throws `DataCloneError`. */
+	savePortableIdentity?(stored: StoredIdentity): Promise<void>;
 	pins(): Promise<PinnedNode[]>;
 	pin(pin: PinnedNode): Promise<void>;
 	unpin(node: string): Promise<void>;
@@ -25,6 +31,21 @@ export interface KeyStore {
 /** WebCrypto exists only in a secure context (https, or http on localhost). */
 export function webCryptoAvailable(): boolean {
 	return typeof globalThis.crypto?.subtle?.generateKey === "function";
+}
+
+function isDataCloneError(error: unknown): boolean {
+	return typeof error === "object" && error !== null && (error as { name?: unknown }).name === "DataCloneError";
+}
+
+function isStoredIdentity(raw: unknown): raw is StoredIdentity {
+	return (
+		typeof raw === "object" &&
+		raw !== null &&
+		(raw as { version?: unknown }).version === 1 &&
+		typeof (raw as { publicKey?: unknown }).publicKey === "string" &&
+		typeof (raw as { privateKey?: unknown }).privateKey === "object" &&
+		(raw as { privateKey?: unknown }).privateKey !== null
+	);
 }
 
 /**
@@ -41,8 +62,21 @@ export async function clientIdentity(store: KeyStore): Promise<Identity> {
 	} catch (cause) {
 		// Another tab saved its key first: use that one, so the profile keeps one identity.
 		const winner = await store.loadIdentity();
-		if (!winner) throw cause;
-		return checked(winner);
+		if (winner) return checked(winner);
+		// WebKit builds that cannot structured-clone CryptoKey into IndexedDB throw DataCloneError; fall back to
+		// storing a portable JWK StoredIdentity and re-importing it as a non-extractable CryptoKey in memory.
+		if (isDataCloneError(cause) && store.savePortableIdentity) {
+			const portable = await exportIdentity(await generateIdentity({ extractable: true }));
+			try {
+				await store.savePortableIdentity(portable);
+			} catch (portableCause) {
+				const raceWinner = await store.loadIdentity();
+				if (!raceWinner) throw portableCause;
+				return checked(raceWinner);
+			}
+			return checked(await importIdentity(portable));
+		}
+		throw cause;
 	}
 	return identity;
 }
@@ -124,12 +158,19 @@ export class IndexedDbKeyStore implements KeyStore {
 	}
 
 	async loadIdentity(): Promise<Identity | undefined> {
-		return (await promised((await this.#store(IDENTITY, "readonly")).get(CLIENT_KEY))) as Identity | undefined;
+		const raw = await promised((await this.#store(IDENTITY, "readonly")).get(CLIENT_KEY));
+		if (raw === undefined) return undefined;
+		if (isStoredIdentity(raw)) return importIdentity(raw);
+		return raw as Identity;
 	}
 
 	async saveIdentity(identity: Identity): Promise<void> {
 		const record: Identity = { publicKey: identity.publicKey, privateKey: identity.privateKey, spki: identity.spki, fingerprint: identity.fingerprint };
 		await promised((await this.#store(IDENTITY, "readwrite")).add(record, CLIENT_KEY));
+	}
+
+	async savePortableIdentity(stored: StoredIdentity): Promise<void> {
+		await promised((await this.#store(IDENTITY, "readwrite")).add(stored, CLIENT_KEY));
 	}
 
 	async pins(): Promise<PinnedNode[]> {

@@ -49,6 +49,25 @@ describe("RFC-004 v2 Nodes Management UI (/settings/nodes)", () => {
 		renderApp("/settings/nodes", createFakeServer({}).fetch);
 		await waitEl("[data-client-settings='nodes']", document, firstRender);
 	});
+	it("offers the switch for documents only where the server has documents, apart from read access", async () => {
+		const nodes = [makeNode("node-alpha", { name: "Alpha Mac", readAccess: true, documentAccess: false })];
+		const open = async (server: ReturnType<typeof signedIn>) => {
+			const view = renderApp("/settings/nodes", server.fetch);
+			await waitCount("[data-node]", 1, firstRender);
+			clickSel("[data-open-node='node-alpha']");
+			await waitEl("[data-node-detail='node-alpha']");
+			return view;
+		};
+		(await open(signedIn({ nodes }))).unmount();
+		expect(q("[data-document-access]")).toBeNull();
+		const server = signedIn({ nodes, features: ["nodes", "documents"] });
+		await open(server);
+		expect((await waitEl("[data-document-access]")).getAttribute("data-document-access")).toBe("off");
+		fireEvent.click(screen.getByRole("switch", { name: "Agents can use documents on Alpha Mac" }));
+		await waitFor(() => expect(q("[data-document-access]")!.getAttribute("data-document-access")).toBe("on"));
+		expect(q("[data-read-access]")!.getAttribute("data-read-access")).toBe("on");
+		expect(server.mutations).toContainEqual(expect.objectContaining({ method: "PATCH", path: "/api/v1/nodes/node-alpha", body: { documentAccess: true } }));
+	});
 	it("lists v2 nodes, drills into node detail, toggles readAccess (defaulting off), renames inline, and revokes", async () => {
 		const server = signedIn({ nodes: [makeNode("node-alpha", { name: "Alpha Mac", readAccess: false }), makeNode("node-beta", { name: "Beta Linux", online: false, readAccess: true })] });
 		renderApp("/settings/nodes", server.fetch);
@@ -135,11 +154,16 @@ describe("RFC-004 Admin Client Approval, Cancelable Models & Providers, and Clon
 		const view = render(<NodeClientsPanel nodeId="n1" nodeName="mac" client={client} clientRole="admin" />);
 		await waitEl(`[data-pending-client='${fpB}']`);
 		expect(q(`[data-pending-role='${fpB}']`)).toBeNull();
+		await new Promise((r) => setTimeout(r, 550));
 		clickSel(`[data-allow-client='${fpB}']`);
 		await waitFor(() => expect(calls).toContainEqual(expect.objectContaining({ type: "clients.allow", fingerprint: fpB, role: "admin" })));
 		const removeBtn = await waitEl<HTMLButtonElement>(`[data-remove-client='${fpA}']`);
 		await waitFor(() => expect(removeBtn.disabled).toBe(false));
+		await new Promise((r) => setTimeout(r, 550));
 		fireEvent.click(removeBtn);
+		const confirmRemoveBtn = await waitEl<HTMLButtonElement>(`[data-confirm-remove-client='${fpA}']`);
+		await new Promise((r) => setTimeout(r, 550));
+		fireEvent.click(confirmRemoveBtn);
 		await waitFor(() => expect(calls).toContainEqual(expect.objectContaining({ type: "clients.remove", fingerprint: fpA })));
 		// Degrades gracefully if connected to an N-1 daemon reporting clientRole="member".
 		view.rerender(<NodeClientsPanel nodeId="n1" nodeName="mac" client={client} clientRole="member" />);

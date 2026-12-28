@@ -1,4 +1,4 @@
-import { type NodeChannel, NodeRequestError } from "../channel";
+import { ChannelClosed, type NodeChannel, NodeRequestError } from "../channel";
 import {
 	type AgentCommand,
 	type AgentCommandResponse,
@@ -8,6 +8,7 @@ import {
 	isAgentStopTaskResult,
 	isServiceTier,
 	LIMITS,
+	MESSAGE_ID_CAPABILITY,
 	type Requests,
 	type RequestType,
 	type Results,
@@ -54,6 +55,9 @@ export interface AgentCommandContext {
 	streamStore: AgentStreamStore;
 	getEntry: (node: string) => NodeEntry;
 	getChannel: (node: string) => NodeChannel | undefined;
+	getCapabilities: (node: string) => ReadonlySet<string>;
+	/** Resolves true once `node` has a ready channel again before `deadlineMs`, or false if timed out/disposed. */
+	waitNodeReady: (node: string, deadlineMs: number) => Promise<boolean>;
 	ask: <K extends RequestType>(node: string, type: K, params: Requests[K]) => Promise<Results[K]>;
 	emit: () => void;
 	emitWithStream: (notifiers: Array<(() => void) | null | undefined>) => void;
@@ -223,9 +227,33 @@ export async function executeCommandAgent(
 		ctx.emit();
 	}
 
+	const RESEND_WINDOW_MS = 5 * 60_000;
+	const hasMessageId = (cmd: AgentCommand): cmd is Extract<AgentCommand, { type: "prompt" | "steer" | "follow_up" }> & { messageId: string } =>
+		(cmd.type === "prompt" || cmd.type === "steer" || cmd.type === "follow_up") && typeof cmd.messageId === "string" && cmd.messageId.length > 0;
+
+	const wireCommandFor = (cmd: AgentCommand): { wire: AgentCommand; idempotent: boolean } => {
+		if (!hasMessageId(cmd)) return { wire: cmd, idempotent: false };
+		if (ctx.getCapabilities(node).has(MESSAGE_ID_CAPABILITY)) return { wire: cmd, idempotent: true };
+		// Older node without `message-id` capability: strip `messageId` and never auto-resend (`design.md` §G).
+		const { messageId: _, ...rest } = cmd;
+		return { wire: rest, idempotent: false };
+	};
+
 	const execute = async (): Promise<AgentCommandResponse> => {
+		const deadline = Date.now() + RESEND_WINDOW_MS;
 		try {
-			const res = await ctx.ask(node, "agent.command", { agentId, command });
+			let res: Results["agent.command"];
+			for (;;) {
+				const { wire, idempotent } = wireCommandFor(command);
+				try {
+					res = await ctx.ask(node, "agent.command", { agentId, command: wire });
+					break;
+				} catch (sendError) {
+					if (!idempotent || !(sendError instanceof ChannelClosed) || Date.now() >= deadline) throw sendError;
+					const readyAgain = await ctx.waitNodeReady(node, deadline);
+					if (!readyAgain || !ctx.getCapabilities(node).has(MESSAGE_ID_CAPABILITY) || Date.now() >= deadline) throw sendError;
+				}
+			}
 			const { response } = res;
 			let changed = false;
 			const data = response.data;

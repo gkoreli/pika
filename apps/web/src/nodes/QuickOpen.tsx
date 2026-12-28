@@ -1,6 +1,6 @@
 import { File, Hash, MessageSquare, MessagesSquare, Pin, Search } from "lucide-react";
 import { useDeferredValue, useMemo, useRef, useState } from "react";
-import { UI_ICON_STROKE } from "../components/icons";
+import { uiIcon } from "../components/icons";
 import { cx } from "../components/ui";
 import { Combobox, ComboboxGroup, ComboboxGroupLabel, ComboboxInput, ComboboxItem, ComboboxList } from "../components/ui-shadcn/combobox";
 import { Dialog, DialogContent } from "../components/ui-shadcn/dialog";
@@ -57,7 +57,6 @@ type QuickOpenRow =
 	| { kind: "file"; path: string; root: string };
 
 const SHOWN = 50;
-const ICON_PROPS = { strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true, "aria-hidden": true as const };
 
 function quickOpenRowKey(row: QuickOpenRow): string {
 	if (row.kind === "thread") return `thread:${row.item.key}`;
@@ -346,7 +345,7 @@ export function QuickOpen({
 	const renderRow = (row: QuickOpenRow, index: number) => {
 		const isDefaultHighlight = highlightedIndex < 0 && index === 0;
 		const itemClassName = cx(
-			"min-h-0 h-7 cursor-pointer rounded-[6px] px-2.5 py-0 text-[13px] transition-colors duration-[100ms] data-highlighted:bg-hover data-highlighted:text-ink",
+			"min-h-0 h-7 cursor-pointer rounded-sm px-2.5 py-0 text-ui transition-colors duration-[100ms] data-highlighted:bg-hover data-highlighted:text-ink",
 			isDefaultHighlight ? "bg-hover text-ink" : "text-ink/90 hover:bg-hover/60",
 		);
 
@@ -362,11 +361,11 @@ export function QuickOpen({
 					className={itemClassName}
 				>
 					<span className="flex w-3.5 shrink-0 items-center justify-center">
-						<StatusGlyph mark={row.item.mark ?? "idle"} size={11} />
+						<StatusGlyph mark={row.item.mark ?? "idle"} size={14} />
 					</span>
 					<span className="min-w-0 truncate font-medium">{row.item.label}</span>
-					{row.item.subtitle && <span className="min-w-0 truncate text-[12px] text-muted">{row.item.subtitle}</span>}
-					{row.item.nodeName && <span className="ml-auto shrink-0 text-[11px] text-subtle">{row.item.nodeName}</span>}
+					{row.item.subtitle && <span className="min-w-0 truncate text-meta text-muted">{row.item.subtitle}</span>}
+					{row.item.nodeName && <span className="ml-auto shrink-0 text-meta text-subtle">{row.item.nodeName}</span>}
 				</ComboboxItem>
 			);
 		}
@@ -383,10 +382,10 @@ export function QuickOpen({
 					className={itemClassName}
 				>
 					<span className="flex w-3.5 shrink-0 items-center justify-center text-muted">
-						{row.item.pinned ? <Pin size={12} {...ICON_PROPS} fill="currentColor" /> : <MessageSquare size={12.5} {...ICON_PROPS} />}
+						{row.item.pinned ? <Pin {...uiIcon(14)} fill="currentColor" /> : <MessageSquare {...uiIcon(14)} />}
 					</span>
 					<span className="min-w-0 truncate font-medium">{row.item.label}</span>
-					{row.item.nodeName && <span className="ml-auto shrink-0 text-[11px] text-subtle">{row.item.nodeName}</span>}
+					{row.item.nodeName && <span className="ml-auto shrink-0 text-meta text-subtle">{row.item.nodeName}</span>}
 				</ComboboxItem>
 			);
 		}
@@ -403,11 +402,11 @@ export function QuickOpen({
 					className={itemClassName}
 				>
 					<span className="flex w-3.5 shrink-0 items-center justify-center text-muted">
-						<Hash size={12} {...ICON_PROPS} />
+						<Hash {...uiIcon(14)} />
 					</span>
 					<span className="min-w-0 truncate font-medium">{row.item.name}</span>
-					{row.item.topic && <span className="min-w-0 truncate text-[12px] text-muted">{row.item.topic}</span>}
-					<span className="ml-auto shrink-0 text-[11px] text-subtle tnum">
+					{row.item.topic && <span className="min-w-0 truncate text-meta text-muted">{row.item.topic}</span>}
+					<span className="ml-auto shrink-0 text-meta text-subtle tnum">
 						{row.item.memberCount === 0 ? "0 members" : `${row.item.onlineCount}/${row.item.memberCount} online`}
 					</span>
 				</ComboboxItem>
@@ -425,10 +424,10 @@ export function QuickOpen({
 					className={itemClassName}
 				>
 					<span className="flex w-3.5 shrink-0 items-center justify-center text-muted">
-						<MessagesSquare size={12} {...ICON_PROPS} />
+						<MessagesSquare {...uiIcon(14)} />
 					</span>
 					<span className="min-w-0 truncate font-medium">Open Chatrooms</span>
-					<span className="ml-auto shrink-0 text-[11px] text-subtle">Relay rooms &amp; DMs</span>
+					<span className="ml-auto shrink-0 text-meta text-subtle">Relay rooms &amp; DMs</span>
 				</ComboboxItem>
 			);
 		}
@@ -447,10 +446,10 @@ export function QuickOpen({
 				className={itemClassName}
 			>
 				<span className="flex w-3.5 shrink-0 items-center justify-center text-subtle">
-					<File size={12.5} {...ICON_PROPS} />
+					<File {...uiIcon(14)} />
 				</span>
 				<span className="shrink-0 font-medium">{name}</span>
-				{dir && <span className="min-w-0 truncate text-[12px] text-muted">{dir}</span>}
+				{dir && <span className="min-w-0 truncate text-meta text-muted">{dir}</span>}
 			</ComboboxItem>
 		);
 	};
@@ -485,10 +484,10 @@ export function QuickOpen({
 					}}
 				>
 					<div className="flex h-11 shrink-0 items-center gap-2 border-b border-line px-3">
-						<Search size={14} {...ICON_PROPS} className="shrink-0 text-subtle" />
+						<Search {...uiIcon(14)} className="shrink-0 text-subtle" />
 						<ComboboxInput
 							ref={input}
-							className="h-full min-w-0 flex-1 rounded-none border-0 bg-transparent px-0 text-[14px] text-ink outline-none placeholder:text-subtle focus-visible:border-transparent"
+							className="h-full min-w-0 flex-1 rounded-none border-0 bg-transparent px-0 text-ui text-ink outline-none placeholder:text-subtle focus-visible:border-transparent"
 							placeholder={placeholder}
 							aria-label="Search threads, conversations, and files"
 							onChange={(event) => {
@@ -521,7 +520,7 @@ export function QuickOpen({
 							}}
 							data-quick-open-input=""
 						/>
-						<span className="shrink-0 font-mono text-[11px] text-subtle select-none">Esc</span>
+						<span className="shrink-0 font-mono text-meta text-subtle select-none">Esc</span>
 					</div>
 
 					{availableScopes.length > 1 && (
@@ -539,7 +538,7 @@ export function QuickOpen({
 								className="gap-1 border-b border-line px-2.5 py-1.5"
 							>
 								{availableScopes.map((tab) => (
-									<TabsTab key={tab.id} value={tab.id} data-quick-open-scope={tab.id} className="h-6 px-2 text-[12px] font-medium">
+									<TabsTab key={tab.id} value={tab.id} data-quick-open-scope={tab.id} className="h-6 px-2 text-meta font-medium">
 										{tab.label}
 									</TabsTab>
 								))}
@@ -548,14 +547,14 @@ export function QuickOpen({
 					)}
 
 					{filesSectionLoading && (
-						<p className="shrink-0 px-3 py-2 text-[12px] text-muted" role="status">
+						<p className="shrink-0 px-3 py-2 text-talk text-muted" role="status">
 							Listing files…
 						</p>
 					)}
 					{filesSectionFailed && listing.status === "failed" && (
-						<p className="shrink-0 px-3 py-2 text-[12px] text-red">{listing.message}</p>
+						<p className="shrink-0 px-3 py-2 text-talk text-red">{listing.message}</p>
 					)}
-					{emptyMessage && <p className="px-3 py-3 text-[13px] text-muted">{emptyMessage}</p>}
+					{emptyMessage && <p className="px-3 py-3 text-talk text-muted">{emptyMessage}</p>}
 
 					<ComboboxList key={effectiveScope} className="min-h-0 overflow-y-auto p-1.5" data-quick-open-results={rows.length}>
 						{groupedRows
@@ -564,7 +563,7 @@ export function QuickOpen({
 										<ComboboxGroupLabel
 											data-quick-open-section={group.kind}
 											className={cx(
-												"px-2.5 pb-1 text-[11px] font-medium tracking-[0.02em] text-subtle select-none",
+												"px-2.5 pb-1 text-meta font-medium text-subtle select-none",
 												groupIdx > 0 ? "pt-2.5" : "pt-1",
 											)}
 										>
@@ -578,7 +577,7 @@ export function QuickOpen({
 				</Combobox>
 
 				{listing.status === "ready" && listing.truncated && (effectiveScope === "all" || effectiveScope === "files") && (
-					<p className="shrink-0 border-t border-line px-3 py-1.5 text-[12px] text-muted">
+					<p className="shrink-0 border-t border-line px-3 py-1.5 text-talk text-muted">
 						Only the first {listing.paths.length.toLocaleString("en")} files are searched.
 					</p>
 				)}

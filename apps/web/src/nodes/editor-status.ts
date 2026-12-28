@@ -110,3 +110,48 @@ export function subscribeActiveEditorStatus(listener: () => void): () => void {
 	listeners.add(listener);
 	return () => listeners.delete(listener);
 }
+
+/** Compile problems reported by a mounted document editor (LaTeX / Typst) so `CodeStatusBar` shows the same counts. */
+export interface DocumentProblemsStatus {
+	key: string;
+	path?: string;
+	errors: number;
+	warnings: number;
+	onJump?: () => void;
+}
+
+let activeDocProblems: DocumentProblemsStatus | null = null;
+const docProblemListeners = new Set<() => void>();
+
+export function setDocumentProblems(next: DocumentProblemsStatus | null): void {
+	if (
+		activeDocProblems === next ||
+		(activeDocProblems &&
+			next &&
+			activeDocProblems.key === next.key &&
+			activeDocProblems.path === next.path &&
+			activeDocProblems.errors === next.errors &&
+			activeDocProblems.warnings === next.warnings &&
+			activeDocProblems.onJump === next.onJump)
+	) {
+		return;
+	}
+	activeDocProblems = next;
+	for (const listener of [...docProblemListeners]) listener();
+}
+
+export function clearDocumentProblems(key?: string): void {
+	if (!activeDocProblems) return;
+	if (key !== undefined && activeDocProblems.key !== key) return;
+	activeDocProblems = null;
+	for (const listener of [...docProblemListeners]) listener();
+}
+
+export function getDocumentProblems(): DocumentProblemsStatus | null {
+	return activeDocProblems;
+}
+
+export function subscribeDocumentProblems(listener: () => void): () => void {
+	docProblemListeners.add(listener);
+	return () => docProblemListeners.delete(listener);
+}
