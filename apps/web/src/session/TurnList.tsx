@@ -88,7 +88,7 @@ function WorkStrip({ turn, expanded, onToggle }: { turn: Turn; expanded: boolean
 			type="button"
 			aria-expanded={expanded}
 			onClick={onToggle}
-			className="tnum -mx-2 mt-2 flex w-[calc(100%+1rem)] items-center gap-1.5 rounded-sm px-2 py-1 text-left text-[13px] text-muted hover:bg-hover hover:text-ink"
+			className="tnum -mx-2 mt-2 flex w-[calc(100%+1rem)] items-center gap-1.5 rounded-sm px-2 py-1 text-left text-ui text-muted hover:bg-hover hover:text-ink"
 			data-work-strip={turn.index}
 		>
 			<Chevron open={expanded} />
@@ -122,7 +122,7 @@ function TurnHead({
 			data-active={active || undefined}
 			data-highlighted={highlighted || undefined}
 		>
-			<div className="mb-2 flex items-center gap-2 text-[12px] text-muted">
+			<div className="mb-2 flex items-center gap-2 text-meta text-muted">
 				<KindBullet family="user" glyph={start.glyph} />
 				<span className="tnum font-semibold text-ink">#{turn.index + 1}</span>
 				<span title={turn.customType} data-turn-start={turn.customType ?? "prompt"}>
@@ -131,7 +131,7 @@ function TurnHead({
 				<span className="tnum ml-auto">{formatDateTime(turn.at)}</span>
 			</div>
 			{turn.userText ? (
-				<Markdown text={turn.userText} className="max-w-[760px] text-[14px]" />
+				<Markdown text={turn.userText} className="max-w-[760px] text-read" />
 			) : (
 				<div className="text-muted italic">(empty prompt)</div>
 			)}
@@ -146,11 +146,11 @@ function TurnFoot({ turn }: { turn: Turn }) {
 			<div className={cx("px-5 pb-3.5", turn.finalText ? "pt-2" : "pt-1")}>
 				{turn.finalText && (
 					<div className="border-t border-line pt-3" data-final-answer={turn.index}>
-						<div className="mb-1.5 flex items-center gap-2 text-[12px] text-muted">
+						<div className="mb-1.5 flex items-center gap-2 text-meta text-muted">
 							<KindBullet family="llm" size={14} />
 							Answer
 						</div>
-						<Markdown text={turn.finalText} className="max-w-[760px] text-[14px]" />
+						<Markdown text={turn.finalText} className="max-w-[760px] text-read" />
 					</div>
 				)}
 			</div>
@@ -485,7 +485,7 @@ export function TurnList({
 										onRetry={() => void queryClient.refetchQueries({ queryKey: ["entries", sessionId], type: "all" })}
 									/>
 								) : row.status === "empty" ? (
-									<div className="text-[14px] text-muted italic">No entries in this turn</div>
+									<div className="text-ui text-muted italic">No entries in this turn</div>
 								) : (
 									<div className="py-1" aria-busy="true" aria-label="Loading entries">
 										<SkeletonLines lines={2} />
@@ -494,6 +494,8 @@ export function TurnList({
 							</ItemShell>
 						) : row.type === "foot" ? (
 							<TurnFoot turn={row.turn} />
+						) : turns.isFetchNextPageError ? (
+							<ErrorState error={turns.error} onRetry={() => void fetchNextPage()} />
 						) : (
 							<div className="py-2" aria-busy="true" aria-label="Loading more prompts">
 								<SkeletonLines lines={2} />

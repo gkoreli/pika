@@ -68,13 +68,13 @@ function joinParts(...parts: (string | undefined)[]): string | undefined {
 }
 
 function MetaRow({ children, className }: { children: ReactNode; className?: string }) {
-	return <div className={cx("flex flex-wrap items-baseline gap-x-3 gap-y-1 text-[12px] text-muted", className)}>{children}</div>;
+	return <div className={cx("flex flex-wrap items-baseline gap-x-3 gap-y-1 text-meta text-muted", className)}>{children}</div>;
 }
 
 function MetaField({ label, value, mono = false, tone = "default" }: { label?: string; value: ReactNode; mono?: boolean; tone?: Tone }) {
 	return (
 		<span className="inline-flex min-w-0 items-baseline gap-1.5">
-			{label && <span className="shrink-0 text-[11px] text-subtle">{label}</span>}
+			{label && <span className="shrink-0 text-meta text-subtle">{label}</span>}
 			<span className={cx("min-w-0 break-all", mono && "font-mono", TONE_CLASS[tone])}>{value}</span>
 		</span>
 	);
@@ -95,7 +95,7 @@ function CountMetric({ count, singular, plural = `${singular}s` }: { count: numb
 }
 
 function TrailingStatus({ value }: { value: string }) {
-	return <span className="ml-auto font-mono text-[11px]"><MetaField value={value} tone={statusTone(value)} /></span>;
+	return <span className="ml-auto font-mono text-meta"><MetaField value={value} tone={statusTone(value)} /></span>;
 }
 
 function ResultOutput({ result, ok, output, plain = false, allowEmpty = false }: {
@@ -103,7 +103,7 @@ function ResultOutput({ result, ok, output, plain = false, allowEmpty = false }:
 }) {
 	if (!ok) return !result ? <PendingResult /> : null;
 	if (!output && !allowEmpty) return null;
-	return plain ? <div className="text-[12px] text-muted">{output}</div> : <OutputBlock text={output} />;
+	return plain ? <div className="text-meta text-muted">{output}</div> : <OutputBlock text={output} />;
 }
 
 // =========================================================================
@@ -219,7 +219,7 @@ function FffList<T>({ items, label, text, renderRow }: { items: T[]; label: stri
 		<div className="border-t border-line/70">
 			{items.slice(0, maxRows).map(renderRow)}
 			{items.length > maxRows && (
-				<Toggle className="mt-1.5 text-[12px]" label={<span className="text-muted tnum">Full output ({formatCount(items.length)} {label})</span>}>
+				<Toggle className="mt-1.5 text-meta" label={<span className="text-muted tnum">Full output ({formatCount(items.length)} {label})</span>}>
 					<OutputBlock text={text} />
 				</Toggle>
 			)}
@@ -256,7 +256,7 @@ export function FffSearchTool({ call, result }: ToolRenderProps) {
 				{context !== undefined && <MetaField label="Context" value={context} mono tone="muted" />}
 				{limit !== undefined && <MetaField label="Limit" value={limit} mono tone="muted" />}
 				{counted && (
-					<span className="ml-auto font-mono text-[11px] text-subtle tnum">
+					<span className="ml-auto font-mono text-meta text-subtle tnum">
 						{formatCount(counted.count)} {counted.count === 1 ? counted.unit : `${counted.unit}s`}
 					</span>
 				)}
@@ -269,9 +269,9 @@ export function FffSearchTool({ call, result }: ToolRenderProps) {
 						label="matches"
 						text={text}
 						renderRow={(hit, idx) => (
-							<div key={`${hit.path}:${hit.line ?? idx}:${idx}`} className="flex min-w-0 items-baseline gap-2 border-b border-line/50 py-1 font-mono text-[12px]" data-fff-hit="">
+							<div key={`${hit.path}:${hit.line ?? idx}:${idx}`} className="flex min-w-0 items-baseline gap-2 border-b border-line/50 py-1 font-mono text-meta" data-fff-hit="">
 								<span className="shrink-0 text-muted">{hit.path}</span>
-								{hit.line && <span className="shrink-0 text-[11px] text-subtle tnum">:{hit.line}</span>}
+								{hit.line && <span className="shrink-0 text-meta text-subtle tnum">:{hit.line}</span>}
 								<span className="min-w-0 flex-1 truncate text-ink">{hit.content}</span>
 							</div>
 						)}
@@ -282,7 +282,7 @@ export function FffSearchTool({ call, result }: ToolRenderProps) {
 						label="files"
 						text={text}
 						renderRow={(item, idx) => (
-							<div key={`${item}:${idx}`} className="truncate border-b border-line/50 py-1 font-mono text-[12px] text-ink" data-fff-path="">
+							<div key={`${item}:${idx}`} className="truncate border-b border-line/50 py-1 font-mono text-meta text-ink" data-fff-path="">
 								{item}
 							</div>
 						)}
@@ -394,7 +394,7 @@ export function RelayTool({ call, result }: ToolRenderProps) {
 			</MetaRow>
 
 			{bodyText && (
-				<div className="border-l border-line pl-3 text-[13px] whitespace-pre-wrap text-ink" data-relay-body="">
+				<div className="border-l border-line pl-3 text-talk whitespace-pre-wrap text-ink" data-relay-body="">
 					{bodyText}
 				</div>
 			)}
@@ -403,11 +403,11 @@ export function RelayTool({ call, result }: ToolRenderProps) {
 				sessions.length > 0 ? (
 					<div className="border-t border-line/70">
 						{sessions.map((s, idx) => (
-							<div key={String(s.id ?? idx)} className="flex items-baseline gap-3 border-b border-line/50 py-1 text-[12px]">
+							<div key={String(s.id ?? idx)} className="flex items-baseline gap-3 border-b border-line/50 py-1 text-meta">
 								<span className="font-mono text-ink">{String(s.name ?? s.title ?? s.id ?? "session")}</span>
-								{typeof s.project === "string" && <span className="truncate font-mono text-[11px] text-muted">{s.project}</span>}
+								{typeof s.project === "string" && <span className="truncate font-mono text-meta text-muted">{s.project}</span>}
 								{typeof s.state === "string" && (
-									<span className={cx("ml-auto font-mono text-[11px]", s.state === "busy" ? "text-blue" : "text-subtle")}>{s.state}</span>
+									<span className={cx("ml-auto font-mono text-meta", s.state === "busy" ? "text-blue" : "text-subtle")}>{s.state}</span>
 								)}
 							</div>
 						))}
@@ -417,10 +417,10 @@ export function RelayTool({ call, result }: ToolRenderProps) {
 						{rooms.map((r, idx) => {
 							const memberCount = Array.isArray(r.members) ? r.members.length : undefined;
 							return (
-								<div key={String(r.name ?? idx)} className="flex items-baseline gap-3 border-b border-line/50 py-1 text-[12px]">
+								<div key={String(r.name ?? idx)} className="flex items-baseline gap-3 border-b border-line/50 py-1 text-meta">
 									<span className="font-mono text-blue">#{String(r.name ?? "")}</span>
 									{typeof r.topic === "string" && r.topic && <span className="min-w-0 flex-1 truncate text-muted">{r.topic}</span>}
-									{memberCount !== undefined && <span className="ml-auto font-mono text-[11px] text-subtle tnum">{memberCount} members</span>}
+									{memberCount !== undefined && <span className="ml-auto font-mono text-meta text-subtle tnum">{memberCount} members</span>}
 								</div>
 							);
 						})}
@@ -438,8 +438,8 @@ export function RelayTool({ call, result }: ToolRenderProps) {
 											? "user"
 											: "peer";
 							return (
-								<div key={String(m.id ?? idx)} className="flex items-baseline gap-2.5 border-b border-line/50 py-1 text-[12px]">
-									<span className="shrink-0 font-mono text-[11px] text-muted">{sender}</span>
+								<div key={String(m.id ?? idx)} className="flex items-baseline gap-2.5 border-b border-line/50 py-1 text-meta">
+									<span className="shrink-0 font-mono text-meta text-muted">{sender}</span>
 									<span className="min-w-0 flex-1 whitespace-pre-wrap text-ink">{String(m.text ?? "")}</span>
 								</div>
 							);
@@ -524,28 +524,28 @@ export function MemoryTool({ call, result }: ToolRenderProps) {
 				{ids.length > 0 && <MetaField label="IDs" value={ids.join(", ")} mono tone="muted" />}
 				{query && <MetaField label="Query" value={query} mono />}
 				{revision !== undefined ? (
-					<span className="ml-auto font-mono text-[11px] text-green tnum">rev {revision}</span>
+					<span className="ml-auto font-mono text-meta text-green tnum">rev {revision}</span>
 				) : expectedRevision !== undefined ? (
-					<span className="ml-auto font-mono text-[11px] text-subtle tnum">rev {expectedRevision}</span>
+					<span className="ml-auto font-mono text-meta text-subtle tnum">rev {expectedRevision}</span>
 				) : null}
 			</MetaRow>
 
 			{(title || hook || body) && (
 				<div className="space-y-1 border-l border-line pl-3">
-					{title && <div className="text-[13px] font-medium text-ink">{title}</div>}
-					{hook && <div className="text-[12px] text-muted">{hook}</div>}
-					{body && <Markdown text={body} className="pt-0.5 text-[13px] text-ink" />}
-					{reason && <div className="text-[11px] text-subtle">Reason: {reason}</div>}
+					{title && <div className="text-ui font-medium text-ink">{title}</div>}
+					{hook && <div className="text-meta text-muted">{hook}</div>}
+					{body && <Markdown text={body} className="pt-0.5 text-talk text-ink" />}
+					{reason && <div className="text-meta text-subtle">Reason: {reason}</div>}
 				</div>
 			)}
 
-			{!title && !body && reason && <div className="text-[12px] text-muted">Reason: {reason}</div>}
+			{!title && !body && reason && <div className="text-meta text-muted">Reason: {reason}</div>}
 
 			{ok ? (
 				output && !(title && body && output.length < 180) ? (
 					<OutputBlock text={output} />
 				) : output ? (
-					<div className="text-[12px] text-muted">{firstNonEmptyLine(output, 160)}</div>
+					<div className="text-meta text-muted">{firstNonEmptyLine(output, 160)}</div>
 				) : null
 			) : (
 				!result && <PendingResult />
@@ -719,7 +719,7 @@ export function HerderTool({ call, result }: ToolRenderProps) {
 			</MetaRow>
 
 			{prompt && (
-				<div className="border-l border-line pl-3 text-[13px] whitespace-pre-wrap text-ink">{prompt}</div>
+				<div className="border-l border-line pl-3 text-talk whitespace-pre-wrap text-ink">{prompt}</div>
 			)}
 			{script && <CodeBlock code={script} language="typescript" />}
 			<ResultOutput result={result} ok={ok} output={output} />
@@ -760,7 +760,7 @@ export function CouncilTool({ call, result }: ToolRenderProps) {
 
 	return (
 		<div className="space-y-2 border-l border-line pl-3" data-extension-tool="council">
-			{topic && <div className="text-[13px] font-medium text-ink">{topic}</div>}
+			{topic && <div className="text-ui font-medium text-ink">{topic}</div>}
 			<MetaRow>
 				<MetaField
 					label="Advisors"
@@ -849,12 +849,12 @@ export function ProcessTool({ call, result }: ToolRenderProps) {
 				processList.length > 0 ? (
 					<div className="border-t border-line/70">
 						{processList.map((item, idx) => (
-							<div key={String(item.id ?? item.name ?? idx)} className="flex items-baseline gap-3 border-b border-line/50 py-1 text-[12px]">
+							<div key={String(item.id ?? item.name ?? idx)} className="flex items-baseline gap-3 border-b border-line/50 py-1 text-meta">
 								<span className="font-mono font-medium text-ink">{String(item.name ?? item.id ?? "process")}</span>
-								{typeof item.command === "string" && <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-muted">{item.command}</span>}
-								{typeof item.pid === "number" && <span className="font-mono text-[11px] text-subtle tnum">pid {item.pid}</span>}
+								{typeof item.command === "string" && <span className="min-w-0 flex-1 truncate font-mono text-meta text-muted">{item.command}</span>}
+								{typeof item.pid === "number" && <span className="font-mono text-meta text-subtle tnum">pid {item.pid}</span>}
 								{typeof item.status === "string" && (
-									<span className="font-mono text-[11px]">
+									<span className="font-mono text-meta">
 										<MetaField value={item.status} tone={statusTone(item.status)} />
 									</span>
 								)}
@@ -906,7 +906,7 @@ export function AutomationTool({ call, result }: ToolRenderProps) {
 			<MetaRow>
 				<MetaField value={argv.length > 0 ? argv.join(" ") : (fallbackCmd ?? call.name)} mono />
 				{session && <MetaField label="Session" value={session} mono tone="muted" />}
-				{headed && <MetaField value="headed" tone="yellow" />}
+				{headed && <MetaField value="headed" tone="muted" />}
 				{timeoutMs !== undefined && <MetaField label="Timeout" value={`${Math.round(timeoutMs / 1000)}s`} mono tone="muted" />}
 			</MetaRow>
 
@@ -915,7 +915,7 @@ export function AutomationTool({ call, result }: ToolRenderProps) {
 					<ResultImages result={ok} />
 					{output && (
 						hasImage && output.length > 400 ? (
-							<Toggle className="text-[12px]" label={<span className="text-muted">Snapshot / output</span>}>
+							<Toggle className="text-meta" label={<span className="text-muted">Snapshot / output</span>}>
 								<OutputBlock text={output} />
 							</Toggle>
 						) : (
@@ -953,7 +953,7 @@ export function GoalTool({ call, result }: ToolRenderProps) {
 	return (
 		<div className="space-y-2" data-extension-tool="goal">
 			<MetaRow>{state && <MetaField label="State" value={state} mono tone={statusTone(state)} />}</MetaRow>
-			{reason && <div className="border-l border-line pl-3 text-[13px] whitespace-pre-wrap text-ink">{reason}</div>}
+			{reason && <div className="border-l border-line pl-3 text-talk whitespace-pre-wrap text-ink">{reason}</div>}
 			<ResultOutput result={result} ok={ok} output={output} plain />
 		</div>
 	);
@@ -978,7 +978,7 @@ export function ScratchTool({ call, result }: ToolRenderProps) {
 				{name && <MetaField label="Name" value={name} mono />}
 				{ttlHours !== undefined && <MetaField label="TTL" value={`${ttlHours}h`} mono tone="muted" />}
 			</MetaRow>
-			{purpose && <div className="text-[12px] text-muted">{purpose}</div>}
+			{purpose && <div className="text-meta text-muted">{purpose}</div>}
 			<ResultOutput result={result} ok={ok} output={output} />
 		</div>
 	);
@@ -1004,8 +1004,8 @@ export function SwarmBoardTool({ call, result }: ToolRenderProps) {
 				{id && <MetaField label="Card" value={id} mono />}
 				{status && <MetaField label="Status" value={status} mono tone={statusTone(status)} />}
 			</MetaRow>
-			{title && <div className="text-[13px] font-medium text-ink">{title}</div>}
-			{note && <div className="text-[12px] text-muted">{note}</div>}
+			{title && <div className="text-ui font-medium text-ink">{title}</div>}
+			{note && <div className="text-meta text-muted">{note}</div>}
 			<ResultOutput result={result} ok={ok} output={output} />
 		</div>
 	);

@@ -1,10 +1,9 @@
 import { AlertCircle, ArrowLeft, MessageSquarePlus, MessagesSquare, Plus } from "lucide-react";
 import type { MutableRefObject } from "react";
 import type { OnlineSession, RelayEvent } from "../lib/types";
-import { BAR_BUTTON, SidebarGlyph } from "../nodes/chrome/Chrome";
-import { tip } from "../nodes/chrome/Tooltips";
+import { ShowSidebarButton, useTopBar } from "../nodes/chrome/SidebarColumn";
 import type { PageCommands } from "../nodes/keys";
-import { UI_ICON_STROKE } from "./icons";
+import { uiIcon } from "./icons";
 import { Composer } from "./messenger/Composer";
 import { formatError, isManagedRoom, ROOM_NAME_RE } from "./messenger/helpers";
 import { MessageList } from "./messenger/MessageList";
@@ -22,27 +21,21 @@ import { Button } from "./ui-shadcn/button";
 export type { ThreadSelection } from "./messenger/types";
 export { type MessengerController, useMessengerController } from "./messenger/useMessengerController";
 
-const ICON = { strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true, "aria-hidden": true as const };
-
 export function MessengerSidebarView({
 	ctrl,
 	embeddedInShell = false,
-	darwinDesktop = false,
-	onCollapse,
 	commands,
+	onNavigate,
 }: {
 	ctrl: MessengerController;
 	embeddedInShell?: boolean;
-	darwinDesktop?: boolean;
-	onCollapse?: () => void;
 	commands?: MutableRefObject<PageCommands>;
+	onNavigate?: () => void;
 }) {
 	const { data } = ctrl;
 	return (
 		<Sidebar
 			embeddedInShell={embeddedInShell}
-			darwinDesktop={darwinDesktop}
-			onCollapse={onCollapse}
 			commands={commands}
 			hiddenOnMobile={!embeddedInShell && ctrl.mobileView === "chat"}
 			search={ctrl.search}
@@ -57,9 +50,18 @@ export function MessengerSidebarView({
 			roomsError={data.roomsError}
 			retryingRooms={data.roomsQuery.isFetching}
 			onRetryRooms={() => void data.roomsQuery.refetch()}
-			onNewRoom={() => ctrl.setNewRoomPrefill("")}
-			onMessageSession={() => ctrl.setNewDmOpen(true)}
-			onSelectThread={ctrl.selectThread}
+			onNewRoom={() => {
+				onNavigate?.();
+				ctrl.setNewRoomPrefill("");
+			}}
+			onMessageSession={() => {
+				onNavigate?.();
+				ctrl.setNewDmOpen(true);
+			}}
+			onSelectThread={(next) => {
+				onNavigate?.();
+				ctrl.selectThread(next);
+			}}
 		/>
 	);
 }
@@ -67,25 +69,28 @@ export function MessengerSidebarView({
 export function MessengerCanvasView({
 	ctrl,
 	embeddedInShell = false,
-	sidebarOpen,
-	onToggleSidebar,
-	darwinDesktop = false,
 }: {
 	ctrl: MessengerController;
 	embeddedInShell?: boolean;
-	sidebarOpen?: boolean;
-	onToggleSidebar?: () => void;
-	darwinDesktop?: boolean;
 }) {
 	const { data, composer, topicEditor } = ctrl;
 	const { resolvedSelection, activeRoom, activeDm, messages, messagesById } = data;
-
-	const showFallbackTopBar = sidebarOpen === false && Boolean(onToggleSidebar);
+	const topBar = useTopBar();
+	const fallbackBar = embeddedInShell ? (
+		<header
+			data-imessage-header=""
+			className={cx("flex h-11 shrink-0 items-center gap-2 border-b border-line bg-page px-4 max-sm:px-3", topBar.className)}
+			{...topBar.attrs}
+		>
+			<ShowSidebarButton />
+			<span className="text-ui font-semibold text-ink">Chatrooms</span>
+		</header>
+	) : null;
 
 	const emptyConversation =
 		resolvedSelection?.kind === "room" && activeRoom ? (
-			<div className="mx-auto max-w-[54ch] px-6 py-16 text-center text-[13px] text-muted">
-				<p className="text-[14px] font-medium text-ink">
+			<div className="mx-auto max-w-[54ch] px-6 py-16 text-center text-ui text-muted">
+				<p className="text-talk font-medium text-ink">
 					Nothing posted in <span className="mono">#{activeRoom.name}</span> yet
 				</p>
 				<p className="mt-1">
@@ -94,8 +99,8 @@ export function MessengerCanvasView({
 				</p>
 			</div>
 		) : resolvedSelection?.kind === "dm" && activeDm ? (
-			<div className="mx-auto max-w-[54ch] px-6 py-16 text-center text-[13px] text-muted">
-				<p className="text-[14px] font-medium text-ink">No messages with {activeDm.label} yet</p>
+			<div className="mx-auto max-w-[54ch] px-6 py-16 text-center text-ui text-muted">
+				<p className="text-talk font-medium text-ink">No messages with {activeDm.label} yet</p>
 				<p className="mt-1">
 					What you send starts a turn in this session. Messages it exchanges with other sessions show up here too.
 				</p>
@@ -113,42 +118,24 @@ export function MessengerCanvasView({
 			>
 				{data.missingRoomName ? (
 					<>
-						{showFallbackTopBar && (
-							<header
-								className="flex h-11 shrink-0 items-center gap-2 border-b border-line bg-page px-4"
-								{...(darwinDesktop ? { "data-electron-drag": "" } : {})}
-							>
-								<button
-									type="button"
-									className={BAR_BUTTON}
-									aria-pressed={false}
-									aria-label="Show sidebar"
-									onClick={onToggleSidebar}
-									{...tip("Show sidebar", "sidebar.left")}
-									data-toggle-rail=""
-								>
-									<SidebarGlyph open={false} />
-								</button>
-								<span className="text-[14px] font-semibold text-ink">Chatrooms</span>
-							</header>
-						)}
+						{fallbackBar}
 						<div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
 							{!embeddedInShell && (
 								<Button type="button" variant="outline" onClick={() => ctrl.setMobileView("list")} className="mb-4 md:hidden">
-									<ArrowLeft size={14} {...ICON} />
+									<ArrowLeft {...uiIcon(14)} />
 									Threads
 								</Button>
 							)}
-							<MessagesSquare size={22} {...ICON} className="text-subtle" />
-							<p className="mt-3 text-[15px] font-medium text-ink">
+							<MessagesSquare {...uiIcon(16)} className="text-subtle" />
+							<p className="mt-3 text-talk font-medium text-ink">
 								Room <span className="mono">#{data.missingRoomName}</span> does not exist
 							</p>
-							<p className="mt-1 max-w-[46ch] text-[13px] text-muted">
+							<p className="mt-1 max-w-[46ch] text-ui text-muted">
 								It may have been deleted, or hasn’t been created yet.
 							</p>
 							{ROOM_NAME_RE.test(data.missingRoomName) && (
 								<Button type="button" onClick={() => ctrl.setNewRoomPrefill(data.missingRoomName)} className="mt-4">
-									<Plus size={14} {...ICON} />
+									<Plus {...uiIcon(14)} />
 									Create #{data.missingRoomName}
 								</Button>
 							)}
@@ -156,37 +143,19 @@ export function MessengerCanvasView({
 					</>
 				) : resolvedSelection?.kind === "room" && !activeRoom && data.roomLoadError ? (
 					<>
-						{showFallbackTopBar && (
-							<header
-								className="flex h-11 shrink-0 items-center gap-2 border-b border-line bg-page px-4"
-								{...(darwinDesktop ? { "data-electron-drag": "" } : {})}
-							>
-								<button
-									type="button"
-									className={BAR_BUTTON}
-									aria-pressed={false}
-									aria-label="Show sidebar"
-									onClick={onToggleSidebar}
-									{...tip("Show sidebar", "sidebar.left")}
-									data-toggle-rail=""
-								>
-									<SidebarGlyph open={false} />
-								</button>
-								<span className="text-[14px] font-semibold text-ink">Chatrooms</span>
-							</header>
-						)}
+						{fallbackBar}
 						<div role="alert" data-imessage-room-error="" className="flex flex-1 flex-col items-center justify-center p-8 text-center">
 							{!embeddedInShell && (
 								<Button type="button" variant="outline" onClick={() => ctrl.setMobileView("list")} className="mb-4 md:hidden">
-									<ArrowLeft size={14} {...ICON} />
+									<ArrowLeft {...uiIcon(14)} />
 									Threads
 								</Button>
 							)}
-							<AlertCircle size={22} {...ICON} className="text-red" />
-							<p className="mt-3 text-[15px] font-medium text-red">
+							<AlertCircle {...uiIcon(16)} className="text-red" />
+							<p className="mt-3 text-talk font-medium text-red">
 								Couldn’t load <span className="mono">#{resolvedSelection.room}</span>
 							</p>
-							<p className="mt-1 max-w-[46ch] text-[13px] text-muted">{formatError(data.roomLoadError)}</p>
+							<p className="mt-1 max-w-[46ch] text-ui text-muted">{formatError(data.roomLoadError)}</p>
 							<Button
 								type="button"
 								variant="outline"
@@ -200,38 +169,20 @@ export function MessengerCanvasView({
 					</>
 				) : !resolvedSelection || (!activeRoom && !activeDm) ? (
 					<>
-						{showFallbackTopBar && (
-							<header
-								className="flex h-11 shrink-0 items-center gap-2 border-b border-line bg-page px-4"
-								{...(darwinDesktop ? { "data-electron-drag": "" } : {})}
-							>
-								<button
-									type="button"
-									className={BAR_BUTTON}
-									aria-pressed={false}
-									aria-label="Show sidebar"
-									onClick={onToggleSidebar}
-									{...tip("Show sidebar", "sidebar.left")}
-									data-toggle-rail=""
-								>
-									<SidebarGlyph open={false} />
-								</button>
-								<span className="text-[14px] font-semibold text-ink">Chatrooms</span>
-							</header>
-						)}
+						{fallbackBar}
 						<div className="flex flex-1 flex-col items-center justify-center p-8 text-center" data-imessage-empty-canvas="">
-							<MessagesSquare size={22} {...ICON} className="text-subtle" />
-							<p className="mt-3 text-[14px] font-semibold text-ink">No active chatrooms</p>
-							<p className="mt-1 max-w-[44ch] text-[13px] leading-[1.5] text-muted">
+							<MessagesSquare {...uiIcon(16)} className="text-subtle" />
+							<p className="mt-3 text-talk font-semibold text-ink">No active chatrooms</p>
+							<p className="mt-1 max-w-[44ch] text-ui leading-[1.5] text-muted">
 								Create a room to coordinate agents across repositories, or message a running session directly over relay.
 							</p>
 							<div className="mt-4 flex flex-wrap items-center justify-center gap-2">
 								<Button type="button" onClick={() => ctrl.setNewRoomPrefill("")}>
-									<Plus size={14} {...ICON} />
+									<Plus {...uiIcon(14)} />
 									New room
 								</Button>
 								<Button type="button" variant="outline" onClick={() => ctrl.setNewDmOpen(true)}>
-									<MessageSquarePlus size={14} {...ICON} />
+									<MessageSquarePlus {...uiIcon(14)} />
 									Message session
 								</Button>
 							</div>
@@ -254,18 +205,14 @@ export function MessengerCanvasView({
 								}}
 								onAskDelete={() => ctrl.setConfirmingDelete(true)}
 								topicEditor={topicEditor}
-								onBack={() => ctrl.setMobileView("list")}
-								{...(sidebarOpen !== undefined ? { sidebarOpen } : {})}
-								{...(onToggleSidebar ? { onToggleSidebar } : {})}
-								darwinDesktop={darwinDesktop}
+								embeddedInShell={embeddedInShell}
+								{...(!embeddedInShell ? { onBack: () => ctrl.setMobileView("list") } : {})}
 							/>
 						) : resolvedSelection.kind === "dm" && activeDm ? (
 							<DmHeader
 								dm={activeDm}
-								onBack={() => ctrl.setMobileView("list")}
-								{...(sidebarOpen !== undefined ? { sidebarOpen } : {})}
-								{...(onToggleSidebar ? { onToggleSidebar } : {})}
-								darwinDesktop={darwinDesktop}
+								embeddedInShell={embeddedInShell}
+								{...(!embeddedInShell ? { onBack: () => ctrl.setMobileView("list") } : {})}
 							/>
 						) : null}
 
@@ -307,6 +254,7 @@ export function MessengerCanvasView({
 								/>
 
 								<Composer
+									key={data.resolvedKey}
 									selection={resolvedSelection}
 									activeRoom={activeRoom}
 									activeDm={activeDm}

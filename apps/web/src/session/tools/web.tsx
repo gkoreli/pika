@@ -82,7 +82,7 @@ export function LinkCard({ link, compact = false }: { link: WebLink; compact?: b
 			className={cx(
 				"flex min-w-0 items-start transition-colors",
 				compact
-					? "gap-2 rounded-[4px] px-1.5 py-1.5 hover:bg-page/75"
+					? "gap-2 rounded-xs px-1.5 py-1.5 hover:bg-page/75"
 					: "gap-3 border-b border-line px-1 py-1.5 hover:bg-hover",
 			)}
 			data-link-card=""
@@ -93,13 +93,13 @@ export function LinkCard({ link, compact = false }: { link: WebLink; compact?: b
 					className={cx(
 						"block truncate font-medium",
 						compact
-							? "font-sans text-[12px] text-ink"
-							: "text-[13px] underline decoration-ink/30 underline-offset-[3px]",
+							? "font-sans text-meta text-ink"
+							: "text-ui underline decoration-ink/30 underline-offset-[3px]",
 					)}
 				>
 					{link.title ?? host}
 				</span>
-				<span className={cx("block truncate", compact ? "font-mono text-[11px] text-subtle" : "text-[12px] text-muted")}>
+				<span className={cx("block truncate", compact ? "font-mono text-meta text-subtle" : "text-meta text-muted")}>
 					{host}
 					{rest}
 				</span>
@@ -116,14 +116,14 @@ export function WebTool({ call, result }: ToolRenderProps) {
 	return (
 		<div>
 			{query && (
-				<div className="text-[14px]">
+				<div className="text-ui">
 					<span className="text-muted">Query </span>
 					<span className="font-medium">{query}</span>
 				</div>
 			)}
 			{links.length > 0 && <div className="mt-2 grid gap-x-6 border-t border-line sm:grid-cols-2">{links.map((link) => <LinkCard key={link.url} link={link} />)}</div>}
 			{ok && text && (
-				<Toggle className="mt-2 text-[14px]" label={<span className="text-muted">Result text</span>}>
+				<Toggle className="mt-2 text-ui" label={<span className="text-muted">Result text</span>}>
 					<OutputBlock text={text} />
 				</Toggle>
 			)}

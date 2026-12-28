@@ -2,13 +2,14 @@ import { type MutableRefObject, useCallback, useEffect, useMemo, useRef, useStat
 import type { NavigateFunction, SetURLSearchParams } from "react-router";
 import type { PikaApi } from "../../lib/api";
 import type { WorkspaceSummary } from "../../lib/types";
+import { reviewMessage } from "../../nodes/workspace/fileReview";
 import { NodeRequestError } from "../../nodes/channel";
 import type { NodesClient, NodesSnapshot, NodeView } from "../../nodes/client";
 import type { AgentInfo, ServiceTier, TerminalInfo } from "../../nodes/contract";
 import { collectLiveWorkspaceIds, reconcileWorkspaceOverrides } from "../../nodes/workspace/agent-grouping";
+import { type SendOutcome, useMessageDrafts } from "../../nodes/message-drafts";
 import type { OpenAgentDraftOptions } from "../../nodes/workspace/AgentRail";
 import type { DraftThreadSubmitParams } from "../../nodes/workspace/DraftThreadView";
-import { agentInboxKey } from "../../nodes/workspace/inbox";
 import { type MajorMode, type ShellDomain, saveSessionMajorMode } from "../../nodes/workspace/majorMode";
 import { addTab, agentTab, type DraftTab, draftTab, tabOfAgent, terminalTab } from "../../nodes/workspace/model";
 import { placeKey, placePath, type RailNode } from "../../nodes/workspace/places";
@@ -230,12 +231,12 @@ export function useAgentWorkspaceActions(params: {
 		onAssignAgentWorkspace,
 	} = params;
 
-	const [unreadAgents, setUnreadAgents] = useState<ReadonlySet<string>>(() => new Set());
 	const [companionDraft, setCompanionDraft] = useState(false);
 	const [boundAgentByNode, setBoundAgentByNode] = useState<Record<string, string>>({});
 	const [companionDraftKeyByNode, setCompanionDraftKeyByNode] = useState<Record<string, string>>({});
 	const [companionAgentMountKey, setCompanionAgentMountKey] = useState<Record<string, string>>({});
 
+	const drafts = useMessageDrafts();
 	const cancelledSpawnsRef = useRef(new Set<string>());
 	const boundAgentByNodeRef = useRef<Record<string, string>>(boundAgentByNode);
 	const attachCountsRef = useRef(new Map<string, number>());
@@ -244,24 +245,14 @@ export function useAgentWorkspaceActions(params: {
 		boundAgentByNodeRef.current = boundAgentByNode;
 	}, [boundAgentByNode]);
 
-	const clearAgentUnread = useCallback((node: string, agentId: string) => {
-		const key = agentInboxKey(node, agentId);
-		setUnreadAgents((current) => {
-			if (!current.has(key)) return current;
-			const next = new Set(current);
-			next.delete(key);
-			return next;
-		});
-	}, []);
-
 	/** Shows a managed RPC agent tab: its place, its tab, and the address; ThreadTabShell owns attach/detach. */
 	const showAgent = useCallback(
 		(node: string, agentId: string, explicitPlace?: string) => {
 			const agent = agentOf(node, agentId);
 			if (!agent) return;
+			if (shell.getState().phoneSheet === "sidebar") shell.setPhoneSheet(null);
 			const ws = hub.get(node);
 			ws.revealAgent(explicitPlace ?? ws.placeOfAgent(agentId) ?? placeFor(node, agent), agentId);
-			clearAgentUnread(node, agentId);
 			setCompanionDraft(false);
 			setBoundAgentByNode((current) => (current[node] === agentId ? current : { ...current, [node]: agentId }));
 			if (!client?.isSpawningAgent(node, agentId)) {
@@ -272,7 +263,7 @@ export function useAgentWorkspaceActions(params: {
 				navigate(workspaceUrl(node));
 			}
 		},
-		[agentOf, clearAgentUnread, client, hub, latest, navigate, placeFor, revealed],
+		[agentOf, client, hub, latest, navigate, placeFor, revealed],
 	);
 
 	const cancelSpawningTab = useCallback(
@@ -325,6 +316,7 @@ export function useAgentWorkspaceActions(params: {
 	/** Opens a zero-modal Draft Thread tab immediately in the active workspace pane. */
 	const openDraftThread = useCallback(
 		(node: string, where?: string, options?: OpenAgentDraftOptions) => {
+			if (shell.getState().phoneSheet === "sidebar") shell.setPhoneSheet(null);
 			shell.setMachineOverviewNodeId(null);
 			const listed = where !== undefined && (where === OTHER || latest.current.railNodes.get(node)?.places.has(where));
 			const targetPlace = listed ? where : placeShown(node);
@@ -351,7 +343,7 @@ export function useAgentWorkspaceActions(params: {
 				onCancelledAfterSpawn?: (spawn: ReturnType<NodesClient["beginThreadSpawn"]>) => void;
 				onSpawned: (spawn: ReturnType<NodesClient["beginThreadSpawn"]>, created: AgentInfo, targetPlace: string) => void;
 			},
-		) => {
+		): Promise<SendOutcome> => {
 			if (!client) throw new Error("Workspace is not connected.");
 			const targetWs = hub.get(node);
 			let cwd = submitParams.cwd;
@@ -365,6 +357,10 @@ export function useAgentWorkspaceActions(params: {
 				images: submitParams.images,
 				phase: submitParams.createWorktreeBranch && submitParams.checkoutId ? "creating_worktree" : "spawning",
 			});
+			/** What was typed for the agent while it started stays with the message that did not reach it. */
+			const keepTyped = () => {
+				if (submitParams.draftPlace) drafts?.move({ node, conversation: spawn.agentId }, submitParams.draftPlace);
+			};
 			const isCancelled = () => cancelledSpawnsRef.current.has(spawn.agentId) || client.isSpawnCancelled(node, spawn.agentId);
 			hooks.onBegin(spawn);
 
@@ -385,6 +381,7 @@ export function useAgentWorkspaceActions(params: {
 						targetWs.update(targetPlace, (current) => addTab(current, terminalTab(result.setupTerminal!.terminalId), { activate: false }));
 					}
 				} catch (error) {
+					keepTyped();
 					hooks.onFail(spawn);
 					cancelledSpawnsRef.current.delete(spawn.agentId);
 					throw error;
@@ -392,9 +389,10 @@ export function useAgentWorkspaceActions(params: {
 					release();
 				}
 				if (isCancelled()) {
+					keepTyped();
 					hooks.onCancelledBeforeSpawn(spawn);
 					cancelledSpawnsRef.current.delete(spawn.agentId);
-					return;
+					return { notTaken: true };
 				}
 				client.updatePendingSpawn(node, spawn.agentId, {
 					phase: "spawning",
@@ -405,14 +403,30 @@ export function useAgentWorkspaceActions(params: {
 			}
 
 			let spawnRes: Awaited<ReturnType<NodesClient["spawnAgentDetailed"]>>;
+			let message = submitParams.message;
 			try {
+				if (submitParams.review) {
+					const review = await reviewMessage(client.files(node), submitParams.review, spawn.agentId);
+					message = review.message;
+					if (review.cwd) {
+						cwd = review.cwd;
+						client.updatePendingSpawn(node, spawn.agentId, { cwd });
+					}
+					if (isCancelled()) {
+						keepTyped();
+						hooks.onCancelledBeforeSpawn(spawn);
+						cancelledSpawnsRef.current.delete(spawn.agentId);
+						return { notTaken: true };
+					}
+				}
 				spawnRes = await client.spawnAgentDetailed(node, {
 					agentId: spawn.agentId,
 					profile: { kind: "coding", cwd },
 					...optionalModelFields(submitParams),
-					...buildFastSpawnFields(submitParams.message, { images: submitParams.images }),
+					...buildFastSpawnFields(message, { images: submitParams.images, ...(submitParams.messageId ? { messageId: submitParams.messageId } : {}) }),
 				});
 			} catch (error) {
+				keepTyped();
 				hooks.onFail(spawn);
 				cancelledSpawnsRef.current.delete(spawn.agentId);
 				throw error;
@@ -425,21 +439,28 @@ export function useAgentWorkspaceActions(params: {
 				targetWs.knowAgent(created.agentId);
 				closeAgentTabInWorkspace(targetWs, created.agentId);
 				hooks.onCancelledAfterSpawn?.(spawn);
-				return;
+				return spawnRes.promptAccepted ? undefined : { notTaken: true };
 			}
+			if (created.agentId !== spawn.agentId) drafts?.move({ node, conversation: spawn.agentId }, { node, conversation: created.agentId });
 			hooks.onSpawned(spawn, created, targetPlace);
 			if (submitParams.workspaceId && onAssignAgentWorkspace) {
 				void onAssignAgentWorkspace(node, created.agentId, submitParams.workspaceId, { retryOnNotFound: true });
 			}
+			let taken = true;
 			await runPostSpawnBootstrap(client, node, created.agentId, spawnRes, {
-				message: submitParams.message,
+				message,
 				images: submitParams.images,
+				...(submitParams.messageId ? { messageId: submitParams.messageId } : {}),
 				initialPromptId: spawn.initialPromptId,
 				attach: true,
-				onError: shell.reportActionError,
+				onError: (error) => {
+					taken = false;
+					shell.reportActionError(error);
+				},
 			});
+			return taken ? undefined : { notTaken: true, agentId: created.agentId };
 		},
-		[client, hub, onAssignAgentWorkspace, shell],
+		[client, drafts, hub, onAssignAgentWorkspace, shell],
 	);
 
 	const submitDraftThread = useCallback(
@@ -456,7 +477,7 @@ export function useAgentWorkspaceActions(params: {
 			const originalDraftTab: DraftTab =
 				existingSource?.kind === "draft" ? { ...existingSource, mountKey } : draftTab(submitParams.cwd, draftTabId, mountKey);
 
-			await executeAgentSpawn(node, initialPlace, submitParams, {
+			return await executeAgentSpawn(node, initialPlace, submitParams, {
 				onBegin: (spawn) => {
 					targetWs.replaceDraftWithAgent(draftPlace, draftTabId, initialPlace, spawn.agentId, {
 						activate: true,
@@ -516,7 +537,7 @@ export function useAgentWorkspaceActions(params: {
 				}
 			};
 
-			await executeAgentSpawn(node, initialPlace, submitParams, {
+			return await executeAgentSpawn(node, initialPlace, submitParams, {
 				onBegin: (spawn) => {
 					saveSessionMajorMode(`${node}:${spawn.agentId}`, majorMode);
 					setCompanionAgentMountKey((prev) => ({ ...prev, [`${node}:${spawn.agentId}`]: surfaceKey }));
@@ -533,11 +554,23 @@ export function useAgentWorkspaceActions(params: {
 				onSpawned: (spawn, created, targetPlace) => {
 					const resolvedPlace = resolvePromotedPlace(submitParams.createWorktreeBranch, placeFor(node, created), targetPlace);
 					targetWs.knowAgent(created.agentId);
-					targetWs.update(resolvedPlace, (current) =>
-						tabOfAgent(current, created.agentId) ? current : addTab(current, agentTab(created.agentId), { activate: false }),
-					);
+					const pendingPlace = targetWs.placeOfAgent(spawn.agentId);
+					if (pendingPlace) {
+						if (created.agentId !== spawn.agentId) {
+							targetWs.replaceDraftWithAgent(pendingPlace, `agent:${spawn.agentId}`, resolvedPlace, created.agentId, { mountKey: surfaceKey });
+						}
+						const moved = targetWs.moveAgentTabToPlace(created.agentId, resolvedPlace);
+						if (moved.found && moved.wasActive && latest.current.nodeId === node && latest.current.domain === "agents") {
+							revealed.current = `${node}\nagent:${created.agentId}`;
+							navigate(agentWorkspaceUrl(node, created.agentId), { replace: true });
+						}
+					} else {
+						targetWs.update(resolvedPlace, (current) =>
+							tabOfAgent(current, created.agentId) ? current : addTab(current, agentTab(created.agentId), { activate: false }),
+						);
+					}
 					if (created.agentId !== spawn.agentId) {
-						saveSessionMajorMode(`${node}:${created.agentId}`, majorMode);
+						saveSessionMajorMode(`${node}:${created.agentId}`, latest.current.domain === "agents" ? "agent" : majorMode);
 						setCompanionAgentMountKey((prev) => ({ ...prev, [`${node}:${created.agentId}`]: surfaceKey }));
 						setBoundAgentByNode((current) => (current[node] === spawn.agentId ? { ...current, [node]: created.agentId } : current));
 					}
@@ -605,7 +638,19 @@ export function useAgentWorkspaceActions(params: {
 		[client],
 	);
 
+	/** Dismisses the notice of a restart on a node; undefined when the node is too old to know that. */
+	const dismissInterruptionOn = useCallback(
+		(node: string) =>
+			client?.capabilities(node).has("dismiss-interruption")
+				? async (agentId: string) => {
+						await client.dismissInterruption(node, agentId);
+					}
+				: undefined,
+		[client],
+	);
+
 	const readyNodeId = ready?.info.id;
+	const canDismiss = Boolean(readyNodeId && client?.capabilities(readyNodeId).has("dismiss-interruption"));
 	const agentActions: AgentThreadActions | undefined = useMemo(
 		() =>
 			readyNodeId && client
@@ -633,6 +678,7 @@ export function useAgentWorkspaceActions(params: {
 						archive: async (agentId, archived) => {
 							await archiveAgent(readyNodeId, agentId, archived);
 						},
+						...(canDismiss ? { dismissInterruption: dismissInterruptionOn(readyNodeId) } : {}),
 						deleteSession: (agent) => shell.setDeletingAgent({ node: readyNodeId, agent }),
 						openBrowser: (agentId) => openBrowserTab(readyNodeId, agentId),
 						openShell: () => {
@@ -641,13 +687,10 @@ export function useAgentWorkspaceActions(params: {
 						onError: shell.reportActionError,
 					}
 				: undefined,
-		[client, readyNodeId, attachAgentRef, detachAgentRef, shell, archiveAgent, openBrowserTab, newTerminal, place],
+		[client, readyNodeId, canDismiss, dismissInterruptionOn, attachAgentRef, detachAgentRef, shell, archiveAgent, openBrowserTab, newTerminal, place],
 	);
 
 	return {
-		unreadAgents,
-		setUnreadAgents,
-		clearAgentUnread,
 		companionDraft,
 		setCompanionDraft,
 		boundAgentByNode,
@@ -661,56 +704,11 @@ export function useAgentWorkspaceActions(params: {
 		submitDraftThread,
 		submitCompanionDraft,
 		archiveAgent,
+		dismissInterruptionOn,
 		handlePrefetchAgent,
 		handleChangeServiceTier,
 		attachAgentRef,
 		detachAgentRef,
 		agentActions,
 	};
-}
-
-/** Tracks RFC-004 agents transitioning from `running` -> `waiting_approval` / `idle` while unfocused. */
-export function useAgentUnreadTracking(
-	snapshot: NodesSnapshot,
-	readyNodeId: string | undefined,
-	activeAgent: string | undefined,
-	setUnreadAgents: React.Dispatch<React.SetStateAction<ReadonlySet<string>>>,
-) {
-	const prevAgentStatuses = useRef(new Map<string, AgentInfo["runState"]>());
-	useEffect(() => {
-		const prev = prevAgentStatuses.current;
-		const nextPrev = new Map<string, AgentInfo["runState"]>();
-		const toAdd: string[] = [];
-		const toRemove: string[] = [];
-		for (const view of snapshot.nodes) {
-			for (const agent of view.agents ?? []) {
-				const key = agentInboxKey(view.info.id, agent.agentId);
-				nextPrev.set(key, agent.runState);
-				const was = prev.get(key);
-				const isFocused = readyNodeId === view.info.id && activeAgent === agent.agentId && document.visibilityState === "visible";
-				if (was === "running" && (agent.runState === "waiting_approval" || agent.runState === "idle") && !isFocused) {
-					toAdd.push(key);
-				} else if (isFocused || agent.runState === "running") {
-					toRemove.push(key);
-				}
-			}
-		}
-		prevAgentStatuses.current = nextPrev;
-		if (toAdd.length || toRemove.length) {
-			setUnreadAgents((current) => {
-				let changed = false;
-				const next = new Set(current);
-				for (const key of toAdd) {
-					if (!next.has(key)) {
-						next.add(key);
-						changed = true;
-					}
-				}
-				for (const key of toRemove) {
-					if (next.delete(key)) changed = true;
-				}
-				return changed ? next : current;
-			});
-		}
-	}, [snapshot, readyNodeId, activeAgent, setUnreadAgents]);
 }

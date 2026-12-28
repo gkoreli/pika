@@ -27,15 +27,15 @@ const switchView = (root: ParentNode, view: "workspace" | "project" | "machine" 
 
 describe("the agent rail", () => {
 	let calls: { agent: string[]; kill: string[]; close: string[]; newThread: number };
-	const el = (nodes: NodeView[], opts: { unreadKeys?: ReadonlySet<string>; railNode?: RailNode; darwinDesktop?: boolean } = {}) => (
+	const el = (nodes: NodeView[], opts: { unreadKeys?: ReadonlySet<string>; railNode?: RailNode} = {}) => (
 		<RailHarness
-			nodes={nodes} railNodeOf={() => opts.railNode ?? RAIL} home={DEFAULT_HOME} darwinDesktop={opts.darwinDesktop ?? false}
+			nodes={nodes} railNodeOf={() => opts.railNode ?? RAIL} home={DEFAULT_HOME}
 			{...(opts.unreadKeys ? { unreadKeys: opts.unreadKeys } : {})}
 			onAgent={(k) => calls.agent.push(k)} canClosePane={(k) => k.endsWith("agent:busy")}
 			onClosePane={(k) => calls.close.push(k)} onKill={(k) => calls.kill.push(k)} onNewThread={() => { calls.newThread += 1; }}
 		/>
 	);
-	const mount = (nodes: NodeView[], opts: { unreadKeys?: ReadonlySet<string>; railNode?: RailNode; darwinDesktop?: boolean } = {}) => {
+	const mount = (nodes: NodeView[], opts: { unreadKeys?: ReadonlySet<string>; railNode?: RailNode} = {}) => {
 		const r = render(el(nodes, opts));
 		return { ...r, q: <T extends Element = HTMLElement>(sel: string, root: ParentNode = r.container) => root.querySelector<T>(sel) };
 	};
@@ -44,9 +44,8 @@ describe("the agent rail", () => {
 
 	it("defaults to Project view, flattens single-worktree projects cleanly, and shows 2+ worktree sub-rows", () => {
 		expect(loadRailPrefs().view).toBe("project");
-		const { q, unmount } = mount([node("mac", [agent("a", { runState: "waiting_approval" }), agent("b", { runState: "running" })])], { darwinDesktop: true });
-		const header = q("[data-rail-header]")!;
-		expect([header.className.includes("h-10"), header.className.includes("pl-7"), header.hasAttribute("data-electron-drag")]).toEqual([true, true, true]);
+		const { q, unmount } = mount([node("mac", [agent("a", { runState: "waiting_approval" }), agent("b", { runState: "running" })])]);
+		expect([q("[data-rail-header] [data-sidebar-heading]")?.textContent, q("[data-toggle-rail]")]).toEqual(["Agents", null]);
 		const newThread = q<HTMLButtonElement>("[data-new-rpc-agent]")!;
 		expect(newThread.textContent).toContain("New Agent");
 		fireEvent.click(newThread);
@@ -55,7 +54,7 @@ describe("the agent rail", () => {
 		const project = q("[data-project]")!;
 		expect([q("[data-worktree-card]", project), rowAttrs(project)]).toEqual([null, ["agent:a", "agent:b"]]);
 		const rowA = q("[data-agent-row='agent:a']", project)!;
-		expect([rowA.className.includes("h-[28px]"), rowA.textContent?.includes("main · repo")]).toEqual([true, false]);
+		expect([rowA.className.split(" ").includes("h-7"), rowA.textContent?.includes("main · repo")]).toEqual([true, false]);
 		for (const part of ["main · repo", "mac"]) expect(rowA.getAttribute("data-tip")).toContain(part);
 
 		const heading = q("[data-project-heading]", project)!;
@@ -216,7 +215,7 @@ describe("the Workspace tokens", () => {
 		const css = readFileSync("src/styles.css", "utf8");
 		const [light, dark] = [css.slice(css.indexOf("@theme {"), css.indexOf('[data-theme="dark"] {')), css.slice(css.indexOf('[data-theme="dark"] {'), css.indexOf("@layer base"))];
 		const val = (block: string, name: string) => block.match(new RegExp(`--color-${name}: (#[0-9a-f]{6});`))?.[1];
-		const names = { ground: "page", chrome: "sidebar", line: "line", ink: "ink", ink2: "muted", accent: "accent" } as const;
+		const names = { ground: "page", chrome: "sidebar", line: "line", ink: "ink", subtle: "subtle", accent: "accent", focus: "blue-glyph" } as const;
 		for (const [k, name] of Object.entries(names)) {
 			expect([val(light, name), val(dark, name)], name).toEqual([WORKSPACE_TOKENS.light[k as keyof typeof names], WORKSPACE_TOKENS.dark[k as keyof typeof names]]);
 		}

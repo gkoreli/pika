@@ -15,7 +15,7 @@ const agent = (id: string, extra: Partial<AgentInfo> = {}): AgentInfo =>
 const agentEntry = (id: string, extra: Partial<AgentInfo> = {}, opts: { unread?: boolean; node?: string } = {}): InboxEntry => ({
 	key: `${opts.node ?? "n1"}\nagent:${id}`,
 	agent: agent(id, extra),
-	...(opts.unread ? { unread: true } : {}),
+	...(opts.unread ? { unread: "finished" as const } : {}),
 });
 const box = (parts: Partial<InboxLayout> = {}): InboxLayout => ({ needs: [], failed: [], done: [], working: [], quiet: [], ...parts });
 const confirmReq = (title: string, createdAt = 1): PendingAgentUIRequest => ({ id: `req-${createdAt}`, method: "confirm", title, message: title, createdAt });
@@ -43,7 +43,7 @@ describe("rawSection & agentRawSection", () => {
 			[agent("a", { runState: "running" }), false, "working"],
 			[agent("a", { runState: "idle" }), true, "done"],
 			[agent("a", { runState: "idle" }), false, "quiet"],
-		] as const) expect(agentRawSection(ag, unread)).toBe(want);
+		] as const) expect(agentRawSection(ag, unread ? "finished" : undefined)).toBe(want);
 	});
 });
 
@@ -110,6 +110,19 @@ describe("InboxTracker", () => {
 });
 
 describe("layoutInbox", () => {
+	it("puts first who has waited longest for the owner, counted from the oldest open request", () => {
+		const wait = (id: string, ...at: number[]) => agentEntry(id, { runState: "waiting_approval", updatedAt: 900, pendingRequests: at.map((time) => confirmReq("Confirm?", time)) });
+		const entries = [wait("late", 500), wait("two", 100, 800), wait("early", 50), wait("unknown")];
+		const t = track();
+		const keys = ["early", "two", "late", "unknown"].map((id) => `n1\nagent:${id}`);
+		expect(layoutInbox(entries, t.run(entries, 1_000).placements).needs).toEqual(keys);
+	});
+	it("dates the wait from the request also when this page saw it late", () => {
+		const { run, a } = track();
+		run([agentEntry("a", { runState: "running" })], 10);
+		const asks = agentEntry("a", { runState: "waiting_approval", pendingRequests: [confirmReq("Confirm?", 200)] });
+		expect([a([asks], 5_000)?.since, a([asks], 6_000)?.since]).toEqual([200, 200]);
+	});
 	it("orders returns newest first and working by creation", () => {
 		const entries = [
 			agentEntry("w2", { runState: "running", createdAt: 20 }),
@@ -166,6 +179,14 @@ describe("what a row says", () => {
 			attentionText(agent("a", { runState: "running" }), placed("working", true), 34 * 60_000),
 			attentionText(agent("a", { runState: "running" }), placed("working"), 0),
 		]).toEqual(["Exited with code 3", "No update in 34m", undefined]);
+	});
+	it("says that a restart cut it off and since when; an older node only says that the worker is gone", () => {
+		const cut = agent("a", { runState: "interrupted", updatedAt: 90, interruptedByRestart: { at: 50, doing: "Running bash" } });
+		expect(attentionText(cut, placed("needs"), 0)).toBe("Interrupted by a restart · Running bash");
+		expect(attentionText(agent("a", { runState: "interrupted" }), placed("failed"), 0)).toBe("Worker exited · click Continue");
+		const tracker = new InboxTracker();
+		tracker.observe([{ key: "a", agent: agent("a", { runState: "running" }) }], 40);
+		expect(tracker.observe([{ key: "a", agent: cut }], 100).placements.get("a")).toMatchObject({ section: "needs", since: 50 });
 	});
 });
 

@@ -6,7 +6,7 @@ import { useApi } from "../../lib/api";
 import { deviceLabel } from "../../lib/devices";
 import { relayName, relayTitle, sessionLabel, shortId } from "../../lib/relay";
 import type { OnlineSession, RelayRoom } from "../../lib/types";
-import { UI_ICON_STROKE } from "../icons";
+import { uiIcon } from "../icons";
 import { useSigningOut } from "../Layout";
 import { cx } from "../ui";
 import { Button } from "../ui-shadcn/button";
@@ -14,8 +14,6 @@ import { Input } from "../ui-shadcn/input";
 import { formatError, isManagedRoom, memberLocation, STATE_WORD } from "./helpers";
 import { RepBadge, SessionName, StateDot } from "./primitives";
 import type { PeerState } from "./types";
-
-const ICON = { strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true, "aria-hidden": true as const };
 
 export function RoomMembersRail({
 	room,
@@ -134,20 +132,20 @@ export function RoomMembersRail({
 			onKeyDown={(event) => {
 				if (event.key === "Escape") onClose();
 			}}
-			className="flex h-full min-h-0 flex-col bg-sidebar max-xl:fixed max-xl:inset-y-11 max-xl:right-0 max-xl:z-30 max-xl:w-full max-xl:max-w-[360px] max-xl:border-l max-xl:border-line-strong max-xl:shadow-[var(--shadow-float)] xl:w-[340px] xl:shrink-0 xl:border-l xl:border-line"
+			className="flex h-full min-h-0 flex-col bg-sidebar max-xl:fixed max-xl:inset-y-11 max-xl:right-0 max-xl:z-30 max-xl:w-full max-xl:max-w-[360px] max-xl:border-l max-xl:border-line-strong max-xl:shadow-float xl:w-[340px] xl:shrink-0 xl:border-l xl:border-line"
 		>
 			<div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-line px-4">
 				<div className="flex min-w-0 items-baseline gap-2">
-					<h2 className="text-[14px] font-semibold tracking-[-0.01em] text-ink">Members</h2>
-					<span className="tnum text-[11px] text-subtle">{room.members.length}</span>
+					<h2 className="text-ui font-semibold text-ink">Members</h2>
+					<span className="tnum text-meta text-subtle">{room.members.length}</span>
 				</div>
 				<button
 					type="button"
 					onClick={onClose}
 					aria-label="Close members"
-					className="inline-flex size-7 shrink-0 items-center justify-center rounded-[6px] text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
+					className="inline-flex size-7 shrink-0 items-center justify-center rounded-sm text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink max-sm:size-11"
 				>
-					<X size={14} {...ICON} />
+					<X {...uiIcon(14)} />
 				</button>
 			</div>
 
@@ -155,7 +153,7 @@ export function RoomMembersRail({
 				<div
 					role="alert"
 					data-imessage-member-error=""
-					className="mx-3 mt-2 flex items-start justify-between gap-2 rounded-[6px] bg-red-soft px-3 py-2 text-[12px] text-red"
+					className="mx-3 mt-2 flex items-start justify-between gap-2 rounded-sm bg-red-soft px-3 py-2 text-meta text-red"
 				>
 					<span className="min-w-0 flex-1">{memberError}</span>
 					<button
@@ -172,7 +170,7 @@ export function RoomMembersRail({
 			<div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-3 py-3">
 				<section aria-label="Current members">
 					{room.members.length === 0 ? (
-						<p className="px-1 py-2 text-[12px] text-subtle" data-imessage-room-members="">
+						<p className="px-1 py-2 text-meta text-subtle" data-imessage-room-members="">
 							No members yet. Add a session below or run <code className="code-chip">/relay join {room.name}</code>.
 						</p>
 					) : (
@@ -187,7 +185,7 @@ export function RoomMembersRail({
 								return (
 									<li
 										key={m.sessionId}
-										className="flex items-center gap-2 rounded-[6px] px-2 py-2 text-[13px] transition-colors duration-[120ms] hover:bg-hover"
+										className="flex items-center gap-2 rounded-sm px-2 py-2 text-ui transition-colors duration-[120ms] hover:bg-hover"
 									>
 										<StateDot state={m.state} />
 										<div className="min-w-0 flex-1">
@@ -211,13 +209,13 @@ export function RoomMembersRail({
 												{isRep && <RepBadge />}
 												<span className="sr-only">{STATE_WORD[m.state]}</span>
 											</div>
-											<div className="flex min-w-0 items-center gap-1.5 text-[11px] text-subtle">
+											<div className="flex min-w-0 items-center gap-1.5 text-meta text-subtle">
 												{subtitle && (
 													<span className="truncate" title={m.cwd ?? undefined}>
 														{subtitle}
 													</span>
 												)}
-												<span className="mono shrink-0 !text-[11px]">{shortId(m.sessionId)}</span>
+												<span className="mono shrink-0 text-meta">{shortId(m.sessionId)}</span>
 											</div>
 										</div>
 										<div className="flex shrink-0 items-center gap-1">
@@ -227,7 +225,7 @@ export function RoomMembersRail({
 												onClick={() => void handleRepresentativeToggle(m.sessionId, isRep)}
 												data-imessage-represent-member={m.sessionId}
 												className={cx(
-													"h-6 rounded-[6px] px-2 text-[12px] font-medium whitespace-nowrap transition-colors duration-[120ms] disabled:cursor-default disabled:opacity-45",
+													"h-6 rounded-sm px-2 text-meta font-medium whitespace-nowrap transition-colors duration-[120ms] disabled:cursor-default disabled:opacity-45 max-sm:h-11",
 													isRep ? "bg-accent-soft text-ink" : "text-muted hover:bg-hover hover:text-ink",
 												)}
 											>
@@ -239,7 +237,7 @@ export function RoomMembersRail({
 													disabled={memberBusyId === m.sessionId}
 													onClick={() => void handleMemberToggle(m.sessionId, true)}
 													data-imessage-toggle-member={m.sessionId}
-													className="h-6 rounded-[6px] px-2 text-[12px] font-medium whitespace-nowrap text-muted transition-colors duration-[120ms] hover:bg-red-soft hover:text-red disabled:cursor-default disabled:opacity-45"
+													className="h-6 rounded-sm px-2 text-meta font-medium whitespace-nowrap text-muted transition-colors duration-[120ms] hover:bg-red-soft hover:text-red disabled:cursor-default disabled:opacity-45 max-sm:h-11"
 												>
 													Remove
 												</button>
@@ -253,7 +251,7 @@ export function RoomMembersRail({
 				</section>
 
 				{managed ? (
-					<div className="border-t border-line pt-3 text-[12px] leading-[1.5] text-subtle" data-imessage-managed-room-note="">
+					<div className="border-t border-line pt-3 text-meta leading-[1.5] text-subtle" data-imessage-managed-room-note="">
 						{room.kind === "workspace"
 							? "Members join and leave automatically when coding Agents are moved into or out of this Workspace."
 							: "Active coding Agents working on this Project join and leave automatically."}
@@ -261,16 +259,16 @@ export function RoomMembersRail({
 				) : (
 					<>
 						<section aria-label="Add member" className="border-t border-line pt-3" data-imessage-add-members="">
-							<h3 className="mb-2 px-1 text-[12px] font-medium text-subtle">Add member</h3>
+							<h3 className="mb-2 px-1 text-meta font-medium text-subtle">Add member</h3>
 							<div className="relative flex items-center">
-								<Search size={13} {...ICON} className="pointer-events-none absolute left-2.5 text-subtle" />
+								<Search {...uiIcon(14)} className="pointer-events-none absolute left-2.5 text-subtle" />
 								<Input
 									type="search"
 									value={filter}
 									onChange={(e) => setFilter(e.target.value)}
 									placeholder="Filter online or recorded sessions"
 									aria-label="Filter sessions to add"
-									className="pl-7 text-[12px]"
+									className="pl-7 text-meta"
 								/>
 							</div>
 
@@ -278,7 +276,7 @@ export function RoomMembersRail({
 								<div
 									role="alert"
 									data-imessage-recent-sessions-error=""
-									className="mt-2 flex items-center justify-between gap-2 rounded-[6px] bg-red-soft px-2.5 py-1.5 text-[12px] text-red"
+									className="mt-2 flex items-center justify-between gap-2 rounded-sm bg-red-soft px-2.5 py-1.5 text-meta text-red"
 								>
 									<span className="min-w-0 flex-1">Couldn’t load recent sessions: {formatError(recentSessionsQuery.error)}</span>
 									<button
@@ -292,7 +290,7 @@ export function RoomMembersRail({
 							)}
 
 							{availableToAdd.length === 0 ? (
-								<p className="px-1 pt-3 text-[12px] text-subtle">
+								<p className="px-1 pt-3 text-meta text-subtle">
 									{filter.trim() ? `No sessions matching “${filter.trim()}”.` : "No other online or recent sessions to add."}
 								</p>
 							) : (
@@ -300,14 +298,14 @@ export function RoomMembersRail({
 									{availableToAdd.map((c) => (
 										<li
 											key={c.id}
-											className="flex items-center gap-2 rounded-[6px] px-2 py-1.5 text-[12px] transition-colors duration-[120ms] hover:bg-hover"
+											className="flex items-center gap-2 rounded-sm px-2 py-1.5 text-meta transition-colors duration-[120ms] hover:bg-hover"
 										>
 											<StateDot state={c.state} />
 											<div className="min-w-0 flex-1">
-												<div className={cx("truncate text-[13px] font-medium text-ink", !c.named && "mono")}>
+												<div className={cx("truncate text-ui font-medium text-ink", !c.named && "mono")}>
 													<SessionName label={c.label} title={c.title} />
 												</div>
-												<div className="truncate text-[11px] text-subtle">
+												<div className="truncate text-meta text-subtle">
 													{[c.project !== "—" ? c.project : "", c.device, STATE_WORD[c.state]].filter(Boolean).join(" · ")}
 												</div>
 											</div>
@@ -316,7 +314,7 @@ export function RoomMembersRail({
 												disabled={memberBusyId === c.id}
 												onClick={() => void handleMemberToggle(c.id, false)}
 												data-imessage-toggle-member={c.id}
-												className="h-6 shrink-0 rounded-[6px] px-2 text-[12px] font-medium text-muted transition-colors duration-[120ms] hover:bg-raised hover:text-ink disabled:cursor-default disabled:opacity-45"
+												className="h-6 shrink-0 rounded-sm px-2 text-meta font-medium text-muted transition-colors duration-[120ms] hover:bg-raised hover:text-ink disabled:cursor-default disabled:opacity-45 max-sm:h-11"
 											>
 												Add
 											</button>
@@ -327,7 +325,7 @@ export function RoomMembersRail({
 						</section>
 
 						<section aria-label="Add by session ID" className="border-t border-line pt-3">
-							<h3 className="mb-2 px-1 text-[12px] font-medium text-subtle">Add by session ID</h3>
+							<h3 className="mb-2 px-1 text-meta font-medium text-subtle">Add by session ID</h3>
 							<form
 								data-imessage-add-by-id=""
 								onSubmit={(event) => {
@@ -345,14 +343,14 @@ export function RoomMembersRail({
 										}}
 										placeholder="00000000-0000-4000-8000-000000000000"
 										aria-label="Session ID to add"
-										className="mono min-w-0 flex-1 !text-[12px] placeholder:font-sans"
+										className="mono min-w-0 flex-1 text-meta placeholder:font-sans"
 									/>
 									<Button type="submit" variant="outline" disabled={!customSessionId.trim() || memberBusyId !== null}>
 										Add
 									</Button>
 								</div>
 								{addError && (
-									<p role="alert" className="mt-1.5 text-[12px] text-red">
+									<p role="alert" className="mt-1.5 text-meta text-red">
 										{addError}
 									</p>
 								)}

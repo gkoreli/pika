@@ -38,6 +38,8 @@ function makeDialogsProps(
 	const hub = new WorkspaceHub();
 	const clientStub = {
 		clientRole: () => "admin",
+		channel: () => undefined,
+		files: () => undefined,
 		identitySpki: () => "spki-test-key",
 		identitySpkiBytes: () => new Uint8Array([1, 2, 3]),
 		listModels: async () => [],
@@ -89,6 +91,7 @@ function makeDialogsProps(
 		workspaceSyncSeqRef: { current: 0 },
 		setAgentWorkspaceOverrides: vi.fn(),
 		onConfirmRemoveProject: vi.fn(),
+		discardUnsaved: () => {},
 		...overrides,
 	};
 }
@@ -420,6 +423,52 @@ describe("WorkspaceShellStore dual-mount isolation", () => {
 	});
 });
 
+describe("The confirmations of WorkspaceDialogsLayer", () => {
+	const cases: readonly [name: string, method: "killTerminal" | "forgetPin", open: (store: WorkspaceShellStore) => void][] = [
+		["Kill", "killTerminal", (store) => store.setKilling({ node: "n1", terminal: makeTerminal("t1") })],
+		["Forget the Key", "forgetPin", (store) => store.setRepairing("n1")],
+	];
+
+	it.each(cases)("%s stays open while it runs, and closes with Escape or Cancel when nothing runs", async (name, method, open) => {
+		const store = createStore();
+		const ends: { resolve: () => void; reject: (error: Error) => void }[] = [];
+		const action = vi.fn(() => new Promise<void>((resolve, reject) => ends.push({ resolve, reject })));
+		const props = makeDialogsProps(store);
+		const client = { ...props.client, [method]: action } as unknown as NodesClient;
+		renderWithApi(
+			<WorkspaceShellProvider store={store}>
+				<WorkspaceDialogsLayer {...props} client={client} />
+			</WorkspaceShellProvider>,
+			createFakeServer({}).fetch,
+			"/workspace",
+		);
+		const shown = () => screen.queryByRole("alertdialog");
+		const button = (label: string) => screen.getByRole<HTMLButtonElement>("button", { name: label });
+		const leave = [() => fireEvent.keyDown(shown()!, { key: "Escape" }), () => fireEvent.click(button("Cancel"))];
+		for (const close of leave) {
+			act(() => open(store));
+			close();
+			await waitFor(() => expect(shown()).toBeNull());
+		}
+		expect(action).not.toHaveBeenCalled();
+
+		act(() => open(store));
+		fireEvent.click(button(name));
+		expect(action).toHaveBeenCalledTimes(1);
+		const overlay = document.querySelector("[data-slot='alert-dialog-overlay']")!;
+		for (const close of [...leave, () => (fireEvent.pointerDown(overlay), fireEvent.click(overlay))]) {
+			close();
+			expect(shown()).not.toBeNull();
+		}
+		// A failed action gives the way out back; one that succeeds closes the dialog itself.
+		await act(async () => ends[0]!.reject(new Error("offline")));
+		expect([shown() !== null, button("Cancel").disabled]).toEqual([true, false]);
+		fireEvent.click(button(name));
+		await act(async () => ends[1]!.resolve());
+		await waitFor(() => expect(shown()).toBeNull());
+	});
+});
+
 describe("WorkspaceDialogsLayer nested overlay stacks", () => {
 	function renderDialogsLayer(store: WorkspaceShellStore) {
 		const fetchImpl = createFakeServer({}).fetch;
@@ -509,5 +558,28 @@ describe("WorkspaceDialogsLayer nested overlay stacks", () => {
 		// Dismiss toast.
 		act(() => store.setNotice(null));
 		await waitFor(() => expect(document.querySelector("[data-undo-notice]")).toBeNull());
+	});
+
+	it("opens Settings directly to the requested machine when openClientSettings('nodes', nodeId) is called", async () => {
+		const store = createStore();
+		const baseFetch = createFakeServer({}).fetch;
+		const fetchImpl: typeof fetch = async (input, init) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+			if (url.endsWith("/api/v1/nodes")) {
+				return jsonResponse({ items: [{ id: "n1", name: "mac", online: true, readAccess: false, documentAccess: true }] });
+			}
+			return baseFetch(input, init);
+		};
+		renderWithApi(
+			<WorkspaceShellProvider store={store}>
+				<WorkspaceDialogsLayer {...makeDialogsProps(store)} />
+			</WorkspaceShellProvider>,
+			fetchImpl,
+			"/workspace",
+		);
+
+		act(() => store.openClientSettings("nodes", "n1"));
+		expect(document.querySelector("[data-client-settings='nodes']")).not.toBeNull();
+		await waitFor(() => expect(document.querySelector("[data-node-id='n1']")).not.toBeNull());
 	});
 });

@@ -38,19 +38,16 @@ import {
 	cloudApiSupportsServiceTier,
 	computeCloudExportSha256,
 	createSseParser,
-	DEFAULT_CLOUD_TOOLS,
 	extractCloudSessionActiveError,
 	extractLiveStreamFromSnapshot,
 	isValidCloudRequestId,
 	mapCloudStatusToAgentRunState,
-	matchesVerifiedCloudExport,
 	normalizeCloudMessageEntry,
 	sanitizeCloudModelMetaHints,
 	toWellFormedString,
 	validateCloudHttpsOrigin,
 	validateCloudProviderModelLimits,
 	verifyCloudExportResult,
-	verifyLocalCloudBackupFile,
 } from "../src/lib/cloud";
 import { deviceLabel, isCloudDevice } from "../src/lib/devices";
 import {
@@ -72,6 +69,7 @@ import { NodeSocket } from "../src/nodes/socket";
 import { ConversationsSidebar } from "../src/nodes/workspace/ConversationsView";
 import { saveLastSelection } from "../src/nodes/workspace/modelPreferences";
 import { CloudRuntimeBadge, SessionManageActions } from "../src/session/manage";
+import { makeConversation, makeController } from "./support/cloud";
 import { firstRender, renderApp } from "./support/render";
 import { createFakeServer } from "./support/server";
 
@@ -80,113 +78,6 @@ function jsonResponse(status: number, body: unknown, headers: Record<string, str
 		status,
 		headers: { "Content-Type": "application/json", ...headers },
 	});
-}
-
-function makeConversation(overrides: Partial<CloudConversationDetail> = {}): CloudConversationDetail {
-	return {
-		id: "cc_01",
-		lifecycleState: "active",
-		dataAccessMode: "unrestricted",
-		name: "Architecture Review",
-		nameSource: "owner",
-		provider: "magpie",
-		model: "claude-sonnet-5-5",
-		thinking: "medium",
-		serviceTier: "standard",
-		language: null,
-		tools: { ...DEFAULT_CLOUD_TOOLS },
-		sessionId: "sess-cloud-01",
-		pinned: false,
-		archived: false,
-		status: "idle",
-		lastError: null,
-		archiveState: "ok",
-		createdAt: 1_798_000_000_000,
-		updatedAt: 1_798_000_100_000,
-		lastTurnAt: 1_798_000_100_000,
-		...overrides,
-	};
-}
-
-function makeController(overrides: Partial<CloudConversationsController> = {}): CloudConversationsController {
-	const detail = overrides.activeDetail ?? makeConversation();
-	const verifiedExports = overrides.verifiedExports ?? {};
-	return {
-		enabled: true,
-		capabilities: new Set<CloudCapability>(["messages", "sse", "memory", "web", "images", "drain"]),
-		cloudMode: undefined,
-		drainMode: false,
-		pauseExec: false,
-		acceptNew: true,
-		canSeal: false,
-		conversations: [detail],
-		showArchived: false,
-		setShowArchived: vi.fn(),
-		hasMoreConversations: false,
-		loadingMoreConversations: false,
-		loadMoreConversations: vi.fn(async () => {}),
-		loadingList: false,
-		listError: null,
-		models: {
-			providers: [
-				{
-					providerId: "magpie",
-					name: "Cloud Magpie",
-					configured: true,
-					models: [{ id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", reasoning: true, contextWindow: 200_000 }],
-				},
-			],
-			models: [{ id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", provider: "magpie", reasoning: true, contextWindow: 200_000 }],
-		},
-		loadingModels: false,
-		selectedId: detail.id,
-		draftMode: false,
-		activeSummary: detail,
-		activeDetail: detail,
-		messages: [],
-		hasMoreBefore: false,
-		loadingDetail: false,
-		loadingMore: false,
-		streaming: { text: "", thinking: "", activeTools: [] },
-		transportMode: "sse",
-		sending: false,
-		compacting: false,
-		repairing: false,
-		sealing: false,
-		exporting: false,
-		actionError: null,
-		actionErrorCode: undefined,
-		exportNotice: null,
-		verifiedExports,
-		confirmedBackups: {},
-		pendingInboxBytes: 0,
-		hasVerifiedExport: (conv) => (conv ? matchesVerifiedCloudExport(verifiedExports[conv.id], conv) : false),
-		hasConfirmedBackup: () => false,
-		verifyLocalBackupFile: vi.fn(async (conv, file) => verifyLocalCloudBackupFile(file, conv)),
-		selectConversation: vi.fn(),
-		startNewDraft: vi.fn(),
-		createAndSend: vi.fn(async () => detail),
-		sendMessage: vi.fn(async () => {}),
-		patchConversation: vi.fn(async () => detail),
-		sendCommand: vi.fn(async () => {}),
-		repairArchive: vi.fn(async () => {}),
-		sealConversation: vi.fn(async () => {}),
-		exportConversation: vi.fn(async () => ({
-			ndjson: '{"type":"session"}\n',
-			sealedEntryId: 4,
-			count: 4,
-			sha256: "abc123def456",
-			incomplete: false,
-		})),
-		deleteConversation: vi.fn(async () => {}),
-		loadEarlierMessages: vi.fn(async () => {}),
-		retryLoadActive: vi.fn(),
-		refreshList: vi.fn(async () => {}),
-		refreshModels: vi.fn(async () => {}),
-		clearError: vi.fn(),
-		clearExportNotice: vi.fn(),
-		...overrides,
-	};
 }
 
 function LocationEcho() {
@@ -1385,14 +1276,11 @@ describe("RFC-010 Astra audit fixes (P0-01, P1-04, P2-02, P2-03, P2-04)", () => 
 		await expect(latestCtrl.deleteConversation({ ...sealedConv, sealedSha256: wrongSha })).rejects.toThrow(/verify/i);
 		expect(deleteUrls).toHaveLength(0);
 
-		// Deleting with matching manifest via UI ConfirmDialog requires explicit backup-saved confirmation (Astra P2-01)
-		// before enabling Delete conversation, then sends the verified receipt's exact (sealedEntryId, sealedSha256)
+		// Deleting with matching manifest via UI ConfirmDialog enables Delete once export is verified,
+		// then sends the verified receipt's exact (sealedEntryId, sealedSha256)
 		fireEvent.click(document.querySelector<HTMLButtonElement>("[data-cloud-readonly-delete]")!);
 		const confirmBtn = await screen.findByRole("button", { name: "Delete conversation" });
-		expect((confirmBtn as HTMLButtonElement).disabled).toBe(true);
-		const confirmCheckbox = document.querySelector("[data-cloud-confirm-backup-saved]")!;
-		fireEvent.click(confirmCheckbox);
-		await waitFor(() => expect((confirmBtn as HTMLButtonElement).disabled).toBe(false));
+		expect((confirmBtn as HTMLButtonElement).disabled).toBe(false);
 		fireEvent.click(confirmBtn);
 		await waitFor(() => expect(deleteUrls).toHaveLength(1));
 		expect(deleteUrls[0]).toContain("expectedSealedEntryId=2");
@@ -2671,119 +2559,6 @@ describe("RFC-010 R2 dual-review regressions", () => {
 		await waitFor(() => expect(latestCtrl.activeDetail?.id).toBe("cc_two"));
 		await waitFor(() => expect(latestCtrl.messages[0]?.id).toBe(10));
 		expect(document.querySelector("[data-cloud-conversation-title]")?.textContent).toBe("Conversation Two");
-	});
-
-	it("Astra P2-01: separates verified export checksum from explicit backup-saved confirmation and supports local file SHA-256 re-check", async () => {
-		const validNdjson = '{"type":"pi_entry","entry":{"id":1}}\n{"type":"pi_entry","entry":{"id":2}}\n';
-		const validSha = await computeCloudExportSha256(validNdjson);
-		const sealedConv = makeConversation({
-			id: "cc_p2_backup",
-			name: "Backup Verified Thread",
-			lifecycleState: "sealed",
-			sealedEntryId: 2,
-			sealedEntryCount: 2,
-			sealedInboxCount: 0,
-			sealedSha256: validSha,
-		});
-		const deleteUrls: string[] = [];
-
-		const mockFetch: typeof fetch = async (input, init) => {
-			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-			if (init?.method === "DELETE" && url.includes("/cloud/conversations/cc_p2_backup")) {
-				deleteUrls.push(url);
-				return jsonResponse(200, { ok: true });
-			}
-			if (url.includes("/export")) {
-				return new Response(validNdjson, {
-					status: 200,
-					headers: {
-						"Content-Type": "application/x-ndjson",
-						"X-Pika-Export-Sealed-Entry-Id": "2",
-						"X-Pika-Export-Count": "2",
-						"X-Pika-Export-Sha256": validSha,
-						"X-Pika-Export-Incomplete": "0",
-					},
-				});
-			}
-			if (url.includes("/events")) {
-				return new Response("event: idle_close\ndata: {}\n\n", {
-					status: 200,
-					headers: { "Content-Type": "text/event-stream" },
-				});
-			}
-			if (url.includes("/messages")) return jsonResponse(200, { items: [], hasMoreBefore: false, hasMoreAfter: false });
-			if (url.includes("/cloud/conversations/cc_p2_backup")) return jsonResponse(200, sealedConv);
-			if (url.includes("/cloud/conversations")) return jsonResponse(200, { items: [sealedConv], nextCursor: null });
-			if (url.includes("/cloud/models")) return jsonResponse(200, { providers: [] });
-			return jsonResponse(200, {});
-		};
-
-		const caps = new Set<CloudCapability>(["messages", "sse", "drain"]);
-		const cloudMode: CloudMode = { enabled: true, acceptNew: false, drainMode: true, pauseExec: false };
-		let latestCtrl!: CloudConversationsController;
-
-		function BackupConfirmHarness() {
-			const ctrl = useCloudConversations({
-				enabled: true,
-				capabilities: caps,
-				cloudMode,
-				client: null,
-				socketStatus: "open",
-				routeConversationId: "cc_p2_backup",
-			});
-			latestCtrl = ctrl;
-			return <CloudConversationCanvas ctrl={ctrl} />;
-		}
-
-		const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-		render(
-			<ApiContext.Provider value={new PikaApi("/", mockFetch)}>
-				<QueryClientProvider client={qc}>
-					<BackupConfirmHarness />
-				</QueryClientProvider>
-			</ApiContext.Provider>,
-		);
-
-		await waitFor(() => expect(latestCtrl.activeDetail?.id).toBe("cc_p2_backup"));
-
-		// Export succeeds & verifies checksum, but backup-saved is NOT yet confirmed!
-		await act(async () => {
-			await latestCtrl.exportConversation("cc_p2_backup");
-		});
-		expect(latestCtrl.hasVerifiedExport(sealedConv)).toBe(true);
-		expect(latestCtrl.hasConfirmedBackup(sealedConv)).toBe(false);
-
-		// Calling deleteConversation directly without backupSavedConfirmed MUST fail!
-		await act(async () => {
-			await expect(latestCtrl.deleteConversation(sealedConv)).rejects.toThrow(/saved/i);
-		});
-		expect(latestCtrl.actionErrorCode).toBe("backup_save_confirmation_required");
-		expect(deleteUrls).toHaveLength(0);
-
-		// Open ConfirmDialog -> Delete conversation button MUST be disabled initially.
-		fireEvent.click(document.querySelector<HTMLButtonElement>("[data-cloud-readonly-delete]")!);
-		const confirmBtn = (await screen.findByRole("button", { name: "Delete conversation" })) as HTMLButtonElement;
-		expect(confirmBtn.disabled).toBe(true);
-
-		// Upload a tampered local file -> SHA-256 mismatch error shown, Delete remains disabled!
-		const fileInput = document.querySelector<HTMLInputElement>("[data-cloud-verify-backup-file]")!;
-		const badFile = new File(['{"corrupted":true}\n'], "wrong.ndjson", { type: "application/x-ndjson" });
-		fireEvent.change(fileInput, { target: { files: [badFile] } });
-		await waitFor(() => expect(document.querySelector("[data-cloud-backup-file-status='mismatch']")).not.toBeNull());
-		expect(confirmBtn.disabled).toBe(true);
-
-		// Upload the authentic saved local file -> SHA-256 matches sealedSha256, enables Delete conversation!
-		const goodFile = new File([validNdjson], "cc_p2_backup.ndjson", { type: "application/x-ndjson" });
-		fireEvent.change(fileInput, { target: { files: [goodFile] } });
-		await waitFor(() => expect(document.querySelector("[data-cloud-backup-file-status='verified']")).not.toBeNull());
-		expect(latestCtrl.hasConfirmedBackup(sealedConv)).toBe(true);
-		await waitFor(() => expect(confirmBtn.disabled).toBe(false));
-
-		// Confirm delete -> sends exact sealed manifest query params.
-		fireEvent.click(confirmBtn);
-		await waitFor(() => expect(deleteUrls).toHaveLength(1));
-		expect(deleteUrls[0]).toContain("expectedSealedEntryId=2");
-		expect(deleteUrls[0]).toContain(`expectedSealedSha256=${validSha}`);
 	});
 
 	it("Opus P2-10 + Astra P2-05: uses availableInputContextWindow(contextWindow, maxTokens) to warn accurately before sending", () => {
@@ -4312,37 +4087,6 @@ describe("RFC-010 R3 dual-review Web regressions", () => {
 			sealedSha256: expectedSha,
 			count: 2,
 		});
-
-		// 3) Local backup verification streams chunk-by-chunk via file.stream() without calling arrayBuffer()
-		const streamSpy = vi.fn(
-			() =>
-				new ReadableStream<Uint8Array>({
-					start(controller) {
-						for (let off = 0; off < fullBytes.byteLength; off += 97) {
-							controller.enqueue(fullBytes.slice(off, Math.min(fullBytes.byteLength, off + 97)));
-						}
-						controller.close();
-					},
-				}),
-		);
-		const arrayBufSpy = vi.fn(() => {
-			throw new Error("arrayBuffer() should not be called when file.stream() is available!");
-		});
-		const fakeFile = new Blob([fullBytes], { type: "application/x-ndjson" });
-		Object.defineProperty(fakeFile, "stream", { value: streamSpy });
-		Object.defineProperty(fakeFile, "arrayBuffer", { value: arrayBufSpy });
-
-		const localOk = await verifyLocalCloudBackupFile(fakeFile, { sealedSha256: expectedSha });
-		expect(streamSpy).toHaveBeenCalledTimes(1);
-		expect(arrayBufSpy).not.toHaveBeenCalled();
-		expect(localOk).toEqual({
-			verified: true,
-			computedSha256: expectedSha,
-			fileSize: fullBytes.byteLength,
-		});
-
-		const localBad = await verifyLocalCloudBackupFile(fakeFile, { sealedSha256: "f".repeat(64) });
-		expect(localBad.verified).toBe(false);
 	});
 
 	it("renders sealPending conversations as read-only with confirmation banner and blocks plain delete (Opus R4 P2-8)", async () => {

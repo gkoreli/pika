@@ -239,15 +239,66 @@ export function groupAgentsByProject(
 				activePlace.place !== undefined &&
 				project.checkouts.some(({ worktrees }) => worktrees.some((wt) => wt.place === activePlace.place));
 			const firstPath = project.checkouts[0]?.checkout.path;
-			const projectKey = project.repository
+			let projectKey = project.repository
 				? normalizeRepoProjectKey(project.repository)
 				: project.serverKey
 					? project.serverKey.startsWith("repo:")
 						? normalizeRepoProjectKey(project.serverKey)
 						: project.serverKey
 					: `local:${nodeId}:${(firstPath ?? project.id).replace(/\/+$/, "")}`;
+			const isLocalOnly = !project.repository && !project.serverKey?.startsWith("repo:");
+			if (isLocalOnly) {
+				// Agents in a local-only checkout carry `local:<nodeId>:<sha256>` from pika-node while the server's
+				// workspace project key is `local:<name>@node:<nodeId>` (and drafts/unkeyed checkouts fall back to
+				// `serverKey` or `local:<nodeId>:<path>`). Match strictly by place, checkoutId, or root (never by name)
+				// so one checkout never appears twice while preserving `project.serverKey` for server names and folding.
+				const projectPlaces = new Set(project.checkouts.flatMap(({ worktrees }) => worktrees.map((wt) => wt.place)));
+				const projectCheckoutIds = new Set(project.checkouts.map(({ checkout }) => checkout.id));
+				const projectRoots = new Set(
+					project.checkouts
+						.flatMap(({ checkout, worktrees }) => [checkout.path, ...worktrees.map((wt) => wt.path)])
+						.map((p) => normalizeAbsPath(p))
+						.filter(Boolean),
+				);
+				const matches = [...byKey.values()].filter(
+					(b) =>
+						!b.repository &&
+						b.nodeIds.has(nodeId) &&
+						(b.projectKey === projectKey ||
+							b.agents.some(
+								(a) =>
+									a.node.info.id === nodeId &&
+									(projectPlaces.has(a.place) || (a.agent.checkoutId !== undefined && projectCheckoutIds.has(a.agent.checkoutId))),
+							) ||
+							(Boolean(b.projectRoot) && projectRoots.has(normalizeAbsPath(b.projectRoot)))),
+				);
+				if (matches.length > 0) {
+					const primary = matches.find((b) => b.projectKey === projectKey) ?? matches[0]!;
+					if (project.serverKey && primary.projectKey !== projectKey) {
+						byKey.delete(primary.projectKey);
+						primary.projectKey = projectKey;
+						byKey.set(projectKey, primary);
+					} else {
+						projectKey = primary.projectKey;
+					}
+					for (const extra of matches) {
+						if (extra === primary) continue;
+						for (const id of extra.nodeIds) primary.nodeIds.add(id);
+						for (const [id, name] of extra.nodeNames) primary.nodeNames.set(id, name);
+						for (const rp of extra.railProjects) {
+							if (!primary.railProjects.some((cur) => cur.nodeId === rp.nodeId && cur.project.id === rp.project.id)) primary.railProjects.push(rp);
+						}
+						for (const agent of extra.agents) {
+							if (!primary.agents.some((cur) => cur.key === agent.key)) primary.agents.push(agent);
+						}
+						byKey.delete(extra.projectKey);
+					}
+					if (matches.length > 1) primary.agents = sortByOrder(primary.agents, order);
+				}
+			}
 			if (!byKey.has(projectKey) && !hasConfigured && !holdsActive) continue;
 			const bucket = ensure(projectKey, project.name, nodeId, view.info.name, project.repository || undefined, firstPath);
+			if (project.named) bucket.baseName = project.name;
 			if (!bucket.railProjects.some((rp) => rp.nodeId === nodeId && rp.project.id === project.id)) {
 				bucket.railProjects.push({ nodeId, project });
 			}

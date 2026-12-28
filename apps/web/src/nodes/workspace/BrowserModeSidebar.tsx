@@ -1,7 +1,7 @@
-/** Mode-Native Left Sidebar for `browser-mode` (`docs/specs/DESIGN.workspace.v2.md` §2.2, §4.1). */
+/** Mode-Native Left Sidebar for `browser-mode` (`docs/specs/DESIGN_SYSTEM.md`, "Sidebar"). */
 
 import { Crosshair, Globe } from "lucide-react";
-import { UI_ICON_STROKE } from "../../components/icons";
+import { uiIcon } from "../../components/icons";
 import { cx } from "../../components/ui";
 import { tip } from "../chrome/Tooltips";
 import { sanitize } from "../contract";
@@ -41,8 +41,6 @@ export interface BrowserModeSidebarProps {
 	onSelectPin?: (pin: BrowserPinnedElement) => void;
 	onRemovePin?: (id: string) => void;
 	onAskError?: (error: BrowserConsoleError) => void;
-	onCollapse?: () => void;
-	darwinDesktop?: boolean;
 	heading?: string;
 	className?: string;
 }
@@ -107,8 +105,6 @@ export function BrowserModeSidebar({
 	onSelectPin,
 	onRemovePin,
 	onAskError,
-	onCollapse,
-	darwinDesktop = false,
 	heading = "Browser",
 	className,
 }: BrowserModeSidebarProps) {
@@ -116,18 +112,14 @@ export function BrowserModeSidebar({
 
 	return (
 		<div className={cx("flex min-h-0 flex-1 flex-col select-none", className)} data-browser-sidebar="">
-			<SidebarHeader
-				darwinDesktop={darwinDesktop}
-				onCollapse={onCollapse}
-				left={<span className="min-w-0 truncate text-[13.5px] font-semibold tracking-[-0.015em] text-ink" data-sidebar-heading="">{heading}</span>}
-			/>
+			<SidebarHeader heading={heading} />
 
 			<div className="min-h-0 flex-1 space-y-2 overflow-y-auto px-2 pt-0.5 pb-3">
 				<ModeSidebarSectionCard title="Pages" sectionAttr="data-browser-pages-section" count={pages.length > 1 ? pages.length : undefined}>
 					{pages.length === 0 ? (
-						<p className="px-2.5 py-2 text-[11.5px] text-subtle" data-browser-pages-empty="">No pages visited yet.</p>
+						<p className="px-2.5 py-2 text-meta text-subtle" data-browser-pages-empty="">No pages visited yet.</p>
 					) : (
-						<ul className="space-y-0.5 p-1.5">
+						<ul className="space-y-0.5 py-1">
 							{pages.map((page) => {
 								const shortUrl = formatBrowserUrlLabel(page.url);
 								const hasTitle = Boolean(page.title && page.title !== shortUrl && page.title !== page.url);
@@ -140,12 +132,12 @@ export function BrowserModeSidebar({
 											data-browser-page-row={page.url}
 											onClick={() => onNavigate?.(page.url)}
 											{...tip(page.title ? `${page.title} · ${page.url}` : page.url)}
-											className={cx("group flex w-full items-center gap-2 rounded-[4px] px-2 text-left ws-nav-row", hasTitle ? "py-1.5" : "h-[30px]")}
+											className={cx("group flex w-full items-center gap-2 rounded-xs px-2 text-left ws-nav-row", hasTitle ? "py-1.5" : "h-7")}
 										>
-											<Globe size={13} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className={cx("shrink-0 transition-colors duration-[140ms]", page.active ? "text-ink" : "text-subtle group-hover:text-ink")} />
+											<Globe {...uiIcon(14)} className={cx("shrink-0 transition-colors duration-[140ms]", page.active ? "text-ink" : "text-subtle group-hover:text-ink")} />
 											<span className="min-w-0 flex-1">
-												<span className={cx("block truncate text-[12.5px]", page.active ? "font-medium text-ink" : "font-normal text-muted group-hover:text-ink")}>{hasTitle ? page.title : shortUrl}</span>
-												{hasTitle && <span className="block truncate font-mono text-[11px] text-subtle">{shortUrl}</span>}
+												<span className={cx("block truncate text-ui", page.active ? "font-medium text-ink" : "font-normal text-muted group-hover:text-ink")}>{hasTitle ? page.title : shortUrl}</span>
+												{hasTitle && <span className="block truncate font-mono text-meta text-subtle">{shortUrl}</span>}
 											</span>
 										</button>
 									</li>
@@ -157,9 +149,9 @@ export function BrowserModeSidebar({
 
 				<ModeSidebarSectionCard title="Pinned elements" sectionAttr="data-browser-pins-section" count={pinnedElements.length}>
 					{pinnedElements.length === 0 ? (
-						<p className="px-2.5 py-2 text-[11.5px] text-subtle" data-browser-pins-empty="">No pinned elements yet. Use Pin Element to inspect the page.</p>
+						<p className="px-2.5 py-2 text-meta text-subtle" data-browser-pins-empty="">No pinned elements yet. Use Pin Element to inspect the page.</p>
 					) : (
-						<ul className="space-y-0.5 p-1.5">
+						<ul className="space-y-0.5 py-1">
 							{pinnedElements.map((pin) => {
 								const selector = sanitize(pin.selector.trim()) || pin.id;
 								const excerpt = pin.text?.trim() ? sanitize(pin.text.trim()) : undefined;
@@ -170,12 +162,12 @@ export function BrowserModeSidebar({
 											data-browser-pin-row={pin.id}
 											onClick={() => onSelectPin?.(pin)}
 											{...tip(excerpt ? `${selector} · ${excerpt}` : selector)}
-											className={cx("flex w-full items-center gap-2 rounded-[4px] px-2 text-left ws-nav-row", excerpt ? "py-1.5" : "h-[30px]", onRemovePin && "pr-7")}
+											className={cx("flex w-full items-center gap-2 rounded-xs px-2 text-left ws-nav-row", excerpt ? "py-1.5" : "h-7", onRemovePin && "pr-7")}
 										>
-											<Crosshair size={13} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className="shrink-0 text-subtle transition-colors duration-[140ms] group-hover:text-ink" />
+											<Crosshair {...uiIcon(14)} className="shrink-0 text-subtle transition-colors duration-[140ms] group-hover:text-ink" />
 											<span className="min-w-0 flex-1">
-												<span className="block truncate font-mono text-[12px] text-ink">{selector}</span>
-												{excerpt && <span className="block truncate text-[11px] text-subtle">{excerpt}</span>}
+												<span className="block truncate font-mono text-meta text-ink">{selector}</span>
+												{excerpt && <span className="block truncate text-meta text-subtle">{excerpt}</span>}
 											</span>
 										</button>
 										{onRemovePin && (
@@ -196,7 +188,7 @@ export function BrowserModeSidebar({
 
 				{consoleErrors.length > 0 && (
 					<ModeSidebarSectionCard title="Console" sectionAttr="data-browser-console-section" count={consoleErrors.length}>
-						<ul className="space-y-0.5 p-1.5">
+						<ul className="space-y-0.5 py-1">
 							{consoleErrors.map((err, index) => {
 								const rowId = err.id ?? String(index);
 								const cleanMessage = sanitize(err.message.trim());
@@ -209,12 +201,12 @@ export function BrowserModeSidebar({
 											data-browser-console-row={rowId}
 											onClick={() => onAskError?.(err)}
 											{...tip(sourceLabel ? `Ask Agent about ${cleanMessage} (${sourceLabel})` : `Ask Agent about ${cleanMessage}`)}
-											className="group flex w-full items-start gap-2 rounded-[4px] px-2 py-1.5 text-left ws-nav-row"
+											className="group flex w-full items-start gap-2 rounded-xs px-2 py-1.5 text-left ws-nav-row"
 										>
 											<span className="mt-[6px] size-[6px] shrink-0 rounded-full bg-red-glyph" aria-hidden="true" />
 											<span className="min-w-0 flex-1">
-												<span className="block truncate text-[12px] text-ink">{cleanMessage}</span>
-												{sourceLabel && <span className="block truncate font-mono text-[11px] text-subtle">{sourceLabel}</span>}
+												<span className="block truncate text-meta text-ink">{cleanMessage}</span>
+												{sourceLabel && <span className="block truncate font-mono text-meta text-subtle">{sourceLabel}</span>}
 											</span>
 										</button>
 									</li>

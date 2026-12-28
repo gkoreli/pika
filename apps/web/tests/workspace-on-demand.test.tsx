@@ -66,7 +66,7 @@ describe("onDemand", () => {
 			if (++calls === 1) throw new Error("chunk gone");
 			return () => <span />;
 		});
-		await expect(Flaky.preload()).rejects.toThrow("chunk gone");
+		await expect(Flaky.preload()).rejects.toMatchObject({ reason: "failed", cause: { message: "chunk gone" } });
 		await Flaky.preload();
 		expect(calls).toBe(2);
 		render(<Flaky />);

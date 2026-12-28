@@ -1,6 +1,7 @@
 import { AlertTriangle, GitBranch, Lock, Send, Square, Wrench, X } from "lucide-react";
 import { type FormEvent, useContext, useEffect, useRef, useState } from "react";
-import { UI_ICON_STROKE } from "../../components/icons";
+import { PlainInput } from "../../components/PlainField";
+import { uiIcon } from "../../components/icons";
 import { Markdown } from "../../components/Markdown";
 import { BUTTON, cx } from "../../components/ui";
 import { ApiContext } from "../../lib/api";
@@ -356,23 +357,23 @@ function MemberListSection({
 	if (items.length === 0) return null;
 	return (
 		<section className="space-y-1.5" aria-label={ariaLabel}>
-			<h3 className="font-sans text-[12px] font-medium text-subtle">{heading}</h3>
+			<h3 className="font-sans text-meta font-medium text-subtle">{heading}</h3>
 			<ul className="space-y-1">
 				{items.map((item) => (
 					<li
 						key={item.id}
-						className="flex items-center justify-between gap-2 rounded-[6px] bg-[var(--ws-subtle,var(--color-soft))] px-2.5 py-1.5 text-[12px]"
+						className="flex items-center justify-between gap-2 rounded-sm bg-[var(--ws-subtle,var(--color-soft))] px-2.5 py-1.5 text-talk"
 					>
 						<span className="inline-flex min-w-0 items-center gap-1.5">
 							<span className={cx("size-[5px] shrink-0 rounded-full", statusDotClass(item.status))} aria-hidden="true" />
 							<span className="truncate text-ink">{item.label}</span>
 							{item.branch && (
-								<span className="hidden shrink-0 rounded-[4px] bg-[var(--ws-hover,var(--color-hover))] px-1 py-px font-mono text-[11px] text-subtle sm:inline">
+								<span className="hidden shrink-0 rounded-xs bg-[var(--ws-hover,var(--color-hover))] px-1 py-px font-mono text-meta text-subtle sm:inline">
 									{item.branch}
 								</span>
 							)}
 						</span>
-						<span className="shrink-0 font-sans text-[11px] text-subtle">{item.status}</span>
+						<span className="shrink-0 font-sans text-meta text-subtle">{item.status}</span>
 					</li>
 				))}
 			</ul>
@@ -391,13 +392,13 @@ function WorktreePanel({ worktree, branchOnly }: { worktree?: OrchestrationWorke
 			data-orchestration-worktree=""
 			data-orchestration-worktree-status={worktree?.status ?? "active"}
 			className={cx(
-				"space-y-2 rounded-[6px] px-3 py-2.5",
+				"space-y-2 rounded-sm px-3 py-2.5",
 				isConflict ? "bg-yellow-soft/45" : "bg-[var(--ws-subtle,var(--color-soft))]",
 			)}
 		>
 			<div className="flex items-center justify-between gap-2">
-				<span className="inline-flex min-w-0 items-center gap-1.5 font-mono text-[12px] font-medium text-ink">
-					<GitBranch size={13} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className="shrink-0 text-muted" />
+				<span className="inline-flex min-w-0 items-center gap-1.5 font-mono text-meta font-medium text-ink">
+					<GitBranch {...uiIcon(14)} className="shrink-0 text-muted" />
 					<span className="truncate" {...tip(worktree?.branch ?? branchOnly)}>
 						{worktree?.branch ?? branchOnly}
 					</span>
@@ -405,7 +406,7 @@ function WorktreePanel({ worktree, branchOnly }: { worktree?: OrchestrationWorke
 				{worktree && (
 					<span
 						data-worktree-status-pill={worktree.status}
-						className={cx("shrink-0 rounded-[4px] px-1.5 py-0.5 font-sans text-[11px] font-medium", worktreeStatusPillClass(worktree.status))}
+						className={cx("shrink-0 rounded-xs px-1.5 py-0.5 font-sans text-meta font-medium", worktreeStatusPillClass(worktree.status))}
 					>
 						{worktreeBadgeLabel(worktree.status)}
 					</span>
@@ -413,28 +414,28 @@ function WorktreePanel({ worktree, branchOnly }: { worktree?: OrchestrationWorke
 			</div>
 
 			{worktree?.path && (
-				<p className="truncate font-mono text-[11px] text-subtle" {...tip(worktree.path)} data-orchestration-worktree-path="">
+				<p className="truncate font-mono text-meta text-subtle" {...tip(worktree.path)} data-orchestration-worktree-path="">
 					{worktree.path}
 				</p>
 			)}
 
 			{worktree?.diffStat && (
-				<p className="font-mono text-[11px] leading-[1.45] whitespace-pre-wrap text-muted" data-orchestration-worktree-diffstat="">
+				<p className="font-mono text-meta whitespace-pre-wrap text-muted" data-orchestration-worktree-diffstat="">
 					{worktree.diffStat}
 				</p>
 			)}
 
 			{conflicts.length > 0 && (
-				<div className="space-y-1 rounded-[4px] bg-yellow-soft/70 px-2.5 py-2" data-orchestration-conflict-files="">
-					<div className="flex items-center gap-1.5 font-sans text-[11px] font-medium text-yellow">
-						<AlertTriangle size={12} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className="shrink-0" />
+				<div className="space-y-1 rounded-xs bg-yellow-soft/70 px-2.5 py-2" data-orchestration-conflict-files="">
+					<div className="flex items-center gap-1.5 font-sans text-meta font-medium text-yellow">
+						<AlertTriangle {...uiIcon(14)} className="shrink-0" />
 						<span className="tnum">
 							Merge {conflicts.length === 1 ? "conflict" : "conflicts"} ({conflicts.length})
 						</span>
 					</div>
 					<ul className="space-y-0.5">
 						{conflicts.map((filePath) => (
-							<li key={filePath} className="truncate font-mono text-[11px] text-ink" {...tip(filePath)}>
+							<li key={filePath} className="truncate font-mono text-meta text-ink" {...tip(filePath)}>
 								{filePath}
 							</li>
 						))}
@@ -601,19 +602,19 @@ export function OrchestrationInspector({
 		>
 			<header className="flex shrink-0 items-start justify-between gap-2 border-b border-line px-4 py-3">
 				<div className="min-w-0 space-y-1">
-					<div className="flex flex-wrap items-center gap-1.5 font-sans text-[11px] text-subtle">
-						<span className="rounded-[4px] bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.5 font-medium text-muted">
+					<div className="flex flex-wrap items-center gap-1.5 font-sans text-meta text-subtle">
+						<span className="rounded-xs bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.5 font-medium text-muted">
 							{details.badge}
 						</span>
 						{details.rolePill && (
-							<span className="rounded-[4px] bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.5 font-mono text-[11px] text-muted">
+							<span className="rounded-xs bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.5 font-mono text-meta text-muted">
 								{details.rolePill}
 							</span>
 						)}
 						{details.modelPill && (
 							<span
 								data-orchestration-model=""
-								className="max-w-[160px] truncate rounded-[4px] bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.5 font-mono text-[11px] text-subtle"
+								className="max-w-[160px] truncate rounded-xs bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.5 font-mono text-meta text-subtle"
 								{...tip(details.modelPill)}
 							>
 								{details.modelPill}
@@ -621,7 +622,7 @@ export function OrchestrationInspector({
 						)}
 						{!canSteer && (
 							<span className="inline-flex items-center gap-1">
-								<Lock size={11} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" />
+								<Lock {...uiIcon(14)} />
 								<span>Read-only</span>
 							</span>
 						)}
@@ -630,7 +631,7 @@ export function OrchestrationInspector({
 							<span>{details.status}</span>
 						</span>
 					</div>
-					<h2 className="truncate font-sans text-[14px] font-semibold tracking-[-0.01em] text-ink" data-orchestration-title="" data-descendant-title="">
+					<h2 className="truncate font-sans text-ui font-semibold text-ink" data-orchestration-title="" data-descendant-title="">
 						{details.title}
 					</h2>
 				</div>
@@ -640,17 +641,17 @@ export function OrchestrationInspector({
 					aria-label="Close inspector"
 					data-orchestration-close=""
 					data-descendant-close=""
-					className="flex size-7 shrink-0 items-center justify-center rounded-[6px] ws-ghost"
+					className="flex size-7 shrink-0 items-center justify-center rounded-sm ws-ghost"
 				>
-					<X size={13} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" />
+					<X {...uiIcon(14)} />
 				</button>
 			</header>
 
-			<div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-3.5 text-[13px] select-text" data-descendant-trajectory="">
+			<div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-3.5 text-ui select-text" data-descendant-trajectory="">
 				{details.cardNote && (
 					<section className="space-y-1" aria-label="Card note" data-orchestration-card-note="">
-						<h3 className="font-sans text-[12px] font-medium text-subtle">Card note</h3>
-						<p className="rounded-[6px] bg-[var(--ws-subtle,var(--color-soft))] px-3 py-2 font-reading text-[13px] leading-[1.5] text-ink">
+						<h3 className="font-sans text-meta font-medium text-subtle">Card note</h3>
+						<p className="rounded-sm bg-[var(--ws-subtle,var(--color-soft))] px-3 py-2 font-reading text-talk text-ink">
 							{details.cardNote}
 						</p>
 					</section>
@@ -658,20 +659,20 @@ export function OrchestrationInspector({
 
 				{details.linkedWorker && (
 					<section
-						className="space-y-1.5 rounded-[6px] bg-[var(--ws-subtle,var(--color-soft))] px-3 py-2.5"
+						className="space-y-1.5 rounded-sm bg-[var(--ws-subtle,var(--color-soft))] px-3 py-2.5"
 						aria-label="Linked worker"
 						data-orchestration-linked-worker={details.linkedWorker.id}
 					>
 						<div className="flex items-center justify-between gap-2">
-							<span className="inline-flex min-w-0 items-center gap-1.5 font-sans text-[12px] font-medium text-ink">
+							<span className="inline-flex min-w-0 items-center gap-1.5 font-sans text-meta font-medium text-ink">
 								<span className={cx("size-1.5 shrink-0 rounded-full", statusDotClass(details.linkedWorker.status))} aria-hidden="true" />
 								<span className="truncate">{details.linkedWorker.role}</span>
 							</span>
-							<span className="shrink-0 font-sans text-[11px] text-subtle">{details.linkedWorker.status}</span>
+							<span className="shrink-0 font-sans text-meta text-subtle">{details.linkedWorker.status}</span>
 						</div>
 						{details.linkedWorker.activeTool && (
-							<div className="flex items-center gap-1.5 font-mono text-[11px] text-muted" data-orchestration-active-tool="">
-								<Wrench size={11} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className="shrink-0 text-subtle" />
+							<div className="flex items-center gap-1.5 font-mono text-meta text-muted" data-orchestration-active-tool="">
+								<Wrench {...uiIcon(14)} className="shrink-0 text-subtle" />
 								<span className="truncate">{details.linkedWorker.activeTool}</span>
 							</div>
 						)}
@@ -681,11 +682,11 @@ export function OrchestrationInspector({
 				<WorktreePanel worktree={details.worktree} branchOnly={details.worktreeBranchOnly} />
 
 				{details.meta.length > 0 && (
-					<dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1.5 font-sans text-[12px]">
+					<dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1.5 font-sans text-meta">
 						{details.meta.map((item) => (
 							<div key={item.label} className="contents">
 								<dt className="text-subtle">{item.label}</dt>
-								<dd className="min-w-0 truncate font-mono text-[12px] text-ink">{item.value}</dd>
+								<dd className="min-w-0 truncate font-mono text-meta text-ink">{item.value}</dd>
 							</div>
 						))}
 					</dl>
@@ -713,15 +714,15 @@ export function OrchestrationInspector({
 
 				{details.errorText && (
 					<section className="space-y-1" aria-label="Worker error" data-orchestration-worker-error="">
-						<h3 className="font-sans text-[12px] font-medium text-red">Error</h3>
-						<pre className="max-h-48 overflow-auto rounded-[6px] bg-red-soft px-3 py-2 font-mono text-[12px] leading-[1.45] whitespace-pre-wrap text-red">
+						<h3 className="font-sans text-meta font-medium text-red">Error</h3>
+						<pre className="max-h-48 overflow-auto rounded-sm bg-red-soft px-3 py-2 font-mono text-meta whitespace-pre-wrap text-red">
 							{details.errorText}
 						</pre>
 					</section>
 				)}
 
 				{loadingTurns && (
-					<p className="font-sans text-[12px] text-subtle" role="status">
+					<p className="font-sans text-talk text-subtle" role="status">
 						Loading trajectory…
 					</p>
 				)}
@@ -731,17 +732,17 @@ export function OrchestrationInspector({
 						{turns.map((turn) => (
 							<article key={turn.index} className="space-y-2 border-t border-line pt-3 first:border-t-0 first:pt-0">
 								{turn.userText && (
-									<div className="rounded-[6px] bg-[var(--ws-subtle,var(--color-soft))] px-3 py-2 font-reading text-[13px] leading-[1.5] text-ink">
+									<div className="rounded-sm bg-[var(--ws-subtle,var(--color-soft))] px-3 py-2 font-reading text-ui text-ink">
 										{turn.userText}
 									</div>
 								)}
 								{turn.finalText && (
-									<div className="font-reading text-[13px] leading-[1.55] text-ink">
+									<div className="font-reading text-ui text-ink">
 										<Markdown text={turn.finalText} />
 									</div>
 								)}
 								{turn.toolCalls > 0 && (
-									<div className="font-sans text-[11px] text-subtle tnum">
+									<div className="font-sans text-meta text-subtle tnum">
 										{turn.toolCalls} tool call{turn.toolCalls === 1 ? "" : "s"}
 										{turn.toolErrors > 0 ? `, ${turn.toolErrors} error${turn.toolErrors === 1 ? "" : "s"}` : ""}
 									</div>
@@ -750,13 +751,13 @@ export function OrchestrationInspector({
 						))}
 						{turnsNextCursor !== null && (
 							<div className="flex items-center justify-between gap-2 border-t border-line pt-2.5" data-orchestration-turns-truncated="">
-								<span className="font-sans text-[12px] text-subtle">More turns available</span>
+								<span className="font-sans text-meta text-subtle">More turns available</span>
 								<button
 									type="button"
 									disabled={loadingMoreTurns}
 									onClick={() => void loadMoreTurns()}
 									data-orchestration-load-more-turns=""
-									className={cx(BUTTON.secondary, "h-7 rounded-[6px] px-2.5 font-sans text-[12px]")}
+									className={cx(BUTTON.secondary, "h-7 rounded-sm px-2.5 font-sans text-ui")}
 								>
 									{loadingMoreTurns ? "Loading…" : "Load more turns"}
 								</button>
@@ -765,13 +766,13 @@ export function OrchestrationInspector({
 					</div>
 				) : details.summary ? (
 					<section className="space-y-1.5" aria-label="Latest output" data-orchestration-output="">
-						<h3 className="font-sans text-[12px] font-medium text-subtle">Live output</h3>
-						<div className="max-h-72 overflow-y-auto rounded-[6px] bg-[var(--ws-subtle,var(--color-soft))] p-3 font-reading text-[13px] leading-[1.5] text-ink">
+						<h3 className="font-sans text-meta font-medium text-subtle">Live output</h3>
+						<div className="max-h-72 overflow-y-auto rounded-sm bg-[var(--ws-subtle,var(--color-soft))] p-3 font-reading text-ui text-ink">
 							<Markdown text={details.summary} />
 						</div>
 					</section>
 				) : !loadingTurns && !details.errorText ? (
-					<p className="font-sans text-[12px] text-subtle">No trajectory entries recorded yet.</p>
+					<p className="font-sans text-talk text-subtle">No trajectory entries recorded yet.</p>
 				) : null}
 			</div>
 
@@ -780,7 +781,7 @@ export function OrchestrationInspector({
 					{canSteer && (
 						<form onSubmit={(e) => void submitSteer(e)} className="space-y-1.5" data-orchestration-steer-form="">
 							<div className="flex items-center gap-1.5">
-								<input
+								<PlainInput
 									type="text"
 									value={steerDraft}
 									onChange={(e) => setSteerDraft(e.target.value)}
@@ -788,30 +789,30 @@ export function OrchestrationInspector({
 									placeholder="Steer running worker…"
 									aria-label="Steer running worker"
 									data-orchestration-steer-input=""
-									className="h-7 min-w-0 flex-1 rounded-[6px] border border-line-strong bg-raised px-2.5 font-sans text-[13px] text-ink outline-none placeholder:text-subtle focus:border-ink/40 disabled:opacity-45"
+									className="h-7 min-w-0 flex-1 rounded-sm border border-line-strong bg-raised px-2.5 font-sans text-ui text-ink outline-none placeholder:text-subtle focus:border-blue-glyph disabled:opacity-45"
 								/>
 								<button
 									type="submit"
 									disabled={!connected || steering || steerDraft.trim().length === 0}
 									aria-label="Send steering instruction"
 									data-orchestration-steer-submit=""
-									className={cx(BUTTON.primary, "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[6px] px-2.5 font-sans text-[12px]")}
+									className={cx(BUTTON.primary, "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-sm px-2.5 font-sans text-ui")}
 								>
 									{steering ? (
-										<WorkingRing size={11} />
+										<WorkingRing size={14} />
 									) : (
-										<Send size={11} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className="shrink-0" />
+										<Send {...uiIcon(14)} className="shrink-0" />
 									)}
 									<span>{steering ? "Sending…" : "Steer"}</span>
 								</button>
 							</div>
 							{steerStatus && (
-								<p role="status" className="font-sans text-[11px] text-green" data-orchestration-steer-status="">
+								<p role="status" className="font-sans text-meta text-green" data-orchestration-steer-status="">
 									{steerStatus}
 								</p>
 							)}
 							{steerError && (
-								<p role="alert" className="font-sans text-[11px] text-red" data-orchestration-steer-error="">
+								<p role="alert" className="font-sans text-meta text-red" data-orchestration-steer-error="">
 									{steerError}
 								</p>
 							)}
@@ -833,28 +834,28 @@ export function OrchestrationInspector({
 											onClick={() => void triggerStop(btn)}
 											data-stop-task={btn.target.kind}
 											data-stop-target={btn.targetId}
-											className={cx(BUTTON[btn.variant], "inline-flex h-7 items-center gap-1.5 rounded-[6px] px-2.5 font-sans text-[12px]")}
+											className={cx(BUTTON[btn.variant], "inline-flex h-7 items-center gap-1.5 rounded-sm px-2.5 font-sans text-ui")}
 										>
-											{busy ? <WorkingRing size={10} /> : <Square size={9} fill="currentColor" stroke="none" aria-hidden="true" />}
+											{busy ? <WorkingRing size={14} /> : <Square {...uiIcon(14)} fill="currentColor" stroke="none" className="p-0.5" />}
 											<span>{busy ? btn.busyLabel : btn.idleLabel}</span>
 										</button>
 									);
 								})}
 							</div>
-							<p className="font-sans text-[11px] leading-[1.4] text-subtle" {...(stopBar.noteAttr ? { [stopBar.noteAttr]: "" } : {})}>
+							<p className="font-sans text-meta text-subtle" {...(stopBar.noteAttr ? { [stopBar.noteAttr]: "" } : {})}>
 								{stopBar.note}
 							</p>
 						</div>
 					)}
 
 					{readonlyNote && (
-						<p className="font-sans text-[12px] leading-[1.4] text-subtle" {...{ [readonlyNote.attr]: "" }}>
+						<p className="font-sans text-talk text-subtle" {...{ [readonlyNote.attr]: "" }}>
 							{readonlyNote.text}
 						</p>
 					)}
 
 					{(stopStatus || stopError) && (
-						<div className="font-sans text-[12px]">
+						<div className="font-sans text-meta">
 							{stopStatus && (
 								<p role="status" className="text-muted" data-stop-task-status="">
 									{stopStatus}

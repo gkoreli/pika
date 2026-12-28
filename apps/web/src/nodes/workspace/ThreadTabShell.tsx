@@ -17,10 +17,11 @@ import type {
 	TerminalInfo,
 } from "../contract";
 import type { NodeFiles } from "../files";
+import { projectPlace, type SendOutcome, useMessageDrafts } from "../message-drafts";
 import type { AgentMutationMeta } from "../optimistic-ledger";
 import { AgentStreamTargetProvider, useAgentStreamSource, useAgentThread, type AgentStreamSource } from "./AgentStreamContext";
 import { AgentDescendantOverlay, AgentHighlightsCard, AgentThreadTranscriptBody, buildAgentLiveComposerProps } from "./AgentThreadView";
-import { ComposerAlertBanner, ComposerDock, type ComposerDockHandle, type ComposerDockProps, type ComposerSubmitPayload, type HarnessSlashCommand } from "./ComposerDock";
+import { ComposerAlertBanner, ComposerDock, type ComposerDockHandle, type ComposerDockProps, type ComposerSent, type ComposerSubmitPayload, type HarnessSlashCommand } from "./ComposerDock";
 import { DraftFolderPickerModal, DraftTargetHeader, useDraftTargetController, type DraftNodeOption, type DraftThreadSubmitParams } from "./DraftThreadView";
 import { ContextDetailsDialog } from "./hud/ContextDetailsDialog";
 import type { WorkspaceSummary } from "../../lib/types";
@@ -44,6 +45,8 @@ export interface ThreadTabShellProps {
 	nodeName: string;
 	home: string;
 	connected: boolean;
+	/** A document can still add a selection to its disconnected session. */
+	offlineDraft?: boolean;
 	clientRole?: ClientRole;
 	providers?: readonly HarnessModelProvider[];
 	filePaths?: readonly string[];
@@ -58,7 +61,7 @@ export interface ThreadTabShellProps {
 	listFolders?: (dir: string) => Promise<string[]>;
 	onPickNative?: (defaultPath?: string) => Promise<string | null>;
 	onOpenSpawnDialog?: () => void;
-	onSubmitDraft?: (params: DraftThreadSubmitParams) => Promise<void>;
+	onSubmitDraft?: (params: DraftThreadSubmitParams) => Promise<SendOutcome>;
 	agent?: AgentInfo;
 	thread?: AgentThreadState;
 	changedFileItems?: readonly FloatingHighlightsChangedFile[];
@@ -83,6 +86,7 @@ export interface ThreadTabShellProps {
 	onStop?: (agentId: string, signal?: AgentSignal) => Promise<void>;
 	onStopTask?: (agentId: string, target: StopTaskTarget) => Promise<AgentStopTaskResult>;
 	onArchive?: (agentId: string, archived: boolean) => Promise<void>;
+	onDismissInterruption?: (agentId: string) => Promise<void>;
 	onDelete?: (agent: AgentInfo) => void;
 	onOpenBrowser?: (agentId: string) => void;
 	onOpenShell?: () => void;
@@ -154,6 +158,9 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 	const resolvedStreamSource = useAgentStreamSource(streamSource);
 	const liveThread = useAgentThread(resolvedStreamSource, isDraft ? undefined : node, isDraft ? undefined : agent?.agentId, thread);
 	const composerRef = useRef<ComposerDockHandle>(null);
+	const keepsDrafts = useMessageDrafts() !== null;
+	// Of the project it was begun in: another target, or a list of checkouts that comes late, must not take the text away.
+	const [project] = useState(() => projectPlace(node, checkouts, props.activeWorktreePath));
 
 	const draftController = useDraftTargetController({ ...props, nodeId: node, checkouts, providers, active: isDraft });
 	const ctrl = useAgentThreadController({ ...props, thread: liveThread, active: !isDraft, resetDraftOnSwitch: false, onCommand, storeOwnedOptimistic, composerRef });
@@ -247,12 +254,13 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 
 	const clearRollbackNudge = useCallback(() => setRollbackNudge(false), []);
 
-	const handleSubmit = (payload: ComposerSubmitPayload) => {
+	const handleSubmit = (payload: ComposerSubmitPayload): ComposerSent | undefined => {
 		if (!isDraft) return ctrl.submitAgentPrompt(payload);
-		if (!onSubmitDraft) return;
+		if (!onSubmitDraft) return { taken: Promise.resolve<SendOutcome>({ notTaken: true }) };
 		let built: { params: DraftThreadSubmitParams; saveCustomCwd?: string };
 		try {
 			built = draftController.buildSubmitParams(payload);
+			if (keepsDrafts) built.params.draftPlace = project;
 		} catch (validationError) {
 			setRollbackNudge(true);
 			throw validationError;
@@ -275,7 +283,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 		ctrl.setScrollPinTrigger((n) => n + 1);
 		triggerDraftHeaderFadeOut();
 
-		let submitPromise: Promise<void>;
+		let submitPromise: Promise<SendOutcome>;
 		try {
 			submitPromise = Promise.resolve(onSubmitDraft(built.params));
 		} catch (syncError) {
@@ -285,6 +293,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 		void submitPromise
 			.then(() => draftController.recordRecentCustomCwd(built.saveCustomCwd))
 			.catch((failure) => rollbackDraft(failure, true));
+		return { taken: submitPromise };
 	};
 
 	const activeThinking: AgentThinkingLevel | undefined = isDraft ? draftController.thinking : isThinkingLevel(agent?.thinking) ? agent.thinking : undefined;
@@ -335,8 +344,8 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 									)}
 								>
 									<div className="space-y-2 px-0.5">
-										<div className="text-[18px] leading-[1.3] font-semibold tracking-[-0.015em] text-ink">New Agent</div>
-										<div className="flex flex-wrap items-center gap-2 text-[12px] text-muted">
+										<div className="text-heading font-semibold text-ink">New Agent</div>
+										<div className="flex flex-wrap items-center gap-2 text-meta text-muted">
 											<span className="font-medium text-ink">{nodeName}</span>
 											<span className="text-subtle">·</span>
 											<span className="truncate font-medium text-ink">{draftController.targetTriggerLabel}</span>
@@ -391,7 +400,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 							)}
 						</div>
 					) : (
-						<div className="flex flex-1 items-center justify-center p-8 text-[13px] text-subtle" data-agent-missing="">
+						<div className="flex flex-1 items-center justify-center p-8 text-ui text-subtle" data-agent-missing="">
 							Agent session is not available on {nodeName}.
 						</div>
 					)}
@@ -401,7 +410,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 							ref={composerSlotRef}
 							className={cx(
 								"shrink-0 bg-[var(--ws-inset,var(--color-page))]",
-								isDraft ? (compact ? "px-3 pt-1 pb-3" : "px-5 pt-0 pb-8") : compact ? "px-3 pt-1.5 pb-3" : "px-5 pt-1 pb-5",
+								isDraft ? (compact ? "px-3 pt-1 pb-3" : "px-5 pt-0 pb-8") : compact ? "border-t border-line px-3 pt-2 pb-3" : "px-5 pt-1 pb-5",
 								isDraft && rollbackNudge && draftController.error && "pika-rollback-nudge",
 							)}
 							data-thread-composer-slot={isDraft ? "draft" : "agent"}
@@ -417,6 +426,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 							)}
 							<ComposerDock
 								composerRef={composerRef}
+								{...(isDraft ? { draftPlace: project } : agent ? { draftPlace: { node, conversation: agent.agentId } } : {})}
 								onMentionTriggerChange={isDraft ? draftController.setMentionRequested : undefined}
 								onDraftActivity={isDraft && rollbackNudge ? clearRollbackNudge : undefined}
 								nodeId={node}
@@ -443,6 +453,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 								slashCommandKind="agent"
 								running={ctrl.running}
 								disabled={!connected}
+								offlineDraft={!connected && !!props.offlineDraft}
 								autoFocus={isDraft && !compact}
 								error={isDraft ? draftController.error : undefined}
 								{...(isDraft ? { onDismissError: () => draftController.setError(undefined) } : {})}

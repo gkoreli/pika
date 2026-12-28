@@ -8,7 +8,8 @@ import { DEFAULT_CONVERSATION_TOOLS, type AgentInfo, type NodeMessage, type Stop
 import { AgentThreadView } from "../src/nodes/workspace/AgentThreadView";
 import { ConversationsSidebar } from "../src/nodes/workspace/ConversationsView";
 import { CreateWorkspaceDialog, DeleteWorkspaceDialog, RenameWorkspaceDialog } from "../src/nodes/workspace/WorkspaceDialogs";
-import { basenameOfProjectKey, collectLiveWorkspaceIds, disambiguateProjectGroups, normalizeRepoProjectKey, reconcileWorkspaceOverrides } from "../src/nodes/workspace/agent-grouping";
+import { basenameOfProjectKey, collectLiveWorkspaceIds, disambiguateProjectGroups, groupAgentsByProject, normalizeRepoProjectKey, reconcileWorkspaceOverrides } from "../src/nodes/workspace/agent-grouping";
+import { railNode as buildRailNode } from "../src/nodes/workspace/places";
 import type { RailNode } from "../src/nodes/workspace/places";
 import { gitCheckout, rail } from "./support/checkouts";
 import { nodeCrypto, settle } from "./support/fakeNode";
@@ -197,6 +198,153 @@ describe("RFC-008 Agents Sidebar Group by (5 modes), canonical Project merge/dis
 				{ projectKey: "repo:https://gitlab.com/acme/api", baseName: "api", nodeNames: ["mac"] },
 			]).map((r) => r.displayName),
 		).toEqual(["github.com/acme/api", "gitlab.com/acme/api"]);
+	});
+
+	it("keeps a local-only git checkout in one project group when agents carry hashed local:<nodeId>:<sha256> projectKeys", () => {
+		const path = "/private/tmp/docs-qa/local/run14/repo";
+		const checkout = {
+			id: "co-1",
+			kind: "git" as const,
+			name: "repo",
+			project: "repo",
+			path,
+			source: "configured" as const,
+			settings: {},
+			worktrees: [{ path, branch: "main", isMain: true, prunable: false, locked: false, detached: false }],
+		};
+		const nodeView = {
+			info: { id: "qa", name: "qa", host: "qa.local", online: true, lastSeenAt: "2026-01-01T00:00:00Z" },
+			link: { kind: "ready" as const },
+			capabilities: ["agent", "files"],
+			checkouts: [checkout],
+			agents: [],
+			terminals: [],
+		} as unknown as Parameters<typeof groupAgentsByProject>[0][number];
+		const rail = buildRailNode("qa", [checkout], { rows: new Map(), keyOf: () => undefined });
+		const place = rail.projects[0]!.checkouts[0]!.worktrees[0]!.place;
+		const chat = {
+			key: "qa:ag-1",
+			node: nodeView,
+			place,
+			agent: {
+				agentId: "ag-1",
+				cwd: path,
+				projectKey: "local:qa:8a3f1b2c9d0e4f5a",
+				projectName: "repo",
+				projectRoot: path,
+				status: "idle",
+				updatedAt: 10,
+			},
+		} as unknown as Parameters<typeof groupAgentsByProject>[1][number];
+		const draft = {
+			key: "qa:draft-1",
+			node: nodeView,
+			place,
+			agent: {
+				agentId: "draft-1",
+				cwd: path,
+				status: "draft",
+				updatedAt: 20,
+			},
+		} as unknown as Parameters<typeof groupAgentsByProject>[1][number];
+		const groups = groupAgentsByProject([nodeView], [chat, draft], () => rail, new Map([["qa:ag-1", 0], ["qa:draft-1", 1]]));
+		expect(groups).toHaveLength(1);
+		expect(groups[0]!.singleNodeProject?.project.id).toBe(rail.projects[0]!.id);
+		expect(groups[0]!.agents.map((a) => a.agent.agentId)).toEqual(["ag-1", "draft-1"]);
+	});
+
+	it("merges a remote-less checkout whose serverKey is local:<name>@node:<nodeId> with its hashed agent bucket without merging unrelated same-name folders", () => {
+		const nodeId = "474b4076-c3c9-484d-9eb7-fdd94bac409b";
+		const repoPath = "/private/tmp/pika-docs-shell/design4/rev16/repo";
+		const unrelatedPath = "/private/tmp/other/repo";
+		const serverKey = `local:repo@node:${nodeId}`;
+		const checkout = {
+			id: "634aaa78c32edb4a211ad03b9bdb313c",
+			kind: "git" as const,
+			name: "repo",
+			project: "repo",
+			path: repoPath,
+			source: "configured" as const,
+			settings: {},
+			worktrees: [{ path: repoPath, branch: "main", head: "3ec6581f", isMain: true, prunable: false, locked: false, detached: false }],
+		};
+		const nodeView = {
+			info: { id: nodeId, name: "qa", host: "qa.local", online: true, lastSeenAt: "2026-01-01T00:00:00Z" },
+			link: { kind: "ready" as const },
+			capabilities: ["agent", "files"],
+			checkouts: [checkout],
+			agents: [],
+			terminals: [],
+		} as unknown as Parameters<typeof groupAgentsByProject>[0][number];
+		const rows = new Map([[serverKey, { key: serverKey, name: "My Repo", collapsed: true, updatedAt: "2026-01-01T00:00:00Z" }]]);
+		const rail = buildRailNode(nodeId, [checkout], {
+			rows,
+			keyOf: (item) => (item.repository ? `repo:${item.repository}` : item.project ? `local:${item.project}@node:${item.node}` : null),
+		});
+		const place = rail.projects[0]!.checkouts[0]!.worktrees[0]!.place;
+		const realAgent = {
+			key: `${nodeId}:01a2b513-4d04-7c57-a8aa-1baa28276a43`,
+			node: nodeView,
+			place,
+			agent: {
+				agentId: "01a2b513-4d04-7c57-a8aa-1baa28276a43",
+				cwd: repoPath,
+				checkoutId: checkout.id,
+				worktreePath: repoPath,
+				kind: "agent",
+				projectKey: `local:${nodeId}:dc715eb9569282f1`,
+				projectName: "repo",
+				projectRoot: repoPath,
+				status: "idle",
+				updatedAt: 10,
+			},
+		} as unknown as Parameters<typeof groupAgentsByProject>[1][number];
+		const draft = {
+			key: `${nodeId}:draft-1`,
+			node: nodeView,
+			place,
+			agent: {
+				agentId: "draft-1",
+				cwd: repoPath,
+				status: "draft",
+				updatedAt: 20,
+			},
+		} as unknown as Parameters<typeof groupAgentsByProject>[1][number];
+		const unrelated = {
+			key: `${nodeId}:ag-other`,
+			node: nodeView,
+			place: "other",
+			agent: {
+				agentId: "ag-other",
+				cwd: unrelatedPath,
+				kind: "agent",
+				projectKey: `local:${nodeId}:ffffffff00001111`,
+				projectName: "repo",
+				projectRoot: unrelatedPath,
+				status: "idle",
+				updatedAt: 30,
+			},
+		} as unknown as Parameters<typeof groupAgentsByProject>[1][number];
+
+		const groups = groupAgentsByProject(
+			[nodeView],
+			[realAgent, draft, unrelated],
+			() => rail,
+			new Map([
+				[realAgent.key, 0],
+				[draft.key, 1],
+				[unrelated.key, 2],
+			]),
+		);
+		expect(groups).toHaveLength(2);
+		const repoGroup = groups.find((g) => g.singleNodeProject?.project.serverKey === serverKey);
+		expect(repoGroup).toBeTruthy();
+		expect(repoGroup!.projectKey).toBe(serverKey);
+		expect(repoGroup!.displayName).toBe("My Repo");
+		expect(repoGroup!.singleNodeProject?.project.collapsed).toBe(true);
+		expect(repoGroup!.agents.map((a) => a.agent.agentId)).toEqual(["01a2b513-4d04-7c57-a8aa-1baa28276a43", "draft-1"]);
+		const otherGroup = groups.find((g) => g.projectKey === `local:${nodeId}:ffffffff00001111`);
+		expect(otherGroup?.agents.map((a) => a.agent.agentId)).toEqual(["ag-other"]);
 	});
 
 	it("handles Create (including 429 workspace_limit_reached), Rename, and Delete Workspace dialogs", async () => {

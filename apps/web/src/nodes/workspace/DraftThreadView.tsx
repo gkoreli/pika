@@ -1,6 +1,6 @@
 import { Check, ChevronDown } from "lucide-react";
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
-import { Icon } from "../../components/icons";
+import { Icon, uiIcon } from "../../components/icons";
 import { cx } from "../../components/ui";
 import {
 	DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuHint, DropdownMenuIcon,
@@ -17,13 +17,16 @@ import { sanitize, type AgentImage, type AgentThinkingLevel, type Checkout, type
 import { normalizeFileListRoot } from "../file-list-cache";
 import { baseName, expandHome, type NodeFiles } from "../files";
 import { resolveSlashCommands } from "../slash-commands";
+import type { DraftPlace } from "../message-drafts";
 import { ComposerDock, type ComposerSubmitPayload, type HarnessModelProvider, type HarnessSlashCommand } from "./ComposerDock";
 import { findModelMetadata, loadModelPreferences, saveLastSelection, type ModelPreferences } from "./modelPreferences";
 import { makesWorktrees, visibleWorktrees, worktreePathFor, worktreeSlug } from "./places";
 import type { SurfaceContextChip } from "./surfaceContext";
+import { clampThinkingToSupported } from "./ThinkingEffortPicker";
 import { errorMessage, useDraftLanguage, useWorkspaceFilePaths } from "./threadCanvasHooks";
 
 export interface DraftThreadSubmitParams {
+	review?: import("./fileReview").DraftReview;
 	cwd: string;
 	checkoutId?: string;
 	createWorktreeBranch?: string;
@@ -35,6 +38,9 @@ export interface DraftThreadSubmitParams {
 	language?: string;
 	message: string;
 	images: AgentImage[];
+	messageId?: string;
+	/** Where the message is kept until an agent has it. */
+	draftPlace?: DraftPlace;
 }
 
 export interface DraftNodeOption {
@@ -110,7 +116,7 @@ export function buildTargetOptions(checkouts: readonly Checkout[]): DraftTargetO
 }
 
 function DraftCheckmark({ active }: { active: boolean }) {
-	return <DropdownMenuIcon>{active ? <Check size={12} strokeWidth={1.6} aria-hidden="true" /> : null}</DropdownMenuIcon>;
+	return <DropdownMenuIcon>{active ? <Check {...uiIcon(14)} /> : null}</DropdownMenuIcon>;
 }
 
 function TargetOptionItem({
@@ -122,15 +128,15 @@ function TargetOptionItem({
 		<DropdownMenuItem {...dataAttr} onClick={onClick}>
 			<DraftCheckmark active={active} />
 			<span className={cx("shrink-0", active && "font-medium")}>{label}</span>
-			<DropdownMenuHint className="ml-auto font-mono text-[11px]">{homePath(path, home)}</DropdownMenuHint>
+			<DropdownMenuHint className="ml-auto font-mono text-meta">{homePath(path, home)}</DropdownMenuHint>
 		</DropdownMenuItem>
 	);
 }
 
 function DraftFieldRow({ inputId, label, dataAttr, children }: { inputId: string; label: string; dataAttr: string; children: ReactNode }) {
 	return (
-		<div className="flex flex-wrap items-center gap-2 rounded-[4px] border border-line bg-soft px-2.5 py-1.5" {...{ [dataAttr]: "" }}>
-			<label htmlFor={inputId} className="shrink-0 text-[12px] font-medium text-muted">
+		<div className="flex flex-wrap items-center gap-2 rounded-xs border border-line bg-soft px-2.5 py-1.5" {...{ [dataAttr]: "" }}>
+			<label htmlFor={inputId} className="shrink-0 text-ui font-medium text-muted">
 				{label}
 			</label>
 			{children}
@@ -322,9 +328,16 @@ export function useDraftTargetController({
 			}
 		}
 
+		const effectiveThinking =
+			activeModelMeta?.reasoning === false
+				? undefined
+				: activeModelMeta?.thinkingLevels
+					? clampThinkingToSupported(thinking, activeModelMeta.thinkingLevels)
+					: thinking;
+
 		setPrefs(saveLastSelection({
 			...(provider && modelId ? { provider, modelId } : {}),
-			...(activeModelMeta?.reasoning !== false ? { thinking } : {}),
+			...(effectiveThinking ? { thinking: effectiveThinking } : {}),
 			...(serviceTier ? { serviceTier } : {}),
 		}, prefs));
 
@@ -334,10 +347,12 @@ export function useDraftTargetController({
 			...(createWorktreeBranch ? { createWorktreeBranch } : {}),
 			...(workspaceId ? { workspaceId } : {}),
 			...(provider && modelId ? { provider, model: modelId } : modelId ? { model: modelId } : {}),
-			...(activeModelMeta?.reasoning !== false ? { thinking } : {}),
+			...(effectiveThinking ? { thinking: effectiveThinking } : {}),
 			...(serviceTier ? { serviceTier } : {}),
 			...(responseLanguage ? { language: responseLanguage } : {}),
 			message: payload.message,
+			...(payload.review && { review: payload.review }),
+			...(payload.messageId && { messageId: payload.messageId }),
 			images: payload.images,
 		};
 		const saveCustomCwd = isCustomMode && !targetPathSet.has(normalizeDirPath(resolvedCwd)) ? resolvedCwd : undefined;
@@ -405,15 +420,15 @@ export function DraftTargetHeader({
 
 	const triggerHeight = compact ? "h-6 max-w-full" : "h-7 max-w-[340px]";
 	const pickerCls = cx(
-		"inline-flex min-w-0 items-center gap-1.5 rounded-[6px] border border-line bg-sidebar px-2 text-[12px] text-ink outline-none select-none hover:border-line-strong hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-45",
+		"inline-flex min-w-0 items-center gap-1.5 rounded-sm border border-line bg-sidebar px-2 text-ui text-ink outline-none select-none hover:border-line-strong hover:bg-hover focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph disabled:opacity-45",
 		triggerHeight,
 	);
 
 	return (
 		<div className="space-y-2 px-0.5">
-			<h1 className="text-[18px] leading-[1.3] font-semibold tracking-[-0.015em] text-ink">New Agent</h1>
+			<h1 className="text-heading font-semibold text-ink">New Agent</h1>
 
-			<div className="flex flex-wrap items-center gap-2 text-[12px] text-muted" data-draft-target-bar="">
+			<div className="flex flex-wrap items-center gap-2 text-meta text-muted" data-draft-target-bar="">
 				{canSwitchNode ? (
 					<DropdownMenu modal={false}>
 						<DropdownMenuTrigger
@@ -424,9 +439,9 @@ export function DraftTargetHeader({
 							data-draft-node-picker=""
 							className={pickerCls}
 						>
-							<Icon name="device" size={12} className="shrink-0 text-muted" />
+							<Icon name="device" {...uiIcon(14)} className="shrink-0 text-muted" />
 							<span className="min-w-0 truncate font-medium">{nodeName}</span>
-							<ChevronDown size={10} strokeWidth={1.6} aria-hidden="true" className="shrink-0 opacity-65" />
+							<ChevronDown {...uiIcon(14)} className="shrink-0 opacity-65" />
 						</DropdownMenuTrigger>
 						<DropdownMenuContent side="bottom" align="start" sideOffset={4} className="min-w-[200px]" data-draft-node-menu="">
 							<DropdownMenuGroup>
@@ -448,7 +463,7 @@ export function DraftTargetHeader({
 					</DropdownMenu>
 				) : (
 					<span className="inline-flex items-center gap-1.5 text-ink" data-draft-node={nodeName}>
-						<Icon name="device" size={13} className="shrink-0 text-muted" />
+						<Icon name="device" {...uiIcon(14)} className="shrink-0 text-muted" />
 						<span className="font-medium">{nodeName}</span>
 					</span>
 				)}
@@ -462,9 +477,9 @@ export function DraftTargetHeader({
 						data-draft-worktree-picker=""
 						className={pickerCls}
 					>
-						<Icon name={!c.isCustomMode && c.selectedTarget?.checkout.kind === "git" ? "branch" : "folder"} size={12} className="shrink-0 text-muted" />
+						<Icon name={!c.isCustomMode && c.selectedTarget?.checkout.kind === "git" ? "branch" : "folder"} {...uiIcon(14)} className="shrink-0 text-muted" />
 						<span className="min-w-0 truncate font-medium">{c.targetTriggerLabel}</span>
-						<ChevronDown size={10} strokeWidth={1.6} aria-hidden="true" className="shrink-0 opacity-65" />
+						<ChevronDown {...uiIcon(14)} className="shrink-0 opacity-65" />
 					</DropdownMenuTrigger>
 					<DropdownMenuContent side="bottom" align="start" sideOffset={4} className="min-w-[260px]" data-draft-worktree-menu="">
 						{c.groupedByCheckout.map((group) => (
@@ -510,7 +525,7 @@ export function DraftTargetHeader({
 						{(c.groupedByCheckout.length > 0 || c.filteredRecentFolders.length > 0) && <DropdownMenuSeparator />}
 						{c.canBrowseFolder && (
 							<DropdownMenuItem data-draft-browse-folder-option="" onClick={() => void c.handleMenuBrowseFolder(disabled)}>
-								<DropdownMenuIcon><Icon name="folder" size={12} className="text-muted" /></DropdownMenuIcon>
+								<DropdownMenuIcon><Icon name="folder" {...uiIcon(14)} className="text-muted" /></DropdownMenuIcon>
 								<span>Browse folder…</span>
 							</DropdownMenuItem>
 						)}
@@ -529,16 +544,16 @@ export function DraftTargetHeader({
 							aria-label={`Target workspace: ${selectedWorkspace ? selectedWorkspace.name : "No workspace"}`}
 							data-draft-workspace-picker=""
 							className={cx(
-								"inline-flex min-w-0 items-center gap-1.5 rounded-[6px] border border-line bg-sidebar px-2 text-[12px] outline-none select-none hover:border-line-strong hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-45",
+								"inline-flex min-w-0 items-center gap-1.5 rounded-sm border border-line bg-sidebar px-2 text-ui outline-none select-none hover:border-line-strong hover:bg-hover focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph disabled:opacity-45",
 								selectedWorkspace ? "text-ink" : "text-muted",
 								compact ? "h-6 max-w-full" : "h-7 max-w-[220px]",
 							)}
 						>
-							<Icon name="tokens" size={12} className="shrink-0 text-muted" />
+							<Icon name="tokens" {...uiIcon(14)} className="shrink-0 text-muted" />
 							<span className={cx("min-w-0 truncate", selectedWorkspace && "font-medium")}>
 								{selectedWorkspace ? selectedWorkspace.name : "No workspace"}
 							</span>
-							<ChevronDown size={10} strokeWidth={1.6} aria-hidden="true" className="shrink-0 opacity-65" />
+							<ChevronDown {...uiIcon(14)} className="shrink-0 opacity-65" />
 						</DropdownMenuTrigger>
 						<DropdownMenuContent side="bottom" align="start" sideOffset={4} className="min-w-[220px]" data-draft-workspace-menu="">
 							<DropdownMenuGroup>
@@ -549,7 +564,7 @@ export function DraftTargetHeader({
 								>
 									<DraftCheckmark active={!c.workspaceId} />
 									<span className={cx(!c.workspaceId && "font-medium")}>No workspace</span>
-									<DropdownMenuHint className="ml-auto text-[11px]">Ungrouped</DropdownMenuHint>
+									<DropdownMenuHint className="ml-auto text-meta">Ungrouped</DropdownMenuHint>
 								</DropdownMenuItem>
 								{workspaces.length > 0 && <DropdownMenuSeparator />}
 								{workspaces.map((ws) => (
@@ -560,7 +575,7 @@ export function DraftTargetHeader({
 									>
 										<DraftCheckmark active={c.workspaceId === ws.id} />
 										<span className={cx("truncate", c.workspaceId === ws.id && "font-medium")}>{ws.name}</span>
-										<DropdownMenuHint className="ml-auto font-mono text-[11px]">#{ws.roomName}</DropdownMenuHint>
+										<DropdownMenuHint className="ml-auto font-mono text-meta">#{ws.roomName}</DropdownMenuHint>
 									</DropdownMenuItem>
 								))}
 							</DropdownMenuGroup>
@@ -568,7 +583,7 @@ export function DraftTargetHeader({
 								<>
 									<DropdownMenuSeparator />
 									<DropdownMenuItem data-draft-create-workspace="" onClick={onCreateWorkspace}>
-										<DropdownMenuIcon><Icon name="plus" size={12} className="text-muted" /></DropdownMenuIcon>
+										<DropdownMenuIcon><Icon name="plus" {...uiIcon(14)} className="text-muted" /></DropdownMenuIcon>
 										<span>New Workspace…</span>
 									</DropdownMenuItem>
 								</>
@@ -578,7 +593,7 @@ export function DraftTargetHeader({
 				)}
 
 				{c.canIsolateWorktree && (
-					<label htmlFor={worktreeToggleId} className="ml-1 inline-flex items-center gap-1.5 text-[12px] text-muted select-none hover:text-ink">
+					<label htmlFor={worktreeToggleId} className="ml-1 inline-flex items-center gap-1.5 text-ui text-muted select-none hover:text-ink">
 						<Switch
 							id={worktreeToggleId}
 							checked={c.createWorktree}
@@ -595,7 +610,7 @@ export function DraftTargetHeader({
 						type="button"
 						disabled={controlsDisabled}
 						onClick={onOpenSpawnDialog}
-						className="ml-auto shrink-0 rounded-[4px] px-1.5 py-0.5 text-[11px] text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink disabled:opacity-45"
+						className="ml-auto shrink-0 rounded-xs px-1.5 py-0.5 text-meta text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink disabled:opacity-45"
 						data-draft-open-spawn-dialog=""
 					>
 						More options…
@@ -615,7 +630,7 @@ export function DraftTargetHeader({
 						data-draft-branch-input=""
 					/>
 					{c.previewWorktreePath && (
-						<span className="min-w-0 truncate font-mono text-[11px] text-subtle" data-draft-worktree-preview="">
+						<span className="min-w-0 truncate font-mono text-meta text-subtle" data-draft-worktree-preview="">
 							{homePath(c.previewWorktreePath, home)}
 						</span>
 					)}

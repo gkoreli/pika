@@ -7,9 +7,9 @@ import { useCopyFeedback } from "../../lib/clipboard";
 import { plural } from "../../lib/format";
 import { RELAY_ROOMS_KEY, relayName, relayRoomKey, relayTitle, shortId } from "../../lib/relay";
 import type { RelayRoom } from "../../lib/types";
-import { BAR_BUTTON, SidebarGlyph } from "../../nodes/chrome/Chrome";
+import { ShowSidebarButton, useTopBar } from "../../nodes/chrome/SidebarColumn";
 import { tip } from "../../nodes/chrome/Tooltips";
-import { UI_ICON_STROKE } from "../icons";
+import { uiIcon } from "../icons";
 import { ModelMark } from "../ModelName";
 import { cx } from "../ui";
 import { Button } from "../ui-shadcn/button";
@@ -17,8 +17,6 @@ import { Input } from "../ui-shadcn/input";
 import { formatError, isManagedRoom, STATE_WORD } from "./helpers";
 import { RepBadge, SessionName, StateDot } from "./primitives";
 import type { DmThread } from "./types";
-
-const ICON = { strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true, "aria-hidden": true as const };
 
 export interface TopicEditorController {
 	editing: boolean;
@@ -108,9 +106,7 @@ export function RoomHeader({
 	onAskDelete,
 	topicEditor,
 	onBack,
-	sidebarOpen,
-	onToggleSidebar,
-	darwinDesktop = false,
+	embeddedInShell = false,
 }: {
 	room: RelayRoom;
 	roomView: "messages" | "board";
@@ -119,11 +115,10 @@ export function RoomHeader({
 	onToggleMembers: () => void;
 	onAskDelete: () => void;
 	topicEditor: TopicEditorController;
-	onBack: () => void;
-	sidebarOpen?: boolean;
-	onToggleSidebar?: () => void;
-	darwinDesktop?: boolean;
+	onBack?: () => void;
+	embeddedInShell?: boolean;
 }) {
+	const topBar = useTopBar();
 	const onlineMemberCount = room.members.filter((m) => m.online || m.state !== "offline").length;
 	const repMember = room.representative
 		? room.members.find((m) => m.sessionId === room.representative)
@@ -133,35 +128,25 @@ export function RoomHeader({
 	return (
 		<div data-imessage-header="" className="@container/room-hdr shrink-0">
 			<header
-				className="flex h-11 min-w-0 items-center gap-2 border-b border-line bg-page px-4 max-sm:px-3"
-				{...(darwinDesktop ? { "data-electron-drag": "" } : {})}
+				className={cx("flex h-11 min-w-0 items-center gap-2 border-b border-line bg-page px-4 max-sm:px-3", embeddedInShell && topBar.className)}
+				{...(embeddedInShell ? topBar.attrs : {})}
 			>
-				{sidebarOpen === false && onToggleSidebar && (
+				{embeddedInShell && <ShowSidebarButton />}
+				{onBack && (
 					<button
 						type="button"
-						className={BAR_BUTTON}
-						aria-pressed={false}
-						aria-label="Show sidebar"
-						onClick={onToggleSidebar}
-						{...tip("Show sidebar", "sidebar.left")}
-						data-toggle-rail=""
+						onClick={onBack}
+						data-imessage-back=""
+						className="inline-flex h-7 shrink-0 items-center gap-1 rounded-sm px-2 text-meta font-medium text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink max-sm:h-11 md:hidden"
 					>
-						<SidebarGlyph open={false} />
+						<ArrowLeft {...uiIcon(14)} />
+						Threads
 					</button>
 				)}
-				<button
-					type="button"
-					onClick={onBack}
-					data-imessage-back=""
-					className="inline-flex h-7 shrink-0 items-center gap-1 rounded-[6px] px-2 text-[12px] font-medium text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink md:hidden"
-				>
-					<ArrowLeft size={14} {...ICON} />
-					Threads
-				</button>
 
 				<div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
 					<h2
-						className="min-w-0 shrink truncate text-[14px] leading-5 font-semibold tracking-[-0.01em] text-ink"
+						className="min-w-0 shrink truncate text-ui leading-5 font-semibold text-ink"
 						data-imessage-active-title=""
 					>
 						#{room.name}
@@ -174,7 +159,7 @@ export function RoomHeader({
 							</span>
 							{room.topic ? (
 								managed ? (
-									<span data-imessage-topic="" className="min-w-0 truncate text-[12px] text-muted">
+									<span data-imessage-topic="" className="min-w-0 truncate text-meta text-muted">
 										{room.topic}
 									</span>
 								) : (
@@ -183,7 +168,7 @@ export function RoomHeader({
 											onClick={() => topicEditor.startEdit(room.topic)}
 											data-imessage-topic=""
 											title="Click to edit topic"
-											className="min-w-0 cursor-pointer truncate text-[12px] text-muted transition-colors duration-[120ms] hover:text-ink"
+											className="min-w-0 cursor-pointer truncate text-meta text-muted transition-colors duration-[120ms] hover:text-ink"
 										>
 											{room.topic}
 										</span>
@@ -193,14 +178,14 @@ export function RoomHeader({
 											data-imessage-edit-topic=""
 											aria-label="Edit topic"
 											{...tip("Edit topic")}
-											className="inline-flex size-6 shrink-0 items-center justify-center rounded-[6px] text-subtle transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
+											className="inline-flex size-6 shrink-0 items-center justify-center rounded-sm text-subtle transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
 										>
-											<Pencil size={12} {...ICON} />
+											<Pencil {...uiIcon(14)} />
 										</button>
 									</>
 								)
 							) : managed ? (
-								<span className="min-w-0 truncate text-[12px] text-subtle">
+								<span className="min-w-0 truncate text-meta text-subtle">
 									{room.kind === "workspace" ? "Workspace room" : "Project peer room"}
 								</span>
 							) : (
@@ -209,9 +194,9 @@ export function RoomHeader({
 									onClick={() => topicEditor.startEdit(room.topic)}
 									data-imessage-edit-topic=""
 									aria-label="Add topic"
-									className="inline-flex h-6 shrink-0 items-center gap-1 rounded-[6px] px-1.5 text-[12px] text-subtle transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
+									className="inline-flex h-6 shrink-0 items-center gap-1 rounded-sm px-1.5 text-meta text-subtle transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
 								>
-									<Plus size={12} {...ICON} />
+									<Plus {...uiIcon(14)} />
 									<span>Add topic</span>
 								</button>
 							)}
@@ -220,7 +205,7 @@ export function RoomHeader({
 				</div>
 
 				<div className="ml-auto flex shrink-0 items-center gap-1.5">
-					<div className="hidden items-center gap-2 pr-1 text-[12px] text-subtle @[780px]/room-hdr:flex">
+					<div className="hidden items-center gap-2 pr-1 text-meta text-subtle @[780px]/room-hdr:flex">
 						<span className="tnum shrink-0">
 							{plural(room.members.length, "member")} · {onlineMemberCount} online
 						</span>
@@ -238,7 +223,7 @@ export function RoomHeader({
 					<div
 						role="group"
 						aria-label="Room view"
-						className="inline-flex h-7 items-center rounded-[6px] bg-soft p-0.5 text-[12px]"
+						className="inline-flex h-7 items-center rounded-sm bg-soft p-0.5 text-meta max-sm:h-11"
 					>
 						{(
 							[
@@ -254,8 +239,8 @@ export function RoomHeader({
 									aria-pressed={active}
 									onClick={() => onRoomViewChange(val)}
 									className={cx(
-										"inline-flex h-6 items-center rounded-[4px] px-2 font-medium transition-colors duration-[120ms]",
-										active ? "bg-raised text-ink shadow-xs" : "text-muted hover:text-ink",
+										"inline-flex h-6 items-center rounded-xs px-2 font-medium transition-colors duration-[120ms] max-sm:h-full",
+										active ? "bg-raised text-ink" : "text-muted hover:text-ink",
 									)}
 								>
 									{label}
@@ -271,13 +256,13 @@ export function RoomHeader({
 						aria-expanded={managingMembers}
 						{...tip("Room members")}
 						className={cx(
-							"inline-flex h-7 items-center gap-1.5 rounded-[6px] px-2 text-[12px] font-medium whitespace-nowrap transition-colors duration-[120ms]",
+							"inline-flex h-7 items-center gap-1.5 rounded-sm px-2 text-meta font-medium whitespace-nowrap transition-colors duration-[120ms] max-sm:h-11",
 							managingMembers ? "bg-hover text-ink" : "text-muted hover:bg-hover hover:text-ink",
 						)}
 					>
-						<Users size={14} {...ICON} />
+						<Users {...uiIcon(14)} />
 						<span className="max-sm:sr-only">Members</span>
-						<span className="tnum text-[11px] text-subtle">{room.members.length}</span>
+						<span className="tnum text-meta text-subtle">{room.members.length}</span>
 					</button>
 
 					{!managed && (
@@ -287,9 +272,9 @@ export function RoomHeader({
 							data-imessage-delete-room-ask=""
 							aria-label={`Delete room #${room.name}`}
 							{...tip("Delete room")}
-							className="inline-flex size-7 items-center justify-center rounded-[6px] text-subtle transition-colors duration-[120ms] hover:bg-red-soft hover:text-red"
+							className="inline-flex size-7 items-center justify-center rounded-sm text-subtle transition-colors duration-[120ms] hover:bg-red-soft hover:text-red max-sm:size-11"
 						>
-							<Trash2 size={14} {...ICON} />
+							<Trash2 {...uiIcon(14)} />
 						</button>
 					)}
 				</div>
@@ -305,7 +290,7 @@ export function RoomHeader({
 							void topicEditor.save(room.name);
 						}}
 					>
-						<span className="shrink-0 text-[12px] font-medium text-muted">Topic</span>
+						<span className="shrink-0 text-meta font-medium text-muted">Topic</span>
 						<Input
 							type="text"
 							value={topicEditor.draft}
@@ -328,7 +313,7 @@ export function RoomHeader({
 							Cancel
 						</Button>
 						{topicEditor.error && (
-							<span role="alert" data-imessage-topic-error="" className="w-full text-[12px] text-red">
+							<span role="alert" data-imessage-topic-error="" className="w-full text-meta text-red">
 								{topicEditor.error}
 							</span>
 						)}
@@ -342,16 +327,13 @@ export function RoomHeader({
 export function DmHeader({
 	dm,
 	onBack,
-	sidebarOpen,
-	onToggleSidebar,
-	darwinDesktop = false,
+	embeddedInShell = false,
 }: {
 	dm: DmThread;
-	onBack: () => void;
-	sidebarOpen?: boolean;
-	onToggleSidebar?: () => void;
-	darwinDesktop?: boolean;
+	onBack?: () => void;
+	embeddedInShell?: boolean;
 }) {
+	const topBar = useTopBar();
 	const { copied: copiedDmId, copy: copyDmId, reset: resetCopy } = useCopyFeedback(1_600);
 	useEffect(() => {
 		resetCopy();
@@ -360,36 +342,26 @@ export function DmHeader({
 	return (
 		<header
 			data-imessage-header=""
-			className="flex h-11 shrink-0 items-center gap-2 border-b border-line bg-page px-4 max-sm:px-3"
-			{...(darwinDesktop ? { "data-electron-drag": "" } : {})}
+			className={cx("flex h-11 shrink-0 items-center gap-2 border-b border-line bg-page px-4 max-sm:px-3", embeddedInShell && topBar.className)}
+			{...(embeddedInShell ? topBar.attrs : {})}
 		>
-			{sidebarOpen === false && onToggleSidebar && (
+			{embeddedInShell && <ShowSidebarButton />}
+			{onBack && (
 				<button
 					type="button"
-					className={BAR_BUTTON}
-					aria-pressed={false}
-					aria-label="Show sidebar"
-					onClick={onToggleSidebar}
-					{...tip("Show sidebar", "sidebar.left")}
-					data-toggle-rail=""
+					onClick={onBack}
+					data-imessage-back=""
+					className="inline-flex h-7 shrink-0 items-center gap-1 rounded-sm px-2 text-meta font-medium text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink max-sm:h-11 md:hidden"
 				>
-					<SidebarGlyph open={false} />
+					<ArrowLeft {...uiIcon(14)} />
+					Threads
 				</button>
 			)}
-			<button
-				type="button"
-				onClick={onBack}
-				data-imessage-back=""
-				className="inline-flex h-7 shrink-0 items-center gap-1 rounded-[6px] px-2 text-[12px] font-medium text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink md:hidden"
-			>
-				<ArrowLeft size={14} {...ICON} />
-				Threads
-			</button>
 
 			<StateDot state={dm.state} />
 
 			<h2
-				className="flex min-w-0 items-center gap-1.5 text-[14px] leading-5 font-semibold tracking-[-0.01em] text-ink"
+				className="flex min-w-0 items-center gap-1.5 text-ui leading-5 font-semibold text-ink"
 				data-imessage-active-title=""
 			>
 				{dm.recorded ? (
@@ -409,14 +381,14 @@ export function DmHeader({
 				)}
 			</h2>
 
-			<div className="flex min-w-0 items-center gap-2 text-[12px] text-subtle max-sm:hidden">
+			<div className="flex min-w-0 items-center gap-2 text-meta text-subtle max-sm:hidden">
 				<span className="font-medium text-muted">{STATE_WORD[dm.state]}</span>
 				{dm.project !== "—" && <span className="truncate">{dm.project}</span>}
 				{dm.device && <span className="truncate">{dm.device}</span>}
 				{dm.model && (
 					<span className="inline-flex shrink-0 items-center gap-1">
-						<span className="mono !text-[11px]">{dm.model}</span>
-						<ModelMark model={dm.model} size={12} />
+						<span className="mono text-meta">{dm.model}</span>
+						<ModelMark model={dm.model} size={14} />
 					</span>
 				)}
 			</div>
@@ -426,10 +398,10 @@ export function DmHeader({
 				onClick={() => void copyDmId(dm.sessionId)}
 				title={`Copy session ID ${dm.sessionId}`}
 				aria-label={copiedDmId ? "Copied session ID" : `Copy session ID ${dm.sessionId}`}
-				className="mono ml-auto inline-flex h-7 shrink-0 items-center gap-1 rounded-[6px] px-2 !text-[11px] text-subtle transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
+				className="mono ml-auto inline-flex h-7 shrink-0 items-center gap-1 rounded-sm px-2 text-meta text-subtle transition-colors duration-[120ms] hover:bg-hover hover:text-ink max-sm:h-11"
 			>
 				<span>{shortId(dm.sessionId)}</span>
-				{copiedDmId ? <Check size={12} {...ICON} /> : <Copy size={12} {...ICON} />}
+				{copiedDmId ? <Check {...uiIcon(14)} /> : <Copy {...uiIcon(14)} />}
 			</button>
 		</header>
 	);

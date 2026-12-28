@@ -1,14 +1,17 @@
-import { type Dispatch, type MutableRefObject, type SetStateAction, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type Dispatch, type MutableRefObject, type SetStateAction, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { CodeEditorSelection } from "../../nodes/CodeEditor";
 import type { ModeActivityMap } from "../../nodes/chrome/ModeArcSwitcher";
 import type { NodesSnapshot, NodeView } from "../../nodes/client";
+import { isPhoneViewport } from "../../lib/phone";
 import { type AgentImage, sanitize } from "../../nodes/contract";
-import { baseName } from "../../nodes/files";
+import type { NodeFiles } from "../../nodes/files";
+import { createMemoryMessageDrafts, type DraftPlace, useMessageDrafts } from "../../nodes/message-drafts";
+import { fileChip, liveFileChip } from "../../nodes/workspace/fileReview";
 import type { BrowserController, BrowserInspectPinPayload, BrowserLiveState } from "../../nodes/panes/BrowserTab";
 import type { DesktopController, DesktopLiveState, DesktopSnapshotCapturePayload } from "../../nodes/panes/DesktopTab";
 import type { BrowserConsoleError, BrowserPageItem, BrowserPinnedElement } from "../../nodes/workspace/BrowserModeSidebar";
 import type { DesktopSidebarDisplay, DesktopSidebarSnapshot } from "../../nodes/workspace/DesktopModeSidebar";
-import type { MajorMode } from "../../nodes/workspace/majorMode";
+import type { MajorMode, ShellDomain } from "../../nodes/workspace/majorMode";
 import type { ReviewComment } from "../../nodes/workspace/reviewComments";
 import {
 	buildCodeSelectionChip,
@@ -43,6 +46,8 @@ export const INITIAL_DESKTOP_LIVE_STATE: DesktopLiveState = {
 
 export const DEFAULT_DESKTOP_DISPLAYS: readonly DesktopSidebarDisplay[] = [{ id: "primary", label: "Display 1", active: true }];
 
+const NO_PLACE: DraftPlace = { node: "", conversation: "" };
+
 export const MAX_BROWSER_PINS = 30;
 export const MAX_DESKTOP_SNAPSHOTS = 30;
 export const MAX_PINNED_SURFACE_CHIPS = 24;
@@ -64,12 +69,14 @@ function capInsertionOrderMap(map: Map<string, string>, maxSize: number): void {
 }
 
 const PINNED_KINDS_BY_MODE: Partial<Record<MajorMode, ReadonlySet<SurfaceContextChip["kind"]>>> = {
-	agent: new Set(["code-selection", "writing-range", "compile-error", "browser-pin", "desktop-frame"]),
+	agent: new Set(["code-selection", "writing-range", "compile-error", "browser-pin", "desktop-frame", "document-selection"]),
 	code: new Set(["code-selection", "writing-range", "compile-error"]),
 	writing: new Set(["code-selection", "writing-range", "compile-error"]),
 	browser: new Set(["browser-pin", "compile-error"]),
 	desktop: new Set(["desktop-frame"]),
 };
+
+const PINNED_KINDS_IN_DOCUMENTS: ReadonlySet<SurfaceContextChip["kind"]> = new Set(["document-selection"]);
 
 function mimeFromDataUrl(dataUrl: string): string {
 	const match = /^data:([^;,]+);base64,/i.exec(dataUrl);
@@ -130,20 +137,40 @@ function buildDesktopSnapshotChip(
  */
 export function useSurfaceModes(params: {
 	shell: WorkspaceShellStore;
+	files?: NodeFiles | undefined;
+	draft?: boolean;
 	snapshot: NodesSnapshot;
 	ready: NodeView | undefined;
+	domain: ShellDomain;
 	majorMode: MajorMode;
 	companionOpen: boolean;
 	changedFileCount: number;
 	resolvedBoundAgentId: string | undefined;
 	boundAgentRunning: boolean;
 	agentActions: AgentThreadActions | undefined;
+	/** The conversation of the composer that is shown. What is pinned belongs to its draft. */
+	draftPlace?: DraftPlace | undefined;
 }) {
-	const { shell, snapshot, ready, majorMode, companionOpen, changedFileCount, resolvedBoundAgentId, boundAgentRunning, agentActions } =
+	const { shell, snapshot, ready, domain, majorMode, companionOpen, changedFileCount, resolvedBoundAgentId, boundAgentRunning, agentActions } =
 		params;
 
 	const [codeSelection, setCodeSelection] = useState<CodeEditorSelection | null>(null);
-	const [pinnedSurfaceChips, setPinnedSurfaceChips] = useState<SurfaceContextChip[]>([]);
+	const [documentSelection, setDocumentSelection] = useState<SurfaceContextChip | null>(null);
+	const kept = useMessageDrafts();
+	const [memory] = useState(createMemoryMessageDrafts);
+	// The last one stays while its node is away: a selection can still be added to the composer then.
+	const [place, setPlace] = useState<DraftPlace | undefined>(params.draftPlace);
+	const next = params.draftPlace;
+	if (next && (next.node !== place?.node || next.conversation !== place.conversation)) setPlace(next);
+	const drafts = place && kept ? kept : memory;
+	const draftPlace = place ?? NO_PLACE;
+	const pinnedSurfaceChips = useSyncExternalStore(drafts.subscribe, () => drafts.chips(draftPlace));
+	// A chip can be pinned in the same moment in which another agent is chosen, by a function of the render before.
+	const draftPlaceRef = useRef(draftPlace);
+	useLayoutEffect(() => {
+		draftPlaceRef.current = draftPlace;
+	}, [draftPlace]);
+	const dropPinned = useCallback((...ids: string[]) => drafts.dropChips(draftPlaceRef.current, new Set(ids)), [drafts]);
 	const [dismissedAutoChipKeys, setDismissedAutoChipKeys] = useState<ReadonlySet<string>>(() => new Set());
 	const [reviewComments, setReviewComments] = useState<ReviewComment[]>([]);
 	const [sendingReviewComments, setSendingReviewComments] = useState(false);
@@ -185,7 +212,6 @@ export function useSurfaceModes(params: {
 			desktopSnapshotImagesRef.current.clear();
 			setBrowserPinnedElements([]);
 			setDesktopSnapshots([]);
-			setPinnedSurfaceChips([]);
 		}
 	}, [readyNodeId]);
 
@@ -229,8 +255,9 @@ export function useSurfaceModes(params: {
 	const sendToBoundAgent = useCallback(
 		async (message: string, images?: AgentImage[]) => {
 			if (!message.trim()) return;
-			if (majorMode !== "agent" && !companionOpen) {
-				shell.setLayout({ companionOpen: true });
+			if (domain === "documents" || majorMode !== "agent") {
+				if (isPhoneViewport()) shell.setPhoneSheet("agent");
+				else if (!companionOpen) shell.setLayout({ companionOpen: true });
 			}
 			if (!ready || !resolvedBoundAgentId || !agentActions) return;
 			try {
@@ -244,7 +271,7 @@ export function useSurfaceModes(params: {
 				throw error;
 			}
 		},
-		[agentActions, boundAgentRunning, companionOpen, majorMode, ready, resolvedBoundAgentId, shell],
+		[agentActions, boundAgentRunning, companionOpen, domain, majorMode, ready, resolvedBoundAgentId, shell],
 	);
 
 	const handleSendReviewComments = useCallback(
@@ -262,29 +289,38 @@ export function useSurfaceModes(params: {
 	);
 
 	const pinSurfaceChip = useCallback(
-		(chip: SurfaceContextChip) => {
-			setPinnedSurfaceChips((prev) => {
-				const next = [...prev.filter((item) => item.id !== chip.id), chip];
-				return next.length > MAX_PINNED_SURFACE_CHIPS ? next.slice(next.length - MAX_PINNED_SURFACE_CHIPS) : next;
-			});
-			if (majorMode !== "agent" && !companionOpen) shell.setLayout({ companionOpen: true });
+		(chip: SurfaceContextChip, at: DraftPlace = draftPlaceRef.current) => {
+			drafts.pinChip(at, chip, MAX_PINNED_SURFACE_CHIPS);
+			if (domain === "documents" || majorMode !== "agent") {
+				if (isPhoneViewport()) shell.setPhoneSheet("agent");
+				else if (!companionOpen) shell.setLayout({ companionOpen: true });
+			}
 		},
-		[companionOpen, majorMode, shell],
+		[companionOpen, domain, drafts, majorMode, shell],
 	);
 
+	const reviewAgent = !params.draft && ready?.agents?.find((agent) => agent.agentId === resolvedBoundAgentId);
 	const addCodeSelectionToChat = useCallback(
 		(selection: CodeContextSelection) => {
-			pinSurfaceChip(buildCodeSelectionChip(selection));
-			focusActiveChatComposer();
+			const target = reviewAgent ? { agentId: reviewAgent.agentId, sessionId: reviewAgent.sessionId } : undefined;
+			if (!params.files?.fileReview) {
+				pinSurfaceChip(buildCodeSelectionChip(selection));
+				focusActiveChatComposer();
+				return;
+			}
+			// The copy is of this agent, also when another one is chosen before it is ready.
+			const at = draftPlaceRef.current;
+			void fileChip(params.files, selection, target).then((chip) => {
+				pinSurfaceChip(chip, at);
+				focusActiveChatComposer();
+			}, shell.reportActionError);
 		},
-		[pinSurfaceChip],
+		[pinSurfaceChip, params.files, reviewAgent, shell],
 	);
 
 	const consumeSurfaceChips = useCallback((consumed: readonly SurfaceContextChip[]) => {
-		if (consumed.length === 0) return;
-		const consumedIds = new Set(consumed.map((c) => c.id));
-		setPinnedSurfaceChips((prev) => prev.filter((chip) => !consumedIds.has(chip.id)));
-	}, []);
+		if (consumed.length > 0) dropPinned(...consumed.map((chip) => chip.id));
+	}, [dropPinned]);
 
 	const handleBrowserInspectPin = useCallback(
 		(payload: BrowserInspectPinPayload) => {
@@ -351,9 +387,9 @@ export function useSurfaceModes(params: {
 		) => {
 			imagesRef.current.delete(id);
 			setItems((prev) => prev.filter((item) => item.id !== id));
-			setPinnedSurfaceChips((prev) => prev.filter((item) => item.id !== `${chipPrefix}:${id}`));
+			dropPinned(`${chipPrefix}:${id}`);
 		},
-		[],
+		[dropPinned],
 	);
 
 	const handleRemoveBrowserPin = useCallback(
@@ -446,31 +482,21 @@ export function useSurfaceModes(params: {
 
 	const activeSurfaceChips: readonly SurfaceContextChip[] = useMemo(() => {
 		const chips: SurfaceContextChip[] = [];
-		const kinds = PINNED_KINDS_BY_MODE[majorMode];
+		const kinds = domain === "documents" ? PINNED_KINDS_IN_DOCUMENTS : PINNED_KINDS_BY_MODE[majorMode];
 		if (!kinds) return chips;
-		if ((majorMode === "code" || majorMode === "writing") && codeSelection) {
+		if (domain === "documents") {
+			if (documentSelection && !pinnedSurfaceChips.some((chip) => chip.id === documentSelection.id)) chips.push(documentSelection);
+		} else if ((majorMode === "code" || majorMode === "writing") && codeSelection) {
 			const alreadyPinned = pinnedSurfaceChips.some(
 				(chip) =>
 					chip.kind === "code-selection" &&
-					chip.file === codeSelection.path &&
+					(chip.file === codeSelection.path || chip.reviewOf === codeSelection.path) &&
 					chip.startLine === codeSelection.startLine &&
 					chip.endLine === codeSelection.endLine,
 			);
 			if (!alreadyPinned) {
-				const label =
-					codeSelection.endLine > codeSelection.startLine
-						? `${baseName(codeSelection.path)}:L${codeSelection.startLine}-${codeSelection.endLine}`
-						: `${baseName(codeSelection.path)}:L${codeSelection.startLine}`;
-				chips.push({
-					id: "code-selection",
-					kind: "code-selection",
-					label,
-					file: codeSelection.path,
-					startLine: codeSelection.startLine,
-					endLine: codeSelection.endLine,
-					snippet: codeSelection.snippet,
-					dismissible: true,
-				});
+				const target = reviewAgent ? { agentId: reviewAgent.agentId, sessionId: reviewAgent.sessionId } : undefined;
+				chips.push(liveFileChip(params.files, codeSelection, target, shell.reportActionError));
 			}
 		} else if (majorMode === "browser") {
 			const url = browserLiveState.url.trim();
@@ -500,7 +526,12 @@ export function useSurfaceModes(params: {
 		activeDesktopNodeName,
 		browserLiveState.url,
 		codeSelection,
+		params.files,
+		reviewAgent,
+		shell,
 		dismissedAutoChipKeys,
+		documentSelection,
+		domain,
 		majorMode,
 		pinnedSurfaceChips,
 	]);
@@ -510,6 +541,7 @@ export function useSurfaceModes(params: {
 			setCodeSelection(null);
 			return;
 		}
+		if (id === documentSelection?.id) setDocumentSelection(null);
 		if (id.startsWith("browser-url:") || id.startsWith("desktop-display:")) {
 			setDismissedAutoChipKeys((current) => {
 				if (current.has(id)) return current;
@@ -524,8 +556,8 @@ export function useSurfaceModes(params: {
 			});
 			return;
 		}
-		setPinnedSurfaceChips((current) => current.filter((chip) => chip.id !== id));
-	}, []);
+		dropPinned(id);
+	}, [documentSelection?.id, dropPinned]);
 
 	const modeActivity: ModeActivityMap = useMemo(
 		() => ({
@@ -575,6 +607,7 @@ export function useSurfaceModes(params: {
 		activeDesktopNodeName,
 		activeDesktopDisplay,
 		activeSurfaceChips,
+		setDocumentSelection,
 		pinSurfaceChip,
 		addCodeSelectionToChat,
 		consumeSurfaceChips,

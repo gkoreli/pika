@@ -1,4 +1,4 @@
-import { AlertCircle, ArrowUp, Check, ChevronDown, Code, Crosshair, Globe, Image, Monitor, PenLine, Square, X } from "lucide-react";
+import { AlertCircle, ArrowUp, Check, ChevronDown, Code, Crosshair, FileText, Globe, Image, Monitor, Paperclip, PenLine, Square, X } from "lucide-react";
 import {
 	memo,
 	useCallback,
@@ -6,10 +6,10 @@ import {
 	useEffect,
 	useId,
 	useImperativeHandle,
-	useLayoutEffect,
 	useMemo,
 	useRef,
 	useState,
+	useSyncExternalStore,
 	type ChangeEvent,
 	type ClipboardEvent,
 	type DragEvent,
@@ -18,7 +18,7 @@ import {
 	type ReactNode,
 	type RefObject,
 } from "react";
-import { Icon, UI_ICON_STROKE } from "../../components/icons";
+import { Icon, uiIcon } from "../../components/icons";
 import { cx } from "../../components/ui";
 import {
 	DropdownMenu,
@@ -31,11 +31,16 @@ import {
 	DropdownMenuTrigger,
 } from "../../components/ui-shadcn/dropdown-menu";
 import { Popover, PopoverContent } from "../../components/ui-shadcn/popover";
+import { isComposing, useComposition } from "../../lib/composition";
 import { classifyImageContent } from "../../lib/safe-image";
+import type { ShrinkDeps } from "../../lib/shrinkImage";
 import { LIMITS, sanitize, type AgentContextCategory, type AgentImage, type AgentKind, type AgentThinkingLevel, type BotPermissionMode, type OrchestrationStateSnapshot } from "../contract";
 import { rankPaths } from "../fuzzy";
+import { type DraftPlace, type SendOutcome, useMessageDrafts } from "../message-drafts";
 import type { AgentMutationMeta } from "../optimistic-ledger";
+import { useOptionalWorkspaceRuntime } from "../runtime";
 import { resolveSlashCommands } from "../slash-commands";
+import { useDraftField } from "../useDraftField";
 import { useOptionalTargetAgentStream } from "./AgentStreamContext";
 import { ContextTelemetryTrigger, type HudStripPopover } from "./hud/HudBezel";
 import { useHudTelemetry } from "./hud/HudTelemetryContext";
@@ -50,10 +55,11 @@ import {
 } from "./hud/types";
 import { ComposerLanguagePicker } from "./ComposerLanguagePicker";
 import { ModeStatusPill } from "./ModeStatusPill";
+import { type PictureProblem, useMessagePictures } from "./messagePictures";
 import { cleanModelLabel, ModelPickerPopover } from "./ModelPickerPopover";
 import { findModelMetadata, formatContextWindow, type HarnessModelProvider, type ModelPreferences } from "./modelPreferences";
 import { WorkingRing } from "./status";
-import { extractContextImages, prependSurfaceContext, type SurfaceContextChip, type SurfaceContextChipKind } from "./surfaceContext";
+import { contextPictures, prependSurfaceContext, type SurfaceContextChip, type SurfaceContextChipKind } from "./surfaceContext";
 import { cycleThinkingLevel, ThinkingEffortPicker } from "./ThinkingEffortPicker";
 import {
 	applyAutocompleteInsertion,
@@ -82,9 +88,17 @@ export interface HarnessSlashCommand {
 export type ComposerDeliveryMode = "steer" | "follow_up";
 
 export interface ComposerSubmitPayload {
+	review?: import("./fileReview").DraftReview;
 	message: string;
 	images: AgentImage[];
 	delivery: ComposerDeliveryMode;
+	/** Outbox entry id, sent as `messageId` to nodes with `message-id` capability. */
+	messageId?: string;
+}
+
+/** The composer goes on at once. The message stays on this device until `taken` says how it ended. */
+export interface ComposerSent {
+	taken: Promise<SendOutcome>;
 }
 
 export type AutocompleteTrigger =
@@ -107,8 +121,6 @@ const DELIVERY_OPTIONS: readonly { mode: ComposerDeliveryMode; label: string; hi
 	{ mode: "follow_up", label: "Follow up", hint: "Queue after turn" },
 ];
 
-const DOCK_ICON = { strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true, "aria-hidden": true as const };
-
 const SURFACE_CHIP_ICONS: Readonly<Record<SurfaceContextChipKind, typeof Code>> = {
 	"code-selection": Code,
 	"writing-range": PenLine,
@@ -117,10 +129,11 @@ const SURFACE_CHIP_ICONS: Readonly<Record<SurfaceContextChipKind, typeof Code>> 
 	"browser-pin": Crosshair,
 	"desktop-display": Monitor,
 	"desktop-frame": Image,
+	"document-selection": FileText,
 };
 
 const TOOLBAR_TRIGGER_BASE =
-	"inline-flex h-[28px] items-center gap-1.5 rounded-[6px] px-2 text-[13px] transition-colors duration-[120ms] outline-none select-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-45";
+	"inline-flex h-7 items-center gap-1.5 rounded-sm px-2 text-ui transition-colors duration-[120ms] outline-none select-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph disabled:opacity-45";
 
 const supportsCssFieldSizing = () =>
 	typeof CSS !== "undefined" && typeof CSS.supports === "function" && CSS.supports("field-sizing", "content");
@@ -177,13 +190,55 @@ function readFileAsAgentImage(file: File): Promise<AgentImage> {
 	});
 }
 
+const PICTURE_PROBLEMS: Readonly<Record<PictureProblem, string>> = {
+	room: "Does not fit in this message",
+	count: `Only ${LIMITS.maxAgentImages} pictures fit in one message`,
+	unreadable: "Cannot be read as a picture",
+};
+
+/** Said at a picture before the message is sent. */
+function PictureNotes({ problem, still }: { problem: PictureProblem | undefined; still: boolean }) {
+	if (problem) {
+		return (
+			<span className="shrink-0 text-meta text-yellow" data-picture-problem={problem}>
+				{PICTURE_PROBLEMS[problem]}
+			</span>
+		);
+	}
+	if (!still) return null;
+	return (
+		<span className="shrink-0 text-meta text-muted" data-picture-still="">
+			Only the first frame is sent
+		</span>
+	);
+}
+
+/** Its address has megabytes, so it is made only for another picture and not at each key press. */
+const PictureThumb = memo(function PictureThumb({ data, mimeType, className }: { data: string; mimeType: string; className: string }) {
+	const check = classifyImageContent({ data, mimeType });
+	return check.kind === "allowed" ? <img src={check.src} alt="" className={className} /> : null;
+});
+
 function MenuCheckIcon({ active }: { active: boolean }) {
-	return <DropdownMenuIcon>{active ? <Check size={12} {...DOCK_ICON} className="shrink-0" /> : null}</DropdownMenuIcon>;
+	return <DropdownMenuIcon>{active ? <Check {...uiIcon(14)} className="shrink-0" /> : null}</DropdownMenuIcon>;
 }
 
 function SurfaceChipGlyph({ kind }: { kind: SurfaceContextChipKind }) {
 	const Glyph = SURFACE_CHIP_ICONS[kind];
-	return <Glyph size={11.5} {...DOCK_ICON} className="shrink-0 text-subtle" />;
+	return <Glyph {...uiIcon(14)} className="shrink-0 text-subtle" />;
+}
+
+const noSubscription = () => () => {};
+/** Said at a picture that this device does not keep with the draft. It is sent all the same. */
+export function UnkeptPicture({ image }: { image: { data: string } }) {
+	const drafts = useMessageDrafts();
+	const unkept = useSyncExternalStore(drafts?.subscribe ?? noSubscription, () => drafts?.isUnkept(image) ?? false);
+	if (!unkept) return null;
+	return (
+		<span className="shrink-0 text-meta text-yellow" title="This picture can be sent, but it is gone after a reload" data-picture-unkept="">
+			Will not be kept if you leave
+		</span>
+	);
 }
 
 function LiveCompactContextUsageMeter(props: {
@@ -214,12 +269,12 @@ export function ComposerAlertBanner({
 		<div
 			role="alert"
 			className={cx(
-				"flex items-start gap-2 rounded-[8px] border border-red/20 bg-red-soft px-3 py-2 text-[12px] leading-[1.45] text-red",
+				"flex items-start gap-2 rounded-sm border border-red/20 bg-red-soft px-3 py-2 text-meta text-red",
 				className,
 			)}
 			{...dataAttr}
 		>
-			<AlertCircle size={14} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className="mt-[2px] shrink-0 text-red-glyph" />
+			<AlertCircle {...uiIcon(14)} className="mt-[2px] shrink-0 text-red-glyph" />
 			<span className="min-w-0 flex-1 break-words">{message}</span>
 			{onDismiss && (
 				<button
@@ -227,9 +282,9 @@ export function ComposerAlertBanner({
 					aria-label="Dismiss error"
 					onClick={onDismiss}
 					data-dismiss-alert=""
-					className="-mr-1 inline-flex size-5 shrink-0 items-center justify-center rounded-[4px] text-red/75 transition-colors duration-[120ms] hover:bg-red/10 hover:text-red focus-visible:outline-2 focus-visible:outline-accent"
+					className="-mr-1 inline-flex size-5 shrink-0 items-center justify-center rounded-xs text-red/75 transition-colors duration-[120ms] hover:bg-red/10 hover:text-red focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-glyph"
 				>
-					<X size={12} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" />
+					<X {...uiIcon(14)} />
 				</button>
 			)}
 		</div>
@@ -268,19 +323,19 @@ export function ContextUsageMeter({
 			data-hud-compacting={compacting ? "true" : undefined}
 			data-tip={tipText}
 			className={cx(
-				"inline-flex h-[28px] items-center gap-1.5 rounded-[6px] px-2 text-[12px] text-muted transition-colors duration-[120ms] outline-none select-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent",
+				"inline-flex h-7 items-center gap-1.5 rounded-sm px-2 text-ui text-muted transition-colors duration-[120ms] outline-none select-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph",
 				onCompact && !disabled && !compacting ? "hover:bg-hover hover:text-ink" : "opacity-75",
 			)}
 		>
 			{compacting ? (
 				<>
-					<WorkingRing size={11} />
+					<WorkingRing size={14} />
 					<span>Compacting…</span>
 				</>
 			) : (
 				<>
 					<svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true" className="shrink-0 -rotate-90">
-						<circle cx="7" cy="7" r={radius} fill="none" stroke="currentColor" strokeOpacity={0.2} strokeWidth={1.6} />
+						<circle cx="7" cy="7" r={radius} fill="none" stroke="currentColor" strokeOpacity={0.65} strokeWidth={1.6} />
 						<circle
 							cx="7"
 							cy="7"
@@ -293,7 +348,8 @@ export function ContextUsageMeter({
 							strokeDashoffset={circumference * (1 - pct / 100)}
 						/>
 					</svg>
-					<span className="tnum">{pct}%</span>
+					{/* The narrow pane has the ring; the number is in its label and tooltip. */}
+					<span className="hidden tnum @[340px]:inline">{pct}%</span>
 				</>
 			)}
 		</button>
@@ -321,6 +377,8 @@ export interface ComposerDockProps {
 	composerRef?: RefObject<ComposerDockHandle | null>;
 	/** When this key changes, clears uncontrolled local draft & images (e.g. switching agents in `AgentThreadView`). */
 	resetKey?: string;
+	/** The conversation whose draft this is. It is kept on this device; without a place the text lives as long as the composer. */
+	draftPlace?: DraftPlace;
 	images?: AgentImage[];
 	onImagesChange?: (images: AgentImage[]) => void;
 	providers?: readonly HarnessModelProvider[];
@@ -363,11 +421,13 @@ export interface ComposerDockProps {
 	running?: boolean;
 	sending?: boolean;
 	disabled?: boolean;
+	/** Keep text editable while the document's dock is disconnected. Send stays disabled. */
+	offlineDraft?: boolean;
 	placeholder?: string;
 	autoFocus?: boolean;
 	error?: string;
 	onDismissError?: () => void;
-	onSubmit: (payload: ComposerSubmitPayload) => void | Promise<void>;
+	onSubmit: (payload: ComposerSubmitPayload) => void | Promise<void> | ComposerSent;
 	onAbort?: () => void;
 	onPrewarm?: () => void;
 	canPrewarm?: boolean;
@@ -384,6 +444,8 @@ export interface ComposerDockProps {
 	textareaRef?: RefObject<HTMLTextAreaElement | null>;
 	compact?: boolean;
 	className?: string;
+	/** Decoding and encoding of pictures (for deterministic tests). */
+	shrink?: ShrinkDeps;
 }
 
 /** Serene Single-Layer ComposerDock (`.surface-composer`, `@file`/`/` autocomplete, HUD popovers, and borderless controls). */
@@ -395,6 +457,7 @@ export const ComposerDock = memo(function ComposerDock({
 	onDraftActivity,
 	composerRef,
 	resetKey,
+	draftPlace,
 	images: controlledImages,
 	onImagesChange,
 	providers = [],
@@ -436,6 +499,7 @@ export const ComposerDock = memo(function ComposerDock({
 	running = false,
 	sending = false,
 	disabled = false,
+	offlineDraft = false,
 	placeholder,
 	autoFocus = false,
 	error,
@@ -453,6 +517,7 @@ export const ComposerDock = memo(function ComposerDock({
 	textareaRef: externalTextareaRef,
 	compact = false,
 	className,
+	shrink,
 }: ComposerDockProps) {
 	const isConversation = surface === "conversation";
 	const enableImages = !isConversation;
@@ -482,13 +547,43 @@ export const ComposerDock = memo(function ComposerDock({
 		[hudCtx, propOnChangeServiceTier],
 	);
 
-	const [localDraft, setLocalDraft] = useState(defaultValue);
-	const draft = controlledValue ?? localDraft;
-	const [localImages, setLocalImages] = useState<AgentImage[]>([]);
-	const images = controlledImages ?? localImages;
+	const drafts = useMessageDrafts();
+	const textareaRef = useRef<HTMLTextAreaElement>(null);
+	const {
+		field,
+		fieldRef,
+		text: draft,
+		images,
+		textRef: draftRef,
+		imagesRef,
+		composingRef,
+		loading: picturesLoading,
+		setLocalText: setLocalDraft,
+		setLocalImages,
+		followStored,
+		write: writeDraft,
+		keep: keepDraft,
+		empty: emptyDraft,
+	} = useDraftField({ drafts, place: draftPlace, area: textareaRef, defaultText: defaultValue, text: controlledValue, images: controlledImages });
+
+	const chipPictures = useMemo(() => contextPictures(surfaceChips ?? []), [surfaceChips]);
+	const ofChips = useMemo(() => [...chipPictures.values()], [chipPictures]);
+	const compose = useCallback(
+		(text: string, chips: readonly SurfaceContextChip[] = surfaceChips ?? []) => {
+			const message = text.trim() || "(image)";
+			return chips.length > 0 ? prependSurfaceContext(message, chips) : message;
+		},
+		[surfaceChips],
+	);
+	const frameBytes = useOptionalWorkspaceRuntime()?.client?.maxFrameBytes;
+	const { plan, fits } = useMessagePictures({ own: images, ofChips, text: draft, compose, frameBytes, shrink });
 
 	const [delivery, setDelivery] = useState<ComposerDeliveryMode>("steer");
 	const [submitting, setSubmitting] = useState(false);
+	/** For each file that is being read, the conversation it was chosen for. */
+	const [reading, setReading] = useState<readonly string[]>([]);
+	const placeKey = draftPlace ? JSON.stringify([draftPlace.node, draftPlace.conversation]) : "";
+	const picturesComing = picturesLoading + reading.filter((key) => key === placeKey).length;
 	const [activePopover, setActivePopover] = useState<ActiveHudPopover>(null);
 	const [modelOpenedByHover, setModelOpenedByHover] = useState(false);
 	const [effortMenuOpen, setEffortMenuOpen] = useState(false);
@@ -499,9 +594,8 @@ export const ComposerDock = memo(function ComposerDock({
 	const [capsuleEl, setCapsuleEl] = useState<HTMLDivElement | null>(null);
 	const [dockNarrow, setDockNarrow] = useState(false);
 
-	const composingRef = useRef(false);
+	const composition = useComposition();
 	const fileInputRef = useRef<HTMLInputElement>(null);
-	const textareaRef = useRef<HTMLTextAreaElement>(null);
 	const setTextareaElement = useCallback(
 		(el: HTMLTextAreaElement | null) => {
 			textareaRef.current = el;
@@ -514,10 +608,6 @@ export const ComposerDock = memo(function ComposerDock({
 	const lastMeasuredDraftRef = useRef("");
 	const lastMeasuredHeightRef = useRef("");
 	const openedByHoverAtRef = useRef(0);
-	const draftRef = useRef(draft);
-	useLayoutEffect(() => {
-		draftRef.current = draft;
-	}, [draft]);
 	const lastSubmittedRef = useRef<{ text: string; images: AgentImage[] } | null>(null);
 	const prevHasMentionRef = useRef(/(?:^|\s)@/.test(draft));
 	const prevResetKeyRef = useRef<string | undefined>(resetKey);
@@ -529,12 +619,14 @@ export const ComposerDock = memo(function ComposerDock({
 		prevResetKeyRef.current = resetKey;
 		lastSubmittedRef.current = null;
 		prevHasMentionRef.current = false;
-		if (controlledValue === undefined) setLocalDraft("");
-		if (controlledImages === undefined) setLocalImages([]);
+		if (!field) {
+			if (controlledValue === undefined) setLocalDraft("");
+			if (controlledImages === undefined) setLocalImages([]);
+		}
 		setCaret(0);
 		setDismissedTriggerKey(null);
 		onMentionTriggerChange?.(false);
-	}, [controlledImages, controlledValue, onMentionTriggerChange, resetKey]);
+	}, [controlledImages, controlledValue, field, onMentionTriggerChange, resetKey, setLocalDraft, setLocalImages]);
 
 	useEffect(() => {
 		const el = dockWrapRef.current;
@@ -604,15 +696,21 @@ export const ComposerDock = memo(function ComposerDock({
 	const setDraft = useCallback(
 		(next: string) => {
 			if (controlledValue === undefined) setLocalDraft(next);
+			if (field) keepDraft(next, imagesRef.current);
 			onValueChange?.(next);
 			notifyDraftEdges(next);
 		},
-		[controlledValue, notifyDraftEdges, onValueChange],
+		[controlledValue, field, imagesRef, keepDraft, notifyDraftEdges, onValueChange, setLocalDraft],
 	);
 
 	const setImages = useCallback(
 		(next: AgentImage[] | ((prev: AgentImage[]) => AgentImage[])) => {
-			if (controlledImages === undefined) {
+			if (field) {
+				const resolved = typeof next === "function" ? next(imagesRef.current) : next;
+				setLocalImages(resolved);
+				keepDraft(draftRef.current, resolved);
+				onImagesChange?.(resolved);
+			} else if (controlledImages === undefined) {
 				setLocalImages((prev) => {
 					const resolved = typeof next === "function" ? next(prev) : next;
 					onImagesChange?.(resolved);
@@ -623,7 +721,7 @@ export const ComposerDock = memo(function ComposerDock({
 				onImagesChange?.(resolved);
 			}
 		},
-		[controlledImages, onImagesChange],
+		[controlledImages, draftRef, field, imagesRef, keepDraft, onImagesChange, setLocalImages],
 	);
 
 	useImperativeHandle(
@@ -631,7 +729,9 @@ export const ComposerDock = memo(function ComposerDock({
 		() => ({
 			getDraft: () => draftRef.current,
 			setDraft: (next) => {
-				if (controlledValue === undefined) {
+				if (field) {
+					setDraft(typeof next === "function" ? next(draftRef.current) : next);
+				} else if (controlledValue === undefined) {
 					setLocalDraft((cur) => {
 						const resolved = typeof next === "function" ? next(cur) : next;
 						notifyDraftEdges(resolved);
@@ -643,7 +743,9 @@ export const ComposerDock = memo(function ComposerDock({
 					notifyDraftEdges(resolved);
 				}
 			},
+			// With a place, the draft itself says what comes back after a failure, and what stays when the conversation changes.
 			restoreDraft: (text, restoredImages) => {
+				if (field) return;
 				if (controlledValue === undefined) {
 					setLocalDraft((cur) => (cur === "" ? text : cur));
 				} else if (draftRef.current === "") {
@@ -658,6 +760,7 @@ export const ComposerDock = memo(function ComposerDock({
 				}
 			},
 			restoreLastDraft: () => {
+				if (field) return;
 				const last = lastSubmittedRef.current;
 				if (!last) return;
 				lastSubmittedRef.current = null;
@@ -676,6 +779,7 @@ export const ComposerDock = memo(function ComposerDock({
 			},
 			clearDraft: () => {
 				lastSubmittedRef.current = null;
+				if (field) return;
 				if (controlledValue === undefined) setLocalDraft("");
 				else onValueChange?.("");
 				if (controlledImages === undefined) setLocalImages([]);
@@ -688,7 +792,7 @@ export const ComposerDock = memo(function ComposerDock({
 			},
 			focus: () => textareaRef.current?.focus(),
 		}),
-		[controlledImages, controlledValue, notifyDraftEdges, onImagesChange, onMentionTriggerChange, onValueChange],
+		[controlledImages, controlledValue, draftRef, field, notifyDraftEdges, onImagesChange, onMentionTriggerChange, onValueChange, setDraft, setLocalDraft, setLocalImages],
 	);
 
 	useEffect(() => {
@@ -824,16 +928,23 @@ export const ComposerDock = memo(function ComposerDock({
 
 	const appendImageFiles = async (files: FileList | readonly File[]) => {
 		const next: AgentImage[] = [];
-		for (const file of Array.from(files)) {
-			if (!file.type.startsWith("image/")) continue;
-			if (images.length + next.length >= LIMITS.maxAgentImages) break;
+		const chosen = Array.from(files).filter((file) => file.type.startsWith("image/"));
+		setReading((cur) => [...cur, ...chosen.map(() => placeKey)]);
+		for (const file of chosen) {
 			try {
 				next.push(await readFileAsAgentImage(file));
 			} catch {
 				// Ignore unreadable file.
 			}
 		}
-		if (next.length > 0) setImages((cur) => [...cur, ...next].slice(0, LIMITS.maxAgentImages));
+		setReading((cur) => {
+			const others = cur.filter((key) => key !== placeKey);
+			return [...others, ...cur.filter((key) => key === placeKey).slice(chosen.length)];
+		});
+		if (next.length === 0) return;
+		// Another conversation was opened while the files were read.
+		if (field && drafts && draftPlace && fieldRef.current !== field) drafts.attach(draftPlace, next);
+		else setImages((cur) => [...cur, ...next]);
 	};
 
 	const handlePaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
@@ -847,33 +958,47 @@ export const ComposerDock = memo(function ComposerDock({
 	};
 
 	const hasTextDraft = draft.trim().length > 0;
+	const placeUnkept = useSyncExternalStore(drafts?.subscribe ?? noSubscription, () =>
+		drafts && draftPlace ? drafts.isPlaceUnkept(draftPlace) : false,
+	);
 	const hasDraft = hasTextDraft || (enableImages && images.length > 0);
-	const canSubmit = !disabled && !(sending || submitting) && hasDraft;
+	const canSubmit = !disabled && !(sending || submitting) && picturesComing === 0 && plan.ready && plan.problems.size === 0 && !plan.textTooLong && hasDraft;
 	const showStopButton = running && !hasDraft;
 	const showDeliverySelector = allowDeliverySelector && running && hasTextDraft;
 
 	const cancelPrewarmTimer = usePrewarmOnDraft({ canPrewarm, disabled, hasDraft, scopeKey: prewarmScopeKey, onPrewarm });
+	const pendingSubmitAfterCompositionRef = useRef(false);
 
-	const submitPrompt = async () => {
-		if (!canSubmit) return;
+	const submitPrompt = async (overrideDraft?: string) => {
+		// Case B9: clicking Send during active IME composition ends composition cleanly and sends once.
+		if (composingRef.current && overrideDraft === undefined) {
+			if (pendingSubmitAfterCompositionRef.current) return;
+			pendingSubmitAfterCompositionRef.current = true;
+			textareaRef.current?.blur();
+			queueMicrotask(() => {
+				if (!pendingSubmitAfterCompositionRef.current) return;
+				pendingSubmitAfterCompositionRef.current = false;
+				composingRef.current = false;
+				const committed = textareaRef.current?.value ?? draftRef.current;
+				if (committed !== draftRef.current) setDraft(committed);
+				void submitPrompt(committed);
+			});
+			return;
+		}
+		const effectiveDraft = overrideDraft ?? draft;
+		const effectiveHasDraft = effectiveDraft.trim().length > 0 || (enableImages && images.length > 0);
+		if (overrideDraft === undefined) {
+			if (!canSubmit || !fits()) return;
+		} else {
+			if (disabled || sending || submitting || picturesComing !== 0 || !plan.ready || plan.problems.size !== 0 || plan.textTooLong || !effectiveHasDraft || !fits()) return;
+		}
 		cancelPrewarmTimer();
-		const rawDraft = draft;
+		const rawDraft = effectiveDraft;
 		const prevImages = [...images];
 		const activeChips = surfaceChips ?? [];
-		const baseMessage = draft.trim() || "(image)";
-		const message = activeChips.length > 0 ? prependSurfaceContext(baseMessage, activeChips) : baseMessage;
-		const contextImages = activeChips.length > 0 ? extractContextImages(activeChips) : [];
-		const seenImages = new Set<string>();
-		const attachedImages: AgentImage[] = [];
-		for (const img of [...images, ...contextImages]) {
-			if (attachedImages.length >= LIMITS.maxAgentImages) break;
-			const key = `${img.mimeType}:${img.data}`;
-			if (seenImages.has(key)) continue;
-			seenImages.add(key);
-			attachedImages.push(img);
-		}
-
 		lastSubmittedRef.current = { text: rawDraft, images: prevImages };
+		emptyDraft();
+		const pending = field?.send(rawDraft, prevImages, new Set(activeChips.map((chip) => chip.id)));
 		setSubmitting(true);
 		setDismissedTriggerKey(null);
 		if (controlledValue === undefined) setLocalDraft("");
@@ -884,23 +1009,48 @@ export const ComposerDock = memo(function ComposerDock({
 			onMentionTriggerChange?.(false);
 		}
 		try {
-			const result = onSubmit({ message, images: attachedImages, delivery });
-			if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+			const chips = activeChips.some((chip) => chip.kind === "code-selection" && chip.resolveForSend)
+				? await Promise.all(activeChips.map((chip) => (chip.kind === "code-selection" && chip.resolveForSend ? chip.resolveForSend() : chip)))
+				: activeChips;
+			const review = chips.some((chip) => chip.kind === "code-selection" && chip.prepareReview) ? { chips, text: rawDraft.trim() || "(image)" } : undefined;
+			const result = onSubmit({
+				message: compose(rawDraft, chips),
+				images: plan.images,
+				delivery,
+				...(review && { review }),
+				...(pending?.id ? { messageId: pending.id } : {}),
+			});
+			if (result && "taken" in result) {
+				void result.taken.then(
+					(outcome) => {
+						if (!outcome) pending?.taken();
+						else pending?.failed(outcome.agentId && draftPlace ? { node: draftPlace.node, conversation: outcome.agentId } : undefined);
+					},
+					() => pending?.failed(),
+				);
+			} else {
 				await result;
+				pending?.taken();
 			}
 			if (controlledValue !== undefined) onValueChange?.("");
 			if (controlledImages !== undefined) onImagesChange?.([]);
 			if (activeChips.length > 0) onConsumeSurfaceChips?.(activeChips);
 		} catch {
 			lastSubmittedRef.current = null;
-			if (controlledValue === undefined) setLocalDraft((cur) => (cur === "" ? rawDraft : cur));
-			if (controlledImages === undefined && prevImages.length > 0) setLocalImages((cur) => (cur.length === 0 ? prevImages : cur));
+			if (pending) {
+				pending.failed();
+			} else {
+				if (controlledValue === undefined) setLocalDraft((cur) => (cur === "" ? rawDraft : cur));
+				if (controlledImages === undefined && prevImages.length > 0) setLocalImages((cur) => (cur.length === 0 ? prevImages : cur));
+			}
 		} finally {
 			setSubmitting(false);
 		}
 	};
 
 	const handleTextareaKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+		// Also the arrows and Tab: they choose among the candidates of the input method.
+		if (composingRef.current || isComposing(event)) return;
 		if (
 			autocompleteOpen &&
 			handleAutocompleteMenuKeyDown({
@@ -920,7 +1070,6 @@ export const ComposerDock = memo(function ComposerDock({
 			return;
 		}
 		if (event.key === "Enter" && !event.shiftKey) {
-			if (composingRef.current || event.nativeEvent.isComposing) return;
 			event.preventDefault();
 			void submitPrompt();
 		}
@@ -934,6 +1083,7 @@ export const ComposerDock = memo(function ComposerDock({
 	const isAborting = Boolean(mutationMeta?.abortingSince);
 
 	const handleDockKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+		if (isComposing(event)) return;
 		if ((event.metaKey || event.ctrlKey) && event.shiftKey && !event.altKey) {
 			const lower = event.key.toLowerCase();
 			if (lower === "m" && !disabled) {
@@ -944,7 +1094,7 @@ export const ComposerDock = memo(function ComposerDock({
 			}
 			if (lower === "e" && !disabled && !reasoningUnsupported && onThinkingChange) {
 				event.preventDefault();
-				onThinkingChange(cycleThinkingLevel(thinking));
+				onThinkingChange(cycleThinkingLevel(thinking, activeModelMeta?.thinkingLevels));
 				return;
 			}
 		}
@@ -997,23 +1147,23 @@ export const ComposerDock = memo(function ComposerDock({
 					className: cx(
 						TOOLBAR_TRIGGER_BASE,
 						"font-medium",
-						effectiveTierForModel === "fast" ? "bg-yellow-soft text-yellow hover:opacity-85" : "bg-green-soft text-green hover:opacity-85",
+						effectiveTierForModel === "fast" ? "bg-soft text-ink hover:opacity-85" : "bg-green-soft text-green hover:opacity-85",
 					),
 				}
 			: null;
 
 	const tierTriggerInner = tierTriggerCommon && (
 		<>
-			<ServiceTierIcon tier={effectiveTierForModel} size={11} />
+			<ServiceTierIcon tier={effectiveTierForModel} size={14} />
 			<span>{TIER_META[effectiveTierForModel].name}</span>
-			{canChangeServiceTier && <ChevronDown size={11} {...DOCK_ICON} className="shrink-0 opacity-65" />}
+			{canChangeServiceTier && <ChevronDown {...uiIcon(14)} className="shrink-0 opacity-65" />}
 		</>
 	);
 
 	return (
 		<div
 			ref={dockWrapRef}
-			className={cx("relative mx-auto w-full", compact ? "max-w-[680px]" : "max-w-[720px] xl:max-w-[820px] 2xl:max-w-[900px] min-[1920px]:max-w-[980px]", className)}
+			className={cx("relative mx-auto w-full", compact ? "@container flex max-w-[680px] flex-col" : "max-w-[720px] xl:max-w-[820px] 2xl:max-w-[900px] min-[1920px]:max-w-[980px]", className)}
 			onKeyDown={handleDockKeyDown}
 			data-composer-dock=""
 		>
@@ -1078,8 +1228,9 @@ export const ComposerDock = memo(function ComposerDock({
 					}
 				}}
 				className={cx(
-					"surface-composer rounded-[14px] border border-line-strong bg-raised shadow-[var(--shadow-composer,var(--shadow-hud))] transition-colors duration-[120ms] focus-within:border-ink/25",
-					dragActive && "ring-2 ring-accent/40",
+					"surface-composer",
+					compact && "overflow-hidden",
+					dragActive && "shadow-composer ring-2 ring-accent/40",
 				)}
 				data-composer-frame=""
 				{...(isConversation ? { "data-conversation-composer": "" } : {})}
@@ -1092,7 +1243,7 @@ export const ComposerDock = memo(function ComposerDock({
 						sideOffset={6}
 						initialFocus={false}
 						finalFocus={false}
-						className="surface-popover w-[min(460px,calc(100vw-24px))] rounded-[12px] border border-menu-line bg-float p-1 shadow-[var(--shadow-popover,var(--shadow-float))]"
+						className="surface-popover w-[min(460px,calc(100vw-24px))] rounded-md border border-menu-line bg-float p-1 shadow-[var(--shadow-popover,var(--shadow-float))]"
 						data-composer-autocomplete={trigger?.kind}
 						{...(isConversation && trigger ? { "data-conversation-autocomplete": trigger.kind } : {})}
 					>
@@ -1122,15 +1273,15 @@ export const ComposerDock = memo(function ComposerDock({
 											onMouseEnter={() => setAutocompleteIndex(index)}
 											onClick={() => applyAutocomplete(index)}
 											className={cx(
-												"flex h-[28px] cursor-default items-center gap-2 rounded-[6px] px-2 text-[12px] text-ink select-none",
+												"flex h-7 cursor-default items-center gap-2 rounded-sm px-2 text-meta text-ink select-none",
 												active && "bg-menu-hi",
 											)}
 										>
-											<Icon name="file" size={12} className="shrink-0 text-muted" />
-											<span className="shrink-0 font-mono text-[12px] font-medium text-ink">{fileName}</span>
-											{dirName && <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-subtle">{dirName}</span>}
+											<Icon name="file" {...uiIcon(14)} className="shrink-0 text-muted" />
+											<span className="shrink-0 font-mono text-meta font-medium text-ink">{fileName}</span>
+											{dirName && <span className="min-w-0 flex-1 truncate font-mono text-meta text-subtle">{dirName}</span>}
 											{recentFilePathSet.has(filePath) && (
-												<span className="ml-auto shrink-0 rounded-[4px] bg-soft px-1.5 py-px text-[11px] font-medium text-subtle">modified</span>
+												<span className="ml-auto shrink-0 rounded-xs bg-soft px-1.5 py-px text-meta font-medium text-subtle">modified</span>
 											)}
 										</div>
 									);
@@ -1138,11 +1289,11 @@ export const ComposerDock = memo(function ComposerDock({
 
 							{showFileStatusRow && (
 								<div
-									className="flex h-[28px] items-center gap-2 px-2 text-[12px] text-subtle select-none"
+									className="flex h-7 items-center gap-2 px-2 text-meta text-subtle select-none"
 									data-autocomplete-status=""
 									{...(filePathsLoading ? { "data-autocomplete-loading": "" } : { "data-autocomplete-empty": "" })}
 								>
-									{filePathsLoading && <WorkingRing size={10} />}
+									{filePathsLoading && <WorkingRing size={14} />}
 									<span>{filePathsLoading ? "Indexing files…" : "No matching files"}</span>
 								</div>
 							)}
@@ -1183,13 +1334,11 @@ export const ComposerDock = memo(function ComposerDock({
 				)}
 
 				{surfaceChips && surfaceChips.length > 0 && (
-					<div className="flex flex-wrap items-center gap-1.5 px-3.5 pt-2.5" data-surface-context-strip="">
+					<div className={cx("flex flex-wrap items-center gap-1.5", compact ? "border-b border-line bg-soft px-2 py-1.5" : "px-3.5 pt-2.5")} data-surface-context-strip="">
 						{surfaceChips.map((chip) => {
 							const cleanLabel = sanitize(chip.label.trim()) || chip.kind;
-							const chipCheck = chip.image
-								? classifyImageContent({ mimeType: chip.image.mimeType, data: chip.image.data.replace(/^data:[^;,]+;base64,/i, "") })
-								: undefined;
-							const chipThumb = chipCheck?.kind === "allowed" ? chipCheck.src : undefined;
+							const chipPicture = chipPictures.get(chip.id);
+							const chipThumb = chipPicture && classifyImageContent(chipPicture).kind === "allowed";
 							const canJump = Boolean(chip.file && onSelectSurfaceChip);
 							const chipTitle = chip.file
 								? `${chip.file}${chip.startLine ? `:${chip.startLine}${chip.endLine && chip.endLine > chip.startLine ? `-${chip.endLine}` : ""}` : ""}`
@@ -1200,7 +1349,10 @@ export const ComposerDock = memo(function ComposerDock({
 									data-surface-chip={chip.id}
 									data-surface-chip-kind={chip.kind}
 									title={chipTitle}
-									className="inline-flex max-w-full items-center gap-1 rounded-full bg-soft py-0.5 pr-1.5 pl-2 text-[11px] text-muted"
+									className={cx(
+										"inline-flex max-w-full items-center gap-1 pr-1.5 pl-2",
+										compact ? "h-6 rounded-xs border border-line bg-page text-meta text-muted" : "rounded-full bg-soft py-0.5 text-meta text-muted",
+									)}
 								>
 									{canJump ? (
 										<button
@@ -1209,15 +1361,17 @@ export const ComposerDock = memo(function ComposerDock({
 											data-open-surface-chip={chip.id}
 											className="inline-flex min-w-0 max-w-[240px] items-center gap-1.5 text-left text-ink transition-colors hover:text-accent outline-none"
 										>
-											{chipThumb ? <img src={chipThumb} alt="" className="size-3.5 shrink-0 rounded-full object-cover" /> : <SurfaceChipGlyph kind={chip.kind} />}
+											{chipThumb ? <PictureThumb {...chipPicture} className="size-3.5 shrink-0 rounded-full object-cover" /> : <SurfaceChipGlyph kind={chip.kind} />}
 											<span className="truncate">{cleanLabel}</span>
 										</button>
 									) : (
-										<span className="inline-flex min-w-0 max-w-[240px] items-center gap-1.5 text-ink">
-											{chipThumb ? <img src={chipThumb} alt="" className="size-3.5 shrink-0 rounded-full object-cover" /> : <SurfaceChipGlyph kind={chip.kind} />}
+										<span className={cx("inline-flex min-w-0 items-center gap-1.5", compact ? "text-muted" : "max-w-[240px] text-ink")}>
+											{chipThumb ? <PictureThumb {...chipPicture} className="size-3.5 shrink-0 rounded-full object-cover" /> : <SurfaceChipGlyph kind={chip.kind} />}
 											<span className="truncate">{cleanLabel}</span>
 										</span>
 									)}
+									{chipPicture && <PictureNotes problem={plan.problems.get(chipPicture.data)} still={plan.stills.has(chipPicture.data)} />}
+									{chip.image && <UnkeptPicture image={chip.image} />}
 									{chip.dismissible !== false && onDismissSurfaceChip && (
 										<button
 											type="button"
@@ -1225,9 +1379,9 @@ export const ComposerDock = memo(function ComposerDock({
 											onClick={() => onDismissSurfaceChip(chip.id)}
 											aria-label={`Remove ${cleanLabel}`}
 											data-dismiss-surface-chip={chip.id}
-											className="inline-flex size-4 shrink-0 items-center justify-center rounded-full text-subtle transition-colors hover:bg-hover hover:text-ink disabled:opacity-45"
+											className="inline-flex size-4 shrink-0 items-center justify-center rounded-full text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-45"
 										>
-											<X size={11} {...DOCK_ICON} className="shrink-0" />
+											<X {...uiIcon(14)} className="shrink-0" />
 										</button>
 									)}
 								</span>
@@ -1239,25 +1393,25 @@ export const ComposerDock = memo(function ComposerDock({
 				{enableImages && images.length > 0 && (
 					<div className="flex flex-wrap gap-1.5 px-3.5 pt-2.5" data-composer-images="">
 						{images.map((img, index) => {
-							const check = classifyImageContent(img);
-							const safeUrl = check.kind === "allowed" ? check.src : undefined;
 							return (
 								<div
 									key={`${img.mimeType}-${index}`}
-									className="inline-flex items-center gap-1.5 rounded-[6px] bg-soft px-1.5 py-1 text-[11px] text-muted"
+									className="inline-flex items-center gap-1.5 rounded-sm bg-soft px-1.5 py-1 text-meta text-muted"
 									data-composer-image-chip={index}
 								>
-									{safeUrl && <img src={safeUrl} alt="" className="size-7 rounded-[4px] object-cover" />}
-									<span className="font-mono text-[11px] text-subtle">{img.mimeType.replace(/^image\//, "").toUpperCase()}</span>
+									<PictureThumb data={img.data} mimeType={img.mimeType} className="size-7 rounded-xs object-cover" />
+									<span className="font-mono text-meta text-subtle">{img.mimeType.replace(/^image\//, "").toUpperCase()}</span>
+									<PictureNotes problem={plan.problems.get(img.data)} still={plan.stills.has(img.data)} />
+									{field && <UnkeptPicture image={img} />}
 									<button
 										type="button"
 										disabled={disabled}
 										onClick={() => setImages((cur) => cur.filter((_, i) => i !== index))}
 										aria-label="Remove attached image"
 										data-remove-image={index}
-										className="inline-flex size-4 items-center justify-center rounded-[4px] text-muted transition-colors hover:bg-hover hover:text-ink"
+										className="inline-flex size-4 items-center justify-center rounded-xs text-muted transition-colors hover:bg-hover hover:text-ink"
 									>
-										<X size={11} {...DOCK_ICON} className="shrink-0" />
+										<X {...uiIcon(14)} className="shrink-0" />
 									</button>
 								</div>
 							);
@@ -1265,11 +1419,27 @@ export const ComposerDock = memo(function ComposerDock({
 					</div>
 				)}
 
+				{plan.textTooLong && (
+					<div className="px-3.5 pt-2 text-meta text-yellow" role="status" data-picture-text-too-long="">
+						The text leaves no room for pictures
+					</div>
+				)}
+
+				{offlineDraft && (
+					<div className="px-3 pt-2 text-meta text-muted" role="status" data-composer-offline="">
+						Offline. You can send this draft when the machine reconnects.
+					</div>
+				)}
+				{placeUnkept && images.length === 0 && (
+					<div className="px-3 pt-2 text-meta text-yellow" role="status" data-composer-unkept="">
+						This device could not keep your draft. Leave this page open until it is sent.
+					</div>
+				)}
 				<textarea
 					ref={setTextareaElement}
 					value={draft}
 					rows={1}
-					disabled={disabled}
+					disabled={disabled && !offlineDraft}
 					placeholder={computedPlaceholder}
 					aria-label={isConversation ? "Conversation message" : "Prompt composer"}
 					aria-autocomplete="list"
@@ -1288,21 +1458,34 @@ export const ComposerDock = memo(function ComposerDock({
 					onSelect={(e) => syncCaret(e.currentTarget)}
 					onKeyDown={handleTextareaKeyDown}
 					onPaste={enableImages ? handlePaste : undefined}
-					onCompositionStart={() => {
+					{...composition}
+					onCompositionStart={(event) => {
+						composition.onCompositionStart(event);
 						composingRef.current = true;
 					}}
-					onCompositionEnd={() => {
+					onCompositionEnd={(event) => {
 						composingRef.current = false;
+						composition.onCompositionEnd(event);
+						const committed = event.currentTarget.value;
+						if (committed !== draftRef.current) setDraft(committed);
+						if (pendingSubmitAfterCompositionRef.current) {
+							pendingSubmitAfterCompositionRef.current = false;
+							void submitPrompt(committed);
+							return;
+						}
+						writeDraft();
+						followStored();
 					}}
+					onBlur={followStored}
 					data-composer-textarea=""
 					{...(isConversation ? { "data-conversation-input": "" } : { "data-agent-composer": "" })}
 					className={cx(
 						"block max-h-48 w-full resize-none overflow-y-auto border-0 bg-transparent font-reading text-ink outline-none [field-sizing:content] placeholder:text-subtle",
-						compact ? "min-h-[40px] px-3 pt-2.5 pb-1 text-[13px] leading-[1.5]" : "min-h-[42px] px-4 pt-2.5 pb-1.5 text-[14px] leading-[1.55]",
+						compact ? "min-h-[40px] px-3 pt-2 pb-1 text-talk" : "min-h-[42px] px-4 pt-2.5 pb-1.5 text-read",
 					)}
 				/>
 
-				<div className="flex min-h-[38px] flex-wrap items-center justify-between gap-1.5 px-2.5 pt-1 pb-2" data-composer-controls="">
+				<div className={cx("flex flex-wrap items-center justify-between pt-1 pb-2", compact ? "gap-0.5 px-1.5" : "gap-1.5 px-2.5")} data-composer-controls="">
 					<div className="flex flex-wrap items-center gap-0.5">
 						{enableImages && (
 							<>
@@ -1321,14 +1504,14 @@ export const ComposerDock = memo(function ComposerDock({
 								/>
 								<button
 									type="button"
-									disabled={disabled || images.length >= LIMITS.maxAgentImages}
+									disabled={disabled || picturesComing > 0 || images.length + ofChips.length + picturesComing >= LIMITS.maxAgentImages}
 									onClick={() => fileInputRef.current?.click()}
 									aria-label="Attach image"
 									data-tip="Attach image"
 									data-composer-attach=""
-									className="inline-flex size-[28px] items-center justify-center rounded-[6px] text-muted transition-colors duration-[120ms] outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-45"
+									className="inline-flex size-7 items-center justify-center rounded-sm text-muted transition-colors duration-[120ms] outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph disabled:opacity-45"
 								>
-									<Icon name="plus" size={14} />
+									{compact ? <Paperclip {...uiIcon()} /> : <Icon name="plus" {...uiIcon(14)} />}
 								</button>
 							</>
 						)}
@@ -1371,16 +1554,18 @@ export const ComposerDock = memo(function ComposerDock({
 								{showSwitchingHairline && (
 									<span aria-hidden="true" data-model-switching-hairline="" className="pika-hairline-sweep pointer-events-none absolute inset-x-0 bottom-0 h-[1.5px]" />
 								)}
-								<span className="inline-flex size-3.5 shrink-0 items-center justify-center">
-									<MakerLogo maker={activeMaker} size={14} />
-								</span>
-								<span className="hud-model-title truncate text-[13px] font-medium text-ink">{activeCleanModel.title}</span>
+								{!compact && (
+									<span className="inline-flex size-3.5 shrink-0 items-center justify-center">
+										<MakerLogo maker={activeMaker} size={14} />
+									</span>
+								)}
+								<span className={cx("truncate font-medium", compact ? "text-meta text-muted" : "hud-model-title text-ui text-ink")}>{compact ? activeCleanModel.title.replace(/^Claude /, "") : activeCleanModel.title}</span>
 								{!compact && activeCleanModel.contextTag && (
-									<span className="shrink-0 font-mono text-[12px] font-normal text-subtle tnum" data-model-trigger-context="">
+									<span className="shrink-0 font-mono text-meta font-normal text-subtle tnum" data-model-trigger-context="">
 										{activeCleanModel.contextTag}
 									</span>
 								)}
-								<ChevronDown size={11} {...DOCK_ICON} className="shrink-0 opacity-65" />
+								<ChevronDown {...uiIcon(14)} className="shrink-0 opacity-65" />
 							</button>
 						</div>
 
@@ -1388,6 +1573,7 @@ export const ComposerDock = memo(function ComposerDock({
 							value={thinking}
 							onChange={(nextLevel) => onThinkingChange?.(nextLevel)}
 							reasoningSupported={!reasoningUnsupported}
+							{...(activeModelMeta?.thinkingLevels ? { supportedLevels: activeModelMeta.thinkingLevels } : {})}
 							hideWhenUnsupported
 							includeMax
 							disabled={disabled || !onThinkingChange}
@@ -1396,8 +1582,9 @@ export const ComposerDock = memo(function ComposerDock({
 								setEffortMenuOpen(next);
 								if (next) closeModelPicker();
 							}}
-							showChevron={false}
-							className={cx(TOOLBAR_TRIGGER_BASE, "text-muted hover:bg-hover hover:text-ink")}
+							showChevron={compact}
+							showBars={!compact}
+							className={cx(TOOLBAR_TRIGGER_BASE, "text-muted hover:bg-hover hover:text-ink", compact && "font-medium")}
 						/>
 
 						{tierTriggerCommon &&
@@ -1419,7 +1606,7 @@ export const ComposerDock = memo(function ComposerDock({
 														data-selected={active ? "true" : undefined}
 													>
 														<MenuCheckIcon active={active} />
-														<ServiceTierIcon tier={tier} size={11} />
+														<ServiceTierIcon tier={tier} size={14} />
 														<span className={cx("shrink-0", active && "font-medium")}>{TIER_META[tier].name}</span>
 														{TIER_META[tier].tag && <DropdownMenuHint className="ml-auto">{TIER_META[tier].tag}</DropdownMenuHint>}
 													</DropdownMenuItem>
@@ -1446,7 +1633,7 @@ export const ComposerDock = memo(function ComposerDock({
 						)}
 					</div>
 
-					<div className="ml-auto flex items-center gap-1.5">
+					<div className={cx("ml-auto flex items-center", compact ? "gap-0.5" : "gap-1.5")}>
 						{toolsBar}
 						{onChangeResponseLanguage && (
 							<ComposerLanguagePicker
@@ -1471,10 +1658,10 @@ export const ComposerDock = memo(function ComposerDock({
 									aria-label={`Delivery mode: ${delivery === "steer" ? "Steer" : "Follow up"}`}
 									data-composer-delivery=""
 									data-delivery-mode={delivery}
-									className="inline-flex h-[28px] items-center gap-1 rounded-[6px] bg-soft px-2 text-[12px] font-medium text-ink transition-colors duration-[120ms] outline-none select-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-45"
+									className="inline-flex h-7 items-center gap-1 rounded-sm bg-soft px-2 text-ui font-medium text-ink transition-colors duration-[120ms] outline-none select-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph disabled:opacity-45"
 								>
 									<span>{delivery === "steer" ? "Steer" : "Follow up"}</span>
-									<ChevronDown size={11} {...DOCK_ICON} className="shrink-0 opacity-65" />
+									<ChevronDown {...uiIcon(14)} className="shrink-0 opacity-65" />
 								</DropdownMenuTrigger>
 								<DropdownMenuContent side="top" align="end" sideOffset={6} className="min-w-[215px]">
 									{DELIVERY_OPTIONS.map((opt) => (
@@ -1513,11 +1700,11 @@ export const ComposerDock = memo(function ComposerDock({
 									? { "data-conversation-abort": "", ...(isAborting ? { "data-conversation-aborting": "true" } : {}) }
 									: {})}
 								className={cx(
-									"inline-flex h-[28px] items-center justify-center gap-1.5 rounded-[6px] transition-[background-color,color,opacity,scale] duration-(--dur-micro) ease-(--ease-standard) outline-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent active:scale-[var(--scale-press)] disabled:opacity-45 motion-reduce:transition-none",
-									isAborting ? "bg-soft px-2.5 text-[12px] font-medium text-muted" : "size-[28px] bg-ink text-page hover:opacity-85",
+									"inline-flex h-7 items-center justify-center gap-1.5 rounded-full transition-[background-color,color,opacity,scale] duration-(--dur-micro) ease-(--ease-standard) outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph active:scale-[var(--scale-press)] disabled:opacity-45 motion-reduce:transition-none",
+									isAborting ? "bg-soft px-2.5 text-ui font-medium text-muted" : "size-7 bg-ink text-page hover:opacity-85",
 								)}
 							>
-								<Square size={10} fill="currentColor" stroke="none" aria-hidden="true" className="shrink-0" />
+								<Square {...uiIcon(14)} fill="currentColor" stroke="none" className="shrink-0" />
 								{isAborting && <span>Stopping…</span>}
 							</button>
 						) : (
@@ -1531,12 +1718,12 @@ export const ComposerDock = memo(function ComposerDock({
 								data-composer-send=""
 								{...(isConversation ? { "data-conversation-send": "" } : { "data-agent-send": "" })}
 								className={cx(
-									"inline-flex h-[28px] items-center justify-center gap-1 rounded-[6px] bg-ink text-page transition-[opacity,scale] duration-(--dur-micro) ease-(--ease-standard) outline-none not-disabled:hover:opacity-85 not-disabled:active:scale-[var(--scale-press)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-25 motion-reduce:transition-none",
-									running && hasDraft ? "px-2.5 text-[12px] font-medium" : "size-[28px]",
+									"inline-flex h-7 items-center justify-center gap-1 rounded-full bg-ink text-page transition-[opacity,scale] duration-(--dur-micro) ease-(--ease-standard) outline-none not-disabled:hover:opacity-85 not-disabled:active:scale-[var(--scale-press)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph disabled:opacity-25 motion-reduce:transition-none",
+									running && hasDraft ? "px-2.5 text-ui font-medium" : "size-7",
 								)}
 							>
 								{running && hasDraft && <span>{delivery === "steer" ? "Steer" : "Queue"}</span>}
-								<ArrowUp size={14} strokeWidth={1.85} absoluteStrokeWidth aria-hidden="true" className="shrink-0" />
+								<ArrowUp {...uiIcon(14)} className="shrink-0" />
 							</button>
 						)}
 					</div>

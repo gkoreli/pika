@@ -258,7 +258,8 @@ describe("RFC-009 Step 4A.5 TurnList pagination, truncated trace notice, & recal
 		renderApp("/s/s1", server.fetch);
 		await screen.findByRole("heading", { name: "Fix the failing test" }, firstRender);
 		await waitFor(() => expect(document.querySelector("[data-trace-truncated]")).toBeTruthy());
-		expect(document.querySelector("[data-trace-truncated-notice]")?.textContent).toContain("Trace truncated");
+		// It stands in the trajectory, which is loaded late.
+		await waitFor(() => expect(document.querySelector("[data-trace-truncated-notice]")?.textContent).toContain("Trace truncated"));
 	});
 
 	it("renders recall_read fromSeq in recallSummary and RecallTool", () => {

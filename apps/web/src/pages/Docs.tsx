@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Link, NavLink, useLocation, useNavigate, useParams, useSearchParams } from "react-router";
 import docsData from "virtual:pi-docs";
+import { PlainInput } from "../components/PlainField";
 import { Icon, PikaLogo } from "../components/icons";
 import { inGuestView } from "../lib/guestView";
 import { useTheme } from "../lib/theme";
@@ -141,7 +142,7 @@ function SearchPage() {
 			<p className="docs-intro">Find commands, reference pages, and sections across the collection.</p>
 		</div>
 		<label className="docs-search-label" htmlFor="docs-content-search">Search documentation content</label>
-		<input className="docs-content-search" id="docs-content-search" type="search" maxLength={256} value={query} placeholder="Try /herder or configuration" onChange={(event) => {
+		<PlainInput className="docs-content-search" id="docs-content-search" type="search" maxLength={256} value={query} placeholder="Try /herder or configuration" onChange={(event) => {
 			const next = new URLSearchParams(params);
 			if (event.target.value) next.set("q", event.target.value.slice(0, 256)); else next.delete("q");
 			setParams(next, { replace: true });
@@ -269,12 +270,12 @@ export function DocsPage() {
 				<Link to="/docs/pika" aria-current={slug === "pika" ? "page" : undefined}>Deploy</Link>
 			</nav>
 			<form className={`docs-header-search${slug === "search" ? " docs-header-search-hidden" : ""}`} role="search" onSubmit={(event) => { event.preventDefault(); navigate(`/docs/search${headerQuery.trim() ? `?q=${encodeURIComponent(headerQuery.trim().slice(0, 256))}` : ""}`); }}>
-				<input ref={searchRef} type="search" aria-label="Search documentation" placeholder="Search documentation (/)" maxLength={256} value={headerQuery} onChange={(event) => setHeaderQuery(event.target.value)} />
+				<PlainInput ref={searchRef} type="search" aria-label="Search documentation" placeholder="Search documentation (/)" maxLength={256} value={headerQuery} onChange={(event) => setHeaderQuery(event.target.value)} />
 			</form>
-			<Link className="docs-search-toggle docs-icon-button" to="/docs/search" aria-label="Search documentation"><Icon name="search" size={18} /></Link>
+			<Link className="docs-search-toggle docs-icon-button" to="/docs/search" aria-label="Search documentation"><Icon name="search" size={16} /></Link>
 			<a className="docs-github" href={repository} rel="noreferrer">GitHub</a>
-			<button className="docs-icon-button docs-theme" type="button" onClick={toggle} aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} theme`}><Icon name={theme === "dark" ? "sun" : "moon"} size={17} /></button>
-			<button className="docs-menu-toggle docs-icon-button" type="button" aria-label="Browse documentation" aria-expanded={menuOpen} aria-controls="docs-directory" onClick={() => setMenuOpen(!menuOpen)}><Icon name="sidebar" size={18} /></button>
+			<button className="docs-icon-button docs-theme" type="button" onClick={toggle} aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} theme`}><Icon name={theme === "dark" ? "sun" : "moon"} size={16} /></button>
+			<button className="docs-menu-toggle docs-icon-button" type="button" aria-label="Browse documentation" aria-expanded={menuOpen} aria-controls="docs-directory" onClick={() => setMenuOpen(!menuOpen)}><Icon name="sidebar" size={16} /></button>
 		</header>
 		<div className="docs-layout">
 			<aside id="docs-directory" className={`docs-directory${menuOpen ? " docs-directory-open" : ""}`} aria-label="Documentation navigation">

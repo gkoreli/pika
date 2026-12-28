@@ -72,7 +72,7 @@ function WorkspaceDialogShell(props: {
 		</div>
 	);
 	const errorEl = props.error && (
-		<p role="alert" data-workspace-dialog-error="" className={props.isForm ? "text-[12.5px] text-red" : "mt-3 text-[12.5px] text-red"}>
+		<p role="alert" data-workspace-dialog-error="" className={props.isForm ? "text-talk text-red" : "mt-3 text-talk text-red"}>
 			{props.error}
 		</p>
 	);
@@ -133,7 +133,7 @@ export function CreateWorkspaceDialog({ onCreate, onCancel }: { onCreate: (input
 			}}
 		>
 			<div>
-				<label htmlFor={nameId} className="block text-[12.5px] font-medium text-ink">
+				<label htmlFor={nameId} className="block text-ui font-medium text-ink">
 					Name
 				</label>
 				<Input
@@ -152,7 +152,7 @@ export function CreateWorkspaceDialog({ onCreate, onCancel }: { onCreate: (input
 				/>
 			</div>
 			<div>
-				<label htmlFor={slugId} className="block text-[12.5px] font-medium text-muted">
+				<label htmlFor={slugId} className="block text-ui font-medium text-muted">
 					Room slug <span className="font-normal text-subtle">(optional)</span>
 				</label>
 				<Input
@@ -165,10 +165,10 @@ export function CreateWorkspaceDialog({ onCreate, onCancel }: { onCreate: (input
 					placeholder="auth-refactor"
 					disabled={busy}
 					maxLength={48}
-					className="mt-1 font-mono text-[12.5px]"
+					className="mt-1 font-mono text-ui"
 					data-workspace-slug-input=""
 				/>
-				<p className="mt-1 text-[11.5px] text-subtle">
+				<p className="mt-1 text-meta text-subtle">
 					Creates a managed <code className="code-chip">#ws-{slug.trim() || "slug"}</code> Chatroom.
 				</p>
 			</div>
@@ -204,7 +204,7 @@ export function RenameWorkspaceDialog({ workspace, onRename, onCancel }: { works
 			}}
 		>
 			<div>
-				<label htmlFor={nameId} className="block text-[12.5px] font-medium text-ink">
+				<label htmlFor={nameId} className="block text-ui font-medium text-ink">
 					Name
 				</label>
 				<Input

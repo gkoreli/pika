@@ -216,7 +216,8 @@ describe("RFC-005 BrowserTab, DesktopTab, & WebRTC rtc.ts", () => {
 		const { rerender } = render(<RtcTransportBadge transport="p2p" />);
 		expect(screen.getByText("P2P")).toBeTruthy();
 		rerender(<RtcTransportBadge transport="relay" />);
-		expect(screen.getByText("TURN Relay")).toBeTruthy();
+		// A relayed connection works and calls nobody.
+		expect(screen.getByText("TURN Relay").className).not.toContain("yellow");
 
 		const { client } = await connectFakeClient({ nodeId: "n1" });
 		const session = new RtcSession({ channel: client.channel("n1")!, mintIceServers: mintStun, targets: [{ kind: "desktop" }] });

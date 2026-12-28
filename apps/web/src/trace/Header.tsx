@@ -17,8 +17,8 @@ export type SessionViewMode = "trajectory" | "transcript" | "agents";
 
 function Chip({ icon, children, title, className }: { icon: IconName; children: ReactNode; title?: string; className?: string }) {
 	return (
-		<span className={cx("inline-flex h-6 min-w-0 items-center gap-1.5 rounded-sm px-1.5 text-[12.5px] text-muted", className)} title={title}>
-			<Icon name={icon} size={13} className="shrink-0 opacity-80" />
+		<span className={cx("inline-flex h-6 min-w-0 items-center gap-1.5 rounded-sm px-1.5 text-meta text-muted", className)} title={title}>
+			<Icon name={icon} size={14} className="shrink-0 opacity-80" />
 			{children}
 		</span>
 	);
@@ -27,16 +27,16 @@ function Chip({ icon, children, title, className }: { icon: IconName; children: 
 function CopyPath({ path }: { path: string }) {
 	const { copied, copy } = useCopyFeedback();
 	return (
-		<span className="group inline-flex h-6 min-w-0 items-center gap-1.5 rounded-sm px-1.5 text-[12.5px] text-muted hover:bg-hover" title={path} data-cwd="">
-			<Icon name="terminal" size={13} className="shrink-0 opacity-80" />
-			<span className="mono truncate text-[12px] text-ink/80">{middleTruncate(path, 44)}</span>
+		<span className="group inline-flex h-6 min-w-0 items-center gap-1.5 rounded-sm px-1.5 text-meta text-muted hover:bg-hover" title={path} data-cwd="">
+			<Icon name="terminal" size={14} className="shrink-0 opacity-80" />
+			<span className="mono truncate text-meta text-ink/80">{middleTruncate(path, 44)}</span>
 			<button
 				type="button"
 				onClick={() => void copy(path)}
 				className="shrink-0 rounded-sm text-muted opacity-0 group-hover:opacity-100 hover:text-ink focus-visible:opacity-100"
 				aria-label="Copy the working directory"
 			>
-				<Icon name={copied ? "check" : "copy"} size={12} />
+				<Icon name={copied ? "check" : "copy"} size={14} />
 			</button>
 		</span>
 	);
@@ -76,12 +76,12 @@ function RepositoryLink({ url }: { url?: string }) {
 			href={repository.href}
 			target="_blank"
 			rel="noopener noreferrer"
-			className="inline-flex h-6 max-w-[260px] min-w-0 items-center gap-1.5 rounded-sm px-1.5 text-[12.5px] text-muted hover:bg-hover"
+			className="inline-flex h-6 max-w-[260px] min-w-0 items-center gap-1.5 rounded-sm px-1.5 text-meta text-muted hover:bg-hover"
 			title={repository.href}
 			aria-label={repository.github ? `Open ${repository.label} on GitHub` : `Open the repository ${repository.label}`}
 			data-repository=""
 		>
-			<Icon name={repository.github ? "github" : "external"} size={13} className="shrink-0 opacity-80" data-icon={repository.github ? "github" : "external"} />
+			<Icon name={repository.github ? "github" : "external"} size={14} className="shrink-0 opacity-80" data-icon={repository.github ? "github" : "external"} />
 			<span className="truncate text-ink/80">{repository.label}</span>
 		</a>
 	);
@@ -89,13 +89,13 @@ function RepositoryLink({ url }: { url?: string }) {
 
 export function Breadcrumb({ session }: { session?: SessionDetail }) {
 	return (
-		<nav className="inline-flex h-6 items-center gap-1 text-[12.5px] text-muted" aria-label="Breadcrumb">
+		<nav className="inline-flex h-6 items-center gap-1 text-meta text-muted" aria-label="Breadcrumb">
 			<Link to="/" className="rounded-sm px-1 hover:bg-hover hover:text-ink">
 				Sessions
 			</Link>
 			{session && (
 				<>
-					<span className="text-subtle/70">/</span>
+					<span className="text-subtle">/</span>
 					<Link to={`/?project=${encodeURIComponent(session.project)}`} className="rounded-sm px-1 font-medium text-ink/85 hover:bg-hover hover:text-ink">
 						{session.project}
 					</Link>
@@ -112,7 +112,7 @@ export function SessionChips({ session }: { session: SessionDetail }) {
 	return (
 		<div className="mt-1 -ml-1 flex min-w-0 flex-wrap items-center gap-x-0.5 gap-y-0.5" data-session-chips="">
 			<Breadcrumb session={session} />
-			<span aria-hidden="true" className="px-0.5 text-[12px] text-subtle/60 select-none">
+			<span aria-hidden="true" className="px-0.5 text-meta text-subtle select-none">
 				·
 			</span>
 			<Chip icon="device" title={session.device}>
@@ -128,18 +128,18 @@ export function SessionChips({ session }: { session: SessionDetail }) {
 				<span className="tnum">{formatDuration(session.durationMs)}</span>
 			</Chip>
 			{session.models.map((model) => (
-				<span key={model} className="mono mx-0.5 inline-flex h-5 items-center gap-1 rounded-sm bg-soft px-1.5 text-[11.5px] text-ink/85" title="Model">
+				<span key={model} className="mono mx-0.5 inline-flex h-5 items-center gap-1 rounded-sm bg-soft px-1.5 text-meta text-ink/85" title="Model">
 					{model}
-					<ModelMark model={model} size={12} />
+					<ModelMark model={model} size={14} />
 				</span>
 			))}
 			{session.parentSessionId && (
 				<Link
 					to={`/s/${encodeURIComponent(session.parentSessionId)}`}
-					className="inline-flex h-6 items-center gap-1.5 rounded-sm px-1.5 text-[12.5px] text-accent hover:bg-hover"
+					className="inline-flex h-6 items-center gap-1.5 rounded-sm px-1.5 text-meta text-accent hover:bg-hover"
 					title={link?.description ? `${what} · ${link.description}` : what}
 				>
-					<Icon name="parent" size={13} />
+					<Icon name="parent" size={14} />
 					Parent session
 					<span className="text-muted">· {what}</span>
 				</Link>
@@ -147,11 +147,11 @@ export function SessionChips({ session }: { session: SessionDetail }) {
 			{session.herderRunId && (
 				<Link
 					to={`/runs/${encodeURIComponent(session.herderRunId)}`}
-					className="inline-flex h-6 items-center gap-1.5 rounded-sm px-1.5 text-[12.5px] text-accent hover:bg-hover"
+					className="inline-flex h-6 items-center gap-1.5 rounded-sm px-1.5 text-meta text-accent hover:bg-hover"
 					title="Herder run"
 				>
-					<Icon name="herder" size={13} />
-					<span className="mono text-[12px]">{session.herderRunId}</span>
+					<Icon name="herder" size={14} />
+					<span className="mono text-meta">{session.herderRunId}</span>
 					{link?.herder?.task && <span className="text-muted">· step {link.herder.task}</span>}
 				</Link>
 			)}
@@ -188,19 +188,19 @@ function Tile({
 			data-kpi={kpi}
 			title={title}
 		>
-			<span className="shrink-0 text-[12px] text-muted">{label}</span>
+			<span className="shrink-0 text-meta text-muted">{label}</span>
 			<span
 				className={cx(
-					"tnum shrink-0 leading-none font-semibold tracking-[-0.015em] text-ink",
-					primary ? "text-[15.5px]" : "text-[13.5px]",
+					"tnum shrink-0 leading-none font-semibold text-ink",
+					primary ? "text-read" : "text-ui",
 				)}
 				data-kpi-value=""
 			>
 				{value}
 			</span>
-			{sub && <span className="tnum shrink-0 text-[11.5px] leading-none whitespace-nowrap text-subtle">{sub}</span>}
+			{sub && <span className="tnum shrink-0 text-meta leading-none whitespace-nowrap text-subtle">{sub}</span>}
 			{detail && (
-				<span className="tnum inline-flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11.5px] leading-none whitespace-nowrap text-subtle">
+				<span className="tnum inline-flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-meta leading-none whitespace-nowrap text-subtle">
 					{detail}
 				</span>
 			)}
@@ -231,7 +231,7 @@ function ContextBar({ latest, peak, compactions }: { latest: number; peak: numbe
 					record.tokensBefore ? <span key={record.seq} className="absolute -inset-y-[2px] w-[2px] -translate-x-1/2 bg-k-compaction" style={{ left: at(record.tokensBefore) }} /> : null,
 				)}
 			</span>
-			<span className="tnum flex justify-between text-[9px] leading-none text-subtle">
+			<span className="tnum flex justify-between text-meta leading-none text-subtle">
 				<span>0</span>
 				<span>{formatCount(peak)}</span>
 			</span>
@@ -262,14 +262,14 @@ function TokenDetail({ tokens }: { tokens: Tokens }) {
 			<span>({share !== undefined ? `${Math.round(share * 100)}% cached` : `${formatCount(tokens.output)} out`})</span>
 			<span
 				role="tooltip"
-				className="pointer-events-none absolute top-full left-0 z-30 mt-1.5 hidden w-[216px] rounded-md border border-line-strong bg-raised px-3 py-2 text-[12px] text-ink shadow-float group-hover:block"
+				className="pointer-events-none absolute top-full left-0 z-30 mt-1.5 hidden w-[216px] rounded-md border border-line-strong bg-raised px-3 py-2 text-meta text-ink shadow-float group-hover:block"
 				data-token-legend=""
 			>
 				{TOKEN_PARTS.map(([key, label, color]) => (
 					<span key={key} className="flex items-center gap-2 py-0.5">
 						<span className={cx("size-2 rounded-[2px]", color)} />
 						<span className="text-muted">{label}</span>
-						<span className="mono tnum ml-auto text-[11.5px] text-ink">{tokens[key].toLocaleString("en-US")}</span>
+						<span className="mono tnum ml-auto text-meta text-ink">{tokens[key].toLocaleString("en-US")}</span>
 					</span>
 				))}
 			</span>
@@ -286,7 +286,7 @@ function FamilyCounts({ counts }: { counts: Map<Family, number> }) {
 		<span className="inline-flex items-center gap-1.5" title={shown.map((f) => `${FAMILY_LABELS[f]}: ${counts.get(f)}`).join("\n")}>
 			{top.map((family) => (
 				<span key={family} className="inline-flex shrink-0 items-center gap-1">
-					<KindBullet family={family} size={12} />
+					<KindBullet family={family} size={14} />
 					{formatCount(counts.get(family) ?? 0)}
 				</span>
 			))}
@@ -305,10 +305,10 @@ function SubagentLinks({ items }: { items: ChildSession[] }) {
 					<Link
 						key={child.id}
 						to={`/s/${encodeURIComponent(child.id)}`}
-						className="inline-flex h-[20px] max-w-[104px] min-w-0 items-center gap-1 rounded-sm px-1 text-[12px] font-medium text-ink hover:bg-hover"
+						className="inline-flex h-5 max-w-[104px] min-w-0 items-center gap-1 rounded-sm px-1 text-meta font-medium text-ink hover:bg-hover"
 						title={`${type} · ${description}`}
 					>
-						{child.link?.kind !== "herder-step" && <KindBullet family="agent" size={13} />}
+						{child.link?.kind !== "herder-step" && <KindBullet family="agent" size={14} />}
 						<span className="min-w-0 truncate">{type}</span>
 					</Link>
 				);
@@ -318,7 +318,7 @@ function SubagentLinks({ items }: { items: ChildSession[] }) {
 					type="button"
 					onClick={() => setOpen(!open)}
 					aria-expanded={open}
-					className="inline-flex h-[18px] items-center rounded-sm px-1 text-[11px] text-muted hover:bg-hover hover:text-ink"
+					className="inline-flex h-5 items-center rounded-sm px-1 text-meta text-muted hover:bg-hover hover:text-ink"
 				>
 					+{items.length - shown.length}
 				</button>
@@ -331,7 +331,7 @@ function SubagentLinks({ items }: { items: ChildSession[] }) {
 							<Link
 								key={child.id}
 								to={`/s/${encodeURIComponent(child.id)}`}
-								className="flex min-w-0 items-center gap-2 rounded-sm px-2 py-1 text-[12.5px] hover:bg-hover"
+								className="flex min-w-0 items-center gap-2 rounded-sm px-2 py-1 text-meta hover:bg-hover"
 								title={child.title}
 							>
 								{child.link?.kind !== "herder-step" && <KindBullet family="agent" size={14} />}
@@ -367,7 +367,7 @@ export function KpiStrip({ session, trace, onOpenTree }: { session: SessionDetai
 	const children = session.children;
 	return (
 		<div
-			className="mt-2.5 -mx-6 flex min-h-[44px] flex-wrap items-center gap-x-4 gap-y-1.5 overflow-visible border-y border-line bg-sidebar/55 px-6 py-1.5"
+			className="mt-2.5 -mx-6 flex min-h-11 flex-wrap items-center gap-x-3 gap-y-1.5 overflow-visible border-y border-line bg-sidebar/55 px-6 py-1.5"
 			data-kpi-strip=""
 		>
 			<Tile kpi="cost" primary label="Cost" value={formatCost(session.cost)} sub={turns.length > 1 && session.cost > 0 ? `${formatCost(session.cost / turns.length)}/turn` : undefined} />
@@ -414,7 +414,7 @@ export function KpiStrip({ session, trace, onOpenTree }: { session: SessionDetai
 							{latest > 0 && latest < peak && <span>now {formatCount(latest)}</span>}
 							{compactions.length > 0 && (
 								<span className="inline-flex items-center gap-1">
-									<KindBullet family="compaction" size={12} />
+									<KindBullet family="compaction" size={14} />
 									{plural(compactions.length, "compaction")}
 								</span>
 							)}
@@ -425,7 +425,7 @@ export function KpiStrip({ session, trace, onOpenTree }: { session: SessionDetai
 			/>
 			{trace?.truncated && (
 				<span
-					className="inline-flex items-center text-[11px]"
+					className="inline-flex items-center text-meta"
 					data-trace-truncated=""
 					title="This trace payload was capped at the server response budget; switch to Transcript to inspect all entries."
 				>
@@ -445,7 +445,7 @@ export function ViewSwitch({ view, onChange, agents = false }: { view: SessionVi
 	];
 	return (
 		<div
-			className="inline-flex h-8 shrink-0 items-stretch gap-0.5 rounded-[5px] border border-line bg-soft p-0.5"
+			className="inline-flex h-7 shrink-0 items-stretch gap-0.5 rounded-sm border border-line bg-soft p-0.5"
 			role="radiogroup"
 			aria-label="View"
 			data-view-switch={view}
@@ -458,7 +458,7 @@ export function ViewSwitch({ view, onChange, agents = false }: { view: SessionVi
 					aria-checked={view === value}
 					onClick={() => onChange(value)}
 					className={cx(
-						"inline-flex items-center justify-center rounded-[4px] px-3 text-[13px] font-medium whitespace-nowrap transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-accent",
+						"inline-flex items-center justify-center rounded-xs px-3 text-ui font-medium whitespace-nowrap transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-[-2px] focus-visible:outline-blue-glyph",
 						view === value ? "bg-raised text-ink shadow-xs" : "text-muted hover:text-ink",
 					)}
 					data-view={value}

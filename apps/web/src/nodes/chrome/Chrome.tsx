@@ -1,52 +1,48 @@
 /**
- * Workspace v2 Inset-Sheet Top Strip (`docs/specs/DESIGN_SYSTEM.md`, `docs/specs/DESIGN.workspace.v2.md` §2.3).
+ * Workspace v2 Inset-Sheet Top Strip (`docs/specs/DESIGN_SYSTEM.md`, "Bar").
  *
  * Unified 44 px restrained Graphite top strip with clean vertical rhythm, borderless inline thread status,
  * harmonized `6 px` ghost controls, hairline `border-b border-line` separation, and a quiet Inspector activity dot.
  */
 
-import { ChevronDown, GitBranch, PanelLeft, PanelRight, Search, Terminal } from "lucide-react";
+import { ChevronDown, GitBranch, PanelRight, Search, Terminal } from "lucide-react";
 import type { ReactNode } from "react";
-import { UI_ICON_STROKE } from "../../components/icons";
+import { uiIcon } from "../../components/icons";
 import { cx } from "../../components/ui";
 import { actionShortcut } from "../keys";
 import type { MajorMode, ShellDomain } from "../workspace/majorMode";
-import { ModeArcSwitcher, type ModeActivityMap } from "./ModeArcSwitcher";
+import { ModeArcSwitcher, type ModeActivityMap, type SwitcherEntry } from "./ModeArcSwitcher";
+import { ShowSidebarButton, useTopBar } from "./SidebarColumn";
 import { tip } from "./Tooltips";
 
 /** Compact 28 px ghost toolbar button: neutral tonal hover/active fill, crisp 6 px radius. */
 export const BAR_BUTTON =
-	"relative inline-flex h-7 min-w-7 shrink-0 items-center justify-center gap-1.5 rounded-[6px] px-1.5 text-[12px] ws-ghost disabled:opacity-45 disabled:hover:bg-transparent";
-
-/** Crisp Lucide sidebar toggle glyph (`[◧]`), shared by the reveal button and sidebar collapse trigger. */
-export function SidebarGlyph({ open }: { open: boolean }) {
-	return <PanelLeft size={15} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className={cx("shrink-0", open && "text-ink")} />;
-}
+	"relative inline-flex h-7 min-w-7 shrink-0 items-center justify-center gap-1.5 rounded-sm px-1.5 text-ui ws-ghost disabled:opacity-45 disabled:hover:bg-transparent";
 
 function SearchGlyph() {
-	return <Search size={14} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className="shrink-0" />;
+	return <Search {...uiIcon(14)} className="shrink-0" />;
 }
 
 function HighlightsGlyph({ open = false }: { open?: boolean }) {
-	return <PanelRight size={15} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className={cx("shrink-0", open && "text-ink")} />;
+	return <PanelRight {...uiIcon(16)} className={cx("shrink-0", open && "text-ink")} />;
 }
 
 /** Crisp Lucide right-docked Companion Agent toggle glyph (`[◨]`). */
 export function CompanionGlyph({ open }: { open: boolean }) {
-	return <PanelRight size={15} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className={cx("shrink-0", open && "text-ink")} />;
+	return <PanelRight {...uiIcon(16)} className={cx("shrink-0", open && "text-ink")} />;
 }
 
 /** Crisp Lucide bottom terminal drawer toggle glyph (`[>_]`). */
 export function TerminalDrawerGlyph() {
-	return <Terminal size={14} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className="shrink-0" />;
+	return <Terminal {...uiIcon(14)} className="shrink-0" />;
 }
 
 function BranchGlyph() {
-	return <GitBranch size={13} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className="shrink-0" />;
+	return <GitBranch {...uiIcon(14)} className="shrink-0" />;
 }
 
 function ChevronDownGlyph() {
-	return <ChevronDown size={12} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className="shrink-0 opacity-65" />;
+	return <ChevronDown {...uiIcon(14)} className="shrink-0 opacity-65" />;
 }
 
 export interface WorkspacePlaceControl {
@@ -59,23 +55,18 @@ export interface WorkspacePlaceControl {
 }
 
 export interface WorkspaceTopStripProps {
-	/** Active far-left Activity Rail domain. */
+	/** The place that is shown. */
 	domain: ShellDomain;
 	/** Active Major Mode when `domain === "agents"`. */
 	majorMode: MajorMode;
-	onSelectMajorMode?: (mode: MajorMode) => void;
+	onSelectMajorMode?: (mode: SwitcherEntry) => void;
+	/** Lists `Documents` in the mode switcher. */
+	documentsEnabled?: boolean;
 	/** Live activity dots surfaced on `ModeArcSwitcher` resting pill & arc cards. */
 	modeActivity?: ModeActivityMap;
 	/** Controlled open state for `ModeArcSwitcher` (e.g. toggled via `mode.switcher` shortcut). */
 	modeSwitcherOpen?: boolean;
 	onModeSwitcherOpenChange?: (open: boolean) => void;
-	/** Whether the left sidebar is open. When false, shows the `[◧]` reveal trigger. */
-	sidebarOpen: boolean;
-	onToggleSidebar?: () => void;
-	/** Subtle attention dot shown on the reveal button when the left sidebar is closed. */
-	sidebarBadge?: ReactNode;
-	/** Enables macOS `hiddenInset` drag region (and left traffic-light clearance when sidebar is hidden). */
-	darwinDesktop?: boolean;
 	/** Quiet title on the left (active thread name, file name, or domain heading). */
 	title?: string;
 	/** Optional subtle runtime status indicator placed in the right-hand cluster before action controls. */
@@ -113,19 +104,18 @@ export interface WorkspaceTopStripProps {
 	overflowMenu?: ReactNode;
 	/** Optional quiet secondary metadata on the left after the place trigger. */
 	meta?: ReactNode;
+	/** Whether to render the left sidebar toggle button when the sidebar is closed (defaults to `true`). */
+	showSidebarButton?: boolean;
 }
 
 export function WorkspaceTopStrip({
 	domain,
 	majorMode,
 	onSelectMajorMode,
+	documentsEnabled = false,
 	modeActivity,
 	modeSwitcherOpen,
 	onModeSwitcherOpenChange,
-	sidebarOpen,
-	onToggleSidebar,
-	sidebarBadge,
-	darwinDesktop = false,
 	title,
 	statusBadge,
 	place,
@@ -138,9 +128,10 @@ export function WorkspaceTopStrip({
 	highlights,
 	overflowMenu,
 	meta,
+	showSidebarButton = true,
 }: WorkspaceTopStripProps) {
 	const borderless = (domain === "agents" && majorMode === "agent") || domain === "conversations";
-	const inShellTitlebar = darwinDesktop && !sidebarOpen;
+	const topBar = useTopBar();
 	const quickKeys = actionShortcut("quickOpen");
 	const highlightsKeys = actionShortcut("highlights.toggle");
 	const companionKeys = actionShortcut("companion.toggle");
@@ -152,39 +143,23 @@ export function WorkspaceTopStrip({
 	return (
 		<header
 			className={cx(
-				"flex h-11 shrink-0 items-center gap-1.5 pr-3.5",
-				inShellTitlebar
-					? "border-b border-transparent bg-transparent pl-7"
-					: "border-b border-line bg-[var(--ws-inset,var(--color-page))] pl-4",
+				"flex h-11 shrink-0 items-center gap-1.5 border-b border-line bg-[var(--ws-inset,var(--color-page))] pr-3.5 max-sm:gap-1 max-sm:px-1.5",
+				topBar.className ?? "pl-4",
 			)}
 			data-workspace-bar=""
 			data-borderless={borderless ? "true" : "false"}
-			data-shell-titlebar={inShellTitlebar ? "true" : undefined}
 			data-domain={domain}
 			data-major-mode-strip={domain === "agents" ? majorMode : undefined}
-			{...(darwinDesktop ? { "data-electron-drag": "" } : {})}
+			{...topBar.attrs}
 		>
 			<div className="flex min-w-0 flex-1 items-center gap-1.5" data-workspace-identity="">
-				{!sidebarOpen && onToggleSidebar && (
-					<button
-						type="button"
-						className={BAR_BUTTON}
-						aria-pressed={false}
-						aria-label="Show sidebar"
-						onClick={onToggleSidebar}
-						{...tip("Show sidebar", "sidebar.left")}
-						data-toggle-rail=""
-					>
-						<SidebarGlyph open={false} />
-						{sidebarBadge}
-					</button>
-				)}
+				{showSidebarButton && <ShowSidebarButton />}
 
 				{studioLeft ?? (
 					<>
 						{title && (
 							<span
-								className="min-w-0 truncate font-sans text-[14px] font-semibold tracking-[-0.014em] text-ink"
+								className="min-w-0 truncate font-sans text-ui font-semibold text-ink"
 								data-workspace-title=""
 							>
 								{title}
@@ -201,7 +176,7 @@ export function WorkspaceTopStrip({
 								aria-expanded={place.onOpen ? Boolean(place.open) : undefined}
 								onClick={(event) => place.onOpen?.(event.currentTarget)}
 								className={cx(
-									"inline-flex h-7 max-w-[260px] min-w-0 shrink items-center gap-1.5 rounded-[6px] px-2 text-[12px] ws-ghost disabled:opacity-60",
+									"inline-flex h-7 max-w-[260px] min-w-0 shrink items-center gap-1.5 rounded-sm px-2 text-ui ws-ghost disabled:opacity-60",
 									place.open && "bg-[var(--ws-active,var(--color-hover))] text-ink",
 								)}
 								{...tip(place.title ?? place.label)}
@@ -209,7 +184,7 @@ export function WorkspaceTopStrip({
 							>
 								<BranchGlyph />
 								<span className="min-w-0 truncate">{place.label}</span>
-								{place.detail && <span className="shrink-0 text-[12px] text-subtle max-md:hidden">{place.detail}</span>}
+								{place.detail && <span className="shrink-0 text-meta text-subtle max-md:hidden">{place.detail}</span>}
 								{place.onOpen && <ChevronDownGlyph />}
 							</button>
 						)}
@@ -223,7 +198,7 @@ export function WorkspaceTopStrip({
 				{statusBadge && (
 					<span
 						data-workspace-status-slot=""
-						className="mr-1 inline-flex h-7 shrink-0 items-center text-muted empty:hidden [&_[data-pane-badge]]:gap-1.5 [&_[data-pane-badge]]:font-sans [&_[data-pane-badge]]:text-[12px] [&_[data-pane-badge]]:font-medium [&_[data-pane-badge]]:leading-none"
+						className="mr-1 inline-flex h-7 shrink-0 items-center text-muted empty:hidden [&_[data-pane-badge]]:gap-1.5 [&_[data-pane-badge]]:font-sans [&_[data-pane-badge]]:text-meta [&_[data-pane-badge]]:font-medium [&_[data-pane-badge]]:leading-none"
 					>
 						{statusBadge}
 					</span>
@@ -274,7 +249,8 @@ export function WorkspaceTopStrip({
 						<ModeArcSwitcher
 							mode={majorMode}
 							onSelectMode={onSelectMajorMode}
-							className="rounded-[7px] border border-line bg-sidebar/70 px-2.5 hover:border-line-strong"
+							documents={documentsEnabled}
+							className="rounded-sm border border-line bg-sidebar/70 px-2.5 hover:border-line-strong"
 							{...(modeActivity ? { activity: modeActivity } : {})}
 							{...(modeSwitcherOpen !== undefined ? { open: modeSwitcherOpen } : {})}
 							{...(onModeSwitcherOpenChange ? { onOpenChange: onModeSwitcherOpenChange } : {})}
@@ -285,10 +261,10 @@ export function WorkspaceTopStrip({
 					</>
 				)}
 
-				{domain === "agents" && majorMode !== "agent" && companion && (
+				{(domain === "documents" || (domain === "agents" && majorMode !== "agent")) && companion && (
 					<button
 						type="button"
-						className={BAR_BUTTON}
+						className={cx(BAR_BUTTON, "max-sm:size-11")}
 						aria-pressed={companion.open}
 						aria-label={companion.open ? "Hide companion agent" : "Show companion agent"}
 						data-active={companion.open ? "true" : undefined}

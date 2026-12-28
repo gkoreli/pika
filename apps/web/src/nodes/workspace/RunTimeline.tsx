@@ -1,7 +1,7 @@
 import { AlertCircle, ChevronDown, ChevronRight, GitBranch, GitFork, Users } from "lucide-react";
 import { type ReactNode, useContext, useState } from "react";
 import { FileTypeIcon } from "../../components/FileTypeIcon";
-import { Icon } from "../../components/icons";
+import { Icon, UI_ICON_STROKE, uiIcon } from "../../components/icons";
 import { MarkdownFileOpenerContext } from "../../components/Markdown";
 import { cx } from "../../components/ui";
 import { useCopyFeedback } from "../../lib/clipboard";
@@ -11,6 +11,7 @@ import { formatSpan } from "../../trace/format";
 import { tip } from "../chrome/Tooltips";
 import type { SessionEntryRecord } from "../contract";
 import { StatusGlyph } from "./status";
+import { parseSurfaceContextPrefix } from "./surfaceContext";
 import {
 	type ApprovalResolutionItem,
 	type AssistantProseItem,
@@ -79,7 +80,7 @@ function extractStringArg(args: Record<string, unknown> | undefined, ...keys: st
 }
 
 function extractUserText(content: unknown): { text: string; imageCount: number } {
-	if (typeof content === "string") return { text: content, imageCount: 0 };
+	if (typeof content === "string") return { text: parseSurfaceContextPrefix(content).text, imageCount: 0 };
 	if (!Array.isArray(content)) return { text: "", imageCount: 0 };
 	const texts: string[] = [];
 	let imageCount = 0;
@@ -92,7 +93,7 @@ function extractUserText(content: unknown): { text: string; imageCount: number }
 			imageCount += 1;
 		}
 	}
-	return { text: texts.join("\n").trim(), imageCount };
+	return { text: parseSurfaceContextPrefix(texts.join("\n").trim()).text, imageCount };
 }
 
 /**
@@ -267,7 +268,7 @@ export function RunDirectiveHeader({
 	return (
 		<div
 			className={cx(
-				"group/directive relative flex items-start gap-2.5 rounded-[6px] border px-3 py-2 transition-colors",
+				"group/directive relative flex items-start gap-2.5 rounded-sm border px-3 py-2 transition-colors",
 				isLive
 					? "border-blue/35 bg-blue/[0.04]"
 					: railStyle === "spine"
@@ -278,27 +279,27 @@ export function RunDirectiveHeader({
 		>
 			<span
 				className={cx(
-					"mt-[3px] inline-flex h-[18px] shrink-0 items-center gap-1 rounded-[4px] border px-1.5 font-mono text-[11px] font-medium leading-none tnum",
+					"mt-[3px] inline-flex h-[18px] shrink-0 items-center gap-1 rounded-xs border px-1.5 font-mono text-meta font-medium leading-none tnum",
 					isLive
 						? "border-blue/35 bg-blue/10 text-blue"
 						: "border-line/80 bg-page text-muted",
 				)}
 			>
-				{isLive && <StatusGlyph mark="working" size={9} />}
+				{isLive && <StatusGlyph mark="working" size={14} />}
 				<span>#{runIndex}</span>
 			</span>
 
 			<div className="min-w-0 flex-1">
 				<p
 					className={cx(
-						"whitespace-pre-wrap break-words font-reading text-[14px] font-medium leading-[1.52] text-ink",
+						"whitespace-pre-wrap break-words font-reading text-read font-medium text-ink",
 						isLong && !expanded && "line-clamp-3",
 					)}
 				>
 					{text}
 				</p>
 				{(isLong || imageCount > 0) && (
-					<div className="mt-1 flex items-center gap-2.5 text-[11px] text-subtle">
+					<div className="mt-1 flex items-center gap-2.5 text-meta text-subtle">
 						{imageCount > 0 && <span>{imageCount} attachment{imageCount > 1 ? "s" : ""}</span>}
 						{isLong && (
 							<button
@@ -314,7 +315,7 @@ export function RunDirectiveHeader({
 			</div>
 
 			<div className="mt-0.5 flex shrink-0 items-center gap-1">
-				{timeLabel && <span className="font-mono text-[11px] text-subtle/80 tnum">{timeLabel}</span>}
+				{timeLabel && <span className="font-mono text-meta text-subtle tnum">{timeLabel}</span>}
 				<div className="flex items-center gap-0.5 opacity-0 transition-opacity duration-100 group-hover/directive:opacity-100 focus-within:opacity-100">
 					<button
 						type="button"
@@ -322,11 +323,11 @@ export function RunDirectiveHeader({
 						aria-label="Copy directive"
 						{...tip(copied ? "Copied" : "Copy directive")}
 						className={cx(
-							"inline-flex size-5 cursor-pointer items-center justify-center rounded-[4px] transition-colors hover:bg-hover",
+							"inline-flex size-5 cursor-pointer items-center justify-center rounded-xs transition-colors hover:bg-hover",
 							copied ? "text-green" : "text-subtle hover:text-ink",
 						)}
 					>
-						<Icon name={copied ? "check" : "copy"} size={12} />
+						<Icon name={copied ? "check" : "copy"} {...uiIcon(14)} />
 					</button>
 					{onFork && (
 						<button
@@ -334,9 +335,9 @@ export function RunDirectiveHeader({
 							onClick={onFork}
 							aria-label="Fork from directive"
 							{...tip("Fork from directive")}
-							className="inline-flex size-5 cursor-pointer items-center justify-center rounded-[4px] text-subtle transition-colors hover:bg-hover hover:text-ink"
+							className="inline-flex size-5 cursor-pointer items-center justify-center rounded-xs text-subtle transition-colors hover:bg-hover hover:text-ink"
 						>
-							<GitFork size={12} strokeWidth={1.6} absoluteStrokeWidth aria-hidden="true" />
+							<GitFork {...uiIcon(14)} />
 						</button>
 					)}
 				</div>
@@ -348,12 +349,17 @@ export function RunDirectiveHeader({
 export interface RunReceiptBarProps {
 	receipt: RunReceipt;
 	onOpenFile?: (path: string) => void;
+	/** In a docked conversation, which keeps its own smaller look. */
+	compact?: boolean;
 }
 
 /** Single-row schema-grounded fact strip: edited files, spawned workers, and factual tool errors only. */
-export function RunReceiptBar({ receipt, onOpenFile }: RunReceiptBarProps) {
+export function RunReceiptBar({ receipt, onOpenFile, compact = false }: RunReceiptBarProps) {
 	const [showAllFiles, setShowAllFiles] = useState(false);
 	const openMarkdownFile = useContext(MarkdownFileOpenerContext);
+
+	const small = compact ? "text-[11px]" : "text-meta";
+	const sign = compact ? { size: 11, strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true, "aria-hidden": true } : uiIcon(14);
 
 	if (!receipt.hasDeliverables) return null;
 
@@ -368,15 +374,15 @@ export function RunReceiptBar({ receipt, onOpenFile }: RunReceiptBarProps) {
 
 	return (
 		<div
-			className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 rounded-[6px] border border-line bg-sidebar/40 px-3 py-1.5 text-[12px]"
+			className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 rounded-sm border border-line bg-sidebar/40 px-3 py-1.5 text-meta"
 			data-run-receipt=""
 		>
 			{receipt.files.length > 0 && (
 				<div className="flex flex-wrap items-center gap-1.5">
-					<span className="inline-flex items-center gap-1 font-sans text-[11px] font-medium text-muted tnum">
+					<span className={cx("inline-flex items-center gap-1 font-sans font-medium text-muted tnum", small)}>
 						<span>{formatCount(receipt.files.length)} {receipt.files.length === 1 ? "file" : "files"}</span>
 						{(receipt.totalAdded > 0 || receipt.totalRemoved > 0) && (
-							<span className="inline-flex items-center gap-1 font-mono text-[11px]">
+							<span className={cx("inline-flex items-center gap-1 font-mono", small)}>
 								{receipt.totalAdded > 0 && <span className="text-green">+{receipt.totalAdded}</span>}
 								{receipt.totalRemoved > 0 && <span className="text-red">−{receipt.totalRemoved}</span>}
 							</span>
@@ -391,14 +397,16 @@ export function RunReceiptBar({ receipt, onOpenFile }: RunReceiptBarProps) {
 							title={file.displayPath}
 							data-receipt-file={file.displayPath}
 							className={cx(
-								"inline-flex h-[22px] max-w-[180px] items-center gap-1 rounded-[4px] border border-line/80 bg-page px-1.5 font-mono text-[11px] text-ink transition-colors",
+								"inline-flex max-w-[180px] items-center gap-1 rounded-xs border border-line/80 bg-page px-1.5 font-mono text-ink transition-colors",
+								small,
+								compact ? "h-[22px]" : "h-6",
 								canOpenFile ? "cursor-pointer hover:border-line-strong hover:bg-hover/60" : "cursor-default",
 							)}
 						>
-							<FileTypeIcon path={file.displayPath} size={12} />
+							<FileTypeIcon path={file.displayPath} size={compact ? 12 : 14} />
 							<span className="truncate">{file.basename}</span>
 							{(file.added > 0 || file.removed > 0) && (
-								<span className="shrink-0 text-[11px] text-subtle tnum">
+								<span className={cx("shrink-0 text-subtle tnum", small)}>
 									{file.added > 0 ? `+${file.added}` : ""}
 									{file.removed > 0 ? ` −${file.removed}` : ""}
 								</span>
@@ -409,7 +417,7 @@ export function RunReceiptBar({ receipt, onOpenFile }: RunReceiptBarProps) {
 						<button
 							type="button"
 							onClick={() => setShowAllFiles(true)}
-							className="inline-flex h-[22px] cursor-pointer items-center rounded-[4px] bg-code px-1.5 font-mono text-[11px] text-muted transition-colors hover:bg-hover hover:text-ink"
+							className={cx("inline-flex cursor-pointer items-center rounded-xs bg-code px-1.5 font-mono text-muted transition-colors hover:bg-hover hover:text-ink", small, compact ? "h-[22px]" : "h-6")}
 						>
 							+{hiddenFileCount}
 						</button>
@@ -420,17 +428,17 @@ export function RunReceiptBar({ receipt, onOpenFile }: RunReceiptBarProps) {
 			{(receipt.workerCount > 0 || receipt.errorCount > 0) && (
 				<div className="ml-auto flex shrink-0 items-center gap-2">
 					{receipt.workerCount > 0 && (
-						<span className="inline-flex items-center gap-1 font-sans text-[11px] text-muted tnum" data-receipt-workers="">
-							<Users size={11} strokeWidth={1.6} absoluteStrokeWidth className="text-subtle" aria-hidden="true" />
+						<span className={cx("inline-flex items-center gap-1 font-sans text-muted tnum", small)} data-receipt-workers="">
+							<Users {...sign} className="text-subtle" />
 							<span>{receipt.workerCount} {receipt.workerCount === 1 ? "worker" : "workers"}</span>
 						</span>
 					)}
 					{receipt.errorCount > 0 && (
 						<span
-							className="inline-flex h-[20px] items-center gap-1 rounded-[4px] bg-red-soft px-1.5 font-sans text-[11px] font-medium text-red tnum"
+							className={cx("inline-flex h-5 items-center gap-1 rounded-xs bg-red-soft px-1.5 font-sans font-medium text-red tnum", small)}
 							data-receipt-errors=""
 						>
-							<AlertCircle size={11} strokeWidth={1.7} absoluteStrokeWidth aria-hidden="true" />
+							<AlertCircle {...sign} />
 							<span>{receipt.errorCount} failed</span>
 						</span>
 					)}
@@ -480,12 +488,12 @@ export function RunCheckpointFooter({
 	return (
 		<div
 			className={cx(
-				"flex min-h-[26px] items-center justify-between gap-2 pt-1.5",
+				"flex min-h-7 items-center justify-between gap-2 pt-1.5",
 				railStyle === "clean" && "border-t border-line/65",
 			)}
 			data-run-checkpoint={entryId}
 		>
-			<div className="flex min-w-0 items-center gap-2 font-mono text-[11px] text-subtle/85 tnum">
+			<div className="flex min-w-0 items-center gap-2 font-mono text-meta text-subtle tnum">
 				<span className="inline-flex items-center gap-1.5">
 					<span className="size-1.5 rounded-full bg-line-strong" aria-hidden="true" />
 					<span>Run #{runIndex}</span>
@@ -503,9 +511,9 @@ export function RunCheckpointFooter({
 						onClick={() => onNavigateTree(entryId)}
 						{...tip("Switch or inspect session branches")}
 						data-run-branch-badge=""
-						className="inline-flex h-[18px] cursor-pointer items-center gap-1 rounded-[4px] bg-code px-1.5 font-sans text-[11px] font-medium text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-45"
+						className="inline-flex h-[18px] cursor-pointer items-center gap-1 rounded-xs bg-code px-1.5 font-sans text-meta font-medium text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-45"
 					>
-						<GitBranch size={10} strokeWidth={1.65} absoluteStrokeWidth aria-hidden="true" />
+						<GitBranch {...uiIcon(14)} />
 						<span>{branchCount} branches</span>
 					</button>
 				)}
@@ -528,11 +536,11 @@ export function RunCheckpointFooter({
 						{...tip(copied ? "Copied" : "Copy response")}
 						data-entry-copy={entryId}
 						className={cx(
-							"inline-flex size-6 cursor-pointer items-center justify-center rounded-[5px] transition-colors hover:bg-hover",
+							"inline-flex size-6 cursor-pointer items-center justify-center rounded-xs transition-colors hover:bg-hover",
 							copied ? "text-green" : "text-muted hover:text-ink",
 						)}
 					>
-						<Icon name={copied ? "check" : "copy"} size={13} />
+						<Icon name={copied ? "check" : "copy"} {...uiIcon(14)} />
 					</button>
 				)}
 				{onFork && (
@@ -543,9 +551,9 @@ export function RunCheckpointFooter({
 						aria-label="Fork from checkpoint"
 						{...tip("Fork from checkpoint")}
 						data-entry-fork={entryId}
-						className="inline-flex size-6 cursor-pointer items-center justify-center rounded-[5px] text-muted transition-colors hover:bg-hover hover:text-ink disabled:cursor-default disabled:opacity-35"
+						className="inline-flex size-6 cursor-pointer items-center justify-center rounded-xs text-muted transition-colors hover:bg-hover hover:text-ink disabled:cursor-default disabled:opacity-35"
 					>
-						<GitFork size={13} strokeWidth={1.55} absoluteStrokeWidth aria-hidden="true" />
+						<GitFork {...uiIcon(14)} />
 					</button>
 				)}
 				{onNavigateTree && (
@@ -556,9 +564,9 @@ export function RunCheckpointFooter({
 						aria-label="Navigate branch tree"
 						{...tip("Navigate branch tree")}
 						data-entry-navigate={entryId}
-						className="inline-flex size-6 cursor-pointer items-center justify-center rounded-[5px] text-muted transition-colors hover:bg-hover hover:text-ink disabled:cursor-default disabled:opacity-35"
+						className="inline-flex size-6 cursor-pointer items-center justify-center rounded-xs text-muted transition-colors hover:bg-hover hover:text-ink disabled:cursor-default disabled:opacity-35"
 					>
-						<GitBranch size={13} strokeWidth={1.55} absoluteStrokeWidth aria-hidden="true" />
+						<GitBranch {...uiIcon(14)} />
 					</button>
 				)}
 			</div>
@@ -616,8 +624,8 @@ export function RunSection({
 
 export function RunBranchIndicator({ expanded, label }: { expanded: boolean; label: string }) {
 	return (
-		<span className="inline-flex items-center gap-1 text-[11px] text-subtle">
-			{expanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+		<span className="inline-flex items-center gap-1 text-meta text-subtle">
+			{expanded ? <ChevronDown {...uiIcon(14)} /> : <ChevronRight {...uiIcon(14)} />}
 			<span>{label}</span>
 		</span>
 	);

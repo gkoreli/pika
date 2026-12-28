@@ -382,7 +382,7 @@ export function RunTimelinePreview() {
 						}
 						briefing={
 							run.assistants.length > 0 && (
-								<div className="space-y-2 font-reading text-[14px] leading-[1.65] text-ink">
+								<div className="space-y-2 font-reading text-ui text-ink">
 									{run.assistants.map((item) => (
 										<Markdown key={item.id} text={item.text} />
 									))}
@@ -437,8 +437,8 @@ export function RunTimelinePreview() {
 						/>
 					}
 					trace={
-						<div className="inline-flex items-center gap-2 py-0.5 text-[12px] text-subtle" data-run-live-trace="">
-							<StatusGlyph mark="working" size={11} />
+						<div className="inline-flex items-center gap-2 py-0.5 text-meta text-subtle" data-run-live-trace="">
+							<StatusGlyph mark="working" size={14} />
 							<span>Running 2 checks · verifying 390px mobile tap targets…</span>
 						</div>
 					}
@@ -464,9 +464,9 @@ export function RunTimelinePreview() {
 				}
 				if (item.kind === "assistant") {
 					return (
-						<div key={item.id} className="space-y-1.5 font-reading text-[14px] leading-[1.65] text-ink">
+						<div key={item.id} className="space-y-1.5 font-reading text-ui text-ink">
 							<Markdown text={item.text} />
-							<div className="flex items-center gap-3 pt-0.5 text-[11px] text-subtle">
+							<div className="flex items-center gap-3 pt-0.5 text-meta text-subtle">
 								<button type="button" onClick={() => setLastAction(`Legacy copy → ${item.id}`)} className="hover:text-ink">Copy</button>
 								<button type="button" onClick={() => setLastAction(`Legacy fork → ${item.id}`)} className="hover:text-ink">Fork here</button>
 								<button type="button" onClick={() => setLastAction(`Legacy branch → ${item.id}`)} className="hover:text-ink">Navigate branch</button>
@@ -480,7 +480,7 @@ export function RunTimelinePreview() {
 						: "把首页面板晃动、专利作者名高亮、Talks 地图和 /analytics 新功能一起修完，跑完验证后汇报结果并把需要我拍板的项列出来。";
 					return (
 						<div key={item.id} className="flex justify-end">
-							<div className="w-fit max-w-[82%] rounded-[10px] border border-line/70 bg-soft px-3 py-1.5 font-reading text-[14px] leading-[1.55] text-ink">
+							<div className="w-fit max-w-[82%] rounded-md border border-line/70 bg-soft px-3 py-1.5 font-reading text-ui text-ink">
 								<p className="whitespace-pre-wrap break-words">{text}</p>
 							</div>
 						</div>
@@ -496,12 +496,12 @@ export function RunTimelinePreview() {
 			<div className="flex min-h-0 flex-1 flex-col bg-page text-ink" data-run-timeline-preview="">
 				<div className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-line px-5">
 					<div className="flex min-w-0 items-center gap-3">
-						<h1 className="truncate text-[14px] font-semibold tracking-[-0.01em] text-ink">
+						<h1 className="truncate text-ui font-semibold text-ink">
 							Path 1 · Run Timeline Prototype
 						</h1>
 						{lastAction && (
 							<span
-								className="inline-flex shrink-0 items-center rounded-[4px] bg-soft px-2 py-0.5 font-mono text-[11px] text-blue"
+								className="inline-flex shrink-0 items-center rounded-xs bg-soft px-2 py-0.5 font-mono text-meta text-blue"
 								data-timeline-last-action=""
 							>
 								{lastAction}
@@ -509,7 +509,7 @@ export function RunTimelinePreview() {
 						)}
 					</div>
 					<div className="flex shrink-0 items-center gap-2">
-						<div className="inline-flex items-center gap-0.5 rounded-[6px] bg-sidebar p-0.5" role="group" aria-label="View mode">
+						<div className="inline-flex items-center gap-0.5 rounded-sm bg-sidebar p-0.5" role="group" aria-label="View mode">
 							{(
 								[
 									{ id: "timeline", label: "Run Timeline" },
@@ -524,7 +524,7 @@ export function RunTimelinePreview() {
 									aria-pressed={compareMode === m.id}
 									data-timeline-mode={m.id}
 									className={cx(
-										"inline-flex h-6 cursor-pointer items-center rounded-[4px] px-2 text-[11px] font-medium transition-colors",
+										"inline-flex h-6 cursor-pointer items-center rounded-xs px-2 text-meta font-medium transition-colors",
 										compareMode === m.id ? "bg-page text-ink" : "text-subtle hover:text-ink",
 									)}
 								>
@@ -536,19 +536,19 @@ export function RunTimelinePreview() {
 							<button
 								type="button"
 								onClick={() => setResolvedDecision(undefined)}
-								className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-[4px] bg-soft px-2 text-[11px] font-medium text-ink hover:bg-hover"
+								className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-xs bg-soft px-2 text-meta font-medium text-ink hover:bg-hover"
 							>
-								<Icon name="refresh" size={11} />
+								<Icon name="refresh" size={14} />
 								<span>Reset card</span>
 							</button>
 						)}
 					</div>
 				</div>
 
-				<div className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1.5 border-b border-line bg-sidebar/40 px-5 py-1.5 text-[11px]">
+				<div className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1.5 border-b border-line bg-sidebar/40 px-5 py-1.5 text-meta">
 					<div className="flex items-center gap-1.5">
 						<span className="font-medium text-subtle">Receipt</span>
-						<div className="inline-flex items-center gap-0.5 rounded-[6px] bg-sidebar p-0.5" role="group" aria-label="Receipt position">
+						<div className="inline-flex items-center gap-0.5 rounded-sm bg-sidebar p-0.5" role="group" aria-label="Receipt position">
 							{(
 								[
 									{ id: "above", label: "Above Briefing" },
@@ -562,7 +562,7 @@ export function RunTimelinePreview() {
 									aria-pressed={receiptPosition === opt.id}
 									data-timeline-receipt-pos={opt.id}
 									className={cx(
-										"inline-flex h-6 cursor-pointer items-center rounded-[4px] px-2 text-[11px] font-medium transition-colors",
+										"inline-flex h-6 cursor-pointer items-center rounded-xs px-2 text-meta font-medium transition-colors",
 										receiptPosition === opt.id ? "bg-page text-ink" : "text-subtle hover:text-ink",
 									)}
 								>
@@ -574,7 +574,7 @@ export function RunTimelinePreview() {
 
 					<div className="flex items-center gap-1.5">
 						<span className="font-medium text-subtle">Checkpoint icons</span>
-						<div className="inline-flex items-center gap-0.5 rounded-[6px] bg-sidebar p-0.5" role="group" aria-label="Checkpoint action visibility">
+						<div className="inline-flex items-center gap-0.5 rounded-sm bg-sidebar p-0.5" role="group" aria-label="Checkpoint action visibility">
 							{(
 								[
 									{ id: "subtle", label: "Subtle Always" },
@@ -588,7 +588,7 @@ export function RunTimelinePreview() {
 									aria-pressed={actionVisibility === opt.id}
 									data-timeline-actions-vis={opt.id}
 									className={cx(
-										"inline-flex h-6 cursor-pointer items-center rounded-[4px] px-2 text-[11px] font-medium transition-colors",
+										"inline-flex h-6 cursor-pointer items-center rounded-xs px-2 text-meta font-medium transition-colors",
 										actionVisibility === opt.id ? "bg-page text-ink" : "text-subtle hover:text-ink",
 									)}
 								>
@@ -600,7 +600,7 @@ export function RunTimelinePreview() {
 
 					<div className="flex items-center gap-1.5">
 						<span className="font-medium text-subtle">Structure</span>
-						<div className="inline-flex items-center gap-0.5 rounded-[6px] bg-sidebar p-0.5" role="group" aria-label="Run rail style">
+						<div className="inline-flex items-center gap-0.5 rounded-sm bg-sidebar p-0.5" role="group" aria-label="Run rail style">
 							{(
 								[
 									{ id: "spine", label: "Left Spine" },
@@ -614,7 +614,7 @@ export function RunTimelinePreview() {
 									aria-pressed={railStyle === opt.id}
 									data-timeline-rail={opt.id}
 									className={cx(
-										"inline-flex h-6 cursor-pointer items-center rounded-[4px] px-2 text-[11px] font-medium transition-colors",
+										"inline-flex h-6 cursor-pointer items-center rounded-xs px-2 text-meta font-medium transition-colors",
 										railStyle === opt.id ? "bg-page text-ink" : "text-subtle hover:text-ink",
 									)}
 								>
@@ -630,7 +630,7 @@ export function RunTimelinePreview() {
 						aria-pressed={showLiveRun}
 						data-timeline-live-toggle=""
 						className={cx(
-							"ml-auto inline-flex h-6 cursor-pointer items-center gap-1.5 rounded-[6px] px-2 text-[11px] font-medium transition-colors",
+							"ml-auto inline-flex h-6 cursor-pointer items-center gap-1.5 rounded-sm px-2 text-meta font-medium transition-colors",
 							showLiveRun ? "bg-blue/10 text-blue" : "bg-sidebar text-subtle hover:text-ink",
 						)}
 					>
@@ -642,17 +642,17 @@ export function RunTimelinePreview() {
 				<div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
 					{compareMode === "compare" ? (
 						<div className="mx-auto grid max-w-[1440px] grid-cols-1 gap-6 lg:grid-cols-2">
-							<section className="flex min-w-0 flex-col overflow-hidden rounded-[6px] border border-line bg-page">
-								<header className="flex min-h-[34px] items-center gap-2 border-b border-line bg-sidebar/70 px-3.5 py-1.5">
-									<span className="rounded-[4px] bg-code px-1.5 py-0.5 font-mono text-[11px] text-subtle">Before</span>
-									<span className="text-[12px] font-medium text-muted">Current Chat Bubbles + Floating Text Links</span>
+							<section className="flex min-w-0 flex-col overflow-hidden rounded-sm border border-line bg-page">
+								<header className="flex min-h-7 items-center gap-2 border-b border-line bg-sidebar/70 px-3.5 py-1.5">
+									<span className="rounded-xs bg-code px-1.5 py-0.5 font-mono text-meta text-subtle">Before</span>
+									<span className="text-meta font-medium text-muted">Current Chat Bubbles + Floating Text Links</span>
 								</header>
 								<div className="p-5">{renderCurrentChatColumn()}</div>
 							</section>
-							<section className="flex min-w-0 flex-col overflow-hidden rounded-[6px] border border-line bg-page">
-								<header className="flex min-h-[34px] items-center gap-2 border-b border-line bg-sidebar/70 px-3.5 py-1.5">
-									<span className="rounded-[4px] bg-green-soft px-1.5 py-0.5 font-mono text-[11px] font-medium text-green">After</span>
-									<span className="text-[12px] font-medium text-ink">Path 1 · Run Timeline (Directive + Receipt + Checkpoint)</span>
+							<section className="flex min-w-0 flex-col overflow-hidden rounded-sm border border-line bg-page">
+								<header className="flex min-h-7 items-center gap-2 border-b border-line bg-sidebar/70 px-3.5 py-1.5">
+									<span className="rounded-xs bg-green-soft px-1.5 py-0.5 font-mono text-meta font-medium text-green">After</span>
+									<span className="text-meta font-medium text-ink">Path 1 · Run Timeline (Directive + Receipt + Checkpoint)</span>
 								</header>
 								<div className="p-5">{renderTimelineColumn()}</div>
 							</section>

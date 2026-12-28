@@ -44,7 +44,7 @@ function MenuHost({ items }: { items?: (ran: (id: string) => void) => MenuEntry[
 	);
 }
 
-function TooltipHost({ label, command, withRoot, ariaLabel, text }: { label: string; command?: "help"; withRoot?: boolean; ariaLabel?: string; text: string }) {
+function TooltipHost({ label, command, withRoot, ariaLabel, text }: { label: string | undefined; command?: "help"; withRoot?: boolean; ariaLabel?: string; text: string }) {
 	const [root, setRoot] = useState<HTMLDivElement | null>(null);
 	return <div ref={setRoot} {...(withRoot ? WORKSPACE_ROOT : {})}><button type="button" aria-label={ariaLabel} {...tip(label, command)}>{text}</button><WorkspaceTooltips root={root} /></div>;
 }
@@ -211,6 +211,8 @@ describe("Workspace's tooltips", () => {
 			expect(q("[data-tooltip]")).toBeNull();
 			act(() => vi.advanceTimersByTime(400));
 			const bubble = q("[data-tooltip]");
+			// Nothing of it takes a press that is meant for what lies below.
+			expect(bubble!.parentElement!.className).toContain("pointer-events-none");
 			expect([bubble?.textContent?.startsWith("Keyboard shortcuts"), Boolean(bubble?.querySelector("kbd")?.textContent), bubble?.getAttribute("aria-hidden")]).toEqual([true, true, "true"]);
 			fireEvent.pointerDown(button);
 		} else {
@@ -219,5 +221,28 @@ describe("Workspace's tooltips", () => {
 			act(() => vi.advanceTimersByTime(1000));
 		}
 		expect(q("[data-tooltip]")).toBeNull();
+	});
+
+	it("updates when data-tip changes and hides when data-tip is removed or the control unmounts", async () => {
+		vi.useFakeTimers();
+		try {
+			const view = render(<TooltipHost label="Offline: 3 edits" text="Offline" />);
+			const button = screen.getByRole("button");
+			fireEvent.pointerOver(button, { pointerType: "mouse" });
+			act(() => vi.advanceTimersByTime(700));
+			expect(q("[data-tooltip]")?.textContent).toBe("Offline: 3 edits");
+
+			await act(async () => {
+				view.rerender(<TooltipHost label="Saving: 1 edit" text="Saving" />);
+			});
+			expect(q("[data-tooltip]")?.textContent).toBe("Saving: 1 edit");
+
+			await act(async () => {
+				view.rerender(<TooltipHost label={undefined} text="Saved" />);
+			});
+			expect(q("[data-tooltip]")).toBeNull();
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });

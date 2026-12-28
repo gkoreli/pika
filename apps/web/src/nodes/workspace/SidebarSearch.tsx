@@ -1,6 +1,7 @@
 import { Search } from "lucide-react";
 import type { RefObject } from "react";
-import { UI_ICON_STROKE } from "../../components/icons";
+import { PlainInput } from "../../components/PlainField";
+import { uiIcon } from "../../components/icons";
 
 export interface SidebarSearchProps {
 	inputRef: RefObject<HTMLInputElement | null>;
@@ -36,16 +37,13 @@ export function SidebarSearch({
 		<div className="shrink-0 px-2 pb-1.5">
 			<div className="relative flex items-center">
 				<Search
-					size={14}
-					strokeWidth={UI_ICON_STROKE}
-					absoluteStrokeWidth
+					{...uiIcon(14)}
 					className="pointer-events-none absolute left-2.5 text-subtle"
-					aria-hidden="true"
 				/>
-				<input
+				<PlainInput
 					ref={inputRef}
 					type="search"
-					className="h-[28px] w-full rounded-[4px] border border-[var(--ws-line-strong,var(--color-line-strong))] bg-[var(--ws-inset,var(--color-page))] pr-2.5 pl-8 text-[13px] text-ink outline-none placeholder:text-subtle focus-visible:border-accent"
+					className="h-7 w-full rounded-xs border border-[var(--ws-line-strong,var(--color-line-strong))] bg-[var(--ws-inset,var(--color-page))] pr-2.5 pl-8 text-ui text-ink outline-none placeholder:text-subtle focus-visible:border-blue-glyph"
 					placeholder={placeholder}
 					aria-label={ariaLabel}
 					value={value}

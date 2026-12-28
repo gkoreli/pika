@@ -2,6 +2,7 @@ import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router";
 import { FilterChip, MenuOption, optionLabel, plainOptions } from "../components/FilterChip";
+import { PlainInput } from "../components/PlainField";
 import { Icon, type IconName } from "../components/icons";
 import { Keycap } from "../components/Keycap";
 import { PikaLink as Link } from "../components/PikaLink";
@@ -45,7 +46,7 @@ export function Snippet({ text }: { text: string }) {
 		<span className="[overflow-wrap:anywhere] whitespace-pre-wrap" data-snippet="">
 			{parts.map((part, index) =>
 				part.mark ? (
-					<mark key={index} className="rounded-[2px] bg-yellow-soft px-0.5 font-medium text-ink">
+					<mark key={index} className="rounded-xs bg-(--selection) px-0.5 font-medium text-ink">
 						{part.text}
 					</mark>
 				) : (
@@ -243,9 +244,9 @@ export function SearchPage() {
 	return (
 		<Page className="pb-24">
 			<PageTitle>Search</PageTitle>
-			<label className="mt-5 flex h-10 items-center gap-2.5 rounded-md border border-line-strong bg-raised px-3.5 transition-colors duration-150 focus-within:border-accent">
+			<label className="mt-5 flex h-11 items-center gap-2.5 rounded-md border border-line-strong bg-raised px-3.5 transition-colors duration-150 focus-within:border-blue-glyph">
 				<Icon name="search" className="shrink-0 text-muted" />
-				<input
+				<PlainInput
 					ref={inputRef}
 					type="search"
 					value={input}
@@ -253,7 +254,7 @@ export function SearchPage() {
 					onChange={(event) => setInput(event.target.value)}
 					placeholder="Search prompts, answers, and tool calls"
 					aria-label="Search"
-					className="min-w-0 flex-1 bg-transparent text-[13.5px] text-ink outline-none placeholder:text-subtle"
+					className="min-w-0 flex-1 bg-transparent text-ui text-ink outline-none placeholder:text-subtle"
 				/>
 				<Keycap token="/" tone="subtle" />
 			</label>
@@ -279,13 +280,13 @@ export function SearchPage() {
 						<section key={item.sessionId} className="mt-5 first:mt-2" data-result-group={item.sessionId}>
 							<Link
 								to={`/s/${encodeURIComponent(item.sessionId)}`}
-								className="flex min-w-0 items-baseline gap-2 border-b border-line px-1.5 pb-1 text-[14px] hover:bg-hover"
+								className="flex min-w-0 items-baseline gap-2 border-b border-line px-1.5 pb-1 text-ui hover:bg-hover"
 							>
 								<span className="min-w-0 truncate font-medium">{item.sessionTitle || "Untitled session"}</span>
-								<span className="mono shrink-0 text-[11.5px] text-muted" aria-hidden="true">
+								<span className="mono shrink-0 text-meta text-muted" aria-hidden="true">
 									{item.sessionId.slice(0, 8)}
 								</span>
-								<span className="tnum ml-auto shrink-0 text-[12px] text-muted" data-matches="">
+								<span className="tnum ml-auto shrink-0 text-meta text-muted" data-matches="">
 									{item.matches} {item.matches === 1 ? "match" : "matches"}
 								</span>
 							</Link>
@@ -296,7 +297,7 @@ export function SearchPage() {
 										<Link
 											key={hitKey(hit)}
 											to={hitLink(hit)}
-											className="flex gap-3 border-b border-line px-1.5 py-1 text-[13px] leading-5 hover:bg-hover"
+											className="flex gap-3 border-b border-line px-1.5 py-1 text-ui hover:bg-hover"
 											data-hit={hit.seq}
 											data-kind={hit.kind}
 										>
@@ -305,7 +306,7 @@ export function SearchPage() {
 											<span className="min-w-0 flex-1">
 												<Snippet text={hit.snippet} />
 											</span>
-											<span className="tnum shrink-0 text-[12px] text-muted">{formatRelative(hit.at)}</span>
+											<span className="tnum shrink-0 text-meta text-muted">{formatRelative(hit.at)}</span>
 										</Link>
 									);
 								})}
@@ -326,7 +327,7 @@ export function SearchPage() {
 						</button>
 					) : (
 						groups.length === SESSION_LIMIT && (
-							<p className="mt-4 px-1.5 text-[12px] text-muted">
+							<p className="mt-4 px-1.5 text-meta text-muted">
 								Showing the {SESSION_LIMIT} most {sort === "relevance" ? "relevant" : "recent"} sessions. Add words or a filter to narrow the search
 								{sort === "newest" && (
 									<>
@@ -353,7 +354,7 @@ export function SearchPage() {
 							<Link
 								key={hitKey(hit)}
 								to={hitLink(hit)}
-								className="flex gap-3 border-b border-line px-1.5 py-1.5 text-[13px] leading-5 hover:bg-hover"
+								className="flex gap-3 border-b border-line px-1.5 py-1.5 text-ui hover:bg-hover"
 								data-result-entry={`${hit.sessionId}:${hit.seq}`}
 								data-hit={hit.seq}
 								data-kind={hit.kind}
@@ -363,7 +364,7 @@ export function SearchPage() {
 								<span className="min-w-0 flex-1">
 									<span className="flex min-w-0 items-baseline gap-2">
 										<span className="min-w-0 truncate font-medium text-ink">{hit.sessionTitle || "Untitled session"}</span>
-										<span className="mono shrink-0 text-[11.5px] text-muted" aria-hidden="true">
+										<span className="mono shrink-0 text-meta text-muted" aria-hidden="true">
 											{hit.sessionId.slice(0, 8)}
 										</span>
 									</span>
@@ -371,7 +372,7 @@ export function SearchPage() {
 										<Snippet text={hit.snippet} />
 									</span>
 								</span>
-								<span className="tnum shrink-0 text-[12px] text-muted">{formatRelative(hit.at)}</span>
+								<span className="tnum shrink-0 text-meta text-muted">{formatRelative(hit.at)}</span>
 							</Link>
 						);
 					})}
@@ -390,7 +391,7 @@ export function SearchPage() {
 					) : (
 						sort === "relevance" &&
 						entries.length === ENTRY_LIMIT && (
-							<p className="mt-4 px-1.5 text-[12px] text-muted">
+							<p className="mt-4 px-1.5 text-meta text-muted">
 								Showing the {ENTRY_LIMIT} most relevant matches. Add words or a filter to narrow the search.
 							</p>
 						)

@@ -332,7 +332,7 @@ export function MagpieSettingsSection({
 	if (query.isPending) {
 		return (
 			<section aria-labelledby="magpie-settings-title" data-magpie-settings="">
-				<h2 id="magpie-settings-title" className="text-[14px] font-semibold text-ink">
+				<h2 id="magpie-settings-title" className="text-ui font-semibold text-ink">
 					Magpie Gateway
 				</h2>
 				<div className="mt-3">
@@ -345,7 +345,7 @@ export function MagpieSettingsSection({
 	if (query.isError || !data) {
 		return (
 			<section aria-labelledby="magpie-settings-title" data-magpie-settings="">
-				<h2 id="magpie-settings-title" className="text-[14px] font-semibold text-ink">
+				<h2 id="magpie-settings-title" className="text-ui font-semibold text-ink">
 					Magpie Gateway
 				</h2>
 				<div className="mt-3">
@@ -363,7 +363,7 @@ export function MagpieSettingsSection({
 		<section aria-labelledby="magpie-settings-title" data-magpie-settings="">
 			<div className="flex flex-wrap items-center justify-between gap-2">
 				<div className="flex flex-wrap items-center gap-2">
-					<h2 id="magpie-settings-title" className="text-[14px] font-semibold text-ink">
+					<h2 id="magpie-settings-title" className="text-ui font-semibold text-ink">
 						Magpie Gateway
 					</h2>
 					{!data.vaultConfigured ? (
@@ -391,10 +391,10 @@ export function MagpieSettingsSection({
 				<div className="flex items-center gap-2">
 					{data.configured && (
 						<span
-							className="inline-flex items-center gap-1 text-[11px] text-subtle tnum"
+							className="inline-flex items-center gap-1 text-meta text-subtle tnum"
 							title={`AES-256-GCM encrypted vault · rev #${data.revision}`}
 						>
-							<Icon name="lock" size={12} />
+							<Icon name="lock" size={14} />
 							<span>rev #{data.revision}</span>
 						</span>
 					)}
@@ -408,14 +408,14 @@ export function MagpieSettingsSection({
 						title={query.isFetching ? "Refreshing…" : "Refresh sync status"}
 						aria-label="Refresh status"
 						data-magpie-refresh=""
-						className="inline-flex size-6 items-center justify-center rounded-[4px] text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink disabled:opacity-50"
+						className="inline-flex size-6 items-center justify-center rounded-xs text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink disabled:opacity-50"
 					>
-						<Icon name="refresh" size={13} />
+						<Icon name="refresh" size={14} />
 					</button>
 				</div>
 			</div>
 
-			<p className="mt-1 text-[12px] text-muted">
+			<p className="mt-1 text-meta text-muted">
 				{cloudEnabled
 					? "Configure once for both your nodes and Cloud Conversations. A public HTTPS URL with an API key powers Cloud Conversations automatically; API keys are encrypted at rest with AES-256-GCM."
 					: "Configure once for your fleet. API keys are encrypted at rest with AES-256-GCM and synced automatically to online, reconnecting, and newly paired nodes."}
@@ -424,7 +424,7 @@ export function MagpieSettingsSection({
 			{cloudEnabled && data.legacyCloudBaseUrl && !data.configured && (
 				<div className="mt-3" data-magpie-legacy-cloud-notice="">
 					<Callout tone="neutral" title="Legacy Cloud Magpie active">
-						<p className="text-[12px]">
+						<p className="text-meta">
 							Cloud Conversations currently uses <code className="code-chip">{data.legacyCloudBaseUrl}</code>. Save your gateway URL and API
 							key below to unify both nodes and Cloud Conversations.
 						</p>
@@ -433,7 +433,7 @@ export function MagpieSettingsSection({
 			)}
 
 			{cloudEnabled && data.configured && !cloudReady && cloudIssue && (
-				<p className="mt-2 text-[12px] text-muted" data-magpie-cloud-hint="">
+				<p className="mt-2 text-meta text-muted" data-magpie-cloud-hint="">
 					Cloud Conversations require a public <code className="code-chip">https://</code> URL (port 443) and API key ({cloudIssue})
 				</p>
 			)}
@@ -441,7 +441,7 @@ export function MagpieSettingsSection({
 			{!data.vaultConfigured && (
 				<div className="mt-3">
 					<Callout tone="yellow" title="PIKA_VAULT_KEY is not configured on the server">
-						<p className="text-[12px]">
+						<p className="text-meta">
 							Set the <code className="code-chip">PIKA_VAULT_KEY</code> Worker secret (or server env var) to encrypt and sync API keys.
 							Local loopback gateways without an API key can still be saved.
 						</p>
@@ -479,7 +479,7 @@ export function MagpieSettingsSection({
 								const err = firstFieldError(field.state.meta.errors);
 								return (
 									<div className="min-w-0">
-										<label htmlFor={urlInputId} className="mb-1 block text-[12px] font-medium text-ink">
+										<label htmlFor={urlInputId} className="mb-1 block text-meta font-medium text-ink">
 											Default Gateway URL
 										</label>
 										<Input
@@ -498,7 +498,7 @@ export function MagpieSettingsSection({
 										{err ? (
 											<FormError className="mt-1">{err}</FormError>
 										) : (
-											<p className="mt-1 text-[11px] text-subtle">
+											<p className="mt-1 text-meta text-subtle">
 												Origin only (trailing <code className="font-mono">/v1</code> is stripped automatically).
 											</p>
 										)}
@@ -512,7 +512,7 @@ export function MagpieSettingsSection({
 								const err = firstFieldError(field.state.meta.errors);
 								return (
 									<div className="min-w-0">
-										<label htmlFor={keyInputId} className="mb-1 block text-[12px] font-medium text-ink">
+										<label htmlFor={keyInputId} className="mb-1 block text-meta font-medium text-ink">
 											API Key
 										</label>
 										<div className="relative flex items-center">
@@ -547,16 +547,16 @@ export function MagpieSettingsSection({
 													title={clearApiKeyValue ? "Keep saved key" : `Clear saved key (${data.keyHint ?? "••••"})`}
 													aria-label={clearApiKeyValue ? "Keep saved key" : `Clear saved (${data.keyHint ?? "••••"})`}
 													data-magpie-clear-key-toggle=""
-													className="absolute right-0.5 inline-flex size-6 items-center justify-center rounded-[4px] text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink disabled:opacity-50"
+													className="absolute right-0.5 inline-flex size-6 items-center justify-center rounded-xs text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink disabled:opacity-50"
 												>
-													<Icon name={clearApiKeyValue ? "rotateCcw" : "close"} size={12} />
+													<Icon name={clearApiKeyValue ? "rotateCcw" : "close"} size={14} />
 												</button>
 											)}
 										</div>
 										{err ? (
 											<FormError className="mt-1">{err}</FormError>
 										) : (
-											<p className="mt-1 text-[11px] text-subtle">
+											<p className="mt-1 text-meta text-subtle">
 												{data.hasApiKey && !clearApiKeyValue
 													? `Saved (${data.keyHint ?? "••••"}) · write-only from browser.`
 													: "Write-only from browser — plaintext is never returned after saving."}
@@ -576,14 +576,14 @@ export function MagpieSettingsSection({
 						onClick={() => setOverridesOpen((open) => !open)}
 						aria-expanded={overridesOpen}
 						data-magpie-overrides-toggle=""
-						className="-mx-1 flex h-7 w-[calc(100%+8px)] items-center justify-between gap-2 rounded-[4px] px-1 text-left transition-colors duration-[120ms] hover:bg-hover"
+						className="-mx-1 flex h-7 w-[calc(100%+8px)] items-center justify-between gap-2 rounded-xs px-1 text-left transition-colors duration-[120ms] hover:bg-hover"
 					>
-						<span className="flex items-center gap-1.5 text-[12px] font-medium text-ink">
-							<Icon name={overridesOpen ? "chevronDown" : "chevronRight"} size={13} className="text-muted" />
+						<span className="flex items-center gap-1.5 text-meta font-medium text-ink">
+							<Icon name={overridesOpen ? "chevronDown" : "chevronRight"} size={14} className="text-muted" />
 							<span>Per-node URL overrides</span>
 							{activeOverridesCount > 0 && <Pill tone="neutral">{activeOverridesCount}</Pill>}
 						</span>
-						<span className="hidden text-[11px] text-subtle sm:inline">Optional loopback or LAN gateway per node</span>
+						<span className="hidden text-meta text-subtle sm:inline">Optional loopback or LAN gateway per node</span>
 					</button>
 
 					{overridesOpen && (
@@ -591,7 +591,7 @@ export function MagpieSettingsSection({
 							{(field) => (
 								<div className="mt-2.5 pl-5" data-magpie-nodes-table="">
 									{magpieNodes.length === 0 ? (
-										<p className="py-1 text-[12px] text-muted" data-magpie-no-nodes="">
+										<p className="py-1 text-meta text-muted" data-magpie-no-nodes="">
 											No nodes paired yet. Once saved, settings will sync automatically to any node you join.
 										</p>
 									) : (
@@ -618,7 +618,7 @@ export function MagpieSettingsSection({
 																	className={cx("size-1.5 shrink-0 rounded-full", node.online ? "bg-green" : "bg-subtle/45")}
 																	title={node.online ? "Online" : "Offline"}
 																/>
-																<span className="min-w-0 truncate text-[12px] font-medium text-ink">{node.name}</span>
+																<span className="min-w-0 truncate text-meta font-medium text-ink">{node.name}</span>
 															</div>
 
 															<Input
@@ -639,24 +639,24 @@ export function MagpieSettingsSection({
 															/>
 
 															<div
-																className="flex items-center gap-1 text-[11px] tnum sm:justify-end"
+																className="flex items-center gap-1 text-meta tnum sm:justify-end"
 																data-magpie-node-status={node.nodeId}
 																title={statusTitle}
 																aria-label={statusTitle}
 															>
 																{node.error ? (
 																	<span className="inline-flex items-center gap-1 truncate text-red">
-																		<Icon name="alert" size={12} />
+																		<Icon name="alert" size={14} />
 																		<span className="truncate">Error</span>
 																	</span>
 																) : isSyncedCurrent ? (
 																	<span className="inline-flex items-center gap-1 text-green">
-																		<Icon name="checkCircle" size={12} />
+																		<Icon name="checkCircle" size={14} />
 																		<span>{node.modelCount ?? "OK"}</span>
 																	</span>
 																) : data.configured ? (
 																	<span className={cx("inline-flex items-center gap-1", node.online ? "text-muted" : "text-subtle")}>
-																		<Icon name="clock" size={12} />
+																		<Icon name="clock" size={14} />
 																		<span>{node.online ? "Syncing" : "Pending"}</span>
 																	</span>
 																) : (
@@ -678,8 +678,8 @@ export function MagpieSettingsSection({
 
 				{/* Footer row: online node summary + disconnect (and inline save when dirty or untouched) */}
 				<div className="flex flex-wrap items-center justify-between gap-2 border-b border-line py-2.5">
-					<span className="inline-flex items-center gap-1.5 text-[12px] text-muted tnum">
-						<Icon name="wifi" size={13} className="text-subtle" />
+					<span className="inline-flex items-center gap-1.5 text-meta text-muted tnum">
+						<Icon name="wifi" size={14} className="text-subtle" />
 						<span>
 							{onlineCount}/{magpieNodes.length} {magpieNodes.length === 1 ? "node" : "nodes"} online
 						</span>
@@ -698,7 +698,7 @@ export function MagpieSettingsSection({
 								data-magpie-disconnect=""
 								className="text-red hover:bg-red-soft hover:text-red"
 							>
-								<Icon name="trash" size={13} />
+								<Icon name="trash" size={14} />
 								<span>{clearMutation.isPending ? "Clearing…" : "Clear & Disconnect"}</span>
 							</Button>
 						)}
@@ -715,9 +715,9 @@ export function MagpieSettingsSection({
 			{dirty && (
 				<div
 					data-magpie-sticky-bar=""
-					className="sticky bottom-4 z-30 mt-4 flex flex-wrap items-center justify-between gap-3 rounded-[6px] border border-line-strong bg-float px-3.5 py-2 shadow-float"
+					className="sticky bottom-4 z-30 mt-4 flex flex-wrap items-center justify-between gap-3 rounded-sm border border-line-strong bg-float px-3.5 py-2 shadow-float"
 				>
-					<div className="flex items-center gap-2 text-[12px]">
+					<div className="flex items-center gap-2 text-meta">
 						<span className="size-1.5 shrink-0 rounded-full bg-yellow-glyph" />
 						<span className="font-medium text-ink">Unsaved Magpie changes</span>
 					</div>

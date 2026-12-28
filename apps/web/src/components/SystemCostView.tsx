@@ -24,7 +24,7 @@ import type {
 } from "../lib/types";
 import { NodeDiagnosticsModal } from "../nodes/NodeDiagnosticsModal";
 import { useOptionalWorkspaceRuntime } from "../nodes/runtime";
-import { UI_ICON_STROKE } from "./icons";
+import { UI_ICON_STROKE, uiIcon } from "./icons";
 import { BUTTON, cx, ErrorState, Pill, Skeleton } from "./ui";
 
 const EMPTY_SNAP = { status: "loading" as const, nodes: [] };
@@ -49,15 +49,15 @@ function formatPct(value: number | null | undefined): string {
 }
 
 function ProvenanceBadge({ provenance }: { provenance: TelemetryProvenance }) {
-	const tone = provenance.quality === "exact" ? "green" : provenance.quality === "estimated" ? "yellow" : "neutral";
+	const tone = provenance.quality === "exact" ? "green" : "neutral";
 	return (
 		<span
-			className="inline-flex items-center gap-1 text-[11px] text-muted"
+			className="inline-flex items-center gap-1 text-meta text-muted"
 			data-provenance={`${provenance.unit}|${provenance.observer}|${provenance.quality}`}
 			title={`Unit: ${provenance.unit}, Observer: ${provenance.observer}, Quality: ${provenance.quality}`}
 		>
 			<Pill tone={tone}>{provenance.quality}</Pill>
-			<span className="font-mono text-[11px]">
+			<span className="font-mono text-meta">
 				{provenance.unit} · {provenance.observer}
 			</span>
 		</span>
@@ -66,14 +66,14 @@ function ProvenanceBadge({ provenance }: { provenance: TelemetryProvenance }) {
 
 function SortGlyph({ sorted }: { sorted: false | SortDirection }) {
 	if (sorted === "asc") {
-		return <ArrowUp size={11} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth className="shrink-0 text-ink" aria-hidden="true" />;
+		return <ArrowUp {...uiIcon(14)} className="shrink-0 text-ink" />;
 	}
 	if (sorted === "desc") {
-		return <ArrowDown size={11} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth className="shrink-0 text-ink" aria-hidden="true" />;
+		return <ArrowDown {...uiIcon(14)} className="shrink-0 text-ink" />;
 	}
 	return (
 		<ArrowUpDown
-			size={11}
+			size={14}
 			strokeWidth={UI_ICON_STROKE}
 			absoluteStrokeWidth
 			className="shrink-0 text-subtle opacity-0 transition-opacity group-hover/th:opacity-60"
@@ -182,7 +182,7 @@ function QueryTagsTable({ queryTags }: { queryTags: Record<string, TelemetryQuer
 
 	return (
 		<div className="mt-3 overflow-x-auto">
-			<table className="w-full border-collapse text-[12px]">
+			<table className="w-full border-collapse text-meta">
 				<thead>
 					{table.getHeaderGroups().map((headerGroup) => (
 						<tr key={headerGroup.id} className="border-b border-line-strong text-left text-muted">
@@ -328,7 +328,7 @@ function StageLatenciesTable({ latency }: { latency: TelemetryReport["latency"] 
 
 	return (
 		<div className="mt-3 overflow-x-auto">
-			<table className="w-full border-collapse text-[12px]">
+			<table className="w-full border-collapse text-meta">
 				<thead>
 					{table.getHeaderGroups().map((headerGroup) => (
 						<tr key={headerGroup.id} className="border-b border-line-strong text-left text-muted">
@@ -428,7 +428,7 @@ const ANOMALY_COLUMNS = anomalyColumnHelper.columns([
 	anomalyColumnHelper.display({
 		id: "details",
 		header: "Details",
-		meta: { cellClassName: "font-mono text-[11px] text-muted" },
+		meta: { cellClassName: "font-mono text-meta text-muted" },
 		cell: ({ row }) => formatAnomalyDetails(row.original),
 	}),
 	anomalyColumnHelper.accessor((row) => row.detail.req_id ?? undefined, {
@@ -437,7 +437,7 @@ const ANOMALY_COLUMNS = anomalyColumnHelper.columns([
 		sortFn: sortFn_text,
 		sortDescFirst: false,
 		sortUndefined: "last",
-		meta: { cellClassName: "font-mono text-[11px] text-muted" },
+		meta: { cellClassName: "font-mono text-meta text-muted" },
 		cell: ({ getValue }) => getValue() ?? "—",
 	}),
 ]);
@@ -459,7 +459,7 @@ function RecentAnomaliesTable({ anomalies }: { anomalies: TelemetryAnomalyRow[] 
 
 	return (
 		<div className="mt-3 overflow-x-auto">
-			<table className="w-full border-collapse text-[12px]">
+			<table className="w-full border-collapse text-meta">
 				<thead>
 					{table.getHeaderGroups().map((headerGroup) => (
 						<tr key={headerGroup.id} className="border-b border-line-strong text-left text-muted">
@@ -572,7 +572,7 @@ export function SystemCostView({ days }: SystemCostViewProps) {
 
 	return (
 		<div className="mt-6 space-y-6" data-system-cost-view="">
-			<div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-muted">
+			<div className="flex flex-wrap items-center justify-between gap-2 text-meta text-muted">
 				<span>
 					Window: <strong className="text-ink">{data.days} days</strong> · Generated{" "}
 					<span className="font-mono">{formatDateTime(new Date(data.generatedAtMs).toISOString())}</span>
@@ -582,7 +582,7 @@ export function SystemCostView({ days }: SystemCostViewProps) {
 						<button
 							key={node.info.id}
 							type="button"
-							className={cx(BUTTON.secondary, "h-7 px-2.5 text-[12px]")}
+							className={cx(BUTTON.secondary, "h-7 px-2.5 text-meta")}
 							onClick={() => setDiagNode({ id: node.info.id, name: node.info.name })}
 							data-open-node-diagnostics={node.info.id}
 						>
@@ -591,7 +591,7 @@ export function SystemCostView({ days }: SystemCostViewProps) {
 					))}
 					<button
 						type="button"
-						className={cx(BUTTON.quiet, "h-7 px-2 text-[12px]")}
+						className={cx(BUTTON.quiet, "h-7 px-2 text-meta")}
 						disabled={telemetry.isFetching}
 						onClick={() => void telemetry.refetch()}
 					>
@@ -604,7 +604,7 @@ export function SystemCostView({ days }: SystemCostViewProps) {
 			<section className="rounded-md border border-line bg-raised p-4" data-do-capacity-card="">
 				<div className="flex flex-wrap items-center justify-between gap-2">
 					<div className="flex items-center gap-2">
-						<h2 className="text-[15px] font-semibold">10 GB DO SQLite Capacity &amp; Runway</h2>
+						<h2 className="text-read font-semibold">10 GB DO SQLite Capacity &amp; Runway</h2>
 						{capWarn && (
 							<Pill tone="red">
 								<span data-capacity-warn-badge="">Capacity Warning (&ge; 7.0 GB or &lt; 90d)</span>
@@ -632,8 +632,8 @@ export function SystemCostView({ days }: SystemCostViewProps) {
 			<section className="rounded-md border border-line bg-raised p-4" data-r2-efficiency-card="">
 				<div className="flex flex-wrap items-center justify-between gap-2">
 					<div>
-						<h2 className="text-[15px] font-semibold">R2 Storage &amp; Efficiency Ratios</h2>
-						<p className="text-[12px] text-muted">
+						<h2 className="text-read font-semibold">R2 Storage &amp; Efficiency Ratios</h2>
+						<p className="text-meta text-muted">
 							Committed logical bytes vs reconciled physical bucket bytes
 							{reconciled.reconciledAtMs
 								? ` (as_of ${formatDateTime(new Date(reconciled.reconciledAtMs).toISOString())})`
@@ -670,11 +670,11 @@ export function SystemCostView({ days }: SystemCostViewProps) {
 			{/* QueryTag Breakdown */}
 			<section className="rounded-md border border-line bg-raised p-4" data-query-tags-section="">
 				<div className="flex flex-wrap items-center justify-between gap-2">
-					<h2 className="text-[15px] font-semibold">DO SQLite QueryTag Breakdown</h2>
+					<h2 className="text-read font-semibold">DO SQLite QueryTag Breakdown</h2>
 					{topQueryTag && <ProvenanceBadge provenance={topQueryTag.provenance} />}
 				</div>
 				{queryTagValues.length === 0 ? (
-					<p className="mt-2 text-[12px] text-muted">No QueryTag samples recorded in this window.</p>
+					<p className="mt-2 text-meta text-muted">No QueryTag samples recorded in this window.</p>
 				) : (
 					<QueryTagsTable queryTags={data.compute.queryTags} />
 				)}
@@ -684,7 +684,7 @@ export function SystemCostView({ days }: SystemCostViewProps) {
 			<div className="grid gap-4 lg:grid-cols-2">
 				<section className="rounded-md border border-line bg-raised p-4" data-ws-telemetry-card="">
 					<div className="flex flex-wrap items-center justify-between gap-2">
-						<h2 className="text-[15px] font-semibold">WebSocket &amp; Coalescing</h2>
+						<h2 className="text-read font-semibold">WebSocket &amp; Coalescing</h2>
 						<ProvenanceBadge provenance={{ unit: "frames", observer: "do_ws_hub", quality: "exact" }} />
 					</div>
 					<div className="mt-3 grid grid-cols-2 gap-3">
@@ -697,7 +697,7 @@ export function SystemCostView({ days }: SystemCostViewProps) {
 
 				<section className="rounded-md border border-line bg-raised p-4" data-compute-memory-card="">
 					<div className="flex flex-wrap items-center justify-between gap-2">
-						<h2 className="text-[15px] font-semibold">Compute &amp; Memory</h2>
+						<h2 className="text-read font-semibold">Compute &amp; Memory</h2>
 						<ProvenanceBadge provenance={wakes.provenance} />
 					</div>
 					<div className="mt-3 grid grid-cols-2 gap-3">
@@ -720,7 +720,7 @@ export function SystemCostView({ days }: SystemCostViewProps) {
 			{/* Stage Latency Summary */}
 			<section className="rounded-md border border-line bg-raised p-4" data-latency-section="">
 				<div className="flex flex-wrap items-center justify-between gap-2">
-					<h2 className="text-[15px] font-semibold">Stage Latencies</h2>
+					<h2 className="text-read font-semibold">Stage Latencies</h2>
 					<ProvenanceBadge provenance={{ unit: "ms", observer: "worker_do", quality: "exact" }} />
 				</div>
 				<StageLatenciesTable latency={data.latency} />
@@ -730,8 +730,8 @@ export function SystemCostView({ days }: SystemCostViewProps) {
 			<section className="rounded-md border border-line bg-raised p-4" data-cost-estimate-card="">
 				<div className="flex flex-wrap items-center justify-between gap-2">
 					<div>
-						<h2 className="text-[15px] font-semibold">Cloudflare USD Cost Estimator</h2>
-						<p className="text-[12px] text-muted">
+						<h2 className="text-read font-semibold">Cloudflare USD Cost Estimator</h2>
+						<p className="text-meta text-muted">
 							Gross list-rate estimate · Rates effective <code className="code-chip">{cost.ratesEffectiveDate}</code>
 						</p>
 					</div>
@@ -739,19 +739,19 @@ export function SystemCostView({ days }: SystemCostViewProps) {
 				</div>
 				<div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3">
 					<div className="rounded-sm border border-line bg-page p-3" data-gross-usd-card="">
-						<div className="text-[12px] text-muted">Gross Estimated USD</div>
-						<div className="mt-1 font-mono text-[20px] font-semibold text-ink">{formatCost(cost.grossUsd)}</div>
-						<div className="mt-0.5 text-[11px] text-muted">Before free-tier allowances</div>
+						<div className="text-meta text-muted">Gross Estimated USD</div>
+						<div className="mt-1 font-mono text-heading font-semibold text-ink">{formatCost(cost.grossUsd)}</div>
+						<div className="mt-0.5 text-meta text-muted">Before free-tier allowances</div>
 					</div>
 					{cost.netUsdEnabled === true && cost.netUsd !== null && (
 						<div className="rounded-sm border border-accent/50 bg-accent-soft/20 p-3" data-net-usd-card="">
-							<div className="text-[12px] text-muted">Net Billable USD</div>
-							<div className="mt-1 font-mono text-[20px] font-semibold text-ink">{formatCost(cost.netUsd)}</div>
-							<div className="mt-0.5 text-[11px] text-muted">Reconciled billing cycle</div>
+							<div className="text-meta text-muted">Net Billable USD</div>
+							<div className="mt-1 font-mono text-heading font-semibold text-ink">{formatCost(cost.netUsd)}</div>
+							<div className="mt-0.5 text-meta text-muted">Reconciled billing cycle</div>
 						</div>
 					)}
 				</div>
-				<div className="mt-3 flex flex-wrap gap-2 text-[12px]">
+				<div className="mt-3 flex flex-wrap gap-2 text-meta">
 					{Object.entries(cost.breakdownGrossUsd).map(([key, usd]) => (
 						<span key={key} className="rounded-sm border border-line bg-page px-2 py-1 font-mono text-muted">
 							{key}: <span className="text-ink">{formatCost(usd)}</span>
@@ -759,7 +759,7 @@ export function SystemCostView({ days }: SystemCostViewProps) {
 					))}
 				</div>
 				{!cost.netUsdEnabled && (
-					<div className="mt-2.5 text-[12px] text-subtle">
+					<div className="mt-2.5 text-meta text-subtle">
 						Net billable USD cards remain gated off until one full billing cycle is reconciled against Cloudflare invoices.
 					</div>
 				)}
@@ -768,10 +768,10 @@ export function SystemCostView({ days }: SystemCostViewProps) {
 			{/* Recent Anomalies Table */}
 			<section className="rounded-md border border-line bg-raised p-4" data-anomalies-table="">
 				<div className="flex items-center justify-between gap-2">
-					<h2 className="text-[15px] font-semibold">Recent Anomalies ({data.anomalies.length})</h2>
+					<h2 className="text-read font-semibold">Recent Anomalies ({data.anomalies.length})</h2>
 				</div>
 				{data.anomalies.length === 0 ? (
-					<p className="mt-2 text-[12px] text-muted">No anomalies recorded in this window.</p>
+					<p className="mt-2 text-meta text-muted">No anomalies recorded in this window.</p>
 				) : (
 					<RecentAnomaliesTable anomalies={data.anomalies} />
 				)}
@@ -793,9 +793,9 @@ export function SystemCostView({ days }: SystemCostViewProps) {
 function MetricTile({ label, value, sub }: { label: string; value: string; sub?: string }) {
 	return (
 		<div className="rounded-sm border border-line bg-page px-3 py-2">
-			<div className="text-[11px] text-muted">{label}</div>
-			<div className="mt-0.5 font-mono text-[15px] font-semibold text-ink">{value}</div>
-			{sub && <div className="text-[11px] text-subtle">{sub}</div>}
+			<div className="text-meta text-muted">{label}</div>
+			<div className="mt-0.5 font-mono text-read font-semibold text-ink">{value}</div>
+			{sub && <div className="text-meta text-subtle">{sub}</div>}
 		</div>
 	);
 }

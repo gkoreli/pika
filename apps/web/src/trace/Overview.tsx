@@ -867,7 +867,7 @@ export function Overview({
 		let right = Number.NEGATIVE_INFINITY;
 		return axisTicks(scale, spacing, minStep).flatMap((tick, i) => {
 			const text = formatTick(tick.elapsed, step);
-			const w = labelWidth(text, 10.5);
+			const w = labelWidth(text, 12);
 			const left = i === 0 && tick.x <= 0 ? tick.x : tick.x - w / 2;
 			if (left < 0 || left + w > width) return [];
 			if (left < right + 10) return [];
@@ -883,9 +883,9 @@ export function Overview({
 		for (const item of ranked) {
 			if (chosen.length >= maxLabels) break;
 			const center = (item.x0 + item.x1) / 2;
-			const half = labelWidth(formatGap(item.gap.end - item.gap.start), 10, true) / 2 + 4;
+			const half = labelWidth(formatGap(item.gap.end - item.gap.start), 12, true) / 2 + 4;
 			if (center - half < 0 || center + half > width) continue;
-			const clearOfTicks = ticks.every((tick) => tick.right + 8 < center - half || tick.left - 8 > center + half);
+			const clearOfTicks = ticks.every((tick) => tick.right + 2 < center - half || tick.left - 2 > center + half);
 			if (!clearOfTicks) continue;
 			const clearOfGaps = chosen.every((other) => Math.abs(other.center - center) >= 110 && (other.center + other.half + 12 < center - half || other.center - other.half - 12 > center + half));
 			if (!clearOfGaps) continue;
@@ -1200,7 +1200,7 @@ export function Overview({
 						<span
 							key={row.lane}
 							className={cx(
-								"absolute left-0 -translate-y-1/2 text-[11px] leading-none whitespace-nowrap",
+								"absolute left-0 -translate-y-1/2 text-meta leading-none whitespace-nowrap",
 								row.lane === "agents" && trace.children.length === 0 ? "text-muted/60" : "text-muted",
 							)}
 							style={{ top: row.lane === "agents" ? (agentRowBox(row, 0).y0 + agentRowBox(row, 0).y1) / 2 : (row.y0 + row.y1) / 2 }}
@@ -1216,7 +1216,7 @@ export function Overview({
 								return (
 									<span
 										key="agents-overflow"
-										className="absolute left-0 -translate-y-1/2 text-[11px] leading-none whitespace-nowrap text-muted"
+										className="absolute left-0 -translate-y-1/2 text-meta leading-none whitespace-nowrap text-muted"
 										style={{ top: (last.y0 + last.y1) / 2 }}
 										data-overview-overflow={packing.overflow}
 										title={`${plural(packing.overflow, "child", "children")} share this row with another`}
@@ -1295,14 +1295,14 @@ export function Overview({
 				{/* Elapsed time under the line, as a timetable's clock row; folded idle gaps say how long they were. */}
 				<div className="relative overflow-hidden" style={{ height: clockHeight }} aria-hidden="true">
 					{ticks.map((tick, i) => (
-						<span key={i} className="tnum absolute top-[3px] text-[10.5px] leading-none whitespace-nowrap text-muted" style={{ left: tick.left }}>
+						<span key={i} className="tnum absolute top-[3px] text-meta leading-none whitespace-nowrap text-muted" style={{ left: tick.left }}>
 							{tick.text}
 						</span>
 					))}
 					{gapLabels.map(({ center, gap }) => (
 						<span
 							key={gap.start}
-							className="tnum absolute top-[3px] -translate-x-1/2 bg-page px-1 text-[10px] leading-none whitespace-nowrap text-muted italic"
+							className="tnum absolute top-[3px] -translate-x-1/2 bg-page px-1 text-meta leading-none whitespace-nowrap text-muted italic"
 							style={{ left: center }}
 							title={`Idle for ${formatGap(gap.end - gap.start)}, folded`}
 							data-gap=""
@@ -1516,7 +1516,7 @@ function OverviewTooltip({
 		<div
 			ref={tooltipRef}
 			role="tooltip"
-			className="pointer-events-none absolute top-0 left-0 z-20 w-[268px] rounded-md border border-line-strong bg-raised px-3 py-2 text-[12px] leading-[1.45] text-ink shadow-float will-change-transform"
+			className="pointer-events-none absolute top-0 left-0 z-20 w-[268px] rounded-md border border-line-strong bg-raised px-3 py-2 text-meta text-ink shadow-float will-change-transform"
 			data-overview-tooltip=""
 		>
 			{record ? (
@@ -1528,7 +1528,7 @@ function OverviewTooltip({
 					{recordSummary(record) && <div className="mt-1 line-clamp-2 text-muted [overflow-wrap:anywhere]">{recordSummary(record)}</div>}
 					<div className="tnum mt-1 flex flex-wrap gap-x-3 text-muted">
 						<span>{formatClockTime(item.start)}</span>
-						<span className="mono text-[11px]">{formatElapsed(item.start - origin)}</span>
+						<span className="mono text-meta">{formatElapsed(item.start - origin)}</span>
 						<span>{formatSpan(recordDuration(record))}</span>
 						{record.kind === "llm" && (
 							<span>

@@ -22,17 +22,48 @@ import type { BotChatSpawnInput, BotDetailData, BotWorkspaceTab } from "../../no
 import type { ShellDomain } from "../../nodes/workspace/majorMode";
 import { errorMessage } from "./store";
 
-function mergeByIdDesc<T extends { id: string }>(
-	primary: readonly T[],
-	incoming: readonly T[],
-	timeOf: (item: T) => number,
-	cap: number,
-): T[] {
-	const map = new Map<string, T>();
+const RUN_STATUS_RANK: Readonly<Record<BotRunRecord["status"], number>> = {
+	queued: 0,
+	running: 1,
+	succeeded: 2,
+	failed: 2,
+	stopped: 2,
+};
+
+/**
+ * Merges server-authoritative `primary` runs with live node `incoming` runs without letting a
+ * stale `"queued"` or `"running"` live record revert a finished run (e.g. failed on node restart).
+ */
+export function mergeBotRuns(
+	primary: readonly BotRunRecord[],
+	incoming: readonly BotRunRecord[],
+	cap = 100,
+): BotRunRecord[] {
+	const map = new Map<string, BotRunRecord>();
 	for (const item of primary) map.set(item.id, item);
-	for (const item of incoming) map.set(item.id, item);
+	for (const item of incoming) {
+		const existing = map.get(item.id);
+		if (!existing) {
+			map.set(item.id, item);
+			continue;
+		}
+		const existingRank = RUN_STATUS_RANK[existing.status] ?? 2;
+		const incomingRank = RUN_STATUS_RANK[item.status] ?? 2;
+		if (incomingRank < existingRank) continue;
+		if (incomingRank > existingRank) {
+			map.set(item.id, item);
+			continue;
+		}
+		if (existingRank === 2) {
+			const existingFinished = typeof existing.finishedAt === "number" && Number.isFinite(existing.finishedAt) ? existing.finishedAt : 0;
+			const incomingFinished = typeof item.finishedAt === "number" && Number.isFinite(item.finishedAt) ? item.finishedAt : 0;
+			if (incomingFinished > existingFinished) map.set(item.id, item);
+			continue;
+		}
+		map.set(item.id, item);
+	}
 	return [...map.values()]
-		.sort((a, b) => timeOf(b) - timeOf(a) || b.id.localeCompare(a.id))
+		.sort((a, b) => b.startedAt - a.startedAt || b.id.localeCompare(a.id))
 		.slice(0, cap);
 }
 
@@ -102,6 +133,8 @@ export function useBotsWorkspace({ api, client, snapshot, domain }: UseBotsWorks
 	const selectedBotIdRef = useRef<string | undefined>(selectedBotId);
 	selectedBotIdRef.current = selectedBotId;
 	const detailSeqRef = useRef(0);
+	/** The bot that a link asked for, until the server's list tells whether it still exists. */
+	const linkedRef = useRef<string | undefined>(undefined);
 
 	const refreshBots = useCallback(async () => {
 		setLoadingList(true);
@@ -109,16 +142,46 @@ export function useBotsWorkspace({ api, client, snapshot, domain }: UseBotsWorks
 			const res = await api.bots();
 			const nextBots = Array.isArray(res?.bots) ? res.bots : [];
 			setBots(nextBots);
+			const linked = linkedRef.current;
+			if (linked !== undefined && !nextBots.some((b) => b.id === linked)) {
+				// Not the first of the others instead: the link does not speak of that one.
+				detailSeqRef.current++;
+				setSelectedBotId(undefined);
+				setDetail(null);
+				setError("This bot was deleted.");
+				return;
+			}
+			linkedRef.current = undefined;
 			setSelectedBotId((cur) => {
+				if (linked !== undefined) return linked;
 				if (cur && nextBots.some((b) => b.id === cur)) return cur;
 				return nextBots[0]?.id;
 			});
 		} catch (failure) {
 			setError(errorMessage(failure));
+			if (linkedRef.current !== undefined) setSelectedBotId(linkedRef.current);
 		} finally {
 			setLoadingList(false);
 		}
 	}, [api]);
+
+	const selectBot = useCallback((botId: string | undefined) => {
+		linkedRef.current = undefined;
+		setError(null);
+		setSelectedBotId(botId);
+	}, []);
+
+	/** Opens a bot's overview for a link or an alert, after asking whether the bot still exists. */
+	const openBot = useCallback(
+		(botId: string) => {
+			linkedRef.current = botId;
+			setError(null);
+			setActiveTab("overview");
+			setSelectedBotId((cur) => (cur === botId ? cur : undefined));
+			void refreshBots();
+		},
+		[refreshBots],
+	);
 
 	const refreshBotDetail = useCallback(
 		async (botId: string) => {
@@ -182,6 +245,24 @@ export function useBotsWorkspace({ api, client, snapshot, domain }: UseBotsWorks
 		void refreshBotDetail(selectedBotId);
 	}, [refreshBotDetail, selectedBotId]);
 
+	const hostNodeId = detail?.bot.hostNodeId ?? undefined;
+	const hostLinkKind = useMemo(
+		() => (hostNodeId ? snapshot.nodes.find((n) => n.info.id === hostNodeId)?.link.kind : undefined),
+		[hostNodeId, snapshot.nodes],
+	);
+	const prevHostLinkRef = useRef<{ nodeId: string | undefined; kind: string | undefined }>({
+		nodeId: hostNodeId,
+		kind: hostLinkKind,
+	});
+	useEffect(() => {
+		const prev = prevHostLinkRef.current;
+		prevHostLinkRef.current = { nodeId: hostNodeId, kind: hostLinkKind };
+		if (domain === "bots" && hostNodeId && prev.nodeId === hostNodeId && prev.kind !== "ready" && hostLinkKind === "ready") {
+			void refreshBots();
+			if (selectedBotIdRef.current) void refreshBotDetail(selectedBotIdRef.current);
+		}
+	}, [domain, hostNodeId, hostLinkKind, refreshBotDetail, refreshBots]);
+
 	// Subscribe to live node bot events (`bot.updated`, `bot.run.updated`, `bot.need.updated`).
 	useEffect(() => {
 		if (!client) return;
@@ -207,7 +288,7 @@ export function useBotsWorkspace({ api, client, snapshot, domain }: UseBotsWorks
 				const run = event.run;
 				setDetail((prev) => {
 					if (!prev || prev.bot.id !== run.botId) return prev;
-					return { ...prev, runs: mergeByIdDesc(prev.runs, [run], (item) => item.startedAt, 100) };
+					return { ...prev, runs: mergeBotRuns(prev.runs, [run], 100) };
 				});
 			} else if (event.type === "bot.need.updated") {
 				const need = event.need;
@@ -234,7 +315,7 @@ export function useBotsWorkspace({ api, client, snapshot, domain }: UseBotsWorks
 		if (liveRuns.length === 0 && liveNeeds.length === 0) return detail;
 		return {
 			...detail,
-			runs: liveRuns.length > 0 ? mergeByIdDesc(detail.runs, liveRuns, (item) => item.startedAt, 100) : detail.runs,
+			runs: liveRuns.length > 0 ? mergeBotRuns(detail.runs, liveRuns, 100) : detail.runs,
 			needs: liveNeeds.length > 0 ? mergeBotNeeds(detail.needs, liveNeeds, 200) : detail.needs,
 		};
 	}, [detail, snapshot.nodes]);
@@ -251,6 +332,7 @@ export function useBotsWorkspace({ api, client, snapshot, domain }: UseBotsWorks
 			setError(null);
 			const created = await api.createBot(input);
 			setBots((prev) => [created, ...prev.filter((b) => b.id !== created.id)]);
+			linkedRef.current = undefined;
 			setSelectedBotId(created.id);
 			setActiveTab("overview");
 			await refreshBotDetail(created.id);
@@ -425,19 +507,21 @@ export function useBotsWorkspace({ api, client, snapshot, domain }: UseBotsWorks
 	);
 
 	const handleTriggerRun = useCallback(
-		async (botId: string, input: { automationId?: string; triggerKind?: BotRunTriggerKind; prompt?: string }) => {
+		async (botId: string, input: { automationId?: string; triggerKind?: BotRunTriggerKind; prompt?: string; webhookAgain?: { needId: string; deliveryId: string } }) => {
 			setError(null);
 			const targetBot = detail?.bot.id === botId ? detail.bot : bots.find((b) => b.id === botId);
 			const hostNodeId = targetBot?.hostNodeId;
 			if (!client || !hostNodeId) throw new Error("Assign this bot to an online host machine first.");
-			const run = await client.triggerBotRun(hostNodeId, {
-				botId,
-				...(input.automationId ? { automationId: input.automationId } : {}),
-				...(input.triggerKind ? { triggerKind: input.triggerKind } : {}),
-				...(input.prompt ? { prompt: input.prompt } : {}),
-			});
+			const run = input.webhookAgain
+				? await client.runBotWebhookAgain(hostNodeId, { botId, ...input.webhookAgain })
+				: await client.triggerBotRun(hostNodeId, {
+						botId,
+						...(input.automationId ? { automationId: input.automationId } : {}),
+						...(input.triggerKind ? { triggerKind: input.triggerKind } : {}),
+						...(input.prompt ? { prompt: input.prompt } : {}),
+					});
 			setDetail((prev) =>
-				prev && prev.bot.id === botId ? { ...prev, runs: mergeByIdDesc(prev.runs, [run], (item) => item.startedAt, 100) } : prev,
+				prev && prev.bot.id === botId ? { ...prev, runs: mergeBotRuns(prev.runs, [run], 100) } : prev,
 			);
 		},
 		[bots, client, detail?.bot],
@@ -469,6 +553,7 @@ export function useBotsWorkspace({ api, client, snapshot, domain }: UseBotsWorks
 				initialPrompt: {
 					message: input.message,
 					...(input.images && input.images.length > 0 ? { images: input.images } : {}),
+					...(input.messageId ? { messageId: input.messageId } : {}),
 				},
 				...(input.provider ? { provider: input.provider } : {}),
 				...(input.model ? { model: input.model } : {}),
@@ -486,7 +571,8 @@ export function useBotsWorkspace({ api, client, snapshot, domain }: UseBotsWorks
 	return {
 		bots,
 		selectedBotId,
-		setSelectedBotId,
+		setSelectedBotId: selectBot,
+		openBot,
 		activeTab,
 		setActiveTab,
 		detail: effectiveDetail,
@@ -495,7 +581,10 @@ export function useBotsWorkspace({ api, client, snapshot, domain }: UseBotsWorks
 		loadingList,
 		loadingDetail,
 		error,
-		clearError: () => setError(null),
+		clearError: () => {
+			linkedRef.current = undefined;
+			setError(null);
+		},
 		refreshBots,
 		refreshBotDetail,
 		handleCreateBot,

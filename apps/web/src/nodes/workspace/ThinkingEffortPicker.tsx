@@ -1,6 +1,7 @@
 import { ChevronDown } from "lucide-react";
 import { type KeyboardEvent, useRef, useState } from "react";
 import { KeycapGroup } from "../../components/Keycap";
+import { uiIcon } from "../../components/icons";
 import { cx } from "../../components/ui";
 import { Popover, PopoverContent } from "../../components/ui-shadcn/popover";
 import type { AgentThinkingLevel } from "../contract";
@@ -29,6 +30,29 @@ export const THINKING_EFFORT_OPTIONS_WITH_MAX: readonly ThinkingEffortOption[] =
 	{ level: "max", label: "Max", shortLabel: "Max", description: "Unrestricted peak depth", bars: 5, stepHeight: 26 },
 ];
 
+const THINKING_ORDER: readonly AgentThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/** Matches `@earendil-works/pi-ai` `clampThinkingLevel`: returns `level` when supported, else walks upward then downward. */
+export function clampThinkingToSupported(
+	level: AgentThinkingLevel | undefined,
+	supported: readonly AgentThinkingLevel[] | undefined,
+): AgentThinkingLevel {
+	if (!supported || supported.length === 0) return normalizeThinkingLevel(level);
+	const requested = level ?? "medium";
+	if (supported.includes(requested)) return requested;
+	const idx = THINKING_ORDER.indexOf(requested);
+	if (idx === -1) return supported[0] ?? "off";
+	for (let i = idx; i < THINKING_ORDER.length; i++) {
+		const candidate = THINKING_ORDER[i]!;
+		if (supported.includes(candidate)) return candidate;
+	}
+	for (let i = idx - 1; i >= 0; i--) {
+		const candidate = THINKING_ORDER[i]!;
+		if (supported.includes(candidate)) return candidate;
+	}
+	return supported[0] ?? "off";
+}
+
 export function normalizeThinkingLevel(level: AgentThinkingLevel | undefined): AgentThinkingLevel {
 	if (!level) return "medium";
 	if (level === "max") return "xhigh";
@@ -36,26 +60,52 @@ export function normalizeThinkingLevel(level: AgentThinkingLevel | undefined): A
 }
 
 export const thinkingLevelLabel = (level: AgentThinkingLevel | undefined): string =>
-	THINKING_EFFORT_OPTIONS.find((o) => o.level === normalizeThinkingLevel(level))?.label ?? "Medium";
+	THINKING_EFFORT_OPTIONS_WITH_MAX.find((o) => o.level === (level ?? "medium"))?.label ?? "Medium";
 
-/** Cycles to the next thinking effort level (`off -> minimal -> low -> medium -> high -> xhigh -> off`). */
-export function cycleThinkingLevel(current: AgentThinkingLevel | undefined): AgentThinkingLevel {
-	const normalized: AgentThinkingLevel = current === undefined ? "off" : current === "max" ? "xhigh" : current;
-	const index = THINKING_EFFORT_OPTIONS.findIndex((o) => o.level === normalized);
-	return THINKING_EFFORT_OPTIONS[index < 0 ? 0 : (index + 1) % THINKING_EFFORT_OPTIONS.length]!.level;
+/** Cycles to the next supported thinking effort level. */
+export function cycleThinkingLevel(
+	current: AgentThinkingLevel | undefined,
+	supported?: readonly AgentThinkingLevel[],
+): AgentThinkingLevel {
+	const pool =
+		supported && supported.length > 0
+			? THINKING_EFFORT_OPTIONS_WITH_MAX.filter((o) => supported.includes(o.level))
+			: THINKING_EFFORT_OPTIONS;
+	if (pool.length === 0) return "off";
+	const effective = supported && supported.length > 0 ? clampThinkingToSupported(current, supported) : current === undefined ? "off" : current === "max" ? "xhigh" : current;
+	const index = pool.findIndex((o) => o.level === effective);
+	return pool[index < 0 ? 0 : (index + 1) % pool.length]!.level;
 }
 
-function resolveOption(level: AgentThinkingLevel | undefined, includeMax: boolean): ThinkingEffortOption {
-	const options = includeMax ? THINKING_EFFORT_OPTIONS_WITH_MAX : THINKING_EFFORT_OPTIONS;
+function resolveOptions(includeMax: boolean, supported: readonly AgentThinkingLevel[] | undefined): readonly ThinkingEffortOption[] {
+	if (supported && supported.length > 0) {
+		const filtered = THINKING_EFFORT_OPTIONS_WITH_MAX.filter((o) => supported.includes(o.level));
+		if (filtered.length > 0) return filtered;
+	}
+	return includeMax ? THINKING_EFFORT_OPTIONS_WITH_MAX : THINKING_EFFORT_OPTIONS;
+}
+
+function resolveOption(
+	level: AgentThinkingLevel | undefined,
+	includeMax: boolean,
+	supported: readonly AgentThinkingLevel[] | undefined,
+): ThinkingEffortOption {
+	const options = resolveOptions(includeMax, supported);
+	if (supported && supported.length > 0) {
+		const clamped = clampThinkingToSupported(level, supported);
+		return options.find((o) => o.level === clamped) ?? options[0]!;
+	}
 	if (includeMax && level === "max") return options[options.length - 1]!;
 	const normalized = normalizeThinkingLevel(level);
-	return options.find((o) => o.level === normalized) ?? options[3]!;
+	return options.find((o) => o.level === normalized) ?? options[3] ?? options[0]!;
 }
 
 export interface ThinkingEffortPickerProps {
 	value?: AgentThinkingLevel;
 	onChange: (level: AgentThinkingLevel) => void;
 	reasoningSupported?: boolean;
+	/** Explicit thinking levels supported by the active model (from `AgentModelOption.thinkingLevels`). */
+	supportedLevels?: readonly AgentThinkingLevel[];
 	/** When true, renders a hidden placeholder button if `reasoningSupported === false` (used in ComposerDock). */
 	hideWhenUnsupported?: boolean;
 	/** Include the peak `max` detent alongside `off..xhigh`. */
@@ -66,6 +116,7 @@ export interface ThinkingEffortPickerProps {
 	side?: "top" | "bottom";
 	align?: "start" | "center" | "end";
 	showChevron?: boolean;
+	showBars?: boolean;
 	className?: string;
 }
 
@@ -73,6 +124,7 @@ export function ThinkingEffortPicker({
 	value,
 	onChange,
 	reasoningSupported,
+	supportedLevels,
 	hideWhenUnsupported = false,
 	includeMax = false,
 	disabled = false,
@@ -81,6 +133,7 @@ export function ThinkingEffortPicker({
 	side = "top",
 	align = "start",
 	showChevron = true,
+	showBars = true,
 	className,
 }: ThinkingEffortPickerProps) {
 	const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
@@ -101,7 +154,7 @@ export function ThinkingEffortPicker({
 				data-thinking-picker=""
 				data-thinking-unsupported="true"
 				data-tip="This model does not support extended thinking"
-				className={cx("inline-flex h-[26px] items-center gap-1.5 rounded-[4px] px-1.5 text-[12px] text-subtle/75 opacity-70 select-none", className)}
+				className={cx("inline-flex h-7 items-center gap-1.5 rounded-xs px-1.5 text-ui text-subtle opacity-70 select-none", className)}
 			>
 				<EffortBars bars={0} muted />
 				<span>No thinking</span>
@@ -109,13 +162,13 @@ export function ThinkingEffortPicker({
 		);
 	}
 
-	const options = includeMax ? THINKING_EFFORT_OPTIONS_WITH_MAX : THINKING_EFFORT_OPTIONS;
-	const current = resolveOption(value, includeMax);
+	const options = resolveOptions(includeMax, supportedLevels);
+	const current = resolveOption(value, includeMax, supportedLevels);
 	const activeIndex = Math.max(0, options.findIndex((o) => o.level === current.level));
 	const hoveredIndex = hoveredLevel ? options.findIndex((o) => o.level === hoveredLevel) : -1;
 	const previewIndex = hoveredIndex >= 0 ? hoveredIndex : activeIndex;
 	const previewOption = options[previewIndex] ?? current;
-	const maxStep = options.length - 1;
+	const maxStep = Math.max(1, options.length - 1);
 
 	const isOpen = (controlledOpen ?? uncontrolledOpen) && !disabled;
 
@@ -181,14 +234,14 @@ export function ThinkingEffortPicker({
 					setOpen(!isOpen);
 				}}
 				className={cx(
-					"inline-flex h-[26px] items-center gap-1.5 rounded-[4px] px-1.5 text-[12px] text-muted transition-colors duration-100 outline-none select-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-45",
+					"inline-flex h-7 items-center gap-1.5 rounded-xs px-1.5 text-ui text-muted transition-colors duration-100 outline-none select-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph disabled:opacity-45",
 					className,
 					isOpen && "bg-hover text-ink",
 				)}
 			>
-				<EffortBars bars={current.bars} />
+				{showBars && <EffortBars bars={current.bars} />}
 				<span className="truncate">{current.label}</span>
-				{showChevron && <ChevronDown size={11} strokeWidth={1.6} aria-hidden="true" className="shrink-0 opacity-65" />}
+				{showChevron && <ChevronDown {...uiIcon(14)} className="shrink-0 opacity-65" />}
 			</button>
 
 			<PopoverContent
@@ -200,7 +253,7 @@ export function ThinkingEffortPicker({
 				data-thinking-menu=""
 			>
 				<div className="flex items-center justify-between gap-2 px-0.5 pb-2">
-					<span className="text-[11px] font-medium text-subtle">Thinking effort</span>
+					<span className="text-meta font-medium text-subtle">Thinking effort</span>
 					<KeycapGroup keys={["cmd", "shift", "E"]} size="xs" title="Cycle thinking effort" />
 				</div>
 
@@ -214,7 +267,8 @@ export function ThinkingEffortPicker({
 						}
 					}}
 					onKeyDown={handleGroupKeyDown}
-					className={cx("grid gap-1 rounded-[6px] border border-line bg-soft p-1", includeMax ? "grid-cols-7" : "grid-cols-6")}
+					style={{ gridTemplateColumns: `repeat(${options.length}, minmax(0, 1fr))` }}
+					className="grid gap-1 rounded-sm border border-line bg-soft p-1"
 				>
 					{options.map((option, idx) => {
 						const isSelected = option.level === current.level;
@@ -239,7 +293,7 @@ export function ThinkingEffortPicker({
 								data-thinking-option={option.level}
 								data-selected={isSelected ? "true" : undefined}
 								className={cx(
-									"relative flex h-[60px] flex-col items-center justify-end gap-1.5 rounded-[4px] border px-0.5 pt-2 pb-1.5 outline-none transition-[background-color,border-color,color] duration-100 select-none focus-visible:outline-2 focus-visible:outline-offset-[-1px] focus-visible:outline-accent",
+									"relative flex h-[60px] flex-col items-center justify-end gap-1.5 rounded-xs border px-0.5 pt-2 pb-1.5 outline-none transition-[background-color,border-color,color] duration-100 select-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph",
 									isSelected
 										? "border-line-strong bg-raised text-ink shadow-inset"
 										: isHovered
@@ -254,7 +308,7 @@ export function ThinkingEffortPicker({
 										style={{ background: option.level === "off" ? "var(--color-ink)" : "var(--color-hud-think)" }}
 									/>
 								)}
-								<span className="flex h-[26px] w-full items-end justify-center" aria-hidden="true">
+								<span className="flex h-7 w-full items-end justify-center" aria-hidden="true">
 									{option.level === "off" ? (
 										<span
 											className="mb-[1px] h-[2px] w-[10px] rounded-full transition-[background-color,opacity] duration-100"
@@ -265,7 +319,7 @@ export function ThinkingEffortPicker({
 										/>
 									) : (
 										<span
-											className="w-[8px] rounded-[2px] transition-[background-color,opacity] duration-100"
+											className="w-[8px] rounded-full transition-[background-color,opacity] duration-100"
 											style={{
 												height: `${option.stepHeight}px`,
 												background: lit ? "var(--color-hud-think)" : "var(--color-line-strong)",
@@ -277,7 +331,7 @@ export function ThinkingEffortPicker({
 								<span
 									aria-hidden={option.shortLabel !== option.label ? "true" : undefined}
 									className={cx(
-										"font-mono text-[11px] leading-none tracking-[-0.02em] tnum",
+										"font-mono text-meta leading-none tnum",
 										isSelected ? "font-semibold text-ink" : isHovered ? "font-medium text-ink" : "font-normal",
 									)}
 								>
@@ -291,19 +345,19 @@ export function ThinkingEffortPicker({
 
 				<div className="mt-2 flex items-center justify-between gap-2 px-0.5" data-thinking-readout="">
 					<div className="flex min-w-0 items-baseline gap-1.5">
-						<span className="shrink-0 text-[12px] font-medium text-ink" data-thinking-readout-label="">
+						<span className="shrink-0 text-meta font-medium text-ink" data-thinking-readout-label="">
 							{previewOption.label}
 						</span>
-						<span aria-hidden="true" className="text-[11px] text-subtle/60">
+						<span aria-hidden="true" className="text-meta text-subtle">
 							·
 						</span>
-						<span className="min-w-0 truncate text-[11px] text-subtle" data-thinking-readout-desc="">
+						<span className="min-w-0 truncate text-meta text-subtle" data-thinking-readout-desc="">
 							{previewOption.description}
 						</span>
 					</div>
 					<span
 						className={cx(
-							"shrink-0 font-mono text-[11px] leading-none tnum",
+							"shrink-0 font-mono text-meta leading-none tnum",
 							previewOption.level === "max"
 								? "font-medium text-[var(--color-hud-think)]"
 								: previewOption.level === "off"

@@ -1,4 +1,6 @@
 import type { AgentThinkingLevel, ServiceTier } from "@pika/protocol";
+import { MessageContextChips } from "../nodes/workspace/MessageContextChips";
+import { parseSurfaceContextPrefix } from "../nodes/workspace/surfaceContext";
 import {
 	AlertTriangle,
 	ArrowUp,
@@ -33,7 +35,8 @@ import {
 	useRef,
 	useState,
 } from "react";
-import { UI_ICON_STROKE } from "../components/icons";
+import { PlainTextarea } from "../components/PlainField";
+import { uiIcon } from "../components/icons";
 import { KubaiConversationHero } from "../components/KubaiIcons";
 import { Markdown } from "../components/Markdown";
 import { StreamingMarkdown } from "../components/StreamingMarkdown";
@@ -49,6 +52,7 @@ import {
 } from "../components/ui-shadcn/dropdown-menu";
 import { Input } from "../components/ui-shadcn/input";
 import {
+	CLOUD_NODE_ID,
 	type CloudConversationDetail,
 	type CloudConversationTools,
 	type CloudDataAccessMode,
@@ -59,12 +63,16 @@ import {
 	normalizeCloudMessageEntry,
 	sanitizeCloudModelMetaHints,
 } from "../lib/cloud";
+import { useComposition } from "../lib/composition";
 import { classifyImageContent } from "../lib/safe-image";
 import type { CloudCapability } from "../lib/types";
 import { BAR_BUTTON } from "../nodes/chrome/Chrome";
+import { ShowSidebarButton, useTopBar } from "../nodes/chrome/SidebarColumn";
 import { tip } from "../nodes/chrome/Tooltips";
-import type { MagpieQuotaReport } from "../nodes/contract";
+import type { AgentImage, MagpieQuotaReport } from "../nodes/contract";
 import { actionShortcut } from "../nodes/keys";
+import { createMemoryMessageDrafts, useMessageDrafts } from "../nodes/message-drafts";
+import { useDraftField } from "../nodes/useDraftField";
 import {
 	ComposerAlertBanner,
 	HUD_CLICK_AFTER_HOVER_GUARD_MS,
@@ -72,6 +80,7 @@ import {
 	HUD_POPOVER_LEAVE_CLOSE_DELAY_MS,
 	HUD_SIDE_LEAVE_CLOSE_DELAY_MS,
 	HUD_UPWARD_TRAVEL_GRACE_MS,
+	UnkeptPicture,
 } from "../nodes/workspace/ComposerDock";
 import { ComposerLanguagePicker } from "../nodes/workspace/ComposerLanguagePicker";
 import { inferMaker, MakerLogo, ServiceTierIcon } from "../nodes/workspace/hud/modelIcons";
@@ -98,20 +107,16 @@ import {
 	isActiveCloudStatus,
 } from "./useCloudConversations";
 
-const ICON = { strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true, "aria-hidden": true as const };
 
 const CLOUD_DRAFT_COMPOSER_KEY = "__draft__";
 
+/** Text and pictures are in the draft (`useDraftField`). */
 interface CloudComposerBucket {
-	text: string;
-	images: DownscaledCloudImage[];
 	imageError: string | null;
 	delivery: CloudDeliveryMode;
 }
 
 const EMPTY_COMPOSER_BUCKET: CloudComposerBucket = {
-	text: "",
-	images: [],
 	imageError: null,
 	delivery: "steer",
 };
@@ -220,17 +225,17 @@ function ThinkingDisclosure({ text, live = false }: { text: string; live?: boole
 	const [open, setOpen] = useState(live);
 	if (!text.trim()) return null;
 	return (
-		<div className="mb-2 rounded-[6px] border border-line bg-soft/60 text-[12px]" data-cloud-thinking="">
+		<div className="mb-2 rounded-sm border border-line bg-soft/60 text-meta" data-cloud-thinking="">
 			<button
 				type="button"
 				onClick={() => setOpen((prev) => !prev)}
 				aria-expanded={open}
-				className="flex h-7 w-full items-center gap-1.5 px-2.5 text-left text-[12px] font-medium text-muted transition-colors duration-[120ms] hover:text-ink"
+				className="flex h-7 w-full items-center gap-1.5 px-2.5 text-left text-ui font-medium text-muted transition-colors duration-[120ms] hover:text-ink"
 			>
-				{open ? <ChevronDown size={12} {...ICON} /> : <ChevronRight size={12} {...ICON} />}
+				{open ? <ChevronDown {...uiIcon(14)} /> : <ChevronRight {...uiIcon(14)} />}
 				<span>{live ? "Thinking…" : "Thought process"}</span>
 			</button>
-			{open && <div className="border-t border-line px-3 py-2 text-[12px] leading-[1.5] whitespace-pre-wrap text-muted">{text}</div>}
+			{open && <div className="border-t border-line px-3 py-2 text-meta whitespace-pre-wrap text-muted">{text}</div>}
 		</div>
 	);
 }
@@ -239,7 +244,7 @@ function CloudTranscriptEntry({ entry }: { entry: CloudMessageEntry }) {
 	const role = extractMessageRole(entry);
 	if (role === "compaction") {
 		return (
-			<div className="my-3 flex items-center gap-3 text-[12px] text-subtle" data-cloud-entry-compaction={entry.id}>
+			<div className="my-3 flex items-center gap-3 text-meta text-subtle" data-cloud-entry-compaction={entry.id}>
 				<span className="h-px flex-1 bg-line" />
 				<span className="shrink-0">Context compacted</span>
 				<span className="h-px flex-1 bg-line" />
@@ -252,10 +257,11 @@ function CloudTranscriptEntry({ entry }: { entry: CloudMessageEntry }) {
 
 	if (role === "user") {
 		const texts = blocks.filter((b) => b.kind === "text" && b.text).map((b) => b.text!);
+		const parsed = parseSurfaceContextPrefix(texts.join("\n"));
 		const images = blocks.filter((b) => b.kind === "image");
 		return (
 			<div className="flex justify-end" data-cloud-message-role="user" data-cloud-entry-id={entry.id}>
-				<div className="max-w-[82%] rounded-[12px] border border-line bg-soft px-3.5 py-2.5 text-[15px] leading-[1.55] text-ink">
+				<div className="max-w-[82%] rounded-md border border-line bg-soft px-3.5 py-2.5 text-read text-ink">
 					{images.length > 0 && (
 						<div className="mb-2 flex flex-wrap gap-2">
 							{images.map((img, idx) => {
@@ -270,13 +276,14 @@ function CloudTranscriptEntry({ entry }: { entry: CloudMessageEntry }) {
 										key={idx}
 										src={classified.src}
 										alt="User attachment"
-										className="max-h-[180px] max-w-[240px] rounded-[6px] border border-line object-contain"
+										className="max-h-[180px] max-w-[240px] rounded-sm border border-line object-contain"
 									/>
 								);
 							})}
 						</div>
 					)}
-					{texts.length > 0 && <div className="whitespace-pre-wrap break-words">{texts.join("\n")}</div>}
+					<MessageContextChips chips={parsed.chips} className={parsed.text ? "mb-1.5" : undefined} />
+					{parsed.text && <div className="whitespace-pre-wrap break-words">{parsed.text}</div>}
 				</div>
 			</div>
 		);
@@ -292,19 +299,19 @@ function CloudTranscriptEntry({ entry }: { entry: CloudMessageEntry }) {
 		return (
 			<div
 				className={cx(
-					"rounded-[6px] border px-3 py-2 text-[12px]",
+					"rounded-sm border px-3 py-2 text-meta",
 					isError ? "border-red/25 bg-red-soft text-red" : "border-line bg-soft/50 text-muted",
 				)}
 				data-cloud-message-role="toolResult"
 				data-cloud-entry-id={entry.id}
 			>
 				<div className="flex items-center gap-1.5 font-medium text-ink">
-					<Wrench size={12} {...ICON} className="text-subtle" />
+					<Wrench {...uiIcon(14)} className="text-subtle" />
 					<span>{toolName}</span>
 					{isError && <Pill tone="red">Error</Pill>}
 				</div>
 				{summary && (
-					<pre className="mt-1 max-h-[140px] overflow-auto font-mono text-[11px] leading-[1.45] whitespace-pre-wrap break-words text-muted">
+					<pre className="mt-1 max-h-[140px] overflow-auto font-mono text-meta whitespace-pre-wrap break-words text-muted">
 						{summary}
 					</pre>
 				)}
@@ -325,7 +332,7 @@ function CloudTranscriptEntry({ entry }: { entry: CloudMessageEntry }) {
 		if (!thinking && !text && toolCalls.length === 0 && !errorText) return null;
 		return (
 			<div
-				className="min-w-0 space-y-2 text-[15px] leading-[1.6] text-ink"
+				className="min-w-0 space-y-2 text-read text-ink"
 				data-cloud-message-role="assistant"
 				data-cloud-entry-id={entry.id}
 			>
@@ -335,9 +342,9 @@ function CloudTranscriptEntry({ entry }: { entry: CloudMessageEntry }) {
 						{toolCalls.map((call, idx) => (
 							<span
 								key={idx}
-								className="inline-flex items-center gap-1.5 rounded-[4px] border border-line bg-soft px-2 py-0.5 font-mono text-[11px] text-muted"
+								className="inline-flex items-center gap-1.5 rounded-xs border border-line bg-soft px-2 py-0.5 font-mono text-meta text-muted"
 							>
-								<Wrench size={11} {...ICON} />
+								<Wrench {...uiIcon(14)} />
 								<span>{call.name}</span>
 							</span>
 						))}
@@ -349,7 +356,7 @@ function CloudTranscriptEntry({ entry }: { entry: CloudMessageEntry }) {
 					</div>
 				)}
 				{errorText && (
-					<div role="alert" className="rounded-[6px] border border-red/25 bg-red-soft px-3 py-2 text-[12px] text-red">
+					<div role="alert" className="rounded-sm border border-red/25 bg-red-soft px-3 py-2 text-meta text-red">
 						{errorText}
 					</div>
 				)}
@@ -364,7 +371,7 @@ function LiveCloudStream({ streaming, running }: { streaming: CloudStreamingStat
 	const hasContent = Boolean(streaming.text || streaming.thinking || streaming.activeTools.length > 0);
 	if (!running && !hasContent) return null;
 	return (
-		<div className="min-w-0 space-y-2 text-[15px] leading-[1.6] text-ink" data-cloud-streaming="">
+		<div className="min-w-0 space-y-2 text-read text-ink" data-cloud-streaming="">
 			{streaming.thinking && <ThinkingDisclosure text={streaming.thinking} live />}
 			{streaming.activeTools.length > 0 && (
 				<div className="flex flex-wrap items-center gap-1.5" data-cloud-active-tools="">
@@ -375,7 +382,7 @@ function LiveCloudStream({ streaming, running }: { streaming: CloudStreamingStat
 							data-cloud-tool-status={tool.status}
 							aria-label={`${tool.name}: ${tool.status === "error" ? "failed" : tool.status === "done" ? "succeeded" : "running"}`}
 							className={cx(
-								"inline-flex items-center gap-1.5 rounded-[4px] border px-2 py-0.5 font-mono text-[11px]",
+								"inline-flex items-center gap-1.5 rounded-xs border px-2 py-0.5 font-mono text-meta",
 								tool.status === "error"
 									? "border-red/25 bg-red-soft text-red"
 									: tool.status === "done"
@@ -384,14 +391,14 @@ function LiveCloudStream({ streaming, running }: { streaming: CloudStreamingStat
 							)}
 						>
 							{tool.status === "running" ? (
-								<WorkingRing size={10} />
+								<WorkingRing size={14} />
 							) : tool.status === "error" ? (
-								<AlertTriangle size={11} {...ICON} />
+								<AlertTriangle {...uiIcon(14)} />
 							) : (
-								<Check size={11} {...ICON} />
+								<Check {...uiIcon(14)} />
 							)}
 							<span>{tool.name}</span>
-							{tool.status === "error" && <span className="font-sans text-[11px] font-medium">failed</span>}
+							{tool.status === "error" && <span className="font-sans text-meta font-medium">failed</span>}
 						</span>
 					))}
 				</div>
@@ -402,8 +409,8 @@ function LiveCloudStream({ streaming, running }: { streaming: CloudStreamingStat
 				</div>
 			) : (
 				running && (
-					<div className="flex items-center gap-2 text-[12px] text-subtle" role="status">
-						<WorkingRing size={11} />
+					<div className="flex items-center gap-2 text-meta text-subtle" role="status">
+						<WorkingRing size={14} />
 						<span>Thinking…</span>
 					</div>
 				)
@@ -456,6 +463,7 @@ export function CloudConversationCanvas({
 	onQuickOpen,
 	downscaleImage = downscaleCloudImage,
 }: CloudConversationCanvasProps) {
+	const topBar = useTopBar();
 	const isDraft = ctrl.draftMode || !ctrl.selectedId;
 	const activeConversationId = !isDraft ? ctrl.selectedId : undefined;
 	const activeComposerKey = isDraft ? CLOUD_DRAFT_COMPOSER_KEY : (ctrl.selectedId ?? CLOUD_DRAFT_COMPOSER_KEY);
@@ -485,8 +493,40 @@ export function CloudConversationCanvas({
 	);
 	const imagesEnabled = capabilities.has("images");
 
-	// Astra P1-10 + Opus P2-3: per-conversation isolated composer buckets + monotonic generation guards
-	// so switching conversations never leaks draft text, async downscaled images, or failed-send recovery.
+	// A conversation that is not started has one draft. It goes to the new one only when that was made and did not take the message.
+	const [memory] = useState(createMemoryMessageDrafts);
+	const drafts = useMessageDrafts() ?? memory;
+	const textareaRef = useRef<HTMLTextAreaElement>(null);
+	const {
+		field,
+		text: draft,
+		images: keptImages,
+		textRef,
+		imagesRef,
+		composingRef,
+		loading: picturesLoading,
+		setLocalText,
+		setLocalImages,
+		followStored,
+		write: writeDraft,
+		keep: keepDraft,
+		empty: emptyDraft,
+	} = useDraftField({ drafts, place: { node: CLOUD_NODE_ID, conversation: isDraft ? "new" : activeComposerKey }, area: textareaRef });
+	// Only this composer writes drafts of cloud conversations, and its pictures come from the downscaler.
+	const images = keptImages as DownscaledCloudImage[];
+	const composition = useComposition();
+	const setText = (next: string) => {
+		setLocalText(next);
+		keepDraft(next, imagesRef.current);
+	};
+	const setImages = (change: (prev: AgentImage[]) => AgentImage[]) => {
+		const next = change(imagesRef.current);
+		setLocalImages(next);
+		keepDraft(textRef.current, next);
+	};
+
+	// Per-conversation isolated composer buckets + monotonic generation guards
+	// so switching conversations never leaks async downscaled images.
 	const [composerByKey, setComposerByKey] = useState<Record<string, CloudComposerBucket>>({});
 	const [processingByKey, setProcessingByKey] = useState<Record<string, number>>({});
 	const [dragActive, setDragActive] = useState(false);
@@ -508,11 +548,8 @@ export function CloudConversationCanvas({
 	const activeComposerKeyRef = useRef<string>(activeComposerKey);
 	activeComposerKeyRef.current = activeComposerKey;
 	const nextGenRef = useRef(1);
-	// Separate generation counters per conversation key:
-	// - `attachmentGenByKeyRef` invalidates in-flight async image downscaling on switch-away or submit (NOT while typing text in the same conversation).
-	// - `draftEditGenByKeyRef` invalidates stale failed-send recovery if the user edits text/images or submits again in that conversation.
+	// Invalidates in-flight async image downscaling on switch-away or submit (NOT while typing text in the same conversation).
 	const attachmentGenByKeyRef = useRef<Record<string, number>>({});
-	const draftEditGenByKeyRef = useRef<Record<string, number>>({});
 	const getAttachmentGen = (key: string): number => {
 		let cur = attachmentGenByKeyRef.current[key];
 		if (cur === undefined) {
@@ -526,15 +563,8 @@ export function CloudConversationCanvas({
 		attachmentGenByKeyRef.current[key] = next;
 		return next;
 	};
-	const bumpDraftEditGen = (key: string): number => {
-		const next = ++nextGenRef.current;
-		draftEditGenByKeyRef.current[key] = next;
-		return next;
-	};
 
 	const activeBucket = composerByKey[activeComposerKey] ?? EMPTY_COMPOSER_BUCKET;
-	const draft = activeBucket.text;
-	const images = activeBucket.images;
 	const imageError = activeBucket.imageError;
 	const delivery = activeBucket.delivery;
 	const processingImages = (processingByKey[activeComposerKey] ?? 0) > 0;
@@ -571,7 +601,6 @@ export function CloudConversationCanvas({
 	});
 
 	const fileInputRef = useRef<HTMLInputElement>(null);
-	const textareaRef = useRef<HTMLTextAreaElement>(null);
 	const scrollRef = useRef<HTMLDivElement>(null);
 
 	const openModelPicker = useCallback(
@@ -753,7 +782,7 @@ export function CloudConversationCanvas({
 		if (list.length === 0) return;
 		const targetKey = activeComposerKeyRef.current;
 		const opGen = getAttachmentGen(targetKey);
-		const remaining = CLOUD_MAX_IMAGES - (composerByKey[targetKey]?.images.length ?? 0);
+		const remaining = CLOUD_MAX_IMAGES - imagesRef.current.length;
 		if (remaining <= 0) {
 			updateBucket(targetKey, (prev) => ({
 				...prev,
@@ -775,10 +804,9 @@ export function CloudConversationCanvas({
 			if (activeComposerKeyRef.current !== targetKey || attachmentGenByKeyRef.current[targetKey] !== opGen) {
 				return;
 			}
-			bumpDraftEditGen(targetKey);
+			setImages((prev) => [...prev, ...nextBatch].slice(0, CLOUD_MAX_IMAGES));
 			updateBucket(targetKey, (prev) => ({
 				...prev,
-				images: [...prev.images, ...nextBatch].slice(0, CLOUD_MAX_IMAGES),
 				imageError: list.length > remaining ? `Only ${CLOUD_MAX_IMAGES} images can be attached per Cloud message.` : prev.imageError,
 			}));
 		} catch (cause) {
@@ -919,6 +947,7 @@ export function CloudConversationCanvas({
 		!detailFailed &&
 		!ctrl.sending &&
 		!processingImages &&
+		picturesLoading === 0 &&
 		!wireBudget.exceeds &&
 		(draft.trim().length > 0 || images.length > 0);
 
@@ -926,27 +955,25 @@ export function CloudConversationCanvas({
 		if (!canSubmit) return;
 		const targetKey = activeComposerKeyRef.current;
 		bumpAttachmentGen(targetKey);
-		const submitGen = bumpDraftEditGen(targetKey);
 		const text = draft.trim();
-		const submittedImages = [...images];
-		const attached = submittedImages.map((img) => ({ type: "image" as const, data: img.data, mimeType: img.mimeType }));
+		const attached = images.map((img) => ({ type: "image" as const, data: img.data, mimeType: img.mimeType }));
 		const submitDelivery: CloudDeliveryMode =
 			!isDraft && detail && retryDeliveryRef.current?.conversationId === detail.id
 				? retryDeliveryRef.current.delivery
 				: running
 					? delivery
 					: "prompt";
-		updateBucket(targetKey, (prev) => ({
-			...prev,
-			text: "",
-			images: [],
-			imageError: null,
-		}));
+		emptyDraft();
+		const sending = field?.send(draft, images, new Set());
+		setLocalText("");
+		setLocalImages([]);
+		updateBucket(targetKey, (prev) => ({ ...prev, imageError: null }));
 		try {
 			if (isDraft) {
 				const hints = resolveDiscoveredModelHints(draftModel.provider, draftModel.modelId);
 				await ctrl.createAndSend({
 					message: text,
+					...(sending?.id ? { requestId: sending.id } : {}),
 					...(attached.length > 0 ? { images: attached } : {}),
 					...(draftModel.provider ? { provider: draftModel.provider } : {}),
 					...(draftModel.modelId ? { model: draftModel.modelId } : {}),
@@ -959,35 +986,27 @@ export function CloudConversationCanvas({
 			} else if (detail && detail.id === ctrl.selectedId) {
 				await ctrl.sendMessage({
 					message: text,
+					...(sending?.id ? { requestId: sending.id } : {}),
 					...(attached.length > 0 ? { images: attached } : {}),
 					delivery: submitDelivery,
 				});
 				if (retryDeliveryRef.current?.conversationId === detail.id) {
 					retryDeliveryRef.current = null;
 				}
+			} else {
+				return sending?.failed();
 			}
+			sending?.taken();
 		} catch (cause) {
 			if (!isDraft && detail && activeComposerKeyRef.current === detail.id) {
 				retryDeliveryRef.current = { conversationId: detail.id, delivery: submitDelivery };
 			}
-			// Handle smooth transition from `"__draft__"` -> newly created `convId` when first message failed definitively,
-			// while strictly isolating recovery by `(targetKey, submitGen)` so switching A -> B NEVER restores into B!
+			// The conversation was created, and is open now, but the server refused its first message: the draft is for it.
 			const transitionedId =
 				isDraft && cause && typeof cause === "object" && "cloudTransitionedConversationId" in cause
 					? (cause as { cloudTransitionedConversationId?: string }).cloudTransitionedConversationId
 					: undefined;
-			const restoreKey = transitionedId ?? targetKey;
-			const generationMatches =
-				transitionedId !== undefined
-					? draftEditGenByKeyRef.current[transitionedId] === undefined
-					: draftEditGenByKeyRef.current[targetKey] === submitGen;
-			if (generationMatches) {
-				updateBucket(restoreKey, (prev) => ({
-					...prev,
-					text: prev.text ? prev.text : text,
-					images: prev.images.length > 0 ? prev.images : submittedImages,
-				}));
-			}
+			sending?.failed(transitionedId ? { node: CLOUD_NODE_ID, conversation: transitionedId } : undefined);
 		}
 	};
 
@@ -1028,12 +1047,13 @@ export function CloudConversationCanvas({
 			data-cloud-conversation-id={detail?.id ?? "draft"}
 		>
 			{/* Calm top header bar */}
-			<header className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-line px-5">
+			<header className={cx("flex h-11 shrink-0 items-center justify-between gap-2 border-b border-line pr-3.5", topBar.className ?? "pl-4")} {...topBar.attrs}>
 				<div className="flex min-w-0 items-center gap-2">
+					<ShowSidebarButton />
 					{detail ? (
-						<CloudStatusDot status={detail.status} lifecycleState={detail.lifecycleState} size={11} />
+						<CloudStatusDot status={detail.status} lifecycleState={detail.lifecycleState} size={14} />
 					) : (
-						<Cloud size={14} {...ICON} className="shrink-0 text-muted" />
+						<Cloud {...uiIcon(14)} className="shrink-0 text-muted" />
 					)}
 
 					{detail && renaming ? (
@@ -1054,26 +1074,26 @@ export function CloudConversationCanvas({
 								autoFocus
 								maxLength={120}
 								aria-label="Rename conversation"
-								className="h-7 w-[220px] text-[13px]"
+								className="h-7 w-[220px] text-ui"
 								data-cloud-rename-input=""
 							/>
 						</form>
 					) : (
-						<h1 className="truncate text-[14px] font-semibold text-ink" data-cloud-conversation-title="">
+						<h1 className="truncate text-ui font-semibold text-ink" data-cloud-conversation-title="">
 							{title}
 						</h1>
 					)}
 
 					<span
-						className="inline-flex h-[20px] shrink-0 items-center gap-1 rounded-[4px] bg-soft px-1.5 text-[11px] font-medium text-muted"
+						className="inline-flex h-5 shrink-0 items-center gap-1 rounded-xs bg-soft px-1.5 text-meta font-medium text-muted"
 						data-cloud-runtime-badge=""
 					>
-						<Cloud size={11} {...ICON} />
+						<Cloud {...uiIcon(14)} />
 						<span>Cloud</span>
 					</span>
 
 					{detail && detail.status !== "idle" && !isSealed && (
-						<span className="shrink-0 text-[12px] text-muted" data-cloud-status-text={detail.status}>
+						<span className="shrink-0 text-meta text-muted" data-cloud-status-text={detail.status}>
 							{cloudStatusLabel(detail.status, detail.lifecycleState)}
 						</span>
 					)}
@@ -1088,7 +1108,7 @@ export function CloudConversationCanvas({
 							onClick={() => void ctrl.sendCommand(detail.id, { type: "continue" })}
 							data-cloud-continue=""
 						>
-							<Play size={12} {...ICON} />
+							<Play {...uiIcon(14)} />
 							<span>Continue</span>
 						</Button>
 					)}
@@ -1101,7 +1121,7 @@ export function CloudConversationCanvas({
 							onClick={onQuickOpen}
 							{...tip(actionShortcut("quickOpen") ? `Search conversations… (${actionShortcut("quickOpen")})` : "Search conversations…")}
 						>
-							<Search size={14} {...ICON} />
+							<Search {...uiIcon(14)} />
 						</button>
 					)}
 
@@ -1111,9 +1131,9 @@ export function CloudConversationCanvas({
 								type="button"
 								aria-label="Cloud conversation actions"
 								data-cloud-overflow=""
-								className="inline-flex size-7 items-center justify-center rounded-[6px] ws-ghost"
+								className="inline-flex size-7 items-center justify-center rounded-sm ws-ghost"
 							>
-								<Ellipsis size={14} {...ICON} />
+								<Ellipsis {...uiIcon(14)} />
 							</DropdownMenuTrigger>
 							<DropdownMenuContent side="bottom" align="end" sideOffset={4} className="min-w-[184px]">
 								<DropdownMenuItem onClick={() => void ctrl.patchConversation(detail.id, { pinned: !detail.pinned })}>
@@ -1148,14 +1168,14 @@ export function CloudConversationCanvas({
 									data-cloud-menu-export=""
 								>
 									<DropdownMenuIcon>
-										<Download size={12} {...ICON} />
+										<Download {...uiIcon(14)} />
 									</DropdownMenuIcon>
 									Export NDJSON
 								</DropdownMenuItem>
 								{canSeal && !isSealed && (
 									<DropdownMenuItem disabled={ctrl.sealing} onClick={() => setConfirmSeal(true)} data-cloud-menu-seal="">
 										<DropdownMenuIcon>
-											<Lock size={12} {...ICON} />
+											<Lock {...uiIcon(14)} />
 										</DropdownMenuIcon>
 										Seal for export…
 									</DropdownMenuItem>
@@ -1194,7 +1214,7 @@ export function CloudConversationCanvas({
 						{isSealed && (
 							<div data-cloud-sealed-banner="">
 								<Callout tone="neutral" title="Conversation sealed (read-only)">
-									<p className="text-[12px] text-muted">
+									<p className="text-talk text-muted">
 										This Cloud Conversation is irreversibly sealed for export.
 										{detail?.sealedEntryCount != null && ` ${detail.sealedEntryCount} entries`}
 										{detail?.sealedInboxCount ? ` + ${detail.sealedInboxCount} queued` : ""}
@@ -1209,7 +1229,7 @@ export function CloudConversationCanvas({
 						{isSealPending && (
 							<div data-cloud-seal-pending-banner="">
 								<Callout tone="yellow" title="Sealing confirmation in progress (read-only)">
-									<p className="text-[12px] text-muted">
+									<p className="text-talk text-muted">
 										This Cloud Conversation is finalizing its seal manifest. New messages, edits, and deletion are paused until sealing
 										completes or reconciles.
 									</p>
@@ -1219,7 +1239,7 @@ export function CloudConversationCanvas({
 						{!isSealed && !isSealPending && isDrainMode && (
 							<div data-cloud-drain-banner="">
 								<Callout tone="yellow" title="Cloud Conversations in drain mode (read-only)">
-									<p className="text-[12px] text-muted">
+									<p className="text-talk text-muted">
 										New messages are paused while this server drains Cloud Conversations.
 										{isPausedExec ? " Execution is paused." : ""} You can inspect transcripts, seal, and export verified NDJSON before
 										deleting.
@@ -1230,7 +1250,7 @@ export function CloudConversationCanvas({
 						{!isSealed && !isSealPending && !isDrainMode && isPausedExec && (
 							<div data-cloud-paused-banner="">
 								<Callout tone="yellow" title="Cloud execution paused">
-									<p className="text-[12px] text-muted">
+									<p className="text-talk text-muted">
 										Cloud execution is temporarily paused by the server administrator. You can inspect transcripts and export NDJSON.
 									</p>
 								</Callout>
@@ -1239,7 +1259,7 @@ export function CloudConversationCanvas({
 						{!isSealed && !isSealPending && !isDrainMode && !isPausedExec && !acceptsNew && (
 							<div data-cloud-frozen-banner="">
 								<Callout tone="yellow" title="New cloud messages paused">
-									<p className="text-[12px] text-muted">
+									<p className="text-talk text-muted">
 										This server is not accepting new Cloud Conversations or messages right now. You can inspect transcripts and export
 										NDJSON.
 									</p>
@@ -1249,7 +1269,7 @@ export function CloudConversationCanvas({
 						{detail?.archiveState === "desynced" && !isSealed && (
 							<div data-cloud-desync-banner="">
 								<Callout tone="yellow" title="Archive mirror needs repair">
-									<div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-muted">
+									<div className="flex flex-wrap items-center justify-between gap-2 text-meta text-muted">
 										<span>
 											Your live conversation is intact, but its Archive session mirror drifted. Run Archive Repair to start a clean replay.
 										</span>
@@ -1261,7 +1281,7 @@ export function CloudConversationCanvas({
 											onClick={() => void ctrl.repairArchive(detail.id)}
 											data-cloud-archive-repair=""
 										>
-											<RefreshCw size={12} {...ICON} className={ctrl.repairing ? "animate-spin" : undefined} />
+											{ctrl.repairing ? <WorkingRing size={14} /> : <RefreshCw {...uiIcon(14)} />}
 											<span>{ctrl.repairing ? "Repairing…" : "Repair archive"}</span>
 										</Button>
 									</div>
@@ -1280,7 +1300,7 @@ export function CloudConversationCanvas({
 												: "Exported & verified NDJSON"
 									}
 								>
-									<div className="flex items-center justify-between gap-2 text-[12px] text-muted">
+									<div className="flex items-center justify-between gap-2 text-meta text-muted">
 										<span>
 											{activeExportNotice.incomplete
 												? (activeExportNotice.verificationError ??
@@ -1294,9 +1314,9 @@ export function CloudConversationCanvas({
 											type="button"
 											onClick={ctrl.clearExportNotice}
 											aria-label="Dismiss export notice"
-											className="rounded-[4px] p-1 text-subtle hover:bg-hover hover:text-ink"
+											className="rounded-xs p-1 text-subtle hover:bg-hover hover:text-ink"
 										>
-											<X size={12} {...ICON} />
+											<X {...uiIcon(14)} />
 										</button>
 									</div>
 								</Callout>
@@ -1312,7 +1332,7 @@ export function CloudConversationCanvas({
 					{isDraft ? (
 						<div className="flex flex-col items-center justify-center py-14 text-center" data-cloud-draft-empty="">
 							<KubaiConversationHero size={48} className="mb-3" />
-							<h2 className="text-[18px] font-semibold tracking-[-0.02em] text-ink">
+							<h2 className="text-heading font-semibold text-ink">
 								{isReadOnly
 									? isDrainMode
 										? "Cloud Conversations are draining"
@@ -1321,7 +1341,7 @@ export function CloudConversationCanvas({
 											: "New cloud messages paused"
 									: "Start a conversation"}
 							</h2>
-							<p className="mt-1.5 max-w-[440px] text-[13px] leading-[1.55] text-muted">
+							<p className="mt-1.5 max-w-[440px] text-talk text-muted">
 								{isReadOnly
 									? "Select an existing conversation in the sidebar to inspect transcripts or export NDJSON."
 									: "Cloud-hosted chat that works anywhere — no local node needed. Pick a model and toggle Memory, Web, or MCP tools below."}
@@ -1332,7 +1352,7 @@ export function CloudConversationCanvas({
 										<p
 											role="alert"
 											data-cloud-models-error=""
-											className="max-w-[460px] rounded-[8px] border border-yellow/30 bg-yellow-soft px-3 py-2 text-[12px] leading-snug text-yellow"
+											className="max-w-[460px] rounded-sm border border-yellow/30 bg-yellow-soft px-3 py-2 text-talk text-yellow"
 										>
 											Could not load cloud models: {ctrl.modelsError}
 										</p>
@@ -1345,13 +1365,13 @@ export function CloudConversationCanvas({
 												onClick={() => void ctrl.refreshModels()}
 												data-cloud-retry-models=""
 											>
-												<RefreshCw size={13} {...ICON} />
+												<RefreshCw {...uiIcon(14)} />
 												<span>Retry loading models</span>
 											</Button>
 										)}
 										{onOpenCloudSettings && (
 											<Button type="button" variant="outline" onClick={onOpenCloudSettings} data-cloud-configure-magpie="">
-												<Settings size={13} {...ICON} />
+												<Settings {...uiIcon(14)} />
 												<span>Configure Magpie Gateway</span>
 											</Button>
 										)}
@@ -1361,19 +1381,19 @@ export function CloudConversationCanvas({
 						</div>
 					) : detailFailed ? (
 						<div className="flex flex-col items-center justify-center gap-3 py-12 text-center" role="alert" data-cloud-detail-error="">
-							<p className="text-[13px] text-muted">{ctrl.actionError}</p>
+							<p className="text-talk text-muted">{ctrl.actionError}</p>
 							<Button type="button" size="sm" variant="outline" onClick={ctrl.retryLoadActive} data-cloud-retry-load="">
-								<RefreshCw size={12} {...ICON} />
+								<RefreshCw {...uiIcon(14)} />
 								<span>Retry</span>
 							</Button>
 						</div>
 					) : detailLoading ? (
 						<div
-							className="flex items-center justify-center gap-2 py-12 text-[13px] text-subtle"
+							className="flex items-center justify-center gap-2 py-12 text-ui text-subtle"
 							role="status"
 							data-cloud-loading-detail=""
 						>
-							<WorkingRing size={12} />
+							<WorkingRing size={14} />
 							<span>Loading conversation…</span>
 						</div>
 					) : (
@@ -1394,12 +1414,12 @@ export function CloudConversationCanvas({
 							)}
 
 							{ctrl.loadingDetail && ctrl.messages.length === 0 ? (
-								<div className="flex items-center justify-center gap-2 py-12 text-[13px] text-subtle" role="status">
-									<WorkingRing size={12} />
+								<div className="flex items-center justify-center gap-2 py-12 text-ui text-subtle" role="status">
+									<WorkingRing size={14} />
 									<span>Loading conversation…</span>
 								</div>
 							) : ctrl.messages.length === 0 && !running && !isQueuedWithoutActiveRun ? (
-								<p className="py-8 text-center text-[13px] text-subtle">No messages yet. Send a message below to begin.</p>
+								<p className="py-8 text-center text-talk text-subtle">No messages yet. Send a message below to begin.</p>
 							) : (
 								ctrl.messages.map((entry) => <CloudTranscriptEntry key={entry.id} entry={entry} />)
 							)}
@@ -1410,7 +1430,7 @@ export function CloudConversationCanvas({
 								<div
 									role="status"
 									data-cloud-queued-notice=""
-									className="flex items-center justify-between gap-2 rounded-[8px] border border-line bg-soft px-3.5 py-2.5 text-[12px] text-muted"
+									className="flex items-center justify-between gap-2 rounded-sm border border-line bg-soft px-3.5 py-2.5 text-meta text-muted"
 								>
 									<span>
 										{detail?.pendingInboxCount && detail.pendingInboxCount > 1
@@ -1424,11 +1444,11 @@ export function CloudConversationCanvas({
 								<div
 									role="alert"
 									data-cloud-last-error=""
-									className="rounded-[8px] border border-red/25 bg-red-soft px-3.5 py-2.5 text-[12px] text-red"
+									className="rounded-sm border border-red/25 bg-red-soft px-3.5 py-2.5 text-meta text-red"
 								>
 									<div className="flex items-center justify-between gap-2">
 										<span className="flex items-center gap-1.5 font-medium">
-											<AlertTriangle size={13} {...ICON} />
+											<AlertTriangle {...uiIcon(14)} />
 											<span>Last run error: {detail.lastError}</span>
 										</span>
 										{canContinue && (
@@ -1465,7 +1485,7 @@ export function CloudConversationCanvas({
 							{showCloudMagpieCta && onOpenCloudSettings && (
 								<div className="flex justify-end">
 									<Button type="button" size="sm" variant="outline" onClick={onOpenCloudSettings} data-cloud-error-settings="">
-										<Settings size={12} {...ICON} />
+										<Settings {...uiIcon(14)} />
 										<span>Open Model Settings</span>
 									</Button>
 								</div>
@@ -1475,11 +1495,11 @@ export function CloudConversationCanvas({
 
 					{isReadOnly ? (
 						<div
-							className="flex flex-wrap items-center justify-between gap-3 rounded-[12px] border border-line bg-soft px-4 py-3 text-[13px] text-muted"
+							className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-line bg-soft px-4 py-3 text-ui text-muted"
 							data-cloud-readonly-composer=""
 						>
 							<span className="flex items-center gap-2">
-								<Lock size={14} {...ICON} className="shrink-0 text-subtle" />
+								<Lock {...uiIcon(14)} className="shrink-0 text-subtle" />
 								<span>
 									{isSealed
 										? "This conversation is sealed and read-only."
@@ -1501,7 +1521,7 @@ export function CloudConversationCanvas({
 											onClick={() => setConfirmSeal(true)}
 											data-cloud-readonly-seal=""
 										>
-											<Lock size={12} {...ICON} />
+											<Lock {...uiIcon(14)} />
 											<span>{ctrl.sealing ? "Sealing…" : "Seal"}</span>
 										</Button>
 									)}
@@ -1513,7 +1533,7 @@ export function CloudConversationCanvas({
 										onClick={() => void ctrl.exportConversation(detail.id)}
 										data-cloud-export=""
 									>
-										<Download size={12} {...ICON} />
+										<Download {...uiIcon(14)} />
 										<span>{ctrl.exporting ? "Exporting…" : "Export NDJSON"}</span>
 									</Button>
 									{requiresVerifiedExport && (
@@ -1549,7 +1569,7 @@ export function CloudConversationCanvas({
 								onDragLeave={() => setDragActive(false)}
 								onDrop={handleDrop}
 								className={cx(
-									"surface-composer rounded-[14px] border border-line-strong bg-raised transition-colors duration-[120ms]",
+									"surface-composer",
 									dragActive && "border-accent bg-accent-soft/20",
 								)}
 								data-cloud-composer=""
@@ -1561,35 +1581,30 @@ export function CloudConversationCanvas({
 											<div
 												key={`${img.name}-${idx}`}
 												data-cloud-image-chip={idx}
-												className="inline-flex items-center gap-2 rounded-[6px] border border-line bg-soft py-1 pr-1.5 pl-1.5 text-[12px]"
+												className="inline-flex items-center gap-2 rounded-sm border border-line bg-soft py-1 pr-1.5 pl-1.5 text-meta"
 											>
-												<img src={`data:${img.mimeType};base64,${img.data}`} alt={img.name} className="size-7 rounded-[4px] object-cover" />
+												<img src={`data:${img.mimeType};base64,${img.data}`} alt={img.name} className="size-7 rounded-xs object-cover" />
 												<div className="min-w-0 max-w-[140px]">
 													<div className="truncate font-medium text-ink">{img.name}</div>
-													<div className="text-[11px] text-subtle tnum">
+													<div className="text-meta text-subtle tnum">
 														{formatCloudKiB(img.encodedBase64Bytes)}
 														{img.downscaled ? " · resized" : ""}
 													</div>
 												</div>
+												<UnkeptPicture image={img} />
 												<button
 													type="button"
 													aria-label={`Remove ${img.name}`}
-													onClick={() => {
-														bumpDraftEditGen(activeComposerKey);
-														updateBucket(activeComposerKey, (prev) => ({
-															...prev,
-															images: prev.images.filter((_, i) => i !== idx),
-														}));
-													}}
-													className="inline-flex size-5 items-center justify-center rounded-[4px] text-subtle hover:bg-hover hover:text-ink"
+													onClick={() => setImages((prev) => prev.filter((_, i) => i !== idx))}
+													className="inline-flex size-5 items-center justify-center rounded-xs text-subtle hover:bg-hover hover:text-ink"
 												>
-													<X size={12} {...ICON} />
+													<X {...uiIcon(14)} />
 												</button>
 											</div>
 										))}
 										<span
 											data-cloud-wire-budget=""
-											className={cx("ml-auto font-mono text-[11px] tnum", wireBudget.exceeds ? "font-medium text-red" : "text-subtle")}
+											className={cx("ml-auto font-mono text-meta tnum", wireBudget.exceeds ? "font-medium text-red" : "text-subtle")}
 										>
 											{formatCloudKiB(wireBudget.wireBytes)} / {formatCloudKiB(wireBudget.limitBytes)}
 											{wireBudget.queued ? " queued" : ""}
@@ -1603,18 +1618,18 @@ export function CloudConversationCanvas({
 										data-cloud-budget-warning=""
 										data-cloud-budget-severity={wireBudget.severity}
 										className={cx(
-											"flex items-start gap-1.5 border-b border-line px-3 py-1.5 text-[12px]",
+											"flex items-start gap-1.5 border-b border-line px-3 py-1.5 text-meta",
 											wireBudget.severity === "error" ? "bg-red-soft text-red" : "bg-yellow-soft text-yellow",
 										)}
 									>
-										<AlertTriangle size={13} {...ICON} className="mt-0.5 shrink-0" />
+										<AlertTriangle {...uiIcon(14)} className="mt-0.5 shrink-0" />
 										<span>{wireBudget.warning}</span>
 									</div>
 								)}
 
 								{/* Textarea */}
 								<div className="px-3.5 pt-3 pb-1.5">
-									<textarea
+									<PlainTextarea
 										ref={textareaRef}
 										rows={2}
 										value={draft}
@@ -1622,17 +1637,27 @@ export function CloudConversationCanvas({
 											if (retryDeliveryRef.current?.conversationId === detail?.id) {
 												retryDeliveryRef.current = null;
 											}
-											const nextText = event.target.value;
-											bumpDraftEditGen(activeComposerKey);
-											updateBucket(activeComposerKey, (prev) => ({ ...prev, text: nextText }));
+											setText(event.target.value);
 										}}
+										{...composition}
+										onCompositionStart={(event) => {
+											composition.onCompositionStart(event);
+											composingRef.current = true;
+										}}
+										onCompositionEnd={(event) => {
+											composingRef.current = false;
+											composition.onCompositionEnd(event);
+											writeDraft();
+											followStored();
+										}}
+										onBlur={followStored}
 										onKeyDown={handleKeyDown}
 										onPaste={handlePaste}
 										disabled={ctrl.sending || detailLoading || detailFailed}
 										placeholder={running ? "Send a follow-up or steering message…" : "Ask anything in the cloud…"}
 										aria-label="Cloud conversation message"
 										data-cloud-composer-input=""
-										className="max-h-[192px] min-h-[44px] w-full resize-none bg-transparent text-[14px] leading-[1.5] text-ink outline-none placeholder:text-subtle"
+										className="max-h-[192px] min-h-11 w-full resize-none bg-transparent text-read text-ink outline-none placeholder:text-subtle"
 									/>
 								</div>
 
@@ -1661,9 +1686,9 @@ export function CloudConversationCanvas({
 															? `Max ${CLOUD_MAX_IMAGES} images per message`
 															: "Attach image (resized client-side to ≤512 KiB)",
 													)}
-													className="inline-flex h-[28px] items-center gap-1 rounded-[6px] px-2 text-[12px] text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink disabled:opacity-45"
+													className="inline-flex h-7 items-center gap-1 rounded-sm px-2 text-ui text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink disabled:opacity-45"
 												>
-													<ImagePlus size={14} {...ICON} />
+													<ImagePlus {...uiIcon(14)} />
 												</button>
 											</>
 										)}
@@ -1693,13 +1718,13 @@ export function CloudConversationCanvas({
 												aria-label="Select cloud model"
 												data-cloud-model-trigger=""
 												className={cx(
-													"inline-flex h-[28px] max-w-[220px] items-center gap-1.5 rounded-[6px] px-2 text-[12px] font-medium text-ink transition-colors duration-[120ms] hover:bg-hover",
+													"inline-flex h-7 max-w-[220px] items-center gap-1.5 rounded-sm px-2 text-ui font-medium text-ink transition-colors duration-[120ms] hover:bg-hover",
 													modelPickerOpen && "bg-hover",
 												)}
 											>
-												<MakerLogo maker={activeMaker} size={13} />
+												<MakerLogo maker={activeMaker} size={14} />
 												<span className="truncate">{activeCleanModel.title}</span>
-												<ChevronDown size={11} {...ICON} className="shrink-0 text-subtle" />
+												<ChevronDown {...uiIcon(14)} className="shrink-0 text-subtle" />
 											</button>
 											<ModelPickerPopover
 												providers={providers}
@@ -1734,17 +1759,17 @@ export function CloudConversationCanvas({
 													type="button"
 													aria-label={`Service tier: ${TIER_META[activeServiceTier].name}`}
 													data-cloud-service-tier=""
-													className="inline-flex h-[28px] items-center gap-1 rounded-[6px] px-2 text-[12px] text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
+													className="inline-flex h-7 items-center gap-1 rounded-sm px-2 text-ui text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
 												>
-													<ServiceTierIcon tier={activeServiceTier} size={12} />
+													<ServiceTierIcon tier={activeServiceTier} size={14} />
 													<span>{TIER_META[activeServiceTier].name}</span>
-													<ChevronDown size={11} {...ICON} className="opacity-65" />
+													<ChevronDown {...uiIcon(14)} className="opacity-65" />
 												</DropdownMenuTrigger>
 												<DropdownMenuContent side="top" align="start" sideOffset={6} className="min-w-[164px]">
 													{SERVICE_TIERS.map((tier) => (
 														<DropdownMenuItem key={tier} onClick={() => handleServiceTierChange(tier)} data-cloud-tier-option={tier}>
 															<DropdownMenuIcon>
-																{tier === activeServiceTier ? <Check size={12} {...ICON} /> : <ServiceTierIcon tier={tier} size={12} />}
+																{tier === activeServiceTier ? <Check {...uiIcon(14)} /> : <ServiceTierIcon tier={tier} size={14} />}
 															</DropdownMenuIcon>
 															<span>{TIER_META[tier].name}</span>
 														</DropdownMenuItem>
@@ -1789,13 +1814,13 @@ export function CloudConversationCanvas({
 														data-locked={lockedOut ? "true" : undefined}
 														{...tip(tooltip)}
 														className={cx(
-															"inline-flex h-[26px] items-center gap-1 rounded-[6px] px-2 text-[12px] transition-colors duration-[120ms] outline-none focus-visible:outline-2 focus-visible:outline-accent disabled:cursor-not-allowed disabled:opacity-45",
+															"inline-flex h-7 items-center gap-1 rounded-sm px-2 text-ui transition-colors duration-[120ms] outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph disabled:cursor-not-allowed disabled:opacity-45",
 															enabled
 																? "bg-soft font-medium text-ink ring-1 ring-inset ring-line-strong"
-																: "text-subtle hover:bg-hover hover:text-ink",
+																: "text-muted hover:bg-hover hover:text-ink",
 														)}
 													>
-														{lockedOut ? <Lock size={11} {...ICON} /> : <item.Icon size={12} {...ICON} />}
+														{lockedOut ? <Lock {...uiIcon(14)} /> : <item.Icon {...uiIcon(14)} />}
 														<span>{item.label}</span>
 													</button>
 												);
@@ -1809,10 +1834,10 @@ export function CloudConversationCanvas({
 														type="button"
 														aria-label={`Delivery mode: ${delivery === "steer" ? "Steer" : "Follow up"}`}
 														data-cloud-delivery-trigger=""
-														className="inline-flex h-[28px] items-center gap-1 rounded-[6px] px-2 text-[12px] text-muted hover:bg-hover hover:text-ink"
+														className="inline-flex h-7 items-center gap-1 rounded-sm px-2 text-ui text-muted hover:bg-hover hover:text-ink"
 													>
 														<span>{delivery === "steer" ? "Steer" : "Follow up"}</span>
-														<ChevronDown size={11} {...ICON} />
+														<ChevronDown {...uiIcon(14)} />
 													</DropdownMenuTrigger>
 													<DropdownMenuContent side="top" align="end" sideOffset={6} className="min-w-[152px]">
 														<DropdownMenuItem
@@ -1840,9 +1865,9 @@ export function CloudConversationCanvas({
 													aria-label="Abort run"
 													data-cloud-abort=""
 													{...tip("Abort active turn")}
-													className="inline-flex size-7 items-center justify-center rounded-[6px] bg-red-soft text-red transition-colors hover:bg-red/20"
+													className="inline-flex size-7 items-center justify-center rounded-full bg-red-soft text-red transition-colors hover:bg-red/20"
 												>
-													<Square size={12} fill="currentColor" {...ICON} />
+													<Square {...uiIcon(14)} fill="currentColor" />
 												</button>
 											</>
 										)}
@@ -1853,9 +1878,9 @@ export function CloudConversationCanvas({
 											onClick={() => void handleSubmit()}
 											aria-label="Send cloud message"
 											data-cloud-send=""
-											className="inline-flex size-7 items-center justify-center rounded-[6px] bg-ink text-page transition-opacity duration-[120ms] hover:opacity-85 disabled:cursor-not-allowed disabled:opacity-30"
+											className="inline-flex size-7 items-center justify-center rounded-full bg-ink text-page transition-opacity duration-[120ms] hover:opacity-85 disabled:cursor-not-allowed disabled:opacity-30"
 										>
-											<ArrowUp size={14} {...ICON} />
+											<ArrowUp {...uiIcon(14)} />
 										</button>
 									</div>
 								</div>
@@ -1871,10 +1896,9 @@ export function CloudConversationCanvas({
 					drainMode={isDrainMode}
 					verifiedReceipt={verifiedReceipt}
 					hasVerifiedExport={hasVerifiedExport}
-					onVerifyLocalFile={ctrl.verifyLocalBackupFile}
-					onConfirm={(opts) => {
+					onConfirm={() => {
 						setConfirmDelete(false);
-						void ctrl.deleteConversation(detail, opts);
+						void ctrl.deleteConversation(detail);
 					}}
 					onCancel={() => setConfirmDelete(false)}
 				/>
@@ -1890,7 +1914,7 @@ export function CloudConversationCanvas({
 					}}
 					onCancel={() => setConfirmSeal(false)}
 				>
-					<p className="text-[13px] text-muted">
+					<p className="text-talk text-muted">
 						Sealing makes this conversation permanently read-only so you can export a checksummed NDJSON archive (including any queued
 						messages). This cannot be undone.
 					</p>
@@ -1911,7 +1935,7 @@ export function CloudConversationCanvas({
 					}}
 					onCancel={() => setConfirmExternalTool(null)}
 				>
-					<p className="text-[13px] text-muted" data-cloud-confirm-external-tools="">
+					<p className="text-talk text-muted" data-cloud-confirm-external-tools="">
 						Enabling {confirmExternalTool.tool === "web" ? "Web" : "MCP"} immediately and irreversibly locks this conversation to{" "}
 						<strong className="font-medium text-ink">External Tools</strong> and permanently disables Private Memory, even if you turn it
 						off later.

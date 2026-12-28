@@ -137,12 +137,14 @@ describe("Messenger auto-scroll at the 150-message cap", () => {
 		stream.scrollTop = 1_000;
 		fireEvent.scroll(stream);
 		expect($("[data-imessage-jump-latest]")).toBeTruthy();
+		expect([stream.classList.contains("pb-1"), $("[data-imessage-jump-latest]")!.parentElement!.previousElementSibling === stream]).toEqual([true, true]);
 
 		await pushAtCap(ROOM_CAP + 1, 3_120);
 		expect([stream.scrollTop, Boolean($("[data-imessage-jump-latest]"))]).toEqual([1_000, true]);
 
 		click("[data-imessage-jump-latest]");
 		expect([stream.scrollTop, $("[data-imessage-jump-latest]")]).toEqual([3_120, null]);
+		expect(stream.classList.contains("pb-10")).toBe(true);
 
 		await pushAtCap(ROOM_CAP + 2, 3_240);
 		expect(stream.scrollTop).toBe(3_240);

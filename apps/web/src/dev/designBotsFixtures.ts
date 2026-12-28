@@ -292,6 +292,67 @@ export function buildDesignBotsFixture(home: string): DesignBotsFixture {
 
 	const releaseNeeds: BotNeedRecord[] = [
 		{
+			id: "need_rs_failed_many",
+			botId: releaseBot.id,
+			runId: "run_rs_failed",
+			hostNodeId: "mac-studio",
+			kind: "suggestion",
+			title: `${releaseAutomations[0]!.name} failed 3 times`,
+			body: "The model provider refused the request: the key is not valid.",
+			metadata: {
+				failure: { kind: "failed", task: releaseAutomations[0]!.id, triggerKind: "cron", automationId: releaseAutomations[0]!.id, count: 3, lastAt: msAgo(12) },
+			},
+			status: "open",
+			createdAt: msAgo(2_900),
+		},
+		{
+			id: "need_rs_webhook",
+			botId: releaseBot.id,
+			hostNodeId: "mac-studio",
+			kind: "suggestion",
+			title: "GitHub webhook failed 2 times",
+			body: "The machine or Pika stopped while the bot was working.",
+			metadata: {
+				failure: {
+					kind: "failed",
+					task: "webhook:wh_gh_release_01",
+					triggerKind: "webhook",
+					count: 2,
+					lastAt: msAgo(31),
+					deliveries: [
+						{ id: "whd_release_02", expiresAt: msAgo(31 - 7 * 1_440) },
+						{ id: "whd_release_01", expiresAt: msAgo(34 - 7 * 1_440) },
+					],
+				},
+			},
+			status: "open",
+			createdAt: msAgo(34),
+		},
+		{
+			id: "need_rs_failed_once",
+			botId: releaseBot.id,
+			hostNodeId: "mac-studio",
+			kind: "suggestion",
+			title: "Look around failed",
+			body: "It took longer than the limit of 12 turns.",
+			metadata: { failure: { kind: "failed", task: "__look_around__", triggerKind: "look_around", count: 1, lastAt: msAgo(95) } },
+			status: "open",
+			createdAt: msAgo(95),
+		},
+		{
+			id: "need_rs_missed",
+			botId: releaseBot.id,
+			hostNodeId: "mac-studio",
+			kind: "suggestion",
+			title: `${releaseAutomations[0]!.name} missed 2 runs`,
+			body: "The machine was off, or Pika did not run on it.",
+			metadata: {
+				failure: { kind: "missed", task: releaseAutomations[0]!.id, triggerKind: "cron", automationId: releaseAutomations[0]!.id, count: 2, lastAt: msAgo(1_460) },
+			},
+			status: "open",
+			createdAt: msAgo(1_400),
+		},
+		{
 			id: "need_rs_proposal_1",
 			botId: releaseBot.id,
 			runId: "run_rs_cron",

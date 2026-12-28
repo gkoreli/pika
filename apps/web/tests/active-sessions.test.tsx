@@ -207,7 +207,7 @@ describe("message composer", () => {
 
 		const result = await within(dialog).findByText("Delivered to Alpha on mini.");
 		expect([result.closest("[data-send-result]")?.getAttribute("data-send-result"), Boolean(result.closest("[role=status]")), text.value]).toEqual(["delivered", true, ""]);
-		expect(server.mutations).toEqual([{ method: "POST", path: "/api/v1/relay/messages", body: { to: "s-a", text: "Please rebase onto main.", urgent: false }, json: true }]);
+		expect(server.mutations).toEqual([{ method: "POST", path: "/api/v1/relay/messages", body: { id: expect.stringMatching(/^msg_/), to: "s-a", text: "Please rebase onto main.", urgent: false }, json: true }]);
 		expectTexts(await waitFor(() => event("web-1")), ["You (web)", "Alpha on mini", "delivered"]);
 	});
 
@@ -216,7 +216,7 @@ describe("message composer", () => {
 		fireEvent.click(within(dialog).getByRole("checkbox", { name: /Urgent/ }));
 		sendMsg(dialog, text, "Stop and check the logs.", "meta");
 		expect((await within(dialog).findByText(/^Queued for Alpha on mini: it has not been delivered yet\./)).textContent).toContain("within 5 minutes it is dropped");
-		expect([server.mutations.map((m) => m.body), (within(dialog).getByRole("checkbox", { name: /Urgent/ }) as HTMLInputElement).checked]).toEqual([[{ to: "s-a", text: "Stop and check the logs.", urgent: true }], false]);
+		expect([server.mutations.map((m) => m.body), (within(dialog).getByRole("checkbox", { name: /Urgent/ }) as HTMLInputElement).checked]).toEqual([[{ id: expect.stringMatching(/^msg_/), to: "s-a", text: "Stop and check the logs.", urgent: true }], false]);
 		expectTexts(await waitFor(() => event("web-1")), ["queued", "urgent"]);
 	});
 
@@ -461,7 +461,7 @@ describe("session page", () => {
 		const dialog = screen.getByRole("dialog", { name: "Message parser" });
 		sendMsg(dialog, within(dialog).getByLabelText("Message text") as HTMLTextAreaElement, "How is it going?", "ctrl");
 		expect(await within(dialog).findByText("Delivered to parser on mini.")).toBeTruthy();
-		expect(server.mutations.map((m) => m.body)).toEqual([{ to: "s-a", text: "How is it going?", urgent: false }]);
+		expect(server.mutations.map((m) => m.body)).toEqual([{ id: expect.stringMatching(/^msg_/), to: "s-a", text: "How is it going?", urgent: false }]);
 	});
 
 	it.each([

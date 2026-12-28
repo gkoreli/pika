@@ -532,7 +532,7 @@ describe("Web Workspace Waves 1-3 Performance Regression Suite", () => {
 			api = useSurfaceModes({
 				shell: shellStub,
 				snapshot: { status: "open", nodes: [] },
-				ready: undefined,
+				ready: undefined, domain: "agents",
 				majorMode,
 				companionOpen: true,
 				changedFileCount: 0,

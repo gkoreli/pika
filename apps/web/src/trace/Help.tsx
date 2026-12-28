@@ -34,7 +34,7 @@ export function LedgerHelp() {
 					render={<button type="button" />}
 					aria-label="Keyboard shortcuts and colors"
 					aria-describedby={open ? "ledger-help" : undefined}
-					className="inline-flex size-6 items-center justify-center rounded-sm border border-line bg-raised text-[12px] leading-none font-medium text-muted transition-colors duration-150 hover:border-line-strong hover:bg-hover hover:text-ink focus-visible:border-accent focus-visible:text-ink"
+					className="inline-flex size-6 items-center justify-center rounded-sm border border-line bg-raised text-meta leading-none font-medium text-muted transition-colors duration-150 hover:border-line-strong hover:bg-hover hover:text-ink focus-visible:border-blue-glyph focus-visible:text-ink"
 				>
 					?
 				</PreviewCardTrigger>
@@ -44,7 +44,7 @@ export function LedgerHelp() {
 					side="bottom"
 					align="end"
 					sideOffset={6}
-					className="w-[330px] px-3.5 py-3 text-[12px]"
+					className="w-[330px] px-3.5 py-3 text-meta"
 				>
 					<dl className="grid grid-cols-[max-content_1fr] gap-x-3 gap-y-1">
 						{KEYS.map(([key, what]) => (

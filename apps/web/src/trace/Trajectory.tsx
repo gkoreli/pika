@@ -89,7 +89,7 @@ function ReplayControls({ state, dispatch, origin }: { state: ReplayState; dispa
 				type="button"
 				onClick={() => dispatch({ type: "toggle" })}
 				className={cx(
-					"inline-flex h-7 items-center gap-1.5 rounded-sm border px-2.5 text-[12.5px] font-medium transition-colors duration-150",
+					"inline-flex h-7 items-center gap-1.5 rounded-sm border px-2.5 text-meta font-medium transition-colors duration-150",
 					playing ? "border-accent bg-accent text-on-accent hover:bg-accent/90" : "border-line-strong bg-raised text-ink hover:bg-hover",
 				)}
 				aria-label={playing ? "Pause replay" : "Replay the session"}
@@ -107,7 +107,7 @@ function ReplayControls({ state, dispatch, origin }: { state: ReplayState; dispa
 				)}
 				{playing ? "Pause" : state.status === "paused" && state.position < state.duration ? "Resume" : "Replay"}
 			</button>
-			<div className="flex h-7 items-center gap-0.5 rounded-[5px] border border-line bg-soft p-0.5" role="group" aria-label="Replay speed">
+			<div className="flex h-7 items-center gap-0.5 rounded-sm border border-line bg-soft p-0.5" role="group" aria-label="Replay speed">
 				{REPLAY_SPEEDS.map((speed) => (
 					<button
 						key={speed}
@@ -115,7 +115,7 @@ function ReplayControls({ state, dispatch, origin }: { state: ReplayState; dispa
 						onClick={() => dispatch({ type: "speed", speed })}
 						aria-pressed={state.speed === speed}
 						className={cx(
-							"tnum h-full rounded-[4px] px-1.5 text-[12px] font-medium transition-colors duration-150",
+							"tnum h-full rounded-xs px-1.5 text-meta font-medium transition-colors duration-150",
 							state.speed === speed ? "bg-raised text-ink shadow-xs" : "text-muted hover:text-ink",
 						)}
 						data-speed={speed}
@@ -126,13 +126,13 @@ function ReplayControls({ state, dispatch, origin }: { state: ReplayState; dispa
 			</div>
 			{state.status !== "stopped" && (
 				<>
-					<span className="tnum px-1 text-[12px] text-ink" data-replay-clock="">
+					<span className="tnum px-1 text-meta text-ink" data-replay-clock="">
 						{formatClock(state.position)} <span className="text-muted">/ {formatClock(state.duration)}</span>
 					</span>
 					<button
 						type="button"
 						onClick={() => dispatch({ type: "stop" })}
-						className="inline-flex h-7 items-center rounded-sm px-1.5 text-[12px] text-muted hover:bg-hover hover:text-ink"
+						className="inline-flex h-7 items-center rounded-sm px-1.5 text-meta text-muted hover:bg-hover hover:text-ink"
 						aria-label="Stop replay"
 						title="Stop (Esc)"
 					>
@@ -705,15 +705,15 @@ export function Trajectory({ sessionId, trace, live, focusSeq, onFocusHandled }:
 		<div className="flex min-h-0 flex-1 flex-col" data-trajectory="">
 			<section className="shrink-0 border-b border-line px-6 pt-1.5 pb-2" aria-label="Timeline">
 				<div className="mb-1 flex h-7 min-w-0 items-center gap-3 whitespace-nowrap">
-					<h2 className="text-[13px] font-semibold">Trajectory</h2>
-					<span className="tnum text-[12px] text-muted" data-trajectory-counts="">
+					<h2 className="text-ui font-semibold">Trajectory</h2>
+					<span className="tnum text-meta text-muted" data-trajectory-counts="">
 						{plural(trace.turns.length, "turn")} · {formatCount(trace.records.length)} {trace.records.length === 1 ? "record" : "records"}
 					</span>
 					{trace.truncated && (
 						<span
 							role="status"
 							data-trace-truncated-notice=""
-							className="rounded-sm border border-line bg-soft px-2 py-0.5 text-[12px] text-muted"
+							className="rounded-sm border border-line bg-soft px-2 py-0.5 text-meta text-muted"
 							title="The server truncated trailing trace records or turns to stay within the 16 MiB trace payload budget."
 						>
 							Trace truncated — switch to Transcript for full history
@@ -722,7 +722,7 @@ export function Trajectory({ sessionId, trace, live, focusSeq, onFocusHandled }:
 					<div className="ml-auto flex shrink-0 items-center gap-3">
 						{timed && (
 							<span
-								className="flex shrink-0 items-center gap-1.5 text-[12px] text-muted max-sm:hidden"
+								className="flex shrink-0 items-center gap-1.5 text-meta text-muted max-sm:hidden"
 								title="On the provider row, a timed model call is hatched while it waits for its first token and solid while it streams"
 								data-phase-key=""
 							>
@@ -802,7 +802,7 @@ export function Trajectory({ sessionId, trace, live, focusSeq, onFocusHandled }:
 					>
 						<span
 							aria-hidden="true"
-							className="w-px bg-line transition-colors duration-150 group-hover:bg-line-strong group-focus-visible:w-[2px] group-focus-visible:bg-accent"
+							className="w-px bg-line transition-colors duration-150 group-hover:bg-line-strong group-focus-visible:w-[2px] group-focus-visible:bg-blue-glyph"
 						/>
 					</div>
 				)}
@@ -844,7 +844,7 @@ export function Trajectory({ sessionId, trace, live, focusSeq, onFocusHandled }:
 
 function OverviewError() {
 	return (
-		<div className="flex h-[96px] items-center justify-center border-y border-line text-[13px] text-muted" data-overview-error="">
+		<div className="flex h-[96px] items-center justify-center border-y border-line text-ui text-muted" data-overview-error="">
 			The timeline could not be drawn. The ledger below lists every record.
 		</div>
 	);

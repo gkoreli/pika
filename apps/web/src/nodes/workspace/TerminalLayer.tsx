@@ -15,6 +15,7 @@
  */
 
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { late } from "../../lib/late";
 import { onDemand } from "../../lib/onDemand";
 import type { Theme } from "../../lib/theme";
 import type { NodeChannel } from "../channel";
@@ -26,11 +27,12 @@ import { SetupFooter, type SetupAction } from "./SetupFooter";
 import type { SlotRegistry } from "./slots";
 
 // Until it loads, an empty view's space, so an exited setup terminal's footer stays at the bottom.
-const TerminalView = onDemand(() => import("../TerminalView").then((module) => module.TerminalView), <div className="min-h-0 flex-1" data-terminal-loading="" />);
+const TerminalView = onDemand(() => import("../TerminalView").then((module) => module.TerminalView), <div className="min-h-0 flex-1" data-terminal-loading="" />, { name: "The terminal" });
+const ghostty = late(() => import("../ghostty"));
 
 /** Starts loading the terminal view's chunk and Ghostty WASM, so a terminal shows as soon as its node's channel is open. */
 export const preloadTerminalView = (): Promise<unknown> =>
-	Promise.all([TerminalView.preload(), import("../ghostty").then((module) => module.ensureGhostty())]);
+	Promise.all([TerminalView.preload(), ghostty().then((module) => module.ensureGhostty())]);
 
 export interface LayerTerminal {
 	node: string;

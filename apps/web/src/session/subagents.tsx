@@ -59,21 +59,21 @@ export function InlineSession({ child }: { child: ChildSession }) {
 	const { type, description } = childLabel(child);
 	return (
 		<div className="mt-2 border-l border-k-agent pl-4" data-inline-session={child.id}>
-			<div className="mb-2 flex min-w-0 items-center gap-2 text-[13px]">
+			<div className="mb-2 flex min-w-0 items-center gap-2 text-ui">
 				<KindBullet family="agent" />
-				<span className="mono shrink-0 text-[12.5px]">{type}</span>
+				<span className="mono shrink-0 text-meta">{type}</span>
 				<span className="min-w-0 flex-1 truncate font-medium">{description}</span>
 				<span className="shrink-0 text-muted">{formatDuration(child.durationMs)}</span>
 				<Link
 					to={`/s/${encodeURIComponent(child.id)}`}
 					className="flex shrink-0 items-center gap-1 rounded-sm px-1 text-ink underline decoration-ink/30 underline-offset-[3px] hover:decoration-ink"
 				>
-					<Icon name="external" size={13} />
+					<Icon name="external" size={14} />
 					Open as page
 				</Link>
 			</div>
 			{cyclic ? (
-				<div className="text-[13px] text-muted italic">Nested too deeply to show inline.</div>
+				<div className="text-ui text-muted italic">Nested too deeply to show inline.</div>
 			) : (
 				<SessionViewContext.Provider value={value}>
 					<TurnList sessionId={child.id} showHidden={parent.showHidden ?? false} nested />
@@ -92,7 +92,7 @@ function InlineToggle({ child, label }: { child: ChildSession; label: ReactNode 
 				type="button"
 				aria-expanded={open}
 				onClick={() => setOpen(!open)}
-				className="-mx-1 flex w-[calc(100%+0.5rem)] min-w-0 items-center gap-1.5 rounded-sm px-1 py-0.5 text-left text-[13px] text-muted hover:bg-hover hover:text-ink"
+				className="-mx-1 flex w-[calc(100%+0.5rem)] min-w-0 items-center gap-1.5 rounded-sm px-1 py-0.5 text-left text-ui text-muted hover:bg-hover hover:text-ink"
 			>
 				<Chevron open={open} />
 				{label}
@@ -128,18 +128,18 @@ function WorkflowTool({ call, result }: ToolRenderProps) {
 		<div className="border-l border-k-agent py-1 pl-3" data-workflow-card="">
 			<div className="flex flex-wrap items-center gap-2">
 				<KindBullet family="agent" />
-				<span className="text-[13px] font-medium">workflow</span>
+				<span className="text-ui font-medium">workflow</span>
 				<span className="mono min-w-0 flex-1 truncate">{name}</span>
-				<span className="text-[13px] text-muted">{plural(children.length, "agent")}</span>
+				<span className="text-ui text-muted">{plural(children.length, "agent")}</span>
 			</div>
 			{script && (
-				<Toggle className="mt-2 text-[14px]" label={<span className="text-muted">Script</span>}>
+				<Toggle className="mt-2 text-ui" label={<span className="text-muted">Script</span>}>
 					<CodeBlock code={script} language="javascript" />
 				</Toggle>
 			)}
 			{[...groups].map(([workflowId, group]) => (
 				<div key={workflowId} className="mt-2 border-t border-line pt-2" data-workflow-group={workflowId}>
-					{groups.size > 1 && workflowId && <div className="mb-1 text-[12px] text-muted mono">{workflowId}</div>}
+					{groups.size > 1 && workflowId && <div className="mb-1 text-meta text-muted mono">{workflowId}</div>}
 					{group.map((child) => {
 						const { type, description } = childLabel(child);
 						return (
@@ -159,8 +159,8 @@ function WorkflowTool({ call, result }: ToolRenderProps) {
 				</div>
 			))}
 			{report && (
-				<Toggle className="mt-2 text-[14px]" label={<span className="text-muted">Result</span>}>
-					<Markdown text={report} className="text-[14px]" />
+				<Toggle className="mt-2 text-ui" label={<span className="text-muted">Result</span>}>
+					<Markdown text={report} className="text-talk" />
 				</Toggle>
 			)}
 		</div>

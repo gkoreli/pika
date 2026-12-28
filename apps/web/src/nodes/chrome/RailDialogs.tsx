@@ -7,6 +7,7 @@
  * (`OnDemand.tsx`); the inline rename field the rail draws is `InlineRename.tsx`.
  */
 import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { PlainTextarea } from "../../components/PlainField";
 import { AlertDialog, AlertDialogClose, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogTitle } from "../../components/ui-shadcn/alert-dialog";
 import { Button } from "../../components/ui-shadcn/button";
 import { Checkbox } from "../../components/ui-shadcn/checkbox";
@@ -96,7 +97,7 @@ export function AddCheckoutDialog({
 			<DialogContent data-dialog="add-checkout">
 				<DialogTitle>Add a repository on {nodeName}</DialogTitle>
 				<DialogDescription>A repository (or any folder) on the node, shown to every browser. Nothing on disk changes.</DialogDescription>
-				<label className="mt-3 block text-[12px] font-medium text-muted" htmlFor={`${id}-path`}>
+				<label className="mt-3 block text-ui font-medium text-muted" htmlFor={`${id}-path`}>
 					Folder
 				</label>
 				<FolderPathField
@@ -122,7 +123,7 @@ export function AddCheckoutDialog({
 					inputProps={{ "data-add-checkout-path": "" }}
 				/>
 				{error && (
-					<p className="mt-2 text-[13px] text-red" role="alert" data-dialog-error="">
+					<p className="mt-2 text-talk text-red" role="alert" data-dialog-error="">
 						{error}
 					</p>
 				)}
@@ -133,7 +134,7 @@ export function AddCheckoutDialog({
 							variant="ghost"
 							disabled={busy}
 							onClick={onSwitchToClone}
-							className="mr-auto px-2 text-[12px] text-muted hover:text-ink"
+							className="mr-auto px-2 text-ui text-muted hover:text-ink"
 							data-add-checkout-switch-clone=""
 						>
 							Clone or create new…
@@ -158,7 +159,7 @@ export interface WorktreeRequest {
 	startAgent: boolean;
 }
 
-const LABEL = "mt-3 block text-[12px] font-medium text-muted";
+const LABEL = "mt-3 block text-meta font-medium text-muted";
 
 /**
  * New Worktree, as Orca makes one: a new branch named as typed, from a base (the checkout's setting, else `HEAD`),
@@ -237,7 +238,7 @@ export function NewWorktreeDialog({
 					Start from
 				</label>
 				<Input id={`${id}-base`} className="mt-1" value={base} placeholder="HEAD" spellCheck={false} autoComplete="off" onValueChange={setBase} onKeyDown={enter} data-worktree-base="" />
-				<dl className="mt-3 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-[12px]" data-worktree-preview="">
+				<dl className="mt-3 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-meta" data-worktree-preview="">
 					<dt className="text-subtle">Branch</dt>
 					<dd className="truncate font-mono text-ink" data-worktree-branch-preview="">
 						{typed || "—"}
@@ -248,16 +249,16 @@ export function NewWorktreeDialog({
 					</dd>
 				</dl>
 				{checkout.settings.setupScript && (
-					<p className="mt-2 text-[12px] text-muted" data-worktree-setup="">
+					<p className="mt-2 text-talk text-muted" data-worktree-setup="">
 						Then its setup script runs there, in a terminal you can watch.
 					</p>
 				)}
-				<label className="mt-3 flex w-fit items-center gap-2 text-[13px]">
+				<label className="mt-3 flex w-fit items-center gap-2 text-ui">
 					<Checkbox checked={startAgent} onCheckedChange={setStartAgent} data-worktree-start-agent="" />
 					Start pi in it
 				</label>
 				{error && (
-					<p className="mt-2 text-[13px] text-red" role="alert" data-dialog-error="">
+					<p className="mt-2 text-talk text-red" role="alert" data-dialog-error="">
 						{error}
 					</p>
 				)}
@@ -348,13 +349,13 @@ export function RemoveWorktreeDialog({
 						</span>
 					)}
 					{branch && (
-						<label className="mt-3 flex w-fit items-center gap-2 text-[13px] text-ink">
+						<label className="mt-3 flex w-fit items-center gap-2 text-ui text-ink">
 							<Checkbox checked={deleteBranch} onCheckedChange={setDeleteBranch} disabled={working} data-remove-delete-branch="" />
 							Also delete branch <span className="font-mono">{branch}</span>
 						</label>
 					)}
 					{error && (
-						<span className="mt-2 block text-[13px] whitespace-pre-wrap text-red" role="alert" data-dialog-error="">
+						<span className="mt-2 block text-ui whitespace-pre-wrap text-red" role="alert" data-dialog-error="">
 							{error}
 						</span>
 					)}
@@ -473,7 +474,7 @@ export function CheckoutSettingsDialog({
 				<label className={LABEL} htmlFor={`${id}-script`}>
 					Setup script
 				</label>
-				<textarea
+				<PlainTextarea
 					id={`${id}-script`}
 					className={cn(INPUT_AREA, "mt-1")}
 					rows={4}
@@ -486,11 +487,11 @@ export function CheckoutSettingsDialog({
 					}}
 					data-settings-script=""
 				/>
-				<p className="mt-1 text-[12px] text-subtle">
+				<p className="mt-1 text-talk text-subtle">
 					Runs with <code className="code-chip">sh -c</code> in each new worktree, in a terminal you can watch.
 				</p>
 				{error && (
-					<p className="mt-2 text-[13px] text-red" role="alert" data-dialog-error="">
+					<p className="mt-2 text-talk text-red" role="alert" data-dialog-error="">
 						{error}
 					</p>
 				)}
@@ -508,7 +509,7 @@ export function CheckoutSettingsDialog({
 }
 
 const INPUT_AREA =
-	"w-full min-w-0 resize-y rounded-[4px] border border-line-strong bg-raised px-2 py-1.5 font-mono text-[12px] text-ink outline-none placeholder:text-subtle focus:border-accent focus:shadow-[0_0_0_2px_var(--color-accent-soft)]";
+	"w-full min-w-0 resize-y rounded-xs border border-line-strong bg-raised px-2 py-1.5 font-mono text-meta text-ink outline-none placeholder:text-subtle focus:border-blue-glyph focus:shadow-[0_0_0_2px_var(--color-blue-soft)]";
 
 /**
  * A confirmation of something that ends or destroys (Kill, Close without saving, Remove Worktree, Forget the Key):

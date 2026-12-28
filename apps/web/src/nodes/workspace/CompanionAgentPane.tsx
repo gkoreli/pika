@@ -1,9 +1,14 @@
-/** Persistent Docked Right Companion Agent container (`docs/specs/DESIGN.workspace.v2.md` §3.2). */
+/**
+ * Persistent Docked Right Companion Agent container (`docs/specs/DESIGN_SYSTEM.md`, "Docked agent"). It has the
+ * ground of the page and a hairline to what it stands beside; its thread has the docked look (`DockedWorklog.tsx`).
+ */
 
-import { Check, ChevronDown, PanelRightClose, Plus, Sparkle } from "lucide-react";
-import { type PointerEvent as ReactPointerEvent, type ReactNode, useEffect, useRef } from "react";
-import { UI_ICON_STROKE } from "../../components/icons";
+import { Check, ChevronDown, PanelRightClose, Plus } from "lucide-react";
+import { type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode, useEffect, useRef } from "react";
+import { Avatar } from "../../components/Avatar";
+import { uiIcon } from "../../components/icons";
 import { cx } from "../../components/ui";
+import { usePhoneBack, usePhoneViewport } from "../../lib/phone";
 import {
 	DropdownMenu,
 	DropdownMenuContent,
@@ -13,8 +18,10 @@ import {
 	DropdownMenuSeparator,
 	DropdownMenuTrigger,
 } from "../../components/ui-shadcn/dropdown-menu";
+import { useTopBar } from "../chrome/SidebarColumn";
 import { tip } from "../chrome/Tooltips";
 import { sanitize } from "../contract";
+import { SPLITTER_LINE, splitterKeySize } from "../Splitter";
 import { type PaneMark, StatusGlyph } from "./status";
 
 export const DEFAULT_COMPANION_WIDTH = 340;
@@ -33,7 +40,10 @@ export interface CompanionAgentPaneProps {
 	activeSessionId?: string;
 	onSelectSession: (sessionId: string) => void;
 	onNewSession?: () => void;
-	onCollapse: () => void;
+	/** The button in the header that hides the pane. Without it, the bar beside the pane has the only one. */
+	onCollapse?: () => void;
+	/** The header is a part of the top of the window, beside the bar of the canvas, and not under it. */
+	atWindowTop?: boolean;
 	open?: boolean;
 	width?: number;
 	onWidthChange?: (width: number) => void;
@@ -45,14 +55,13 @@ export interface CompanionAgentPaneProps {
 	children?: ReactNode;
 }
 
-const PANE_ICON = { strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true, "aria-hidden": true as const };
-
 export function CompanionAgentPane({
 	sessions,
 	activeSessionId,
 	onSelectSession,
 	onNewSession,
 	onCollapse,
+	atWindowTop = false,
 	open = true,
 	width = DEFAULT_COMPANION_WIDTH,
 	onWidthChange,
@@ -67,12 +76,16 @@ export function CompanionAgentPane({
 	const dragCleanupRef = useRef<(() => void) | null>(null);
 
 	useEffect(() => () => dragCleanupRef.current?.(), []);
+	const phone = usePhoneViewport();
+	usePhoneBack(phone && open, () => onCollapse?.());
+	const dragsWindow = "data-electron-drag" in useTopBar().attrs && atWindowTop && !phone;
 
 	if (!open) return null;
 
 	const activeSession = activeSessionId ? sessions.find((s) => s.id === activeSessionId) : undefined;
 	const activeLabel = activeSession?.label.trim() ? sanitize(activeSession.label.trim()) : sanitize(fallbackTitle);
 	const clampedWidth = Math.max(minWidth, Math.min(maxWidth, Math.round(width)));
+	const working = activeSession?.mark === "working";
 	const hasMenuItems = sessions.length > 0 || Boolean(onNewSession);
 
 	const handleResizePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
@@ -99,41 +112,49 @@ export function CompanionAgentPane({
 		window.addEventListener("pointercancel", cleanup);
 	};
 
+	const handleResizeKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+		const next = splitterKeySize(event, { value: clampedWidth, min: minWidth, max: maxWidth, side: "right" });
+		if (next === undefined) return;
+		event.preventDefault();
+		onWidthChange?.(next);
+	};
+
 	return (
 		<aside
 			aria-label="Companion agent"
 			data-companion-agent=""
-			style={{ width: `${clampedWidth}px` }}
-			className={cx("relative flex min-h-0 shrink-0 flex-col border-l border-line bg-page", className)}
-		>
-			{onWidthChange && (
-				<div
-					role="separator"
-					aria-orientation="vertical"
-					aria-label="Resize companion agent"
-					data-companion-resize=""
-					onPointerDown={handleResizePointerDown}
-					className="absolute inset-y-0 -left-1 z-10 w-2 cursor-col-resize hover:bg-accent/20"
-				/>
+			style={phone ? undefined : { width: `${clampedWidth}px` }}
+			className={cx(
+				"flex min-h-0 flex-col bg-page [--ws-inset:var(--color-page)]",
+				phone ? "fixed inset-0 z-50 w-full" : "relative shrink-0 border-l border-line",
+				className,
 			)}
-
-			<div data-companion-header="" className="flex h-9 shrink-0 items-center justify-between gap-1.5 border-b border-line px-2">
+		>
+			<div
+				data-companion-header=""
+				className={cx("flex h-11 shrink-0 items-center justify-between gap-1 border-b border-line", phone ? "pr-1.5 pl-3" : "px-2")}
+				{...(dragsWindow ? { "data-electron-drag": "" } : {})}
+			>
 				<DropdownMenu>
 					<DropdownMenuTrigger
 						type="button"
 						disabled={!hasMenuItems}
-						aria-label={`Switch bound session: ${activeLabel}`}
+						aria-label={`Switch bound session: ${activeLabel}${working ? ", working" : ""}`}
 						data-companion-session-picker=""
-						{...tip("Switch bound session")}
+						{...tip(working ? `${activeLabel} is working. Switch bound session` : "Switch bound session")}
 						className={cx(
-							"inline-flex h-7 min-w-0 max-w-full flex-1 items-center gap-1.5 rounded-[6px] px-1.5 text-left text-[12px] font-medium text-ink outline-none ws-ghost",
+							// As wide as its words where the rest of the header moves the window.
+							atWindowTop ? "shrink" : "flex-1",
+							"inline-flex h-7 min-w-0 max-w-full items-center gap-1.5 rounded-sm px-2 text-left text-ui text-ink outline-none ws-ghost",
 							"data-popup-open:bg-[var(--ws-active,var(--color-hover))] data-popup-open:text-ink",
-							"focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-60",
+							"focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-1 focus-visible:outline-blue-glyph disabled:opacity-60",
 						)}
 					>
-						{activeSession?.mark ? <StatusGlyph mark={activeSession.mark} size={12} /> : <Sparkle size={13} {...PANE_ICON} className="shrink-0" />}
-						<span className="min-w-0 flex-1 truncate">{activeLabel}</span>
-						{hasMenuItems && <ChevronDown size={11} {...PANE_ICON} className="shrink-0 opacity-65" />}
+						<Avatar kind="agent" working={working} />
+						<span className="min-w-0 truncate font-medium">{activeLabel}</span>
+						{activeSession?.detail?.trim() && <span className="min-w-0 shrink-[100] truncate text-meta text-muted">{sanitize(activeSession.detail.trim())}</span>}
+						{activeSession?.mark && !working && activeSession.mark !== "idle" && <StatusGlyph mark={activeSession.mark} size={14} />}
+						{hasMenuItems && <ChevronDown {...uiIcon(14)} className="shrink-0 text-muted" />}
 					</DropdownMenuTrigger>
 					<DropdownMenuContent side="bottom" align="start" sideOffset={4} aria-label="Bound agent sessions" data-companion-session-menu="" className="min-w-[232px] max-w-[320px]">
 						{sessions.map((session) => {
@@ -147,7 +168,7 @@ export function CompanionAgentPane({
 									data-active={isSelected ? "true" : undefined}
 								>
 									<DropdownMenuIcon>
-										{isSelected ? <Check size={13} {...PANE_ICON} className="shrink-0" /> : session.mark ? <StatusGlyph mark={session.mark} size={11} /> : null}
+										{isSelected ? <Check {...uiIcon()} className="shrink-0" /> : session.mark ? <StatusGlyph mark={session.mark} size={14} /> : null}
 									</DropdownMenuIcon>
 									<span className={cx("min-w-0 truncate", isSelected && "font-medium")}>{sanitize(session.label.trim() || session.id)}</span>
 									{detail && <DropdownMenuHint className="ml-auto">{detail}</DropdownMenuHint>}
@@ -159,7 +180,7 @@ export function CompanionAgentPane({
 								{sessions.length > 0 && <DropdownMenuSeparator />}
 								<DropdownMenuItem onClick={onNewSession} data-companion-new-session="">
 									<DropdownMenuIcon>
-										<Plus size={13} {...PANE_ICON} className="shrink-0" />
+										<Plus {...uiIcon()} className="shrink-0" />
 									</DropdownMenuIcon>
 									<span>New thread</span>
 								</DropdownMenuItem>
@@ -169,19 +190,53 @@ export function CompanionAgentPane({
 				</DropdownMenu>
 
 				<div className="flex shrink-0 items-center gap-0.5">
+					{onNewSession && (
+						<button
+							type="button"
+							onClick={onNewSession}
+							aria-label="New thread"
+							data-companion-new=""
+							{...tip("New thread")}
+							className="inline-flex size-7 shrink-0 items-center justify-center rounded-sm outline-none ws-ghost focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-1 focus-visible:outline-blue-glyph"
+						>
+							<Plus {...uiIcon()} className="shrink-0" />
+						</button>
+					)}
 					{headerActions}
-					<button
-						type="button"
-						onClick={onCollapse}
-						aria-label="Hide companion agent"
-						data-toggle-companion=""
-						{...tip("Hide companion agent", "companion.toggle")}
-						className="inline-flex size-7 shrink-0 items-center justify-center rounded-[6px] outline-none ws-ghost focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent"
-					>
-						<PanelRightClose size={14} {...PANE_ICON} className="shrink-0" />
-					</button>
+					{onCollapse && (
+						<button
+							type="button"
+							onClick={onCollapse}
+							aria-label="Hide companion agent"
+							data-toggle-companion=""
+							{...tip("Hide companion agent", "companion.toggle")}
+							className={cx(
+								"inline-flex shrink-0 items-center justify-center rounded-sm outline-none ws-ghost focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-1 focus-visible:outline-blue-glyph",
+								phone ? "size-11" : "size-7",
+							)}
+						>
+							<PanelRightClose {...uiIcon()} className="shrink-0" />
+						</button>
+					)}
 				</div>
 			</div>
+			{/* After the header: a region that drags the window is freed again only by what comes later in the page. */}
+			{!phone && onWidthChange && (
+				<div
+					role="separator"
+					aria-orientation="vertical"
+					aria-label="Resize companion agent"
+					aria-valuenow={clampedWidth}
+					aria-valuemin={minWidth}
+					aria-valuemax={maxWidth}
+					tabIndex={0}
+					data-companion-resize=""
+					onPointerDown={handleResizePointerDown}
+					onKeyDown={handleResizeKeyDown}
+					// Its line lies on the border of the pane.
+					className={cx("absolute inset-y-0 -left-1 z-10 w-2 cursor-col-resize [-webkit-app-region:no-drag]", SPLITTER_LINE)}
+				/>
+			)}
 
 			<div data-companion-agent-body="" className="flex min-h-0 flex-1 flex-col overflow-hidden">
 				{children}

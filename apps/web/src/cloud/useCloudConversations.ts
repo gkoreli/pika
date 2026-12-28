@@ -3,6 +3,7 @@ import { type InfiniteData, useInfiniteQuery, useQuery, useQueryClient } from "@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, apiErrorCode, useApi } from "../lib/api";
 import {
+	CLOUD_NODE_ID,
 	CloudApiClient,
 	type CloudCommandRequest,
 	type CloudConversationDetail,
@@ -14,7 +15,6 @@ import {
 	type CloudEventSubscription,
 	type CloudExportResult,
 	type CloudImageAttachment,
-	type CloudLocalBackupVerificationResult,
 	type CloudMessageEntry,
 	type CloudModelsResponse,
 	type CloudSseEvent,
@@ -26,13 +26,13 @@ import {
 	generateCloudRequestId,
 	generateIdempotencyKey,
 	isCloudConversationDeletedError,
+	isCloudIdempotencyConflict,
 	isUncertainCloudError,
 	matchesVerifiedCloudExport,
 	normalizeCloudMessageEntry,
 	toWellFormedString,
 	triggerCloudExportDownload,
 	verifyCloudExportResult,
-	verifyLocalCloudBackupFile,
 } from "../lib/cloud";
 import { estimateCloudMessageWireBytes } from "./imageDownscaler";
 import {
@@ -43,6 +43,7 @@ import {
 import type { CloudCapability, CloudMode } from "../lib/types";
 import type { NodesClient, NodesSnapshot } from "../nodes/client";
 import type { MagpieQuotaReport } from "../nodes/contract";
+import { useMessageDrafts } from "../nodes/message-drafts";
 
 export const CLOUD_CONVERSATIONS_KEY = ["cloud", "conversations"] as const;
 export const CLOUD_MODELS_KEY = ["cloud", "models"] as const;
@@ -94,6 +95,8 @@ export const EMPTY_CLOUD_STREAMING: CloudStreamingState = {
 export interface CloudCreateAndSendInput {
 	message: string;
 	images?: CloudImageAttachment[];
+	/** Outbox entry id, kept across reloads and retries (`design.md` §A). */
+	requestId?: string;
 	provider?: string;
 	model?: string;
 	thinking?: AgentThinkingLevel;
@@ -109,6 +112,8 @@ export interface CloudSendInput {
 	message: string;
 	images?: CloudImageAttachment[];
 	delivery?: CloudDeliveryMode;
+	/** Outbox entry id, kept across reloads and retries (`design.md` §A). */
+	requestId?: string;
 }
 
 export interface CloudExportNotice {
@@ -121,21 +126,9 @@ export interface CloudExportNotice {
 	verificationError?: string | null;
 }
 
-export interface CloudBackupConfirmation {
-	sealedEntryId: number;
-	sealedSha256: string;
-	method: "checkbox" | "local_file";
-	confirmedAt: number;
-}
-
 export interface CloudActionOptions {
 	/** Explicitly allows actions originating from a left-sidebar row menu for a non-selected conversation. */
 	allowNonSelected?: boolean;
-}
-
-export interface CloudDeleteOptions extends CloudActionOptions {
-	/** Explicit user confirmation that the verified NDJSON backup file was saved locally (required for sealed/drain delete). */
-	backupSavedConfirmed?: boolean;
 }
 
 interface PendingCloudSubmission {
@@ -163,18 +156,6 @@ export function isActiveCloudStatus(status: CloudConversationStatus | undefined)
 /** True when a Cloud conversation can be resumed via the `continue` command (including `queued` with no active run). */
 export function canContinueCloudStatus(status: CloudConversationStatus | undefined): boolean {
 	return status === "paused" || status === "interrupted" || status === "error" || status === "queued";
-}
-
-function matchesConfirmedCloudBackup(
-	confirmation: CloudBackupConfirmation | undefined,
-	conv: Pick<CloudConversationSummary, "lifecycleState" | "sealedEntryId" | "sealedSha256"> | undefined,
-): boolean {
-	if (!confirmation || !conv) return false;
-	if (conv.sealedEntryId == null || !conv.sealedSha256) return false;
-	return (
-		confirmation.sealedEntryId === conv.sealedEntryId &&
-		confirmation.sealedSha256.toLowerCase() === conv.sealedSha256.trim().toLowerCase()
-	);
 }
 
 async function computeCloudImageDigest(images?: readonly CloudImageAttachment[]): Promise<string> {
@@ -302,18 +283,10 @@ export interface CloudConversationsController {
 	actionErrorCode: string | undefined;
 	exportNotice: CloudExportNotice | null;
 	verifiedExports: Readonly<Record<string, CloudVerifiedExportReceipt>>;
-	confirmedBackups: Readonly<Record<string, CloudBackupConfirmation>>;
 	pendingInboxBytes: number;
 	hasVerifiedExport: (
 		conv: Pick<CloudConversationSummary, "id" | "lifecycleState" | "sealedEntryId" | "sealedSha256"> | undefined,
 	) => boolean;
-	hasConfirmedBackup: (
-		conv: Pick<CloudConversationSummary, "id" | "lifecycleState" | "sealedEntryId" | "sealedSha256"> | undefined,
-	) => boolean;
-	verifyLocalBackupFile: (
-		conv: Pick<CloudConversationSummary, "id" | "lifecycleState" | "sealedEntryId" | "sealedSha256">,
-		file: Blob,
-	) => Promise<CloudLocalBackupVerificationResult>;
 	selectConversation: (id: string) => void;
 	startNewDraft: () => void;
 	createAndSend: (input: CloudCreateAndSendInput) => Promise<CloudConversationDetail>;
@@ -329,7 +302,7 @@ export interface CloudConversationsController {
 	exportConversation: (id: string, options?: CloudActionOptions) => Promise<CloudExportResult>;
 	deleteConversation: (
 		conv: Pick<CloudConversationSummary, "id" | "lifecycleState" | "sealedEntryId" | "sealedSha256">,
-		options?: CloudDeleteOptions,
+		options?: CloudActionOptions,
 	) => Promise<void>;
 	loadEarlierMessages: () => Promise<void>;
 	retryLoadActive: () => void;
@@ -426,7 +399,6 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 	const [actionErrorCode, setActionErrorCode] = useState<string | undefined>(undefined);
 	const [exportNotice, setExportNotice] = useState<CloudExportNotice | null>(null);
 	const [verifiedExports, setVerifiedExports] = useState<Readonly<Record<string, CloudVerifiedExportReceipt>>>({});
-	const [confirmedBackups, setConfirmedBackups] = useState<Readonly<Record<string, CloudBackupConfirmation>>>({});
 	const [pendingInboxBytes, setPendingInboxBytes] = useState(0);
 
 	const subscriptionRef = useRef<CloudEventSubscription | null>(null);
@@ -442,8 +414,6 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 	onNavigateCloudRef.current = onNavigateCloud;
 	const verifiedExportsRef = useRef<Readonly<Record<string, CloudVerifiedExportReceipt>>>(verifiedExports);
 	verifiedExportsRef.current = verifiedExports;
-	const confirmedBackupsRef = useRef<Readonly<Record<string, CloudBackupConfirmation>>>(confirmedBackups);
-	confirmedBackupsRef.current = confirmedBackups;
 	const pendingSubmissionRef = useRef<PendingCloudSubmission | null>(null);
 	const pendingInboxBytesByIdRef = useRef<Record<string, number>>({});
 
@@ -545,8 +515,11 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 		[queryClient],
 	);
 
+	const drafts = useMessageDrafts();
+	/** The conversation is deleted, and what was written for it goes too. */
 	const removeFromList = useCallback(
 		(id: string) => {
+			drafts?.forget({ node: CLOUD_NODE_ID, conversation: id });
 			queryClient.setQueriesData<InfiniteData<CloudConversationsPage>>({ queryKey: CLOUD_CONVERSATIONS_KEY }, (prev) => {
 				if (!prev) return prev;
 				return {
@@ -558,7 +531,7 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 				};
 			});
 		},
-		[queryClient],
+		[drafts, queryClient],
 	);
 
 	const handleConversationDeleted = useCallback(
@@ -572,13 +545,6 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 				const next = { ...prev };
 				delete next[id];
 				verifiedExportsRef.current = next;
-				return next;
-			});
-			setConfirmedBackups((prev) => {
-				if (!(id in prev)) return prev;
-				const next = { ...prev };
-				delete next[id];
-				confirmedBackupsRef.current = next;
 				return next;
 			});
 			setExportNotice((prev) => (prev?.conversationId === id ? null : prev));
@@ -1448,7 +1414,10 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 
 				let submission: PendingCloudSubmission;
 				if (sameContent && sameCreateDraft && prev) {
-					submission = prev;
+					submission = {
+						...prev,
+						...(input.requestId ? { requestId: input.requestId } : {}),
+					};
 				} else if (sameCreateDraft && prev && (prev.createdConversationId || prev.idempotencyKey)) {
 					// Opus P2-11: create signature depends ONLY on create parameters (model/provider/tools/mode/language),
 					// NOT message text. Editing text after a lost create response reuses the same `Idempotency-Key`
@@ -1456,7 +1425,7 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 					// a fresh `requestId` for the modified first message payload.
 					submission = {
 						...prev,
-						requestId: generateCloudRequestId(),
+						requestId: input.requestId ?? generateCloudRequestId(),
 						normalizedText,
 						delivery,
 						imageDigest,
@@ -1465,7 +1434,7 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 					submission = {
 						idempotencyKey: generateIdempotencyKey(),
 						createConfigKey,
-						requestId: generateCloudRequestId(),
+						requestId: input.requestId ?? generateCloudRequestId(),
 						normalizedText,
 						delivery,
 						imageDigest,
@@ -1510,24 +1479,27 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 						...(input.images && input.images.length > 0 ? { images: input.images } : {}),
 					});
 				} catch (cause) {
-					if (!isUncertainCloudError(cause)) {
-						// Definitive rejection of the first message: settle pending identity and
-						// navigate onto the created conversation (if still in draft) so edits submit there without creating a duplicate.
-						pendingSubmissionRef.current = null;
-						if (draftModeRef.current && selectedIdRef.current === undefined) {
-							setActiveDetail(created);
-							detailRef.current = created;
-							setDraftMode(false);
-							draftModeRef.current = false;
-							setSelectedId(created.id);
-							selectedIdRef.current = created.id;
-							onNavigateCloud?.(created.id);
-							if (cause && typeof cause === "object") {
-								(cause as { cloudTransitionedConversationId?: string }).cloudTransitionedConversationId = created.id;
+					// `409 idempotency_key_conflict` means the server already accepted this `requestId`: treat as confirmed (`design.md` §A).
+					if (!isCloudIdempotencyConflict(cause)) {
+						if (!isUncertainCloudError(cause)) {
+							// Definitive rejection of the first message: settle pending identity and
+							// navigate onto the created conversation (if still in draft) so edits submit there without creating a duplicate.
+							pendingSubmissionRef.current = null;
+							if (draftModeRef.current && selectedIdRef.current === undefined) {
+								setActiveDetail(created);
+								detailRef.current = created;
+								setDraftMode(false);
+								draftModeRef.current = false;
+								setSelectedId(created.id);
+								selectedIdRef.current = created.id;
+								onNavigateCloud?.(created.id);
+								if (cause && typeof cause === "object") {
+									(cause as { cloudTransitionedConversationId?: string }).cloudTransitionedConversationId = created.id;
+								}
 							}
 						}
+						throw cause;
 					}
-					throw cause;
 				}
 
 				pendingSubmissionRef.current = null;
@@ -1578,25 +1550,31 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 					prev.delivery === delivery &&
 					prev.imageDigest === imageDigest;
 				const submission: PendingCloudSubmission = reuse
-					? prev
+					? { ...prev, ...(input.requestId ? { requestId: input.requestId } : {}) }
 					: {
 							targetConversationId: id,
-							requestId: generateCloudRequestId(),
+							requestId: input.requestId ?? generateCloudRequestId(),
 							normalizedText,
 							delivery,
 							imageDigest,
 						};
 				pendingSubmissionRef.current = submission;
 
-				const res = await cloudApi.sendMessage(id, {
-					requestId: submission.requestId,
-					message: normalizedText,
-					...(input.delivery ? { delivery: input.delivery } : {}),
-					...(input.images && input.images.length > 0 ? { images: input.images } : {}),
-				});
+				let res: Awaited<ReturnType<typeof cloudApi.sendMessage>> | undefined;
+				try {
+					res = await cloudApi.sendMessage(id, {
+						requestId: submission.requestId,
+						message: normalizedText,
+						...(input.delivery ? { delivery: input.delivery } : {}),
+						...(input.images && input.images.length > 0 ? { images: input.images } : {}),
+					});
+				} catch (sendCause) {
+					// `409 idempotency_key_conflict` means the server already has this `requestId`: treat as confirmed (`design.md` §A).
+					if (!isCloudIdempotencyConflict(sendCause)) throw sendCause;
+				}
 				pendingSubmissionRef.current = null;
 
-				if (res.queued) {
+				if (res?.queued) {
 					const est = estimateCloudMessageWireBytes(normalizedText, input.images ?? [], true);
 					const nextBytes = (pendingInboxBytesByIdRef.current[id] ?? 0) + est.wireBytes;
 					pendingInboxBytesByIdRef.current[id] = nextBytes;
@@ -1606,10 +1584,10 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 				setActiveDetail((prevDetail) => {
 					if (!prevDetail || prevDetail.id !== id) return prevDetail;
 					const nextStatus: CloudConversationStatus =
-						prevDetail.status === "running" && res.queued
+						prevDetail.status === "running" && res?.queued
 							? "running"
-							: (res.status ?? (isActiveCloudStatus(prevDetail.status) ? prevDetail.status : "running"));
-					const nextPendingCount = res.queued
+							: (res?.status ?? (isActiveCloudStatus(prevDetail.status) ? prevDetail.status : "running"));
+					const nextPendingCount = res?.queued
 						? (prevDetail.pendingInboxCount ?? 0) + 1
 						: prevDetail.pendingInboxCount;
 					const updated: CloudConversationDetail = {
@@ -1767,13 +1745,6 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 					verifiedExportsRef.current = next;
 					return next;
 				});
-				setConfirmedBackups((prev) => {
-					if (!(id in prev)) return prev;
-					const next = { ...prev };
-					delete next[id];
-					confirmedBackupsRef.current = next;
-					return next;
-				});
 				setActiveDetail((prev) => {
 					if (!prev || prev.id !== id) return prev;
 					const updated: CloudConversationDetail = {
@@ -1838,15 +1809,6 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 						: undefined;
 
 				const verification = await verifyCloudExportResult(result, expected);
-				// Always clear any prior backup-saved confirmation on a fresh export: checksum verification
-				// does NOT prove the browser finished saving the file to disk (Astra P2-01).
-				setConfirmedBackups((prev) => {
-					if (!(id in prev)) return prev;
-					const next = { ...prev };
-					delete next[id];
-					confirmedBackupsRef.current = next;
-					return next;
-				});
 				if (verification.verified) {
 					triggerCloudExportDownload(id, result);
 					setVerifiedExports((prev) => {
@@ -1909,72 +1871,10 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 		[verifiedExports],
 	);
 
-	const hasConfirmedBackup = useCallback(
-		(conv: Pick<CloudConversationSummary, "id" | "lifecycleState" | "sealedEntryId" | "sealedSha256"> | undefined): boolean => {
-			if (!conv) return false;
-			return (
-				matchesVerifiedCloudExport(verifiedExports[conv.id], conv) &&
-				matchesConfirmedCloudBackup(confirmedBackups[conv.id], conv)
-			);
-		},
-		[confirmedBackups, verifiedExports],
-	);
-
-	const verifyLocalBackupFile = useCallback(
-		async (
-			conv: Pick<CloudConversationSummary, "id" | "lifecycleState" | "sealedEntryId" | "sealedSha256">,
-			file: Blob,
-		): Promise<CloudLocalBackupVerificationResult> => {
-			const res = await verifyLocalCloudBackupFile(file, conv);
-			if (res.verified && conv.lifecycleState === "sealed" && conv.sealedEntryId != null) {
-				const sealedEntryId = conv.sealedEntryId;
-				const sealedSha256 = res.computedSha256;
-				if (!matchesVerifiedCloudExport(verifiedExportsRef.current[conv.id], conv)) {
-					setVerifiedExports((prev) => {
-						const next: Record<string, CloudVerifiedExportReceipt> = {
-							...prev,
-							[conv.id]: {
-								verified: true,
-								sealedEntryId,
-								sealedSha256,
-								count: null,
-							},
-						};
-						verifiedExportsRef.current = next;
-						return next;
-					});
-				}
-				setConfirmedBackups((prev) => {
-					const next: Record<string, CloudBackupConfirmation> = {
-						...prev,
-						[conv.id]: {
-							sealedEntryId,
-							sealedSha256,
-							method: "local_file",
-							confirmedAt: Date.now(),
-						},
-					};
-					confirmedBackupsRef.current = next;
-					return next;
-				});
-			} else if (!res.verified) {
-				setConfirmedBackups((prev) => {
-					if (!(conv.id in prev)) return prev;
-					const next = { ...prev };
-					delete next[conv.id];
-					confirmedBackupsRef.current = next;
-					return next;
-				});
-			}
-			return res;
-		},
-		[],
-	);
-
 	const deleteConversation = useCallback(
 		async (
 			conv: Pick<CloudConversationSummary, "id" | "lifecycleState" | "sealedEntryId" | "sealedSha256">,
-			options?: CloudDeleteOptions,
+			options?: CloudActionOptions,
 		): Promise<void> => {
 			setActionError(null);
 			setActionErrorCode(undefined);
@@ -1993,15 +1893,6 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 					const msg = "Export and verify this sealed conversation's NDJSON checksum before deleting.";
 					setActionError(msg);
 					setActionErrorCode("export_verification_required");
-					throw new Error(msg);
-				}
-				const backupConfirmed =
-					options?.backupSavedConfirmed === true ||
-					matchesConfirmedCloudBackup(confirmedBackupsRef.current[conv.id], conv);
-				if (!backupConfirmed) {
-					const msg = "Confirm that your verified NDJSON backup file is saved before deleting this sealed conversation.";
-					setActionError(msg);
-					setActionErrorCode("backup_save_confirmation_required");
 					throw new Error(msg);
 				}
 				deleteOptions = {
@@ -2023,13 +1914,6 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 					const next = { ...prev };
 					delete next[conv.id];
 					verifiedExportsRef.current = next;
-					return next;
-				});
-				setConfirmedBackups((prev) => {
-					if (!(conv.id in prev)) return prev;
-					const next = { ...prev };
-					delete next[conv.id];
-					confirmedBackupsRef.current = next;
 					return next;
 				});
 				removeFromList(conv.id);
@@ -2163,11 +2047,8 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 		actionErrorCode,
 		exportNotice,
 		verifiedExports,
-		confirmedBackups,
 		pendingInboxBytes,
 		hasVerifiedExport,
-		hasConfirmedBackup,
-		verifyLocalBackupFile,
 		selectConversation,
 		startNewDraft,
 		createAndSend,

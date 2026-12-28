@@ -87,10 +87,10 @@ export function Ladder({ record }: { record: TraceLlmRecord }) {
 				onClick={toggle}
 				aria-expanded={open}
 				aria-controls={diagramId}
-				className="-mx-1.5 inline-flex h-6 max-w-[calc(100%+0.75rem)] min-w-0 items-center gap-1.5 rounded-sm px-1.5 text-[12px] text-muted hover:bg-hover hover:text-ink"
+				className="-mx-1.5 inline-flex h-6 max-w-[calc(100%+0.75rem)] min-w-0 items-center gap-1.5 rounded-sm px-1.5 text-meta text-muted hover:bg-hover hover:text-ink"
 				data-ladder-toggle=""
 			>
-				<Chevron open={open} size={11} className="text-current" />
+				<Chevron open={open} size={14} className="text-current" />
 				<span className="shrink-0 font-medium">Timing</span>
 				{!open && (
 					<span className="tnum min-w-0 truncate" data-ladder-summary="">
@@ -153,9 +153,9 @@ export function Ladder({ record }: { record: TraceLlmRecord }) {
 							);
 						})}
 					</svg>
-					<dl className="tnum grid grid-cols-[auto_auto] items-baseline gap-x-3 gap-y-1 pt-5 text-[12px]">
+					<dl className="tnum grid grid-cols-[auto_auto] items-baseline gap-x-3 gap-y-1 pt-5 text-meta">
 						<dt className="text-muted">TTFT</dt>
-						<dd className="text-[15px] font-semibold" data-ladder-ttft="">
+						<dd className="text-read font-semibold" data-ladder-ttft="">
 							{formatPhase(ttft)}
 						</dd>
 						<dt className="text-muted">Streamed</dt>

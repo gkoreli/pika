@@ -177,7 +177,7 @@ export function CloudMagpieSettingsSection({ onSynced, onFeedback }: CloudMagpie
 	if (query.isPending) {
 		return (
 			<section className="border-t border-line pt-6" aria-labelledby="cloud-magpie-settings-title" data-cloud-magpie-settings="">
-				<h2 id="cloud-magpie-settings-title" className="text-[14px] font-semibold text-ink">
+				<h2 id="cloud-magpie-settings-title" className="text-ui font-semibold text-ink">
 					Cloud Magpie Gateway
 				</h2>
 				<div className="mt-3">
@@ -190,7 +190,7 @@ export function CloudMagpieSettingsSection({ onSynced, onFeedback }: CloudMagpie
 	if (query.isError || !data) {
 		return (
 			<section className="border-t border-line pt-6" aria-labelledby="cloud-magpie-settings-title" data-cloud-magpie-settings="">
-				<h2 id="cloud-magpie-settings-title" className="text-[14px] font-semibold text-ink">
+				<h2 id="cloud-magpie-settings-title" className="text-ui font-semibold text-ink">
 					Cloud Magpie Gateway
 				</h2>
 				<div className="mt-3">
@@ -222,7 +222,7 @@ export function CloudMagpieSettingsSection({ onSynced, onFeedback }: CloudMagpie
 			<div className="flex flex-wrap items-center justify-between gap-2">
 				<div className="flex flex-wrap items-center gap-2">
 					<Cloud size={14} {...LUCIDE} className="text-muted" />
-					<h2 id="cloud-magpie-settings-title" className="text-[14px] font-semibold text-ink">
+					<h2 id="cloud-magpie-settings-title" className="text-ui font-semibold text-ink">
 						Cloud Magpie Gateway
 					</h2>
 					{!data.vaultConfigured ? (
@@ -239,13 +239,13 @@ export function CloudMagpieSettingsSection({ onSynced, onFeedback }: CloudMagpie
 					onClick={() => void query.refetch()}
 					title="Refresh Cloud Magpie settings"
 					aria-label="Refresh Cloud Magpie settings"
-					className="inline-flex size-6 items-center justify-center rounded-[4px] text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink disabled:opacity-50"
+					className="inline-flex size-6 items-center justify-center rounded-xs text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink disabled:opacity-50"
 				>
-					<Icon name="refresh" size={13} />
+					<Icon name="refresh" size={14} />
 				</button>
 			</div>
 
-			<p className="mt-1 text-[12px] text-muted">
+			<p className="mt-1 text-meta text-muted">
 				Dedicated origin-bound credential (<code className="code-chip">vault:magpie_cloud</code>) for Cloud Conversations.{" "}
 				<strong className="font-medium text-ink">Zero fallback to node Magpie settings</strong> — Cloud Conversations never read your fleet node Magpie gateway.
 			</p>
@@ -253,7 +253,7 @@ export function CloudMagpieSettingsSection({ onSynced, onFeedback }: CloudMagpie
 			{!data.vaultConfigured && (
 				<div className="mt-3">
 					<Callout tone="yellow" title="PIKA_VAULT_KEY is required for Cloud Magpie">
-						<p className="text-[12px]">
+						<p className="text-meta">
 							Cloud Magpie credentials must be encrypted with <code className="code-chip">PIKA_VAULT_KEY</code> and require a public HTTPS origin plus API key.
 						</p>
 					</Callout>
@@ -275,7 +275,7 @@ export function CloudMagpieSettingsSection({ onSynced, onFeedback }: CloudMagpie
 			<form onSubmit={handleSubmit} noValidate className="mt-3 border-t border-line" data-cloud-magpie-form="">
 				<div className="grid gap-3 border-b border-line py-3.5 sm:grid-cols-2">
 					<div className="min-w-0">
-						<label htmlFor={urlInputId} className="mb-1 block text-[12px] font-medium text-ink">
+						<label htmlFor={urlInputId} className="mb-1 block text-meta font-medium text-ink">
 							Cloud Magpie Gateway URL
 						</label>
 						<Input
@@ -293,13 +293,13 @@ export function CloudMagpieSettingsSection({ onSynced, onFeedback }: CloudMagpie
 							autoComplete="off"
 							data-cloud-magpie-base-url=""
 						/>
-						<p className="mt-1 text-[11px] text-subtle">
+						<p className="mt-1 text-meta text-subtle">
 							Public <code className="font-mono">https://</code> origin only (no HTTP, localhost, or IP literals).
 						</p>
 					</div>
 
 					<div className="min-w-0">
-						<label htmlFor={keyInputId} className="mb-1 block text-[12px] font-medium text-ink">
+						<label htmlFor={keyInputId} className="mb-1 block text-meta font-medium text-ink">
 							Cloud Magpie API Key
 						</label>
 						<Input
@@ -321,7 +321,7 @@ export function CloudMagpieSettingsSection({ onSynced, onFeedback }: CloudMagpie
 							autoComplete="new-password"
 							data-cloud-magpie-api-key=""
 						/>
-						<p className="mt-1 text-[11px] text-subtle">
+						<p className="mt-1 text-meta text-subtle">
 							{originChanged && data.hasApiKey
 								? "Base URL origin changed — enter a non-empty API key bound to the new origin."
 								: data.hasApiKey
@@ -332,8 +332,8 @@ export function CloudMagpieSettingsSection({ onSynced, onFeedback }: CloudMagpie
 				</div>
 
 				<div className="flex flex-wrap items-center justify-between gap-2 border-b border-line py-2.5">
-					<span className="inline-flex items-center gap-1.5 text-[11px] text-subtle">
-						<Lock size={12} {...LUCIDE} />
+					<span className="inline-flex items-center gap-1.5 text-meta text-subtle">
+						<Lock size={14} {...LUCIDE} />
 						<span>Origin-bound secret · zero fallback to node Magpie</span>
 					</span>
 					<div className="flex items-center gap-2">
@@ -350,7 +350,7 @@ export function CloudMagpieSettingsSection({ onSynced, onFeedback }: CloudMagpie
 								data-cloud-magpie-delete=""
 								className="text-red hover:bg-red-soft hover:text-red"
 							>
-								<Trash2 size={13} {...LUCIDE} />
+								<Trash2 size={14} {...LUCIDE} />
 								<span>{deleteMutation.isPending ? "Clearing…" : "Clear"}</span>
 							</Button>
 						)}
@@ -590,7 +590,7 @@ export function CloudProvidersSettingsSection({ onSynced, onFeedback }: CloudMag
 				onToggle={() => setOpen((v) => !v)}
 				iconSize={14}
 				title={
-					<h2 id="cloud-providers-title" className="flex items-center gap-2 text-[14px] font-semibold text-ink">
+					<h2 id="cloud-providers-title" className="flex items-center gap-2 text-ui font-semibold text-ink">
 						<Server size={14} {...LUCIDE} className="text-muted" />
 						<span>Direct Cloud Providers</span>
 					</h2>
@@ -618,7 +618,7 @@ export function CloudProvidersSettingsSection({ onSynced, onFeedback }: CloudMag
 						)}
 
 						{rows.length === 0 ? (
-							<p className="text-[12px] text-muted">No direct cloud providers configured. Cloud Magpie is used by default.</p>
+							<p className="text-meta text-muted">No direct cloud providers configured. Cloud Magpie is used by default.</p>
 						) : (
 							<div className="space-y-3">
 								{rows.map((row, idx) => {
@@ -636,7 +636,7 @@ export function CloudProvidersSettingsSection({ onSynced, onFeedback }: CloudMag
 									<div
 										key={row.localKey}
 										data-cloud-provider-row={row.id || idx}
-										className="space-y-2 rounded-[6px] border border-line bg-soft/40 p-3"
+										className="space-y-2 rounded-sm border border-line bg-soft/40 p-3"
 									>
 										<div className="flex flex-wrap items-center justify-between gap-2">
 											<div className="flex items-center gap-2">
@@ -648,7 +648,7 @@ export function CloudProvidersSettingsSection({ onSynced, onFeedback }: CloudMag
 														setRows((prev) => prev.map((r, i) => (i === idx ? { ...r, enabled: checked } : r)));
 													}}
 												/>
-												<span className="text-[12px] font-medium text-ink">{row.name || row.id || "New provider"}</span>
+												<span className="text-meta font-medium text-ink">{row.name || row.id || "New provider"}</span>
 											</div>
 											<button
 												type="button"
@@ -657,9 +657,9 @@ export function CloudProvidersSettingsSection({ onSynced, onFeedback }: CloudMag
 													setRows((prev) => prev.filter((_, i) => i !== idx));
 												}}
 												aria-label={`Remove provider ${row.name || row.id || idx}`}
-												className="inline-flex size-6 items-center justify-center rounded-[4px] text-subtle hover:bg-red-soft hover:text-red"
+												className="inline-flex size-6 items-center justify-center rounded-xs text-subtle hover:bg-red-soft hover:text-red"
 											>
-												<Trash2 size={13} {...LUCIDE} />
+												<Trash2 size={14} {...LUCIDE} />
 											</button>
 										</div>
 
@@ -720,7 +720,7 @@ export function CloudProvidersSettingsSection({ onSynced, onFeedback }: CloudMag
 										</div>
 
 										<div className="flex flex-wrap items-center gap-2">
-											<span className="text-[11px] font-medium text-muted">API Protocol</span>
+											<span className="text-meta font-medium text-muted">API Protocol</span>
 											<Select
 												items={rowApiItems}
 												value={rowApi}
@@ -794,7 +794,7 @@ export function CloudProvidersSettingsSection({ onSynced, onFeedback }: CloudMag
 											<div
 												data-cloud-provider-headers-bar={idx}
 												className={cx(
-													"flex flex-wrap items-center justify-between gap-2 rounded-[4px] border px-2.5 py-1.5 text-[11px]",
+													"flex flex-wrap items-center justify-between gap-2 rounded-xs border px-2.5 py-1.5 text-meta",
 													rowOriginChanged && !row.headersCleared
 														? "border-yellow/35 bg-yellow-soft/60 text-ink"
 														: "border-line bg-page/60 text-muted",
@@ -826,7 +826,7 @@ export function CloudProvidersSettingsSection({ onSynced, onFeedback }: CloudMag
 															Base URL origin changed — custom headers ({headerKeys.join(", ")}) require clearing or confirmation.
 														</span>
 														<div className="flex flex-wrap items-center gap-2">
-															<label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-ink">
+															<label className="inline-flex cursor-pointer items-center gap-1.5 text-meta font-medium text-ink">
 																<input
 																	type="checkbox"
 																	checked={row.confirmHeadersForNewOrigin}
@@ -899,7 +899,7 @@ export function CloudProvidersSettingsSection({ onSynced, onFeedback }: CloudMag
 
 						<div className="flex flex-wrap items-center justify-between gap-2 pt-1">
 							<Button type="button" variant="outline" size="sm" disabled={busy} onClick={addProvider} data-cloud-provider-add="">
-								<Plus size={12} {...LUCIDE} />
+								<Plus size={14} {...LUCIDE} />
 								<span>Add provider</span>
 							</Button>
 							<div className="flex items-center gap-2">
@@ -1174,7 +1174,7 @@ export function CloudMcpSettingsSection({ onFeedback }: { onFeedback?: (message:
 				onToggle={() => setOpen((v) => !v)}
 				iconSize={14}
 				title={
-					<h2 id="cloud-mcp-title" className="flex items-center gap-2 text-[14px] font-semibold text-ink">
+					<h2 id="cloud-mcp-title" className="flex items-center gap-2 text-ui font-semibold text-ink">
 						<Plug size={14} {...LUCIDE} className="text-muted" />
 						<span>Remote Cloud MCP Servers</span>
 					</h2>
@@ -1190,8 +1190,8 @@ export function CloudMcpSettingsSection({ onFeedback }: { onFeedback?: (message:
 					<SkeletonLines lines={2} />
 				) : (
 					<form onSubmit={handleSave} noValidate className="space-y-3" data-cloud-mcp-form="">
-						<p className="flex items-center gap-1.5 text-[12px] text-muted">
-							<ShieldAlert size={13} {...LUCIDE} className="shrink-0 text-subtle" />
+						<p className="flex items-center gap-1.5 text-meta text-muted">
+							<ShieldAlert size={14} {...LUCIDE} className="shrink-0 text-subtle" />
 							<span>
 								Enabling Cloud MCP on a conversation immediately and irreversibly locks that conversation to{" "}
 								<strong className="font-medium text-ink">external_tools</strong> (disabling Private Memory).
@@ -1210,7 +1210,7 @@ export function CloudMcpSettingsSection({ onFeedback }: { onFeedback?: (message:
 						)}
 
 						{rows.length === 0 ? (
-							<p className="text-[12px] text-muted">No remote Cloud MCP servers allowlisted yet.</p>
+							<p className="text-meta text-muted">No remote Cloud MCP servers allowlisted yet.</p>
 						) : (
 							<div className="space-y-3">
 								{rows.map((row, idx) => {
@@ -1224,7 +1224,7 @@ export function CloudMcpSettingsSection({ onFeedback }: { onFeedback?: (message:
 									<div
 										key={row.localKey}
 										data-cloud-mcp-row={row.id || idx}
-										className="space-y-2 rounded-[6px] border border-line bg-soft/40 p-3"
+										className="space-y-2 rounded-sm border border-line bg-soft/40 p-3"
 									>
 										<div className="flex flex-wrap items-center justify-between gap-2">
 											<div className="flex items-center gap-2">
@@ -1236,7 +1236,7 @@ export function CloudMcpSettingsSection({ onFeedback }: { onFeedback?: (message:
 														setRows((prev) => prev.map((r, i) => (i === idx ? { ...r, enabled: checked } : r)));
 													}}
 												/>
-												<span className="text-[12px] font-medium text-ink">{row.name || row.id || "New MCP server"}</span>
+												<span className="text-meta font-medium text-ink">{row.name || row.id || "New MCP server"}</span>
 											</div>
 											<button
 												type="button"
@@ -1245,9 +1245,9 @@ export function CloudMcpSettingsSection({ onFeedback }: { onFeedback?: (message:
 													setRows((prev) => prev.filter((_, i) => i !== idx));
 												}}
 												aria-label={`Remove MCP server ${row.name || row.id || idx}`}
-												className="inline-flex size-6 items-center justify-center rounded-[4px] text-subtle hover:bg-red-soft hover:text-red"
+												className="inline-flex size-6 items-center justify-center rounded-xs text-subtle hover:bg-red-soft hover:text-red"
 											>
-												<Trash2 size={13} {...LUCIDE} />
+												<Trash2 size={14} {...LUCIDE} />
 											</button>
 										</div>
 
@@ -1313,10 +1313,10 @@ export function CloudMcpSettingsSection({ onFeedback }: { onFeedback?: (message:
 											/>
 										</div>
 
-										<div className="space-y-2 rounded-[4px] border border-line bg-page/50 p-2">
+										<div className="space-y-2 rounded-xs border border-line bg-page/50 p-2">
 											<div className="flex flex-wrap items-center justify-between gap-2">
 												<div
-													className="inline-flex items-center rounded-[4px] border border-line bg-soft p-0.5 text-[11px]"
+													className="inline-flex items-center rounded-xs border border-line bg-soft p-0.5 text-meta"
 													role="group"
 													aria-label={`Tool access policy for MCP server ${idx + 1}`}
 													data-cloud-mcp-tools-mode={idx}
@@ -1335,7 +1335,7 @@ export function CloudMcpSettingsSection({ onFeedback }: { onFeedback?: (message:
 															);
 														}}
 														className={cx(
-															"h-[22px] rounded-[3px] px-2 transition-colors",
+															"h-6 rounded-xs px-2 transition-colors",
 															row.allowedToolsMode === "all"
 																? "bg-raised font-medium text-ink"
 																: "text-muted hover:text-ink",
@@ -1357,7 +1357,7 @@ export function CloudMcpSettingsSection({ onFeedback }: { onFeedback?: (message:
 															);
 														}}
 														className={cx(
-															"h-[22px] rounded-[3px] px-2 transition-colors",
+															"h-6 rounded-xs px-2 transition-colors",
 															row.allowedToolsMode === "allowlist"
 																? "bg-raised font-medium text-ink"
 																: "text-muted hover:text-ink",
@@ -1386,7 +1386,7 @@ export function CloudMcpSettingsSection({ onFeedback }: { onFeedback?: (message:
 											{row.allowedToolsMode === "allowlist" && (
 												<div className="space-y-1.5" data-cloud-mcp-allowlist={idx}>
 													{row.allowedTools.length === 0 ? (
-														<p className="text-[11px] text-yellow" data-cloud-mcp-tools-deny-all={idx}>
+														<p className="text-meta text-yellow" data-cloud-mcp-tools-deny-all={idx}>
 															Empty allowlist — denies all tools on this server.
 														</p>
 													) : (
@@ -1395,7 +1395,7 @@ export function CloudMcpSettingsSection({ onFeedback }: { onFeedback?: (message:
 																<span
 																	key={`${tool}-${toolIdx}`}
 																	data-cloud-mcp-tool-chip={tool}
-																	className="inline-flex items-center gap-1 rounded-[4px] border border-line bg-soft px-1.5 py-0.5 font-mono text-[11px] text-ink"
+																	className="inline-flex items-center gap-1 rounded-xs border border-line bg-soft px-1.5 py-0.5 font-mono text-meta text-ink"
 																>
 																	<span>{tool}</span>
 																	<button
@@ -1417,9 +1417,9 @@ export function CloudMcpSettingsSection({ onFeedback }: { onFeedback?: (message:
 																				),
 																			);
 																		}}
-																		className="inline-flex size-4 items-center justify-center rounded-[3px] text-subtle hover:bg-hover hover:text-ink"
+																		className="inline-flex size-4 items-center justify-center rounded-xs text-subtle hover:bg-hover hover:text-ink"
 																	>
-																		<X size={10} {...LUCIDE} />
+																		<X size={14} {...LUCIDE} />
 																	</button>
 																</span>
 															))}
@@ -1443,7 +1443,7 @@ export function CloudMcpSettingsSection({ onFeedback }: { onFeedback?: (message:
 															}}
 															placeholder="Exact tool name (commas preserved literally)"
 															aria-label={`Add allowed tool for MCP server ${idx + 1}`}
-															className="h-7 flex-1 text-[12px]"
+															className="h-7 flex-1 text-meta"
 															data-cloud-mcp-tool-input={idx}
 														/>
 														<Button
@@ -1465,7 +1465,7 @@ export function CloudMcpSettingsSection({ onFeedback }: { onFeedback?: (message:
 											<div
 												data-cloud-mcp-headers-bar={idx}
 												className={cx(
-													"flex flex-wrap items-center justify-between gap-2 rounded-[4px] border px-2.5 py-1.5 text-[11px]",
+													"flex flex-wrap items-center justify-between gap-2 rounded-xs border px-2.5 py-1.5 text-meta",
 													rowOriginChanged && !row.headersCleared
 														? "border-yellow/35 bg-yellow-soft/60 text-ink"
 														: "border-line bg-page/60 text-muted",
@@ -1497,7 +1497,7 @@ export function CloudMcpSettingsSection({ onFeedback }: { onFeedback?: (message:
 															MCP URL origin changed — custom headers ({headerKeys.join(", ")}) require clearing or confirmation.
 														</span>
 														<div className="flex flex-wrap items-center gap-2">
-															<label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-ink">
+															<label className="inline-flex cursor-pointer items-center gap-1.5 text-meta font-medium text-ink">
 																<input
 																	type="checkbox"
 																	checked={row.confirmHeadersForNewOrigin}
@@ -1577,7 +1577,7 @@ export function CloudMcpSettingsSection({ onFeedback }: { onFeedback?: (message:
 								onClick={addServer}
 								data-cloud-mcp-add=""
 							>
-								<Plus size={12} {...LUCIDE} />
+								<Plus size={14} {...LUCIDE} />
 								<span>Add MCP server</span>
 							</Button>
 							<div className="flex items-center gap-2">

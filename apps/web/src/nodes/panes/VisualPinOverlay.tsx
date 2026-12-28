@@ -1,5 +1,5 @@
 /**
- * Interactive Visual Pin & Region Crop Overlay (`docs/specs/DESIGN.workspace.v2.md` §4.1 & §4.3).
+ * Interactive Visual Pin & Region Crop Overlay (`docs/specs/DESIGN_SYSTEM.md`, "Conversations and the composer").
  *
  * Mounts directly over a Browser `<img>` or Desktop `<video>` viewport when `active === true`:
  * - `mode="point"`: single click pins normalized `(x, y)` in `[0, 1]` for CDP `browser.inspect`.

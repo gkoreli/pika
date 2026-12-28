@@ -1,5 +1,6 @@
 import { useContext, useMemo, useState } from "react";
 import { CliToolLogo, classifyCliToolLogo, formatMcpServerName } from "../../components/CliToolLogo";
+import { PlainInput } from "../../components/PlainField";
 import { Icon } from "../../components/icons";
 import { MarkdownFileOpenerContext, MarkdownFileResolverContext } from "../../components/Markdown";
 import { cx } from "../../components/ui";
@@ -163,14 +164,14 @@ function formatShortUrlLabel(rawUrl: string): string {
 
 function renderTableCell(value: unknown) {
 	if (value === null || value === undefined || value === "") {
-		return <span className="text-subtle/70">—</span>;
+		return <span className="text-subtle">—</span>;
 	}
 	if (typeof value === "number") {
-		return <span className="font-mono text-[12px] text-blue tnum">{String(value)}</span>;
+		return <span className="font-mono text-meta text-ink tnum">{String(value)}</span>;
 	}
 	if (typeof value === "boolean") {
 		return (
-			<span className="inline-flex rounded-[4px] bg-code px-1.5 py-px font-mono text-[11px] text-muted">
+			<span className="inline-flex rounded-xs bg-code px-1.5 py-px font-mono text-meta text-muted">
 				{String(value)}
 			</span>
 		);
@@ -183,7 +184,7 @@ function renderTableCell(value: unknown) {
 					target="_blank"
 					rel="noopener noreferrer"
 					title={value}
-					className="font-mono text-[11px] text-blue underline decoration-blue/40 underline-offset-2 transition-colors hover:decoration-blue"
+					className="font-mono text-meta text-ink underline decoration-muted underline-offset-2 transition-colors hover:decoration-ink"
 				>
 					{formatShortUrlLabel(value)}
 				</a>
@@ -192,27 +193,27 @@ function renderTableCell(value: unknown) {
 		const lower = value.toLowerCase();
 		if (lower === "open" || lower === "merged" || lower === "done" || lower === "passed" || lower === "ok") {
 			return (
-				<span className="inline-flex rounded-[4px] bg-green-soft px-1.5 py-px font-mono text-[11px] text-green">
+				<span className="inline-flex rounded-xs bg-green-soft px-1.5 py-px font-mono text-meta text-green">
 					{value}
 				</span>
 			);
 		}
 		if (lower === "failed" || lower === "error" || lower === "blocked" || lower === "critical") {
 			return (
-				<span className="inline-flex rounded-[4px] bg-red-soft px-1.5 py-px font-mono text-[11px] text-red">
+				<span className="inline-flex rounded-xs bg-red-soft px-1.5 py-px font-mono text-meta text-red">
 					{value}
 				</span>
 			);
 		}
 		return (
-			<span className="block max-w-[260px] truncate text-[12px] text-ink" title={value.length > 36 ? value : undefined}>
+			<span className="block max-w-[260px] truncate text-meta text-ink" title={value.length > 36 ? value : undefined}>
 				{value}
 			</span>
 		);
 	}
 	const compact = cellPlainText(value);
 	return (
-		<span className="block max-w-[220px] truncate font-mono text-[11px] text-muted" title={compact}>
+		<span className="block max-w-[220px] truncate font-mono text-meta text-muted" title={compact}>
 			{compact}
 		</span>
 	);
@@ -254,29 +255,29 @@ function McpJsonTable({ data }: { data: TabularJsonData }) {
 		<div className="space-y-1.5" data-mcp-table="">
 			<div className="flex items-center justify-between gap-2">
 				{showFilter ? (
-					<div className="flex min-w-0 flex-1 items-center gap-1.5 rounded-[4px] border border-line bg-page/90 px-2 py-0.5">
-						<Icon name="search" size={11} className="shrink-0 text-subtle" />
-						<input
+					<div className="flex min-w-0 flex-1 items-center gap-1.5 rounded-xs border border-line bg-page/90 px-2 py-0.5">
+						<Icon name="search" size={14} className="shrink-0 text-subtle" />
+						<PlainInput
 							type="text"
 							value={query}
 							onChange={(e) => setQuery(e.target.value)}
 							placeholder="Filter rows…"
 							aria-label="Filter table rows"
 							data-mcp-table-filter=""
-							className="min-w-0 flex-1 bg-transparent font-sans text-[11px] text-ink outline-none placeholder:text-subtle"
+							className="min-w-0 flex-1 bg-transparent font-sans text-meta text-ink outline-none placeholder:text-subtle"
 						/>
 						{query && (
 							<>
-								<span className="shrink-0 font-mono text-[11px] text-subtle tnum">
+								<span className="shrink-0 font-mono text-meta text-subtle tnum">
 									{formatCount(visibleRows.length)}/{formatCount(data.rows.length)}
 								</span>
 								<button
 									type="button"
 									onClick={() => setQuery("")}
 									aria-label="Clear table filter"
-									className="inline-flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-[3px] text-subtle hover:bg-hover hover:text-ink"
+									className="inline-flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-xs text-subtle hover:bg-hover hover:text-ink"
 								>
-									<Icon name="close" size={10} />
+									<Icon name="close" size={14} />
 								</button>
 							</>
 						)}
@@ -289,16 +290,16 @@ function McpJsonTable({ data }: { data: TabularJsonData }) {
 					onClick={() => copyCsv(toCsv(data.columns, visibleRows))}
 					data-mcp-table-copy-csv=""
 					className={cx(
-						"inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-[4px] px-1.5 font-mono text-[11px] transition-colors hover:bg-page",
+						"inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-xs px-1.5 font-mono text-meta transition-colors hover:bg-page",
 						copiedCsv ? "text-green" : "text-subtle hover:text-ink",
 					)}
 				>
-					<Icon name={copiedCsv ? "check" : "copy"} size={11} />
+					<Icon name={copiedCsv ? "check" : "copy"} size={14} />
 					<span>{copiedCsv ? "CSV copied" : "CSV"}</span>
 				</button>
 			</div>
 
-			<div className="max-h-[340px] overflow-auto rounded-[4px] border border-line/80 bg-page">
+			<div className="max-h-[340px] overflow-auto rounded-xs border border-line/80 bg-page">
 				<table className="w-full border-collapse text-left">
 					<thead className="sticky top-0 z-10 border-b border-line bg-sidebar/95">
 						<tr>
@@ -311,11 +312,11 @@ function McpJsonTable({ data }: { data: TabularJsonData }) {
 											onClick={() => toggleSort(col)}
 											data-mcp-table-sort={col}
 											aria-sort={activeSort === "asc" ? "ascending" : activeSort === "desc" ? "descending" : "none"}
-											className="flex w-full cursor-pointer items-center gap-1 whitespace-nowrap px-2.5 py-1.5 font-mono text-[11px] font-medium text-muted transition-colors hover:text-ink"
+											className="flex w-full cursor-pointer items-center gap-1 whitespace-nowrap px-2.5 py-1.5 font-mono text-meta font-medium text-muted transition-colors hover:text-ink"
 										>
 											<span>{col}</span>
 											{activeSort && (
-												<span className="text-[11px] text-ink" aria-hidden="true">
+												<span className="text-meta text-ink" aria-hidden="true">
 													{activeSort === "asc" ? "↑" : "↓"}
 												</span>
 											)}
@@ -328,7 +329,7 @@ function McpJsonTable({ data }: { data: TabularJsonData }) {
 					<tbody className="divide-y divide-line/60">
 						{visibleRows.length === 0 ? (
 							<tr>
-								<td colSpan={data.columns.length} className="px-2.5 py-2 font-sans text-[11px] italic text-subtle">
+								<td colSpan={data.columns.length} className="px-2.5 py-2 font-sans text-meta italic text-subtle">
 									No rows match “{query.trim()}”.
 								</td>
 							</tr>
@@ -347,7 +348,7 @@ function McpJsonTable({ data }: { data: TabularJsonData }) {
 				</table>
 			</div>
 			{data.totalRows > data.rows.length && (
-				<div className="font-sans text-[11px] italic text-subtle">
+				<div className="font-sans text-meta italic text-subtle">
 					Showing first {formatCount(data.rows.length)} of {formatCount(data.totalRows)} rows.
 				</div>
 			)}
@@ -400,7 +401,7 @@ function McpParamRow({
 	const renderValue = () => {
 		if (typeof value === "string") {
 			if (value.length === 0) {
-				return <span className="font-mono text-[12px] leading-[1.5] italic text-subtle/80">""</span>;
+				return <span className="font-mono text-meta italic text-subtle">""</span>;
 			}
 			if (!value.includes("\n") && URL_EXACT_RE.test(value)) {
 				return (
@@ -408,7 +409,7 @@ function McpParamRow({
 						href={value}
 						target="_blank"
 						rel="noopener noreferrer"
-						className="font-mono text-[12px] leading-[1.5] break-all text-blue underline decoration-blue/40 underline-offset-2 transition-colors hover:decoration-blue"
+						className="font-mono text-meta break-all text-ink underline decoration-muted underline-offset-2 transition-colors hover:decoration-ink"
 					>
 						{value}
 					</a>
@@ -423,7 +424,7 @@ function McpParamRow({
 							data-mcp-open-file={absPath}
 							title={`Open ${absPath}`}
 							onClick={() => onOpenFile({ path: absPath, isDir: false })}
-							className="cursor-pointer text-left font-mono text-[12px] leading-[1.5] break-all text-ink underline decoration-line-strong underline-offset-2 transition-colors hover:text-blue hover:decoration-blue"
+							className="cursor-pointer text-left font-mono text-meta break-all text-blue underline-offset-2 hover:underline"
 						>
 							{value}
 						</button>
@@ -432,30 +433,30 @@ function McpParamRow({
 			}
 			if (value.includes("\n")) {
 				return (
-					<pre className="m-0 max-h-[180px] overflow-auto font-mono text-[12px] leading-[1.5] whitespace-pre-wrap break-words text-ink">
+					<pre className="m-0 max-h-[180px] overflow-auto font-mono text-meta whitespace-pre-wrap break-words text-ink">
 						{value}
 					</pre>
 				);
 			}
-			return <span className="font-mono text-[12px] leading-[1.5] break-words text-ink">{value}</span>;
+			return <span className="font-mono text-meta break-words text-ink">{value}</span>;
 		}
 
 		if (typeof value === "number") {
-			return <span className="font-mono text-[12px] leading-[1.5] text-blue tnum">{String(value)}</span>;
+			return <span className="font-mono text-meta text-ink tnum">{String(value)}</span>;
 		}
 		if (typeof value === "boolean") {
 			return (
-				<span className="inline-flex rounded-[4px] bg-code/80 px-1.5 py-px font-mono text-[11px] font-medium text-muted">
+				<span className="inline-flex rounded-xs bg-code/80 px-1.5 py-px font-mono text-meta font-medium text-muted">
 					{String(value)}
 				</span>
 			);
 		}
 		if (value === null || value === undefined) {
-			return <span className="font-mono text-[12px] leading-[1.5] italic text-subtle">null</span>;
+			return <span className="font-mono text-meta italic text-subtle">null</span>;
 		}
 		if (Array.isArray(value)) {
 			if (value.length === 0) {
-				return <span className="font-mono text-[12px] leading-[1.5] text-subtle">[]</span>;
+				return <span className="font-mono text-meta text-subtle">[]</span>;
 			}
 			if (isShortPrimitiveArray(value)) {
 				return (
@@ -463,7 +464,7 @@ function McpParamRow({
 						{value.map((item, idx) => (
 							<span
 								key={idx}
-								className="inline-flex rounded-[4px] bg-code/80 px-1.5 py-px font-mono text-[11px] text-ink"
+								className="inline-flex rounded-xs bg-code/80 px-1.5 py-px font-mono text-meta text-ink"
 							>
 								{String(item)}
 							</span>
@@ -473,7 +474,7 @@ function McpParamRow({
 			}
 		}
 		return (
-			<pre className="m-0 max-h-[180px] overflow-auto font-mono text-[11px] leading-[1.5] whitespace-pre-wrap break-words text-ink/90">
+			<pre className="m-0 max-h-[180px] overflow-auto font-mono text-meta whitespace-pre-wrap break-words text-ink/90">
 				{serializeParamCopyValue(value)}
 			</pre>
 		);
@@ -482,7 +483,7 @@ function McpParamRow({
 	return (
 		<div className="group/mparam flex items-start gap-3 py-1.5" data-mcp-param={name}>
 			<span
-				className="shrink-0 truncate pt-[1px] font-mono text-[11px] leading-[1.5] text-subtle"
+				className="shrink-0 truncate pt-[1px] font-mono text-meta text-subtle"
 				style={{ width: `${keyWidthCh}ch` }}
 				title={name}
 			>
@@ -496,11 +497,11 @@ function McpParamRow({
 				title={copied ? "Copied value" : `Copy ${name}`}
 				aria-label={copied ? "Copied value" : `Copy ${name}`}
 				className={cx(
-					"mt-[1px] inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-[4px] transition-opacity duration-100 hover:bg-hover focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-accent",
+					"mt-[1px] inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-xs transition-opacity duration-100 hover:bg-hover focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph",
 					copied ? "opacity-100 text-green" : "opacity-0 text-subtle hover:text-ink group-hover/mparam:opacity-100",
 				)}
 			>
-				<Icon name={copied ? "check" : "copy"} size={11} />
+				<Icon name={copied ? "check" : "copy"} size={14} />
 			</button>
 		</div>
 	);
@@ -645,20 +646,20 @@ export function McpTool({ call, result, enableWebLinks = false }: McpToolProps) 
 
 	return (
 		<div className="space-y-2">
-			<div className="overflow-hidden rounded-[6px] border border-line bg-page" data-mcp-card="" data-mcp-server={server}>
-				<div className="flex min-h-[28px] items-center justify-between gap-2 border-b border-line/80 bg-sidebar/70 px-2.5 py-1">
+			<div className="overflow-hidden rounded-sm border border-line bg-page" data-mcp-card="" data-mcp-server={server}>
+				<div className="flex min-h-7 items-center justify-between gap-2 border-b border-line/80 bg-sidebar/70 px-2.5 py-1">
 					<div className="flex min-w-0 items-center gap-1.5">
 						{logoKind ? (
-							<CliToolLogo kind={logoKind} size={12} />
+							<CliToolLogo kind={logoKind} size={14} />
 						) : (
-							<Icon name="plug" size={11} className="shrink-0 text-blue/80" />
+							<Icon name="plug" size={14} className="shrink-0 text-subtle" />
 						)}
-						<span className="shrink-0 font-sans text-[11px] font-medium text-muted" data-mcp-server-label={server}>
+						<span className="shrink-0 font-sans text-meta font-medium text-muted" data-mcp-server-label={server}>
 							{serverLabel}
 						</span>
-						<span className="shrink-0 text-[11px] text-subtle/60" aria-hidden="true">/</span>
+						<span className="shrink-0 text-meta text-subtle" aria-hidden="true">/</span>
 						<span
-							className="min-w-0 truncate font-mono text-[11px] font-medium text-ink"
+							className="min-w-0 truncate font-mono text-meta font-medium text-ink"
 							title={call.name}
 							data-mcp-method={parsed.base}
 						>
@@ -688,7 +689,7 @@ export function McpTool({ call, result, enableWebLinks = false }: McpToolProps) 
 				</div>
 
 				{!hasArgs ? (
-					<div className="px-3 py-1.5 font-sans text-[11px] italic text-subtle" data-mcp-no-args="">
+					<div className="px-3 py-1.5 font-sans text-meta italic text-subtle" data-mcp-no-args="">
 						No arguments
 					</div>
 				) : argsMode === "params" ? (
@@ -708,7 +709,7 @@ export function McpTool({ call, result, enableWebLinks = false }: McpToolProps) 
 					<div className="px-3 py-2" data-mcp-raw-args="">
 						<pre
 							data-language="json"
-							className="m-0 overflow-x-auto font-mono text-[12px] leading-[1.55] whitespace-pre-wrap break-words text-ink"
+							className="m-0 overflow-x-auto font-mono text-meta whitespace-pre-wrap break-words text-ink"
 						>
 							<code>{prettyArgs}</code>
 						</pre>

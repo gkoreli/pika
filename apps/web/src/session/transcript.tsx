@@ -7,15 +7,6 @@ import { firstStringArg } from "../trace/kinds";
 import { findToolRenderer, type ToolRenderer } from "./tools/registry";
 import { Chevron, ToolErrorCallout } from "./tools/shared";
 
-export function parseEpochMs(value: unknown): number | undefined {
-	if (typeof value === "number" && Number.isFinite(value) && value >= 0) return value;
-	if (typeof value === "string" && value.trim()) {
-		const parsed = Date.parse(value);
-		if (Number.isFinite(parsed)) return parsed;
-	}
-	return undefined;
-}
-
 /** Resolves tool duration in ms from an explicit duration or start/finish timestamps. */
 export function resolveToolDurationMs(opts: { explicitDurationMs?: unknown; startedAt?: number; finishedAt?: number }): number | undefined {
 	if (typeof opts.explicitDurationMs === "number" && Number.isFinite(opts.explicitDurationMs) && opts.explicitDurationMs >= 0) {
@@ -59,7 +50,7 @@ export function classifyDurationTier(ms: number): DurationTier {
 }
 
 const DURATION_TIER_CLASS: Record<DurationTier, string> = {
-	fast: "text-subtle/80",
+	fast: "text-subtle",
 	medium: "text-muted",
 	slow: "font-medium text-yellow",
 };
@@ -146,7 +137,7 @@ export function TranscriptToolRow({
 								{summary}
 							</span>
 						))}
-					{inlineMetric && <span className="shrink-0 font-mono text-[11px] tnum">{inlineMetric}</span>}
+					{inlineMetric && <span className="shrink-0 font-mono text-meta tnum">{inlineMetric}</span>}
 				</span>
 			)}
 		</>
@@ -178,7 +169,7 @@ export function TranscriptToolRow({
 					<CollapsibleTrigger
 						type="button"
 						aria-label={triggerAriaLabel ?? `Toggle ${call.name} details`}
-						className="absolute inset-0 cursor-pointer rounded-[4px] outline-none focus-visible:outline-2 focus-visible:outline-accent"
+						className="absolute inset-0 cursor-pointer rounded-xs outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-[-2px] focus-visible:outline-blue-glyph"
 						{...triggerAttrs}
 					/>
 					<span className="pointer-events-none relative z-10 flex min-w-0 flex-1 items-center gap-2">

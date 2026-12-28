@@ -84,7 +84,7 @@ function tinted(family: Family | "error"): CSSProperties {
 function Section({ title, children, right }: { title: string; children: ReactNode; right?: ReactNode }) {
 	return (
 		<section className="mt-5 first:mt-0">
-			<h3 className="mb-1.5 flex items-center gap-2 text-[12px] font-medium text-muted">
+			<h3 className="mb-1.5 flex items-center gap-2 text-meta font-medium text-muted">
 				{title}
 				{right && <span className="ml-auto font-normal">{right}</span>}
 			</h3>
@@ -144,16 +144,16 @@ function LlmRendered({ record, entry, onSelectCall }: { record: Extract<TraceRec
 		<div className="space-y-4">
 			{record.error && (
 				<Callout tone="red" title={record.stopReason === "aborted" ? "Response aborted" : "Model error"}>
-					<div className="text-[13px] [overflow-wrap:anywhere]">{record.error}</div>
+					<div className="text-talk [overflow-wrap:anywhere]">{record.error}</div>
 				</Callout>
 			)}
 			{blocks.map((block, index) =>
 				block.type === "thinking" ? (
-					<Toggle key={index} className="text-[13px] text-muted" label={<span className="italic">{block.redacted ? "Thinking (redacted)" : "Thinking"}</span>}>
-						{block.thinking ? <Markdown text={block.thinking} className="text-[13px] text-muted" /> : <span className="italic">No visible text</span>}
+					<Toggle key={index} className="text-ui text-muted" label={<span className="italic">{block.redacted ? "Thinking (redacted)" : "Thinking"}</span>}>
+						{block.thinking ? <Markdown text={block.thinking} className="text-talk text-muted" /> : <span className="italic">No visible text</span>}
 					</Toggle>
 				) : block.type === "text" && block.text.trim() ? (
-					<Markdown key={index} text={block.text} className="text-[14px]" />
+					<Markdown key={index} text={block.text} className="text-talk" />
 				) : null,
 			)}
 			{calls.length > 0 && (
@@ -165,14 +165,14 @@ function LlmRendered({ record, entry, onSelectCall }: { record: Extract<TraceRec
 									<button
 										type="button"
 										onClick={() => onSelectCall?.(call.id)}
-										className="group flex h-7 w-full min-w-0 items-center gap-2 rounded-sm border bg-raised px-2 text-left text-[12.5px] transition-colors duration-150 hover:bg-(--tint)"
+										className="group flex h-7 w-full min-w-0 items-center gap-2 rounded-sm border bg-raised px-2 text-left text-meta transition-colors duration-150 hover:bg-(--tint)"
 										style={tinted(toolFamily(call.name))}
 										title="Inspect this call"
 									>
-										<KindBullet family={toolFamily(call.name)} glyph={toolGlyph(call.name)} size={15} />
+										<KindBullet family={toolFamily(call.name)} glyph={toolGlyph(call.name)} size={16} />
 										<span className="shrink-0 font-medium text-ink">{call.name}</span>
-										<span className="mono min-w-0 truncate text-[12px] text-muted">{resolveToolCallSummary(call) ?? ""}</span>
-										<Icon name="external" size={12} className="ml-auto shrink-0 text-muted group-hover:text-ink" />
+										<span className="mono min-w-0 truncate text-meta text-muted">{resolveToolCallSummary(call) ?? ""}</span>
+										<Icon name="external" size={14} className="ml-auto shrink-0 text-muted group-hover:text-ink" />
 									</button>
 								</li>
 							) : null,
@@ -180,7 +180,7 @@ function LlmRendered({ record, entry, onSelectCall }: { record: Extract<TraceRec
 					</ul>
 				</Section>
 			)}
-			<Section title="Usage" right={message?.thinkingLevel && message.thinkingLevel !== "off" ? <span className="text-[12px]">thinking {message.thinkingLevel}</span> : undefined}>
+			<Section title="Usage" right={message?.thinkingLevel && message.thinkingLevel !== "off" ? <span className="text-meta">thinking {message.thinkingLevel}</span> : undefined}>
 				<UsageTable record={record} />
 			</Section>
 		</div>
@@ -208,7 +208,7 @@ function ToolRendered({
 	const view = useSessionView();
 	// Nested sessions open in the ledger here, not inline in the inspector.
 	const quiet = useMemo(() => ({ ...view, childGroups: new Map() }), [view]);
-	if (!call) return <div className="text-[13px] text-muted italic">The call’s arguments are not in this entry.</div>;
+	if (!call) return <div className="text-ui text-muted italic">The call’s arguments are not in this entry.</div>;
 	const renderer = findToolRenderer(call.name);
 	return (
 		<div data-tool={renderer.id} data-tool-name={call.name}>
@@ -233,15 +233,15 @@ function ChildList({ items }: { items: TraceChild[] }) {
 				<li key={child.sessionId}>
 					<Link
 						to={`/s/${encodeURIComponent(child.sessionId)}`}
-						className="group flex h-8 min-w-0 items-center gap-2 rounded-sm border bg-raised px-2.5 text-[13px] transition-colors duration-150 hover:bg-(--tint)"
+						className="group flex h-7 min-w-0 items-center gap-2 rounded-sm border bg-raised px-2.5 text-ui transition-colors duration-150 hover:bg-(--tint)"
 						style={tinted("agent")}
 					>
 						<KindBullet family="agent" size={16} />
 						<span className="shrink-0 font-medium text-ink">{child.agentType ?? "subagent"}</span>
-						{child.kind === "herder-step" && <span className="shrink-0 text-[12px] text-muted">Herder step</span>}
+						{child.kind === "herder-step" && <span className="shrink-0 text-meta text-muted">Herder step</span>}
 						<span className="min-w-0 truncate text-muted">{child.description ?? child.title}</span>
-						<span className="tnum ml-auto shrink-0 text-[12px] text-muted">{formatSpan(spanBetween(child.startedAt, child.lastAt))}</span>
-						<Icon name="external" size={12} className="shrink-0 text-muted group-hover:text-ink" />
+						<span className="tnum ml-auto shrink-0 text-meta text-muted">{formatSpan(spanBetween(child.startedAt, child.lastAt))}</span>
+						<Icon name="external" size={14} className="shrink-0 text-muted group-hover:text-ink" />
 					</Link>
 				</li>
 			))}
@@ -260,7 +260,7 @@ function looksJson(text: string): unknown {
 }
 
 function OutputTab({ result }: { result: ToolResultMessage | undefined }) {
-	if (!result) return <div className="text-[13px] text-muted italic">No result recorded.</div>;
+	if (!result) return <div className="text-ui text-muted italic">No result recorded.</div>;
 	const text = contentText(result.content);
 	const parsed = looksJson(text);
 	return (
@@ -284,7 +284,7 @@ const RawEntrySection = memo(function RawEntrySection({ sessionId, entry, index 
 		<Section
 			title={index === 0 ? `Entry #${entry.seq}` : `Result entry #${entry.seq}`}
 			right={
-				<a className="text-[12px] text-ink underline decoration-ink/30 underline-offset-[3px] hover:decoration-ink" href={api.rawEntryUrl(sessionId, entry.seq)} target="_blank" rel="noreferrer">
+				<a className="text-meta text-ink underline decoration-ink/30 underline-offset-[3px] hover:decoration-ink" href={api.rawEntryUrl(sessionId, entry.seq)} target="_blank" rel="noreferrer">
 					{entry.truncated ? "View the verbatim entry" : "Open raw"}
 				</a>
 			}
@@ -312,7 +312,7 @@ function useExitLabel(target: InspectorTarget): string | undefined {
 
 function DurationStatus({ ms }: { ms: number | undefined }) {
 	return (
-		<span className="tnum shrink-0 text-[12.5px] font-medium text-muted" title="Duration">
+		<span className="tnum shrink-0 text-meta font-medium text-muted" title="Duration">
 			{formatSpan(ms)}
 		</span>
 	);
@@ -359,13 +359,13 @@ function buildHeaderParts({
 		const family = recordFamily(record);
 		const error = recordIsError(record);
 		// Landmark icon badge in the family's own colour (no corporate logo swap).
-		bullet = <KindBullet family={family} glyph={recordGlyph(record)} error={error} size={18} />;
+		bullet = <KindBullet family={family} glyph={recordGlyph(record)} error={error} size={16} />;
 		const text = recordSummary(record);
 		if (record.kind === "tool" && text) {
 			name = /^(read|write|edit|ls)$/i.test(toolName(record)) ? (
-				<PathChip path={text} className="text-[13px]" />
+				<PathChip path={text} className="text-ui" />
 			) : (
-				<span className={cx("truncate font-medium", family === "agent" ? "text-[13.5px]" : "mono text-[12.5px]")} title={text}>
+				<span className={cx("truncate font-medium", family === "agent" ? "text-ui" : "mono text-meta")} title={text}>
 					{text}
 				</span>
 			);
@@ -373,7 +373,7 @@ function buildHeaderParts({
 			name = record.kind === "llm" && record.model ? <span className={cx("truncate", modelTextClass(record.model))}>{record.model}</span> : recordName(record);
 			summary =
 				text && !hideTextSummary ? (
-					<div className={cx("line-clamp-3 text-[13px] [overflow-wrap:anywhere]", record.kind === "llm" && record.error ? "text-red" : "text-ink/80")}>{text}</div>
+					<div className={cx("line-clamp-3 text-talk [overflow-wrap:anywhere]", record.kind === "llm" && record.error ? "text-red" : "text-ink/80")}>{text}</div>
 				) : null;
 		}
 		const { start } = recordSpan(record);
@@ -381,7 +381,7 @@ function buildHeaderParts({
 		const hit = cacheHit(record);
 		const duration = recordDuration(record);
 		status = running ? (
-			<span className="inline-flex shrink-0 items-center gap-1.5 text-[12.5px] text-muted">
+			<span className="inline-flex shrink-0 items-center gap-1.5 text-meta text-muted">
 				<RunningDot /> running
 			</span>
 		) : (
@@ -391,16 +391,16 @@ function buildHeaderParts({
 			<Tags>
 				<Tag tone={family} data-kind-tag={family}>
 					{FAMILY_LABELS[family]}
-					{record.kind === "tool" && <span className="mono min-w-0 truncate text-[11px] font-normal">{recordName(record)}</span>}
+					{record.kind === "tool" && <span className="mono min-w-0 truncate text-meta font-normal">{recordName(record)}</span>}
 				</Tag>
 				{error && <Tag tone="error">{exitLabel ?? "error"}</Tag>}
-				<Tag lead={<Icon name="clock" size={12} />} title={formatInstant(start)}>
+				<Tag lead={<Icon name="clock" size={14} />} title={formatInstant(start)}>
 					{formatClockTime(start)}
-					{start !== undefined && target.turn?.at !== undefined && <span className="mono text-[11px] text-muted">{formatElapsed(start - target.turn.at)}</span>}
+					{start !== undefined && target.turn?.at !== undefined && <span className="mono text-meta text-muted">{formatElapsed(start - target.turn.at)}</span>}
 				</Tag>
 				{record.kind === "llm" && (
 					<>
-						<Tag lead={<Icon name="tokens" size={12} />} title="Prompt → output tokens">
+						<Tag lead={<Icon name="tokens" size={14} />} title="Prompt → output tokens">
 							{formatCount(record.input + record.cacheRead + record.cacheWrite)} → {formatCount(record.output)}
 						</Tag>
 						{hit !== undefined && (
@@ -418,28 +418,28 @@ function buildHeaderParts({
 					</Tag>
 				)}
 				{record.kind === "compaction" && record.tokensBefore !== undefined && (
-					<Tag lead={<Icon name="compress" size={12} />}>{formatCount(record.tokensBefore)} tokens before</Tag>
+					<Tag lead={<Icon name="compress" size={14} />}>{formatCount(record.tokensBefore)} tokens before</Tag>
 				)}
-				<span className="mono px-1 text-[11px] text-subtle" title="Entry">
+				<span className="mono px-1 text-meta text-subtle" title="Entry">
 					#{record.seq}
 				</span>
 			</Tags>
 		);
 	} else if (target.kind === "child") {
 		const { child } = target;
-		bullet = <KindBullet family="agent" size={18} />;
+		bullet = <KindBullet family="agent" size={16} />;
 		name = child.agentType ?? "subagent";
-		summary = <div className="text-[13px] text-ink/80">{child.description ?? child.title}</div>;
+		summary = <div className="text-ui text-ink/80">{child.description ?? child.title}</div>;
 		status = <DurationStatus ms={spanBetween(child.startedAt, child.lastAt)} />;
 		tags = (
 			<Tags>
 				<Tag tone="agent" data-kind-tag="agent">
 					{child.kind === "herder-step" ? "Herder step" : FAMILY_LABELS.agent}
 				</Tag>
-				<Tag lead={<Icon name="clock" size={12} />} title={formatInstant(child.startedAt)}>
+				<Tag lead={<Icon name="clock" size={14} />} title={formatInstant(child.startedAt)}>
 					{formatClockTime(child.startedAt)}
 				</Tag>
-				<Tag lead={<Icon name="tokens" size={12} />} title="Tokens">
+				<Tag lead={<Icon name="tokens" size={14} />} title="Tokens">
 					{formatCount(totalTokens(child.tokens))}
 				</Tag>
 				<CostTag cost={child.cost} scale="session" />
@@ -449,7 +449,7 @@ function buildHeaderParts({
 	} else {
 		const { turn } = target;
 		const start = turnStart(turn);
-		bullet = <KindBullet family="user" glyph={start.glyph} size={18} />;
+		bullet = <KindBullet family="user" glyph={start.glyph} size={16} />;
 		name = start.label;
 		status = <DurationStatus ms={turn.durationMs} />;
 		tags = (
@@ -457,7 +457,7 @@ function buildHeaderParts({
 				<Tag tone="user" data-kind-tag="user">
 					Turn {turn.index + 1}
 				</Tag>
-				<Tag lead={<Icon name="clock" size={12} />}>{formatDateTime(turn.at)}</Tag>
+				<Tag lead={<Icon name="clock" size={14} />}>{formatDateTime(turn.at)}</Tag>
 				<Tag>
 					{plural(turn.modelCalls, "model call")} · {plural(turn.toolCalls, "tool call")}
 				</Tag>
@@ -468,18 +468,18 @@ function buildHeaderParts({
 	}
 	const bar = (
 		<div
-			className="relative flex min-h-10 shrink-0 items-center gap-2 border-b border-line bg-page px-4 py-1"
+			className="relative flex min-h-11 shrink-0 items-center gap-2 border-b border-line bg-page px-4 py-1"
 			data-inspector-accent={accent}
 		>
 			{accent && <span aria-hidden="true" className="absolute inset-y-0 left-0 w-[3px]" style={{ background: familyColor(accent) }} />}
 			{bullet}
-			<h2 className="flex min-w-0 flex-1 items-center truncate text-[14px] font-semibold text-ink">{name}</h2>
+			<h2 className="flex min-w-0 flex-1 items-center truncate text-ui font-semibold text-ink">{name}</h2>
 			{status}
 			{onClose && (
 				<button
 					type="button"
 					onClick={onClose}
-					className="ml-1 inline-flex h-7 shrink-0 items-center rounded-sm px-2 text-[12.5px] font-medium text-muted hover:bg-hover hover:text-ink min-[1200px]:hidden"
+					className="ml-1 inline-flex h-7 shrink-0 items-center rounded-sm px-2 text-meta font-medium text-muted hover:bg-hover hover:text-ink min-[1200px]:hidden"
 					aria-label="Close the inspector"
 				>
 					Close
@@ -502,17 +502,17 @@ function EmptyInspector({ trace, filterEmpty = false }: { trace?: SessionTrace; 
 	if (filterEmpty) {
 		return (
 			<div className="flex h-full flex-col">
-				<div className="flex min-h-10 shrink-0 items-center border-b border-line bg-page px-4 text-[13px] font-medium text-muted">
+				<div className="flex min-h-11 shrink-0 items-center border-b border-line bg-page px-4 text-ui font-medium text-muted">
 					Inspector
 				</div>
-				<p className="px-5 py-10 text-center text-[13px] text-muted" data-inspector-empty="filtered">
+				<p className="px-5 py-10 text-center text-talk text-muted" data-inspector-empty="filtered">
 					No records match the current filter.
 				</p>
 			</div>
 		);
 	}
 	return (
-		<p className="px-5 py-6 text-[13px] text-muted" data-inspector-empty="">
+		<p className="px-5 py-6 text-talk text-muted" data-inspector-empty="">
 			{trace && trace.records.length === 0 ? "This session has no model calls yet." : "Select a record to inspect it."}
 		</p>
 	);
@@ -573,19 +573,19 @@ export const Inspector = memo(forwardRef<HTMLDivElement, InspectorProps>(functio
 		body = (
 			<div className="px-5 py-4">
 				{/* The trace cuts prompts to 200 characters. */}
-				<Markdown text={target.turn.userText ? `${target.turn.userText}${target.turn.userText.length >= 200 ? "…" : ""}` : "(empty prompt)"} className="text-[14px]" />
+				<Markdown text={target.turn.userText ? `${target.turn.userText}${target.turn.userText.length >= 200 ? "…" : ""}` : "(empty prompt)"} className="text-talk" />
 			</div>
 		);
 	} else if (preview) {
 		body = (
-			<div className="px-5 py-4 text-[13px]" data-inspector-preview="">
-				<div className="mb-2 inline-flex items-center gap-1.5 text-[12px] text-muted">
+			<div className="px-5 py-4 text-ui" data-inspector-preview="">
+				<div className="mb-2 inline-flex items-center gap-1.5 text-meta text-muted">
 					<RunningDot /> Replaying
 				</div>
 				{record?.kind === "llm" && record.text ? (
-					<p className="text-[14px] leading-relaxed">{record.text}</p>
+					<p className="text-talk">{record.text}</p>
 				) : record ? (
-					<p className={cx("text-ink/80 [overflow-wrap:anywhere]", recordFamily(record) === "agent" ? "text-[14px]" : "mono text-[12.5px]")}>
+					<p className={cx("text-ink/80 [overflow-wrap:anywhere]", recordFamily(record) === "agent" ? "text-talk" : "mono text-meta")}>
 						{recordSummary(record) || recordName(record)}
 					</p>
 				) : null}
@@ -628,9 +628,9 @@ export const Inspector = memo(forwardRef<HTMLDivElement, InspectorProps>(functio
 			content = (
 				<div className="space-y-3">
 					{record.kind === "compaction" && record.tokensBefore !== undefined && (
-						<div className="text-[13px] text-muted">{formatCount(record.tokensBefore)} tokens summarized</div>
+						<div className="text-ui text-muted">{formatCount(record.tokensBefore)} tokens summarized</div>
 					)}
-					<Markdown text={typeof raw?.summary === "string" ? raw.summary : ""} className="text-[14px]" />
+					<Markdown text={typeof raw?.summary === "string" ? raw.summary : ""} className="text-talk" />
 				</div>
 			);
 		}

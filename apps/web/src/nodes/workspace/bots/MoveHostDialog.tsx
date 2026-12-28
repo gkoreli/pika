@@ -1,6 +1,6 @@
 import { ArrowRight } from "lucide-react";
 import { useState } from "react";
-import { UI_ICON_STROKE } from "../../../components/icons";
+import { uiIcon } from "../../../components/icons";
 import { Button } from "../../../components/ui-shadcn/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from "../../../components/ui-shadcn/dialog";
 import { errorText } from "./types";
@@ -44,16 +44,16 @@ export function MoveHostDialog({
 
 	return (
 		<Dialog open={open} onOpenChange={onOpenChange}>
-			<DialogContent className="max-w-[440px] rounded-[14px]" data-move-bot-dialog="">
+			<DialogContent className="max-w-[440px] rounded-md" data-move-bot-dialog="">
 				<DialogTitle>Move {botName} to another machine?</DialogTitle>
 				<DialogDescription>
 					Reassigning this bot stops schedules on the previous host, reroutes buffered webhooks, and materializes{" "}
 					<code className="code-chip">SOUL.md</code> and <code className="code-chip">MEMORY.md</code> on the new host.
 				</DialogDescription>
 
-				<div className="mt-3 flex items-center gap-2 rounded-[6px] bg-soft px-3 py-2 text-[13px] text-ink">
+				<div className="mt-3 flex items-center gap-2 rounded-sm bg-soft px-3 py-2 text-ui text-ink">
 					<span className="truncate text-muted">{fromNodeName}</span>
-					<ArrowRight size={13} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth className="shrink-0 text-subtle" aria-hidden="true" />
+					<ArrowRight {...uiIcon(14)} className="shrink-0 text-subtle" />
 					<span className="inline-flex min-w-0 items-center gap-1.5 font-medium text-ink">
 						{targetNodeId && (
 							<span
@@ -65,13 +65,13 @@ export function MoveHostDialog({
 					</span>
 				</div>
 
-				<p className="mt-3 text-[12px] leading-[1.5] text-muted">
+				<p className="mt-3 text-talk text-muted">
 					Local checkouts, uncommitted files, and filesystem paths from earlier machines do not carry over. The bot is explicitly
 					informed of this machine change in its prompt before acting.
 				</p>
 
 				{error && (
-					<p role="alert" className="mt-2 text-[12px] text-red">
+					<p role="alert" className="mt-2 text-talk text-red">
 						{error}
 					</p>
 				)}

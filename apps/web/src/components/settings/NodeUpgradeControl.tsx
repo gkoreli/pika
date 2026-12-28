@@ -136,7 +136,7 @@ export function NodeUpgradeControl({ nodeId, nodeName, currentVersion, client, o
 				title="Node software"
 				description={
 					<div className="flex flex-wrap items-center gap-2">
-						<span className="font-mono text-[12px] text-muted">
+						<span className="font-mono text-meta text-muted">
 							{displayVersion ? `v${displayVersion}` : "Connected"}
 							{status ? ` · build ${status.currentBuildNumber}` : ""}
 						</span>
@@ -194,7 +194,7 @@ export function NodeUpgradeControl({ nodeId, nodeName, currentVersion, client, o
 					</div>
 				)}
 				{status?.lastError && !error && (
-					<div className="mt-2.5 text-[12px] text-muted" data-node-upgrade-last-error="">
+					<div className="mt-2.5 text-meta text-muted" data-node-upgrade-last-error="">
 						Last check error: {status.lastError}
 					</div>
 				)}

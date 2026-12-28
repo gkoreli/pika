@@ -5,10 +5,11 @@ import { useApi } from "../lib/api";
 import { useDesktop } from "../lib/desktop";
 import { guestPath, setGuestView } from "../lib/guestView";
 import { useShortcuts } from "../lib/keyboard";
-import { hasWorkspaceFeature, RELAY_BADGE_POLL_MS, useHealth, useOnlineSessions } from "../lib/relay";
+import { forgetDocuments, hasWorkspaceFeature, RELAY_BADGE_POLL_MS, useHealth, useOnlineSessions } from "../lib/relay";
 import { useTheme, type Theme } from "../lib/theme";
 import { useWorkspaceMode } from "../lib/workspaceMode";
 import { useMe } from "./AuthGate";
+import { PlainInput } from "./PlainField";
 import { Icon, PikaLogo, type IconName } from "./icons";
 import { Keycap } from "./Keycap";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuIcon, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "./ui-shadcn/dropdown-menu";
@@ -35,7 +36,7 @@ export function useSigningOut(): SigningOut {
 
 // Set like the navigation's names (13px, 15px icons), and narrower on phones, where every control is an icon.
 export const BAND_CONTROL =
-	"flex h-7 shrink-0 items-center gap-1.5 rounded-sm px-1.5 text-[13px] font-medium text-band-muted transition-colors duration-150 hover:bg-band-hover hover:text-band-ink sm:px-2";
+	"flex h-7 shrink-0 items-center gap-1.5 rounded-sm px-1.5 text-ui font-medium text-band-muted transition-colors duration-150 hover:bg-band-hover hover:text-band-ink sm:px-2";
 
 /**
  * The app masthead: a crisp 44px cool-slate chrome bar aligned with Workspace and sidebars. It carries the brand wordmark,
@@ -54,7 +55,7 @@ export function SignBand({ home, children, controls }: { home: string; children?
 			data-sign-band=""
 			{...(darwinDesktop ? { "data-electron-drag": "" } : {})}
 		>
-			<Link to={home} className="mr-1 flex h-8 shrink-0 items-center gap-2 rounded-sm pr-1.5 text-[16.5px] font-semibold tracking-[-0.015em] text-band-ink sm:mr-2.5">
+			<Link to={home} className="mr-1 flex h-7 shrink-0 items-center gap-2 rounded-sm pr-1.5 text-heading font-semibold text-band-ink sm:mr-2.5">
 				<PikaLogo
 					size={22}
 					className="shrink-0"
@@ -77,7 +78,7 @@ export function SignBand({ home, children, controls }: { home: string; children?
 					aria-label="Switch to Workspace"
 					data-workspace-toggle=""
 				>
-					<Icon name="terminal" size={13} />
+					<Icon name="terminal" size={14} />
 					<span className="max-md:sr-only">Workspace</span>
 				</button>
 			)}
@@ -97,7 +98,7 @@ export function ThemeToggle({ theme, onToggle }: { theme: Theme; onToggle: () =>
 			title={theme === "dark" ? "Light theme" : "Dark theme"}
 			data-theme-toggle=""
 		>
-			<Icon name={theme === "dark" ? "sun" : "moon"} size={15} />
+			<Icon name={theme === "dark" ? "sun" : "moon"} size={16} />
 		</button>
 	);
 }
@@ -137,7 +138,7 @@ export function NavItem({
 			title={compact && typeof children === "string" ? children : undefined}
 			className={cx(
 				// Phones, where the tabs are icons, set them tighter so all of them fit down to a 320px screen.
-				"relative flex h-11 shrink-0 items-center gap-1.5 px-1.5 text-[13px] font-medium whitespace-nowrap transition-colors duration-150 sm:px-2.5",
+				"relative flex h-11 shrink-0 items-center gap-1.5 px-1.5 text-ui font-medium whitespace-nowrap transition-colors duration-150 sm:px-2.5",
 				"after:absolute after:inset-x-1.5 after:bottom-0 after:h-[2px] after:rounded-t-[1px] sm:after:inset-x-2.5",
 				current || inside ? "text-band-ink after:bg-accent" : "text-band-muted hover:text-band-ink hover:after:bg-line-strong",
 				className,
@@ -186,14 +187,14 @@ export function BandSearch({ path, label, inputRef }: { path: string; label: str
 					navigate(query.trim() ? `${path}?${new URLSearchParams({ q: query })}` : path);
 				}}
 				className={cx(
-					"group flex h-7 max-w-[320px] min-w-[112px] flex-1 cursor-text items-center gap-2 self-center rounded-[5px] border border-line bg-raised px-2.5 text-muted transition-colors duration-150 hover:border-line-strong focus-within:border-accent focus-within:text-ink max-sm:hidden",
+					"group flex h-7 max-w-[320px] min-w-[112px] flex-1 cursor-text items-center gap-2 self-center rounded-sm border border-line bg-raised px-2.5 text-muted transition-colors duration-150 hover:border-line-strong focus-within:border-blue-glyph focus-within:text-ink max-sm:hidden",
 					crowded && "hidden",
 				)}
 				onClick={() => inputRef.current?.focus()}
 				data-band-search=""
 			>
-				<Icon name="search" size={13.5} className="shrink-0" />
-				<input
+				<Icon name="search" size={14} className="shrink-0" />
+				<PlainInput
 					ref={inputRef}
 					type="search"
 					value={value}
@@ -204,7 +205,7 @@ export function BandSearch({ path, label, inputRef }: { path: string; label: str
 					placeholder="Search"
 					aria-label={label}
 					enterKeyHint="search"
-					className="min-w-0 flex-1 bg-transparent text-[13px] text-ink outline-none placeholder:text-subtle"
+					className="min-w-0 flex-1 bg-transparent text-ui text-ink outline-none placeholder:text-subtle"
 				/>
 				{/* The shortcut while the field waits, on screens wide enough to have a keyboard; typing hides it. */}
 				<Keycap token="/" tone="subtle" className="hidden group-focus-within:hidden lg:inline-flex" />
@@ -245,7 +246,7 @@ function ActiveSessionsItem() {
 				count > 0 && (
 					// Beside the name; where the tab is only its icon, smaller and on the icon's corner, so the tab stays narrow.
 					<span className="shrink-0 max-md:absolute max-md:top-[6px] max-md:left-[calc(50%+2px)]" data-online-count="">
-						<span className="inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-accent-soft px-1.5 text-[11px] leading-none font-semibold text-accent max-md:h-[14px] max-md:min-w-[14px] max-md:px-1 max-md:text-[9.5px] max-md:ring-2 max-md:ring-band">
+						<span className="inline-flex h-5 min-w-[18px] items-center justify-center rounded-full bg-accent-soft px-1.5 text-meta leading-none font-semibold text-accent max-md:h-[14px] max-md:min-w-[14px] max-md:px-1 max-md:text-meta max-md:ring-2 max-md:ring-band">
 							{count}
 						</span>
 						<span className="sr-only"> online</span>
@@ -313,7 +314,7 @@ function MoreMenu() {
 				aria-current={active ? "true" : undefined}
 				data-more-menu=""
 				className={cx(
-					"relative flex h-11 shrink-0 items-center gap-1 px-1.5 text-[13px] font-medium whitespace-nowrap transition-colors duration-150 outline-none sm:px-2.5",
+					"relative flex h-11 shrink-0 items-center gap-1 px-1.5 text-ui font-medium whitespace-nowrap transition-colors duration-150 outline-none sm:px-2.5",
 					"after:absolute after:inset-x-1.5 after:bottom-0 after:h-[2px] after:rounded-t-[1px] sm:after:inset-x-2.5",
 					active
 						? "text-ink after:bg-accent"
@@ -367,7 +368,7 @@ function MoreMenu() {
 									<Icon name={item.icon} size={14} />
 								</DropdownMenuIcon>
 								<span className="flex-1 truncate">{item.label}</span>
-								{state && <Icon name="check" size={12} className="ml-2 shrink-0 text-accent" />}
+								{state && <Icon name="check" size={14} className="ml-2 shrink-0 text-accent" />}
 							</DropdownMenuItem>
 						</div>
 					);
@@ -389,7 +390,7 @@ function GuestViewLink() {
 			data-guest-view=""
 		>
 			{/* The name only on wide screens: below them the band's width goes to the navigation's names. */}
-			<Icon name="eye" size={15} />
+			<Icon name="eye" size={16} />
 			<span className="max-xl:sr-only">View as guest</span>
 		</Link>
 	);
@@ -407,6 +408,7 @@ export function useSignOut(): (() => Promise<void>) | undefined {
 		if (!desktop.config?.paired) return undefined;
 		return async () => {
 			setSigningOut(true);
+			forgetDocuments();
 			try {
 				const next = await desktop.bridge!.signOut();
 				desktop.setConfig(next);
@@ -418,6 +420,7 @@ export function useSignOut(): (() => Promise<void>) | undefined {
 	if (me.data?.authMode !== "password" || !me.data.authenticated) return undefined;
 	return async () => {
 		setSigningOut(true);
+		forgetDocuments();
 		try {
 			await api.logout();
 		} finally {
@@ -433,7 +436,7 @@ function SignOutButton() {
 	return (
 		// Like View as guest: the icon always, and the name only on wide screens.
 		<button type="button" onClick={() => void signOut()} className={BAND_CONTROL} title="Sign out" data-sign-out="">
-			<Icon name="signOut" size={15} />
+			<Icon name="signOut" size={16} />
 			<span className="max-xl:sr-only">Sign out</span>
 		</button>
 	);
@@ -446,7 +449,7 @@ export function ServerVersion({ className }: { className?: string }) {
 	const build = data.revision ? `${data.version} (${data.revision})` : data.version;
 	return (
 		<div
-			className={cx("select-text text-[11.5px] whitespace-nowrap", className)}
+			className={cx("select-text text-meta whitespace-nowrap", className)}
 			title={data.revision ? `pika ${data.version}, built from commit ${data.revision}` : `pika ${data.version}`}
 			data-server-version=""
 		>
@@ -613,7 +616,7 @@ export function Layout({ children }: { children?: ReactNode }) {
 				</main>
 				{/* The colophon: a quiet cool-slate footer line with documentation and the server's build version. */}
 				<footer className="flex h-6 shrink-0 items-center justify-end border-t border-line bg-sidebar/50 px-4 text-subtle">
-					<Link to="/docs" className="mr-auto text-xs text-muted hover:text-ink hover:underline">Documentation</Link>
+					<Link to="/docs" className="mr-auto text-meta text-muted hover:text-ink hover:underline">Documentation</Link>
 					<ServerVersion />
 				</footer>
 			</div>

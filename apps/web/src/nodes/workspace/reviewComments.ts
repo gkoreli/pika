@@ -1,4 +1,4 @@
-/** Pure line-level Diff Hunk Keep/Revert and Batched Inline Review Comments helpers (`docs/specs/DESIGN.workspace.v2.md` §4.2). */
+/** Pure line-level Diff Hunk Keep/Revert and Batched Inline Review Comments helpers (`docs/specs/DESIGN_SYSTEM.md`, "Conversations and the composer"). */
 
 export interface ReviewComment {
 	id: string;

@@ -108,11 +108,10 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 		expect(agentRail.textContent).not.toContain("RPC");
 
 		const railHeader = q("[data-rail-header]", agentRail)!;
-		expect(railHeader.className).toContain("h-10");
+		expect(railHeader.textContent).toBe("Agents");
 		expect(agentRail.firstElementChild).toBe(railHeader);
-		expect(railHeader.querySelectorAll("button")).toHaveLength(2);
 		const groupBar = q("[data-group-by-bar]", agentRail)!;
-		expectAll(["[data-group-by-trigger]", "[data-rail-needs-filter]", "[data-rail-add]"], groupBar);
+		expectAll(["[data-group-by-trigger]", "[data-rail-needs-filter]", "[data-rail-add]", "[data-rail-menu]"], groupBar);
 		expectNone(["[data-rail-add-project]", "[data-rail-add-machine]"], groupBar);
 		expect(q("[data-open-active-fleet]", agentRail)).toBeNull();
 
@@ -139,7 +138,7 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 		expect(q("[data-rail-list]", agentRail)?.getAttribute("data-rail-list")).toBe("project");
 		expect(q("[data-project-name]", agentRail)?.textContent).toBe("repo");
 		const threadRow = q("[data-agent-row='agent:ag-v2']", agentRail)!;
-		expect(threadRow.className).toContain("h-[28px]");
+		expect(threadRow.className.split(" ")).toContain("h-7");
 		expect(threadRow.textContent).toContain("Refactor Shell");
 		expect(threadRow.textContent).not.toContain("main · repo");
 		expect(threadRow.getAttribute("data-tip")).toContain("main · repo");
@@ -353,5 +352,40 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 		expect(confirmDialog.textContent).toContain("Dev Server");
 		fireEvent.click(within(confirmDialog).getByRole("button", { name: /^Kill/i }));
 		await waitFor(() => expect(ctx.rpcCalls).toContainEqual(expect.objectContaining({ type: "term.kill", terminalId: "t-proj-live" })));
+	});
+
+	it("shows the agent and machine list instead of 'Connect a node' when returning from Code -> Bots -> Agents with no node selected", async () => {
+		const ctx = await mountWorkspacePage({
+			nodeId: "n1",
+			nodeName: "mac",
+			home: HOME,
+			repoPath: REPO,
+			repoLetter: "c",
+			repoOptions: { source: "configured" },
+			capabilities: ["terminal", "files", "agent"],
+			agents: [makeAgent()],
+			initialPath: "/workspace",
+			fetchOverride: (url) => {
+				if (url.includes("/api/health")) return jsonResponse({ ok: true, version: "0.4.0", revision: "abc1234", basePath: "/", features: ["nodes", "relay"] });
+				if (url.includes("/api/v1/bots")) return jsonResponse({ bots: [] });
+				if (url.includes("/api/v1/sessions")) return jsonResponse({ items: [], total: 0 });
+				if (url.includes("/api/v1/relay/sessions")) return jsonResponse({ items: [] });
+				if (url.includes("/api/v1/chatrooms")) return jsonResponse({ rooms: [] });
+			},
+		});
+		activeCleanup = async () => {
+			ctx.view.unmount();
+			ctx.client.dispose();
+			await act(() => settle(10));
+		};
+		await waitForEl("[data-agent-list]", document, firstRender);
+		// Switch to Code mode, then Bots, then back to Agents while no node is selected on /workspace.
+		fireEvent.click(q("[data-mode-switcher-trigger]")!);
+		fireEvent.click(q("[data-major-mode='code']", await waitForEl("[data-mode-arc-overlay]"))!);
+		fireEvent.click(q("[data-rail-domain='bots']")!);
+		await waitForEl("[data-bots-sidebar]");
+		fireEvent.click(q("[data-rail-domain='agents']")!);
+		await waitForEl("[data-agent-list]");
+		expect(document.body.textContent).not.toContain("Connect a node to browse files.");
 	});
 });

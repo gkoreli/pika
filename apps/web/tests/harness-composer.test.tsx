@@ -50,7 +50,7 @@ const SAMPLE_FILES = [
 	"apps/web/src/nodes/workspace/ComposerDock.tsx", "apps/web/src/nodes/workspace/ModelPickerPopover.tsx",
 	"apps/web/src/nodes/workspace/WorklogGroup.tsx", "apps/web/src/nodes/workspace/DraftThreadView.tsx",
 	"apps/web/src/styles.css", "packages/protocol/src/protocol.ts", "packages/pika-node/src/agent-host.ts",
-	"docs/specs/DESIGN.workspace.md", "README.md", "AGENTS.md", "Cargo.toml", "package.json",
+	"docs/specs/DESIGN_SYSTEM.md", "README.md", "AGENTS.md", "Cargo.toml", "package.json",
 ];
 
 const SAMPLE_COMMANDS: HarnessSlashCommand[] = [
@@ -425,6 +425,33 @@ describe("ComposerDock", () => {
 		fireEvent.keyDown(textarea, { key: "Enter" });
 		await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
 		await waitFor(() => expect(textarea.value).toBe("Keep my prompt"));
+	});
+
+	it("gives the selection back when a composition over it is cancelled, and leaves its Escape to the input method", async () => {
+		const [onSubmit, onAbort] = [vi.fn(async () => {}), vi.fn()];
+		render(<ComposerDock onSubmit={onSubmit} running onAbort={onAbort} />);
+		const textarea = q<HTMLTextAreaElement>("[data-composer-textarea]")!;
+		const cancel = (keyAfter: boolean) => {
+			const text = textarea.value;
+			fireEvent.compositionStart(textarea, { data: text });
+			fireEvent.change(textarea, { target: { value: "dong" } });
+			if (!keyAfter) fireEvent.keyDown(textarea, { key: "Escape", isComposing: true, keyCode: 229 });
+			fireEvent.change(textarea, { target: { value: "" } });
+			fireEvent.compositionEnd(textarea, { data: "" });
+			// Safari's order.
+			if (keyAfter) fireEvent.keyDown(textarea, { key: "Escape", keyCode: 229 });
+		};
+		for (const keyAfter of [false, true]) {
+			fireEvent.change(textarea, { target: { value: "东门" } });
+			textarea.setSelectionRange(0, 2);
+			cancel(keyAfter);
+			expect([textarea.value, textarea.selectionStart, textarea.selectionEnd]).toEqual(["东门", 0, 2]);
+		}
+		fireEvent.change(textarea, { target: { value: "" } });
+		cancel(true);
+		expect(onAbort).not.toHaveBeenCalled();
+		fireEvent.keyDown(textarea, { key: "Escape", keyCode: 27 });
+		expect(onAbort).toHaveBeenCalledTimes(1);
 	});
 
 	it("renders controlled image attachments, removes chips, and disables thinking shortcut for non-reasoning models", async () => {

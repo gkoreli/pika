@@ -1,24 +1,28 @@
 import { Files, GitBranch, Search } from "lucide-react";
-import { type ReactNode, useEffect, useState } from "react";
+import { type ReactNode, useEffect, useState, useSyncExternalStore } from "react";
+import { useNavigate } from "react-router";
 import type { CloudConversationsController } from "../../cloud/useCloudConversations";
-import { UI_ICON_STROKE } from "../../components/icons";
+import { uiIcon } from "../../components/icons";
 import { BUTTON, Callout, cx } from "../../components/ui";
 import { useCopyFeedback } from "../../lib/clipboard";
 import { type DesktopLocalNodeStatus, describeLocalNodeLinkIssue, useDesktop } from "../../lib/desktop";
 import { useHealth } from "../../lib/relay";
 import type { WorkspaceSummary } from "../../lib/types";
 import type { Change } from "../../nodes/changes";
-import { SidebarGlyph } from "../../nodes/chrome/Chrome";
 import { type PikaArchiveSection, PikaArchiveSidebar } from "../../nodes/chrome/PikaArchiveView";
 import { tip } from "../../nodes/chrome/Tooltips";
 import type { NodesClient, NodesSnapshot, NodeView } from "../../nodes/client";
-import { displayFingerprint, type TerminalInfo } from "../../nodes/contract";
+import { displayFingerprint, parsePairLink, type ParsedPairLink, type TerminalInfo } from "../../nodes/contract";
+import { formatMonoCountdown, isPairErrorCode, setMemoryPendingPair } from "../../nodes/pair";
+import { PairCommandBox, PairErrorView, PairFlow } from "../../nodes/PairFlow";
+import { Icon } from "../../components/icons";
+import { Button } from "../../components/ui-shadcn/button";
+import { Input } from "../../components/ui-shadcn/input";
 import type { EditorStore } from "../../nodes/editor";
 import { ChangesPanel, Explorer, type useChanges } from "../../nodes/FilePanel";
-import { LAYOUT_BOUNDS } from "../../nodes/layout";
-import { Splitter } from "../../nodes/Splitter";
 import { AgentRail, type RailAgent, type useInbox } from "../../nodes/workspace/AgentRail";
 import { BotsSidebar } from "../../nodes/workspace/BotsView";
+import type { UnreadTurn } from "../../nodes/workspace/inbox";
 import { BrowserModeSidebar } from "../../nodes/workspace/BrowserModeSidebar";
 import { ConversationsSidebar } from "../../nodes/workspace/ConversationsView";
 import { DesktopModeSidebar, type DesktopSidebarNode } from "../../nodes/workspace/DesktopModeSidebar";
@@ -39,7 +43,6 @@ import { useShallow } from "zustand/react/shallow";
 export interface WorkspaceSidebarProps {
 	client: NodesClient | null;
 	snapshot: NodesSnapshot;
-	darwinDesktop: boolean;
 	ready: NodeView | undefined;
 	readyFiles: ReturnType<NodesClient["files"]> | undefined;
 	editors: EditorStore | undefined;
@@ -62,6 +65,7 @@ export interface WorkspaceSidebarProps {
 	terminalCtrl: ReturnType<typeof useTerminalPaneActions>;
 	serverWorkspaces: ReturnType<typeof useServerWorkspaces>;
 	botsCtrl: BotsWorkspaceController;
+	unreadBotChats: ReadonlyMap<string, UnreadTurn>;
 	cloudCtrl: CloudConversationsController;
 	chatroomsCtrl: ChatroomsWorkspaceController;
 	onSelectPikaSection: (section: PikaArchiveSection) => void;
@@ -82,236 +86,214 @@ export interface WorkspaceSidebarProps {
 	onOpenWorkspaceChatroom: (workspace: WorkspaceSummary) => void;
 }
 
-/** Left sidebar router across all workspace domains and studio modes, paired with the resize splitter. */
+/** What the sidebar lists in each place and studio mode; the frame draws the column around it. */
 export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
 	const shell = useWorkspaceShell();
 	const { layout, domain, pikaSection, busy } = useWorkspaceShellSelector(useShallow(selectWorkspaceSidebar));
+	const closePhoneSidebar = () => {
+		if (shell.getState().phoneSheet === "sidebar") shell.setPhoneSheet(null);
+	};
+	const thenClose =
+		<T extends unknown[], R>(fn: (...args: T) => R) =>
+		(...args: T): R => {
+			const result = fn(...args);
+			closePhoneSidebar();
+			return result;
+		};
 
-	const isCodeSidebar = domain === "agents" && (layout.majorMode === "code" || layout.majorMode === "writing");
-	const isBrowserSidebar = domain === "agents" && layout.majorMode === "browser";
+	const hasNode = Boolean(props.nodeId);
+	const isCodeSidebar = domain === "agents" && hasNode && (layout.majorMode === "code" || layout.majorMode === "writing");
+	const isBrowserSidebar = domain === "agents" && hasNode && layout.majorMode === "browser";
 	const isDesktopSidebar = domain === "agents" && layout.majorMode === "desktop";
-	const isAgentSidebar = domain === "agents" && layout.majorMode === "agent";
-	const collapseSidebar = () => shell.setLayout({ railOpen: false });
+	const isAgentSidebar = domain === "agents" && !isCodeSidebar && !isBrowserSidebar && !isDesktopSidebar;
 
 	return (
-		<>
-			<aside
-				className="flex min-w-[200px] shrink-0 flex-col bg-[var(--ws-shell,var(--color-sidebar))]"
-				style={{ width: layout.rail }}
-				aria-label={
-					domain === "pika"
-						? "Pika Archive"
-						: domain === "conversations"
-							? "Conversations"
-							: domain === "bots"
-								? "Bots"
-								: domain === "chatrooms"
-									? "Chatrooms"
-									: isCodeSidebar
-										? "Files"
-										: isBrowserSidebar
-											? "Browser"
-											: isDesktopSidebar
-												? "Displays"
-												: "Agents"
-				}
-				data-agent-list={isAgentSidebar ? "" : undefined}
-				data-file-panel={isCodeSidebar ? "" : undefined}
-			>
-				{domain === "pika" ? (
-					<PikaArchiveSidebar
-						section={pikaSection}
-						onSelectSection={props.onSelectPikaSection}
-						darwinDesktop={props.darwinDesktop}
-						onCollapse={collapseSidebar}
-					/>
-				) : domain === "conversations" ? (
-					<ConversationsSidebar
-						darwinDesktop={props.darwinDesktop}
-						cloudEnabled={props.cloudCtrl.enabled}
-						cloudDrainMode={props.cloudCtrl.drainMode}
-						cloudAcceptNew={props.cloudCtrl.acceptNew}
-						conversations={props.cloudCtrl.conversations}
-						loading={props.cloudCtrl.loadingList}
-						listError={props.cloudCtrl.listError}
-						onRetryList={() => void props.cloudCtrl.refreshList()}
-						showArchived={props.cloudCtrl.showArchived}
-						onToggleArchived={props.cloudCtrl.setShowArchived}
-						hasMore={props.cloudCtrl.hasMoreConversations}
-						loadingMore={props.cloudCtrl.loadingMoreConversations}
-						onLoadMore={() => void props.cloudCtrl.loadMoreConversations()}
-						hasVerifiedExport={props.cloudCtrl.hasVerifiedExport}
-						verifiedExports={props.cloudCtrl.verifiedExports}
-						onVerifyBackupFile={props.cloudCtrl.verifyLocalBackupFile}
-						{...(props.cloudCtrl.selectedId ? { selectedId: props.cloudCtrl.selectedId } : {})}
-						isDraft={props.cloudCtrl.draftMode}
-						onSelect={props.cloudCtrl.selectConversation}
-						onNewConversation={props.cloudCtrl.startNewDraft}
-						onTogglePin={(conv) =>
-							void props.cloudCtrl.patchConversation(conv.id, { pinned: !conv.pinned }, { allowNonSelected: true })
-						}
-						onArchive={(conv) =>
-							void props.cloudCtrl.patchConversation(conv.id, { archived: true }, { allowNonSelected: true })
-						}
-						onUnarchive={(conv) =>
-							void props.cloudCtrl.patchConversation(conv.id, { archived: false }, { allowNonSelected: true })
-						}
-						onDelete={(conv, opts) =>
-							void props.cloudCtrl.deleteConversation(conv, { ...opts, allowNonSelected: true })
-						}
-						onRepairArchive={(conv) =>
-							void props.cloudCtrl.repairArchive(conv.id, { allowNonSelected: true })
-						}
-						onExport={(conv) =>
-							void props.cloudCtrl.exportConversation(conv.id, { allowNonSelected: true })
-						}
-						onCollapse={collapseSidebar}
-						commands={shell.commands}
-					/>
-				) : domain === "bots" ? (
-					<BotsSidebar
-						bots={props.botsCtrl.bots}
-						nodes={props.snapshot.nodes}
-						{...(props.botsCtrl.selectedBotId ? { selectedBotId: props.botsCtrl.selectedBotId } : {})}
-						loading={props.botsCtrl.loadingList}
-						darwinDesktop={props.darwinDesktop}
-						onSelectBot={props.botsCtrl.setSelectedBotId}
-						onCreateBot={props.botsCtrl.handleCreateBot}
-						onCollapse={collapseSidebar}
-						commands={shell.commands}
-					/>
-				) : domain === "chatrooms" ? (
-					<ChatroomsWorkbenchSidebar
-						ctrl={props.chatroomsCtrl}
-						darwinDesktop={props.darwinDesktop}
-						onCollapse={collapseSidebar}
-						commands={shell.commands}
-					/>
-				) : isCodeSidebar ? (
-					<CodeSidebar
-						sidebar={layout.sidebar}
-						onSidebar={(sidebar) => shell.setLayout({ sidebar })}
-						onCollapse={collapseSidebar}
-						darwinDesktop={props.darwinDesktop}
-						ready={props.ready}
-						readyFiles={props.readyFiles}
-						editors={props.editors}
-						root={props.root}
-						roots={props.roots}
-						home={props.home}
-						changesView={props.changesView}
-						activeId={props.activeId}
-						activePath={
-							props.workspace && activeTab(props.workspace)?.kind === "file" ? (activeTab(props.workspace) as FileTabSpec).path : undefined
-						}
-						hidden={layout.hidden}
-						onHidden={(hidden) => shell.setLayout({ hidden })}
-						onRoot={props.onRoot}
-						onOpenChange={props.onOpenChange}
-						onRefreshChanges={props.onRefreshChanges}
-						onOpenFile={props.onOpenFile}
-						onOpenSearchMatch={props.onOpenSearchMatch}
-						{...(props.onAddToChat ? { onAddToChat: props.onAddToChat } : {})}
-					/>
-				) : isBrowserSidebar ? (
-					<BrowserModeSidebar
-						activeUrl={props.surfaces.browserLiveState.url}
-						activeTitle={props.surfaces.browserLiveState.title}
-						recentPages={props.surfaces.browserRecentPages}
-						pinnedElements={props.surfaces.browserPinnedElements}
-						consoleErrors={props.surfaces.browserConsoleErrors}
-						onNavigate={(url) => props.surfaces.browserControllerRef.current?.navigate("goto", url)}
-						onSelectPin={props.surfaces.handleSelectBrowserPin}
-						onRemovePin={props.surfaces.handleRemoveBrowserPin}
-						onAskError={props.surfaces.handleBrowserAskError}
-						onCollapse={collapseSidebar}
-						darwinDesktop={props.darwinDesktop}
-					/>
-				) : isDesktopSidebar ? (
-					<DesktopModeSidebar
-						nodes={props.desktopSidebarNodes}
-						{...(props.surfaces.activeDesktopNodeId ? { activeNodeId: props.surfaces.activeDesktopNodeId } : {})}
-						onSelectNode={props.onSelectDesktopNode}
-						displays={DEFAULT_DESKTOP_DISPLAYS}
-						activeDisplayId={props.surfaces.desktopDisplayId}
-						onSelectDisplay={props.surfaces.setDesktopDisplayId}
-						leaseMode={props.surfaces.desktopLiveState.desktopMode}
-						{...(props.surfaces.desktopLiveState.leaseHolder ? { leaseHolder: props.surfaces.desktopLiveState.leaseHolder } : {})}
-						snapshots={props.surfaces.desktopSnapshots}
-						onSelectSnapshot={props.surfaces.handleSelectDesktopSnapshot}
-						onRemoveSnapshot={props.surfaces.handleRemoveDesktopSnapshot}
-						onCollapse={collapseSidebar}
-						darwinDesktop={props.darwinDesktop}
-					/>
-				) : (
-					<AgentRail
-						nodes={props.snapshot.nodes}
-						agents={props.agentMap}
-						inbox={props.inbox}
-						darwinDesktop={props.darwinDesktop}
-						{...(props.selectedKey ? { selected: props.selectedKey } : {})}
-						{...(props.nodeId ? { currentNode: props.nodeId } : {})}
-						{...(props.place ? { currentPlace: props.place } : {})}
-						railNodeOf={(node) => props.railNodes.get(node)}
-						homeOf={props.homeOf}
-						onHover={props.onHoverInbox}
-						onAgent={props.onSelectAgent}
-						onNode={props.onSelectNode}
-						onPlace={props.onSelectPlace}
-						canClosePane={(key) => props.terminalCtrl.paneTabOf(key) !== undefined}
-						onClosePane={props.onClosePane}
-						onKill={props.onKillAgentOrTerminal}
-						{...(() => {
-							const targetNode =
-								props.ready && props.canAgent
-									? props.ready
-									: props.snapshot.nodes.find((v) => v.link.kind === "ready" && props.terminalCtrl.ops.can(v.info.id, "agent"));
-							const targetPlace = targetNode?.info.id === props.ready?.info.id ? props.place : undefined;
-							return targetNode
-								? { onNewThread: () => props.agentCtrl.openDraftThread(targetNode.info.id, targetPlace), canNewThread: !busy }
-								: { canNewThread: false };
-						})()}
-						onAddNode={() => shell.setAddNodeOpen(true)}
-						onManageNodes={() => shell.openClientSettings("nodes")}
-						onCollapse={collapseSidebar}
-						workspaces={props.serverWorkspaces.workspaces}
-						agentWorkspaceOverrides={props.serverWorkspaces.agentWorkspaceOverrides}
-						onCreateWorkspace={() => shell.setCreatingWorkspace(true)}
-						onRenameWorkspace={(ws) => shell.setRenamingWorkspace(ws)}
-						onDeleteWorkspace={(ws) => shell.setDeletingWorkspace(ws)}
-						onOpenWorkspaceChatroom={props.onOpenWorkspaceChatroom}
-						onAssignAgentWorkspace={(targetNodeId, agentId, wid) =>
-							void props.serverWorkspaces.handleAssignAgentWorkspace(targetNodeId, agentId, wid)
-						}
-						onPrefetchAgent={props.agentCtrl.handlePrefetchAgent}
-						ops={props.terminalCtrl.ops}
-						commands={shell.commands}
-					/>
-				)}
-			</aside>
-			<Splitter
-				name="rail"
-				label="Resize sidebar"
-				side="left"
-				subtle
-				value={layout.rail}
-				min={LAYOUT_BOUNDS.rail[0]}
-				max={LAYOUT_BOUNDS.rail[1]}
-				onChange={(rail) => shell.setLayout({ rail }, false)}
-				onCommit={(rail) => shell.setLayout({ rail })}
-			/>
-		</>
+		<section
+			className="flex min-h-0 flex-1 flex-col"
+			aria-label={
+				domain === "pika"
+					? "Pika Archive"
+					: domain === "conversations"
+						? "Conversations"
+						: domain === "bots"
+							? "Bots"
+							: domain === "chatrooms"
+								? "Chatrooms"
+								: isCodeSidebar
+									? "Files"
+									: isBrowserSidebar
+										? "Browser"
+										: isDesktopSidebar
+											? "Displays"
+											: "Agents"
+			}
+			data-agent-list={isAgentSidebar ? "" : undefined}
+			data-file-panel={isCodeSidebar ? "" : undefined}
+		>
+			{domain === "pika" ? (
+				<PikaArchiveSidebar
+					section={pikaSection}
+					onSelectSection={thenClose(props.onSelectPikaSection)}
+				/>
+			) : domain === "conversations" ? (
+				<ConversationsSidebar
+					cloudEnabled={props.cloudCtrl.enabled}
+					cloudDrainMode={props.cloudCtrl.drainMode}
+					cloudAcceptNew={props.cloudCtrl.acceptNew}
+					conversations={props.cloudCtrl.conversations}
+					loading={props.cloudCtrl.loadingList}
+					listError={props.cloudCtrl.listError}
+					onRetryList={() => void props.cloudCtrl.refreshList()}
+					showArchived={props.cloudCtrl.showArchived}
+					onToggleArchived={props.cloudCtrl.setShowArchived}
+					hasMore={props.cloudCtrl.hasMoreConversations}
+					loadingMore={props.cloudCtrl.loadingMoreConversations}
+					onLoadMore={() => void props.cloudCtrl.loadMoreConversations()}
+					hasVerifiedExport={props.cloudCtrl.hasVerifiedExport}
+					verifiedExports={props.cloudCtrl.verifiedExports}
+					{...(props.cloudCtrl.selectedId ? { selectedId: props.cloudCtrl.selectedId } : {})}
+					isDraft={props.cloudCtrl.draftMode}
+					onSelect={thenClose(props.cloudCtrl.selectConversation)}
+					onNewConversation={thenClose(props.cloudCtrl.startNewDraft)}
+					onTogglePin={(conv) =>
+						void props.cloudCtrl.patchConversation(conv.id, { pinned: !conv.pinned }, { allowNonSelected: true })
+					}
+					onArchive={(conv) =>
+						void props.cloudCtrl.patchConversation(conv.id, { archived: true }, { allowNonSelected: true })
+					}
+					onUnarchive={(conv) =>
+						void props.cloudCtrl.patchConversation(conv.id, { archived: false }, { allowNonSelected: true })
+					}
+					onDelete={(conv) =>
+						void props.cloudCtrl.deleteConversation(conv, { allowNonSelected: true })
+					}
+					onRepairArchive={(conv) =>
+						void props.cloudCtrl.repairArchive(conv.id, { allowNonSelected: true })
+					}
+					onExport={(conv) =>
+						void props.cloudCtrl.exportConversation(conv.id, { allowNonSelected: true })
+					}
+					commands={shell.commands}
+				/>
+			) : domain === "bots" ? (
+				<BotsSidebar
+					bots={props.botsCtrl.bots}
+					nodes={props.snapshot.nodes}
+					{...(props.botsCtrl.selectedBotId ? { selectedBotId: props.botsCtrl.selectedBotId } : {})}
+					loading={props.botsCtrl.loadingList}
+					unreadChats={props.unreadBotChats}
+					onSelectBot={thenClose(props.botsCtrl.setSelectedBotId)}
+					onCreateBot={thenClose(props.botsCtrl.handleCreateBot)}
+					commands={shell.commands}
+				/>
+			) : domain === "chatrooms" ? (
+				<ChatroomsWorkbenchSidebar
+					ctrl={props.chatroomsCtrl}
+					commands={shell.commands}
+					onNavigate={closePhoneSidebar}
+				/>
+			) : isCodeSidebar ? (
+				<CodeSidebar
+					sidebar={layout.sidebar}
+					onSidebar={(sidebar) => shell.setLayout({ sidebar })}
+					ready={props.ready}
+					readyFiles={props.readyFiles}
+					editors={props.editors}
+					root={props.root}
+					roots={props.roots}
+					home={props.home}
+					changesView={props.changesView}
+					activeId={props.activeId}
+					activePath={
+						props.workspace && activeTab(props.workspace)?.kind === "file" ? (activeTab(props.workspace) as FileTabSpec).path : undefined
+					}
+					hidden={layout.hidden}
+					onHidden={(hidden) => shell.setLayout({ hidden })}
+					onRoot={props.onRoot}
+					onOpenChange={thenClose(props.onOpenChange)}
+					onRefreshChanges={props.onRefreshChanges}
+					onOpenFile={thenClose(props.onOpenFile)}
+					onOpenSearchMatch={thenClose(props.onOpenSearchMatch)}
+					{...(props.onAddToChat ? { onAddToChat: props.onAddToChat } : {})}
+				/>
+			) : isBrowserSidebar ? (
+				<BrowserModeSidebar
+					activeUrl={props.surfaces.browserLiveState.url}
+					activeTitle={props.surfaces.browserLiveState.title}
+					recentPages={props.surfaces.browserRecentPages}
+					pinnedElements={props.surfaces.browserPinnedElements}
+					consoleErrors={props.surfaces.browserConsoleErrors}
+					onNavigate={thenClose((url) => props.surfaces.browserControllerRef.current?.navigate("goto", url))}
+					onSelectPin={thenClose(props.surfaces.handleSelectBrowserPin)}
+					onRemovePin={props.surfaces.handleRemoveBrowserPin}
+					onAskError={thenClose(props.surfaces.handleBrowserAskError)}
+				/>
+			) : isDesktopSidebar ? (
+				<DesktopModeSidebar
+					nodes={props.desktopSidebarNodes}
+					{...(props.surfaces.activeDesktopNodeId ? { activeNodeId: props.surfaces.activeDesktopNodeId } : {})}
+					onSelectNode={thenClose(props.onSelectDesktopNode)}
+					displays={DEFAULT_DESKTOP_DISPLAYS}
+					activeDisplayId={props.surfaces.desktopDisplayId}
+					onSelectDisplay={props.surfaces.setDesktopDisplayId}
+					leaseMode={props.surfaces.desktopLiveState.desktopMode}
+					{...(props.surfaces.desktopLiveState.leaseHolder ? { leaseHolder: props.surfaces.desktopLiveState.leaseHolder } : {})}
+					snapshots={props.surfaces.desktopSnapshots}
+					onSelectSnapshot={thenClose(props.surfaces.handleSelectDesktopSnapshot)}
+					onRemoveSnapshot={props.surfaces.handleRemoveDesktopSnapshot}
+				/>
+			) : (
+				<AgentRail
+					nodes={props.snapshot.nodes}
+					agents={props.agentMap}
+					inbox={props.inbox}
+					{...(props.selectedKey ? { selected: props.selectedKey } : {})}
+					{...(props.nodeId ? { currentNode: props.nodeId } : {})}
+					{...(props.place ? { currentPlace: props.place } : {})}
+					railNodeOf={(node) => props.railNodes.get(node)}
+					homeOf={props.homeOf}
+					onHover={props.onHoverInbox}
+					onAgent={thenClose(props.onSelectAgent)}
+					onNode={thenClose(props.onSelectNode)}
+					onPlace={thenClose(props.onSelectPlace)}
+					canClosePane={(key) => props.terminalCtrl.paneTabOf(key) !== undefined}
+					onClosePane={props.onClosePane}
+					onKill={props.onKillAgentOrTerminal}
+					{...(() => {
+						const targetNode =
+							props.ready && props.canAgent
+								? props.ready
+								: props.snapshot.nodes.find((v) => v.link.kind === "ready" && props.terminalCtrl.ops.can(v.info.id, "agent"));
+						const targetPlace = targetNode?.info.id === props.ready?.info.id ? props.place : undefined;
+						return targetNode
+							? { onNewThread: thenClose(() => props.agentCtrl.openDraftThread(targetNode.info.id, targetPlace)), canNewThread: !busy }
+							: { canNewThread: false };
+					})()}
+					onAddNode={thenClose(() => shell.setAddNodeOpen(true))}
+					onManageNodes={thenClose(() => shell.openClientSettings("nodes"))}
+					workspaces={props.serverWorkspaces.workspaces}
+					agentWorkspaceOverrides={props.serverWorkspaces.agentWorkspaceOverrides}
+					onCreateWorkspace={thenClose(() => shell.setCreatingWorkspace(true))}
+					onRenameWorkspace={(ws) => shell.setRenamingWorkspace(ws)}
+					onDeleteWorkspace={(ws) => shell.setDeletingWorkspace(ws)}
+					onOpenWorkspaceChatroom={thenClose(props.onOpenWorkspaceChatroom)}
+					onAssignAgentWorkspace={(targetNodeId, agentId, wid) =>
+						void props.serverWorkspaces.handleAssignAgentWorkspace(targetNodeId, agentId, wid)
+					}
+					onPrefetchAgent={props.agentCtrl.handlePrefetchAgent}
+					ops={props.terminalCtrl.ops}
+					commands={shell.commands}
+				/>
+			)}
+		</section>
 	);
 }
 
-const CODE_SIDEBAR_ICON = { strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true, "aria-hidden": true as const };
 
 /** Mode-native Left Sidebar for Code / Writing modes: Cursor-style single-row icon switcher (Files, Search, Changes). */
 export function CodeSidebar({
 	sidebar,
 	onSidebar,
-	onCollapse,
-	darwinDesktop = false,
 	ready,
 	readyFiles,
 	editors,
@@ -332,8 +314,6 @@ export function CodeSidebar({
 }: {
 	sidebar: "files" | "search" | "changes";
 	onSidebar: (next: "files" | "search" | "changes") => void;
-	onCollapse: () => void;
-	darwinDesktop?: boolean;
 	ready?: NodeView;
 	readyFiles: ReturnType<NodesClient["files"]> | undefined;
 	editors?: EditorStore;
@@ -355,7 +335,7 @@ export function CodeSidebar({
 	const changeCount = changesView.status === "ready" ? changesView.count : 0;
 	const tabBtn = (active: boolean) =>
 		cx(
-			"inline-flex h-7 shrink-0 items-center justify-center gap-1 rounded-[6px] transition-colors duration-[120ms] outline-none focus-visible:outline-2 focus-visible:outline-accent",
+			"inline-flex h-7 shrink-0 items-center justify-center gap-1 rounded-sm transition-colors duration-[120ms] outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph",
 			active
 				? "bg-[var(--ws-hover,var(--color-hover))] text-ink"
 				: "text-muted hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink",
@@ -364,9 +344,8 @@ export function CodeSidebar({
 	return (
 		<>
 			<div
-				className={cx("flex h-10 shrink-0 items-center gap-1 pr-2", darwinDesktop ? "pl-7" : "pl-2")}
+				className="flex shrink-0 items-center gap-1 px-2 pb-2"
 				data-rail-header=""
-				{...(darwinDesktop ? { "data-electron-drag": "" } : {})}
 			>
 				<div className="flex items-center gap-0.5" role="toolbar" aria-label="Explorer views">
 					<button
@@ -379,7 +358,7 @@ export function CodeSidebar({
 						{...tip("Files")}
 						className={cx(tabBtn(sidebar === "files"), "w-7")}
 					>
-						<Files size={15} {...CODE_SIDEBAR_ICON} />
+						<Files {...uiIcon(16)} />
 					</button>
 					<button
 						type="button"
@@ -391,7 +370,7 @@ export function CodeSidebar({
 						{...tip("Search", "search.files")}
 						className={cx(tabBtn(sidebar === "search"), "w-7")}
 					>
-						<Search size={15} {...CODE_SIDEBAR_ICON} />
+						<Search {...uiIcon(16)} />
 					</button>
 					<button
 						type="button"
@@ -403,25 +382,14 @@ export function CodeSidebar({
 						{...tip("Changes")}
 						className={cx(tabBtn(sidebar === "changes"), changeCount > 0 ? "px-1.5" : "w-7")}
 					>
-						<GitBranch size={15} {...CODE_SIDEBAR_ICON} />
+						<GitBranch {...uiIcon(16)} />
 						{changeCount > 0 && (
-							<span className="rounded-[4px] bg-accent-soft px-1 text-[11px] font-medium text-accent tnum">
+							<span className="rounded-xs bg-accent-soft px-1 text-meta font-medium text-accent tnum">
 								{changeCount.toLocaleString("en")}
 							</span>
 						)}
 					</button>
 				</div>
-				<button
-					type="button"
-					className="ml-auto flex size-7 shrink-0 items-center justify-center rounded-[6px] ws-ghost"
-					aria-label="Hide sidebar"
-					aria-pressed={true}
-					onClick={onCollapse}
-					{...tip("Hide sidebar", "sidebar.left")}
-					data-toggle-rail=""
-				>
-					<SidebarGlyph open />
-				</button>
 			</div>
 			<div className="flex min-h-0 flex-1 flex-col overflow-hidden border-t border-[var(--ws-line,var(--color-line))] ws-card">
 				{ready && editors ? (
@@ -460,7 +428,7 @@ export function CodeSidebar({
 						/>
 					)
 				) : (
-					<p className="px-3 py-4 text-[12px] text-subtle">Connect a node to browse files.</p>
+					<p className="px-3 py-4 text-talk text-subtle">Connect a node to browse files.</p>
 				)}
 			</div>
 		</>
@@ -470,8 +438,8 @@ export function CodeSidebar({
 function Fingerprint({ label, value, attr }: { label: string; value: string; attr: string }) {
 	return (
 		<div className="mt-2" {...{ [`data-${attr}`]: value }}>
-			<div className="text-[12px] text-muted">{label}</div>
-			<div className="font-mono text-[14px] tracking-[0.02em] select-all">{displayFingerprint(value)}</div>
+			<div className="text-meta text-muted">{label}</div>
+			<div className="font-mono text-ui select-all">{displayFingerprint(value)}</div>
 		</div>
 	);
 }
@@ -480,10 +448,10 @@ function CommandLine({ command }: { command: string }) {
 	const { copied, copy } = useCopyFeedback();
 	return (
 		<div className="mt-2 flex items-stretch rounded-sm border border-line bg-code" data-enrol-command={command}>
-			<code className="min-w-0 flex-1 overflow-x-auto px-3 py-2 font-mono text-[13px] whitespace-nowrap select-all">{command}</code>
+			<code className="min-w-0 flex-1 overflow-x-auto px-3 py-2 font-mono text-ui whitespace-nowrap select-all">{command}</code>
 			<button
 				type="button"
-				className="shrink-0 border-l border-line px-3 text-[12.5px] text-muted hover:text-ink"
+				className="shrink-0 border-l border-line px-3 text-ui text-muted hover:text-ink"
 				onClick={() => void copy(command)}
 			>
 				{copied ? "Copied" : "Copy"}
@@ -493,15 +461,30 @@ function CommandLine({ command }: { command: string }) {
 }
 
 function Panel({ children }: { children: ReactNode }) {
-	return <div className="w-full max-w-[640px] overflow-y-auto px-8 pt-8 pb-10 text-[14px] max-sm:px-4">{children}</div>;
+	return <div className="w-full max-w-[640px] overflow-y-auto px-8 pt-8 pb-10 text-ui max-sm:px-4">{children}</div>;
 }
 
 /** A node that is not ready: pairing, confirming its key, a changed key, or why its channel is closed. */
 export function NodeGate({ client, view, fingerprint }: { client: NodesClient; view: NodeView; fingerprint?: string }) {
+	const navigate = useNavigate();
+	const snapshot = useSyncExternalStore(client.subscribe, client.getSnapshot);
 	const [busy, setBusy] = useState(false);
 	const [actionError, setActionError] = useState<string | null>(null);
+	const [pastedLink, setPastedLink] = useState<ParsedPairLink | null>(null);
 	const name = view.info.name;
 	const link = view.link;
+
+	useEffect(() => {
+		setPastedLink(null);
+	}, [view.info.id]);
+
+	const handlePastedLink = (parsed: ParsedPairLink) => {
+		if (parsed.nodeId !== view.info.id) {
+			setMemoryPendingPair(parsed);
+			navigate(`/pair/${encodeURIComponent(parsed.nodeId)}`);
+		}
+		setPastedLink(parsed);
+	};
 
 	const run = async (action: () => Promise<void>) => {
 		setBusy(true);
@@ -514,6 +497,26 @@ export function NodeGate({ client, view, fingerprint }: { client: NodesClient; v
 			setBusy(false);
 		}
 	};
+
+	if (pastedLink) {
+		const targetView =
+			pastedLink.nodeId === view.info.id ? view : snapshot.nodes.find((item) => item.info.id === pastedLink.nodeId);
+		return (
+			<Panel>
+				<PairFlow
+					key={`${pastedLink.nodeId}:${pastedLink.pid}`}
+					client={client}
+					parsed={pastedLink}
+					{...(targetView ? { view: targetView } : {})}
+					onCancel={() => {
+						client.cancelPairConnect(pastedLink.nodeId);
+						setPastedLink(null);
+					}}
+					onConnected={() => setPastedLink(null)}
+				/>
+			</Panel>
+		);
+	}
 
 	if (link.kind === "closed" && link.code === "node_key_changed") {
 		return (
@@ -539,10 +542,36 @@ export function NodeGate({ client, view, fingerprint }: { client: NodesClient; v
 		);
 	}
 
-	if (link.kind === "enrol" && fingerprint) {
+	if (link.kind === "closed" && isPairErrorCode(link.code)) {
 		return (
 			<Panel>
-				<h2 className="text-[18px] font-semibold">Allow this browser on {name}</h2>
+				<PairErrorView
+					code={link.code}
+					machineName={name}
+					onBack={() => client.cancelPairConnect(view.info.id)}
+					onPairWithFingerprint={() => client.pair(view.info.id)}
+				/>
+			</Panel>
+		);
+	}
+
+	if (link.kind === "awaiting_approval") {
+		return (
+			<Panel>
+				<PairAwaitingBanner
+					pid={link.pid}
+					checkCode={link.checkCode}
+					expiresMono={link.expiresMono}
+					onCancel={() => client.cancelPairConnect(view.info.id)}
+				/>
+			</Panel>
+		);
+	}
+
+	if (link.kind === "enrol" && fingerprint && view.legacyEnrolRequested) {
+		return (
+			<Panel>
+				<h2 className="text-[18px] font-semibold text-ink">Allow this browser on {name}</h2>
 				<p className="mt-2 text-muted">
 					{name} does not know this browser's key yet. On {name}, run:
 				</p>
@@ -561,7 +590,7 @@ export function NodeGate({ client, view, fingerprint }: { client: NodesClient; v
 	if (link.kind === "confirm") {
 		return (
 			<Panel>
-				<h2 className="text-[18px] font-semibold">Confirm {name}'s key</h2>
+				<h2 className="text-[18px] font-semibold text-ink">Confirm {name}'s key</h2>
 				<p className="mt-2 text-muted">
 					{name} allows this browser. Before anything is sent to it, confirm that this is the node fingerprint{" "}
 					<code className="code-chip">pika-node clients add</code> printed (or <code className="code-chip">pika-node fingerprint</code>{" "}
@@ -587,19 +616,110 @@ export function NodeGate({ client, view, fingerprint }: { client: NodesClient; v
 		);
 	}
 
+	const showUnpairedPairV2 =
+		view.info.online &&
+		((!view.pin && (link.kind === "idle" || link.kind === "closed")) ||
+			(link.kind === "enrol" && !view.legacyEnrolRequested) ||
+			(Boolean(view.pin) && link.kind === "idle"));
+
 	return (
 		<Panel>
-			<h2 className="text-[18px] font-semibold">{name}</h2>
-			<NodeLinkState view={view} client={client} />
+			{!showUnpairedPairV2 && <h2 className="text-[18px] font-semibold text-ink">{name}</h2>}
+			<NodeLinkState view={view} client={client} onPastedLink={handlePastedLink} />
 		</Panel>
 	);
 }
 
-export function NodeLinkState({ view, client }: { view: NodeView; client: NodesClient }) {
+function PairAwaitingBanner({
+	pid,
+	checkCode,
+	expiresMono,
+	onCancel,
+}: {
+	pid: string;
+	checkCode: string;
+	expiresMono: number;
+	onCancel: () => void;
+}) {
+	const [monoNow, setMonoNow] = useState(() => performance.now());
+	useEffect(() => {
+		setMonoNow(performance.now());
+		const timer = setInterval(() => setMonoNow(performance.now()), 1_000);
+		const exactEnd = setTimeout(() => setMonoNow(performance.now()), Math.max(0, expiresMono - performance.now()) + 20);
+		return () => {
+			clearInterval(timer);
+			clearTimeout(exactEnd);
+		};
+	}, [expiresMono]);
+	if (monoNow >= expiresMono) {
+		return (
+			<div data-pair-ended={pid}>
+				<h2 className="text-[18px] font-semibold text-ink">This request has ended.</h2>
+				<div className="mt-4">
+					<Callout tone="red" icon="clock">
+						<p className="text-ui text-red">This request has ended. Make a fresh invite before trying again.</p>
+					</Callout>
+				</div>
+				<div className="mt-5">
+					<Button type="button" variant="outline" onClick={onCancel} data-pair-cancel="">
+						Back
+					</Button>
+				</div>
+			</div>
+		);
+	}
+	const countdown = formatMonoCountdown(expiresMono, monoNow);
+	return (
+		<div data-pair-waiting={pid}>
+			<div className="inline-flex items-center gap-1.5 rounded-full bg-yellow-soft px-2.5 py-1 text-meta font-medium text-yellow">
+				<span className="size-1.5 rounded-full bg-yellow-glyph" aria-hidden="true" />
+				<span>Waiting for approval</span>
+			</div>
+			<h2 className="mt-3 text-[18px] font-semibold text-ink">Allow on your other browser</h2>
+			<p className="mt-2 text-ui text-muted">
+				Check that this 4-digit code matches what appears on your other device before pressing Allow.
+			</p>
+			<div className="mt-5 rounded-md bg-soft px-6 py-5 text-center">
+				<div className="text-meta text-muted">Check code</div>
+				<div className="mt-1.5 font-mono text-[24px] font-semibold text-ink tnum" data-pair-check-code={checkCode}>
+					{checkCode}
+				</div>
+			</div>
+			<div className="mt-4 flex items-center justify-center gap-1.5 text-meta text-muted tnum">
+				<Icon name="clock" size={14} />
+				<span>Expires in {countdown}</span>
+			</div>
+			<div className="mt-5 flex justify-center">
+				<Button type="button" variant="outline" onClick={onCancel} data-pair-cancel="">
+					Cancel
+				</Button>
+			</div>
+		</div>
+	);
+}
+
+export function NodeLinkState({
+	view,
+	client,
+	onPastedLink,
+}: {
+	view: NodeView;
+	client: NodesClient;
+	onPastedLink?: (parsed: ParsedPairLink) => void;
+}) {
 	const desktop = useDesktop();
 	const health = useHealth();
 	const [localStatus, setLocalStatus] = useState<(DesktopLocalNodeStatus & { matchesLocal: boolean; error?: string }) | null>(null);
 	const [startingLocal, setStartingLocal] = useState(false);
+	const [pasteOpen, setPasteOpen] = useState(false);
+	const [pasteValue, setPasteValue] = useState("");
+	const [pasteError, setPasteError] = useState<string | null>(null);
+
+	useEffect(() => {
+		setPasteOpen(false);
+		setPasteValue("");
+		setPasteError(null);
+	}, [view.info.id]);
 
 	useEffect(() => {
 		const localNode = desktop.bridge?.localNode;
@@ -697,7 +817,7 @@ export function NodeLinkState({ view, client }: { view: NodeView; client: NodesC
 							{startingLocal ? "Starting local node…" : localStatus?.running ? "Restart local node" : "Start local node"}
 						</button>
 						{localStatus?.running && !startingLocal && (
-							<span className="text-[12px] text-muted" role="status" data-local-node-status-text="">
+							<span className="text-meta text-muted" role="status" data-local-node-status-text="">
 								{localStatus.linkError
 									? `Local daemon${localStatus.daemonVersion ? ` v${localStatus.daemonVersion}` : ""} running · ${localStatus.linkError}`
 									: `Local daemon${localStatus.daemonVersion ? ` v${localStatus.daemonVersion}` : ""} running; waiting for server connection…`}
@@ -714,25 +834,117 @@ export function NodeLinkState({ view, client }: { view: NodeView; client: NodesC
 				Connecting…
 			</p>
 		);
-	if (!view.pin && (link.kind === "idle" || link.kind === "closed")) {
+	if (
+		(!view.pin && (link.kind === "idle" || link.kind === "closed")) ||
+		(link.kind === "enrol" && !view.legacyEnrolRequested) ||
+		(Boolean(view.pin) && link.kind === "idle")
+	) {
+		const submitPasted = () => {
+			const parsed = parsePairLink(pasteValue, id);
+			if (!parsed) {
+				setPasteError("Paste a full pair link or <nodeId>#<token> code.");
+				return;
+			}
+			setPasteError(null);
+			onPastedLink?.(parsed);
+		};
+
 		return (
-			<>
+			<div data-unpaired-node-gate={id}>
 				{link.kind === "closed" && link.code === "fingerprint_mismatch" && (
-					<div className="mt-3">
+					<div className="mb-4">
 						<Callout tone="red" title="Not pinned">
 							The fingerprints did not match, so this browser pinned nothing and sent nothing. Check that you ran the command on the right
 							machine.
 						</Callout>
 					</div>
 				)}
-				<p className="mt-2 text-muted">
-					This browser has not been paired with {view.info.name}. Pairing shows a command to run there, then asks you to confirm the node's
-					fingerprint.
+
+				<h2 className="text-[18px] font-semibold text-ink">Connect this browser to {view.info.name}</h2>
+				<p className="mt-2 text-ui text-muted">
+					Run this command in a terminal on {view.info.name}. It opens a one-time link that connects this browser — no codes to compare by
+					eye.
 				</p>
-				<button type="button" className={cx(BUTTON.primary, "mt-4")} onClick={() => client.pair(id)} data-pair-node="">
-					Pair this browser
-				</button>
-			</>
+
+				<div className="mt-4">
+					<PairCommandBox />
+				</div>
+
+				<p className="mt-2.5 flex items-center gap-1.5 text-meta text-muted">
+					<Icon name="clock" size={14} className="shrink-0" />
+					<span>Each link works once and expires after 5 minutes.</span>
+				</p>
+
+				<div className="mt-6 border-t border-line pt-5">
+					<div className="flex flex-wrap items-center justify-between gap-3">
+						<div className="min-w-0">
+							<div className="text-ui font-medium text-ink">Already have a link or code?</div>
+							<div className="mt-0.5 text-meta text-muted">
+								Useful if {view.info.name} uses a different address than this tab.
+							</div>
+						</div>
+						<Button
+							type="button"
+							variant="outline"
+							onClick={() => {
+								setPasteOpen((prev) => !prev);
+								setPasteError(null);
+							}}
+							data-paste-pair-link-toggle=""
+						>
+							<Icon name="link" size={14} />
+							<span>Paste link</span>
+						</Button>
+					</div>
+
+					{pasteOpen && (
+						<form
+							className="mt-3 space-y-2"
+							onSubmit={(event) => {
+								event.preventDefault();
+								submitPasted();
+							}}
+							data-paste-pair-link-form=""
+						>
+							<div className="flex items-center gap-2 max-sm:flex-col max-sm:items-stretch">
+								<Input
+									value={pasteValue}
+									onChange={(event) => {
+										setPasteValue(event.target.value);
+										setPasteError(null);
+									}}
+									placeholder={`https://…/pair/${id}#…`}
+									aria-label="Paste pair link"
+									spellCheck={false}
+									autoComplete="off"
+									className="flex-1 font-mono text-meta"
+									data-paste-pair-link-input=""
+								/>
+								<Button type="submit" data-paste-pair-link-submit="">
+									Continue
+								</Button>
+							</div>
+							{pasteError && (
+								<p role="alert" className="text-meta text-red">
+									{pasteError}
+								</p>
+							)}
+						</form>
+					)}
+				</div>
+
+				<p className="mt-6 text-meta text-muted">
+					Using an older pika-node?{" "}
+					<button
+						type="button"
+						onClick={() => client.pair(id)}
+						className="font-medium text-blue hover:underline"
+						data-pair-node=""
+					>
+						Pair with fingerprint instead
+					</button>
+				</p>
+			</div>
 		);
 	}
 	const code = link.kind === "closed" || link.kind === "refused" ? link.code : undefined;

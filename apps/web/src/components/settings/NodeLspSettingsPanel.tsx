@@ -115,13 +115,13 @@ export function NodeLspSettingsPanel({ nodeId, nodeName, client, clientRole, onF
 	return (
 		<div className="space-y-3 py-1" data-node-lsp-settings={nodeId}>
 			{error && (
-				<p role="alert" className="rounded-[4px] bg-red-soft px-2.5 py-1.5 text-[12px] text-red">
+				<p role="alert" className="rounded-xs bg-red-soft px-2.5 py-1.5 text-meta text-red">
 					{error}
 				</p>
 			)}
 
 			{loading && !loadedOnce ? (
-				<p className="text-[12px] text-muted">Loading language server status…</p>
+				<p className="text-meta text-muted">Loading language server status…</p>
 			) : snap.supported ? (
 				<>
 					<SettingRow
@@ -186,7 +186,7 @@ export function NodeLspSettingsPanel({ nodeId, nodeName, client, clientRole, onF
 					/>
 
 					<div className="pt-1">
-						<div className="text-[12px] font-medium text-ink">Language server catalog</div>
+						<div className="text-meta font-medium text-ink">Language server catalog</div>
 						<div className="mt-2 space-y-1.5">
 							{catalog.map((entry) => {
 								const running = snap.servers.filter((s) => s.serverId === entry.serverId);
@@ -201,12 +201,12 @@ export function NodeLspSettingsPanel({ nodeId, nodeName, client, clientRole, onF
 									<div
 										key={entry.serverId}
 										data-lsp-catalog-row={entry.serverId}
-										className="flex flex-wrap items-center justify-between gap-2 rounded-[6px] bg-soft px-2.5 py-2 text-[12px]"
+										className="flex flex-wrap items-center justify-between gap-2 rounded-sm bg-soft px-2.5 py-2 text-meta"
 									>
 										<div className="min-w-0">
 											<div className="flex items-center gap-2">
 												<span className="font-medium text-ink">{entry.displayName}</span>
-												<span className="font-mono text-[11px] text-subtle">{entry.serverId}</span>
+												<span className="font-mono text-meta text-subtle">{entry.serverId}</span>
 												{progress ? (
 													<Pill tone="blue">
 														Installing{progress.percent !== undefined ? ` ${Math.round(progress.percent)}%` : "…"}
@@ -221,7 +221,7 @@ export function NodeLspSettingsPanel({ nodeId, nodeName, client, clientRole, onF
 													<Pill tone="neutral">Not installed</Pill>
 												)}
 											</div>
-											<div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[11px] text-muted">
+											<div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-meta text-muted">
 												<span>{entry.languageIds.join(", ")}</span>
 												{(activeServer?.version ?? entry.installedVersion) && (
 													<span className="font-mono text-subtle">
@@ -301,11 +301,11 @@ export function NodeLspSettingsPanel({ nodeId, nodeName, client, clientRole, onF
 					</div>
 
 					{!isAdmin && (
-						<p className="text-[11px] text-subtle">Admin access is required to change LSP policies or install/remove servers.</p>
+						<p className="text-meta text-subtle">Admin access is required to change LSP policies or install/remove servers.</p>
 					)}
 				</>
 			) : (
-				<p className="text-[12px] text-muted">Language server status unavailable.</p>
+				<p className="text-meta text-muted">Language server status unavailable.</p>
 			)}
 		</div>
 	);

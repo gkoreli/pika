@@ -8,7 +8,8 @@ import {
 	type MouseEvent,
 	type MutableRefObject,
 } from "react";
-import { Icon } from "../../components/icons";
+import { PlainInput } from "../../components/PlainField";
+import { Icon, uiIcon } from "../../components/icons";
 import { BUTTON, Callout, cx, Pill } from "../../components/ui";
 import type { IceServersResponse } from "../../lib/types";
 import type { NodeChannel } from "../channel";
@@ -95,7 +96,7 @@ export function RtcTransportBadge({ transport }: { transport: RtcTransportKind }
 	}
 	if (transport === "relay") {
 		return (
-			<Pill tone="yellow" data-rtc-transport="relay" title="Cloudflare TURN Relay fallback ($0.05/GB egress)">
+			<Pill tone="neutral" data-rtc-transport="relay" title="Cloudflare TURN Relay fallback ($0.05/GB egress)">
 				TURN Relay
 			</Pill>
 		);
@@ -363,8 +364,8 @@ export function DesktopTab({
 			data-rtc-state={snapshot.state}
 		>
 			{!hideToolbar && (
-				<header className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line bg-sidebar/70 px-3 py-1.5 text-[12px]">
-					<Icon name="device" size={14} className="shrink-0 text-muted" />
+				<header className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line bg-sidebar/70 px-3 py-1.5 text-meta">
+					<Icon name="device" {...uiIcon(14)} className="shrink-0 text-muted" />
 					<span className="font-medium">{nodeName} Desktop</span>
 					<RtcTransportBadge transport={snapshot.transport} />
 					<Pill tone={interactive ? "yellow" : "neutral"} data-desktop-mode-badge="">
@@ -378,7 +379,7 @@ export function DesktopTab({
 										type="button"
 										disabled={!canControl || snapshot.state !== "connected" || busy}
 										onClick={() => void setControl("interactive", false)}
-										className={cx(BUTTON.secondary, "h-7 px-2 text-[12px]")}
+										className={cx(BUTTON.secondary, "h-7 px-2 text-ui")}
 										data-desktop-take-control=""
 									>
 										Take Control
@@ -387,7 +388,7 @@ export function DesktopTab({
 										type="button"
 										disabled={!canControl || snapshot.state !== "connected" || busy}
 										onClick={() => void setControl("interactive", true)}
-										className={cx(BUTTON.primary, "h-7 px-2 text-[12px]")}
+										className={cx(BUTTON.primary, "h-7 px-2 text-ui")}
 										data-desktop-pause-take-control=""
 									>
 										Pause Run &amp; Take Control
@@ -398,14 +399,14 @@ export function DesktopTab({
 									type="button"
 									disabled={busy}
 									onClick={() => void setControl("view_only", false)}
-									className={cx(BUTTON.primary, "h-7 px-2 text-[12px]")}
+									className={cx(BUTTON.primary, "h-7 px-2 text-ui")}
 									data-desktop-hand-back=""
 								>
 									Hand Back to Agent
 								</button>
 							)
 						) : (
-							<span className="text-[11.5px] text-subtle" data-desktop-admin-only="">
+							<span className="text-meta text-subtle" data-desktop-admin-only="">
 								Admin role required for interactive control
 							</span>
 						)}
@@ -414,7 +415,7 @@ export function DesktopTab({
 			)}
 
 			{interactive && !hideToolbar && (
-				<div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-yellow-glyph/30 bg-yellow-glyph/10 px-3 py-1.5 text-[11.5px]" data-desktop-lease-banner="">
+				<div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-yellow-glyph/30 bg-yellow-glyph/10 px-3 py-1.5 text-meta" data-desktop-lease-banner="">
 					<span className="text-ink">
 						Human Input Lease active: agent_desktop observation and actions are paused.
 					</span>
@@ -425,19 +426,19 @@ export function DesktopTab({
 							void sendClipboard();
 						}}
 					>
-						<input
+						<PlainInput
 							type="text"
 							value={clipboardText}
 							onChange={(event) => setClipboardText(event.target.value)}
 							placeholder="Paste text to send explicitly…"
 							aria-label="Send clipboard text"
-							className="h-6 w-48 rounded-[3px] border border-line-strong bg-page px-2 text-[11.5px] text-ink outline-none focus:border-accent"
+							className="h-6 w-48 rounded-xs border border-line-strong bg-page px-2 text-meta text-ink outline-none focus:border-blue-glyph"
 							data-desktop-clipboard-input=""
 						/>
 						<button
 							type="submit"
 							disabled={busy || !clipboardText}
-							className={cx(BUTTON.secondary, "h-6 px-2 text-[11.5px]")}
+							className={cx(BUTTON.secondary, "h-6 px-2 text-meta")}
 							data-desktop-send-clipboard=""
 						>
 							Send Clipboard
@@ -494,7 +495,7 @@ export function DesktopTab({
 					data-desktop-video=""
 				/>
 				{snapshot.state !== "connected" && (
-					<div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-page/60 text-[13px] text-muted" data-desktop-status="">
+					<div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-page/60 text-ui text-muted" data-desktop-status="">
 						{!channel
 							? `Connect to ${nodeName} to open Remote Desktop.`
 							: snapshot.state === "opening" || snapshot.state === "connecting"

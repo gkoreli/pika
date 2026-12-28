@@ -1,8 +1,8 @@
-/** Mode-Native Left Sidebar for `desktop-mode` (`docs/specs/DESIGN.workspace.v2.md` §2.2, §4.1 & §4.3). */
+/** Mode-Native Left Sidebar for `desktop-mode` (`docs/specs/DESIGN_SYSTEM.md`, "Sidebar"). */
 
 import { Image, Monitor } from "lucide-react";
 import { useEffect, useState } from "react";
-import { UI_ICON_STROKE } from "../../components/icons";
+import { uiIcon } from "../../components/icons";
 import { cx } from "../../components/ui";
 import { tip } from "../chrome/Tooltips";
 import { sanitize } from "../contract";
@@ -43,8 +43,6 @@ export interface DesktopModeSidebarProps {
 	snapshots?: readonly DesktopSidebarSnapshot[];
 	onSelectSnapshot?: (snapshot: DesktopSidebarSnapshot) => void;
 	onRemoveSnapshot?: (id: string) => void;
-	onCollapse?: () => void;
-	darwinDesktop?: boolean;
 	heading?: string;
 	now?: number;
 	className?: string;
@@ -68,7 +66,7 @@ function useClockNow(explicitNow: number | undefined, enabled: boolean): number 
 	return explicitNow ?? tickNow;
 }
 
-const ROW_CLS = "group flex h-[28px] w-full items-center gap-2 rounded-[4px] px-2 text-left ws-nav-row";
+const ROW_CLS = "group flex h-7 w-full items-center gap-2 rounded-xs px-2 text-left ws-nav-row";
 
 export function DesktopModeSidebar({
 	nodes = [],
@@ -82,8 +80,6 @@ export function DesktopModeSidebar({
 	snapshots = [],
 	onSelectSnapshot,
 	onRemoveSnapshot,
-	onCollapse,
-	darwinDesktop = false,
 	heading = "Displays",
 	now,
 	className,
@@ -99,18 +95,14 @@ export function DesktopModeSidebar({
 
 	return (
 		<div className={cx("flex min-h-0 flex-1 flex-col select-none", className)} data-desktop-sidebar="">
-			<SidebarHeader
-				darwinDesktop={darwinDesktop}
-				onCollapse={onCollapse}
-				left={<span className="min-w-0 truncate text-[13.5px] font-semibold tracking-[-0.015em] text-ink" data-sidebar-heading="">{heading}</span>}
-			/>
+			<SidebarHeader heading={heading} />
 
 			<div className="min-h-0 flex-1 space-y-2 overflow-y-auto px-2 pt-0.5 pb-3">
 				<ModeSidebarSectionCard title="Nodes" sectionAttr="data-desktop-nodes-section" count={nodes.length}>
 					{nodes.length === 0 ? (
-						<p className="px-2.5 py-2 text-[11.5px] text-subtle" data-desktop-nodes-empty="">No nodes connected.</p>
+						<p className="px-2.5 py-2 text-meta text-subtle" data-desktop-nodes-empty="">No nodes connected.</p>
 					) : (
-						<ul className="space-y-0.5 p-1.5">
+						<ul className="space-y-0.5 py-1">
 							{nodes.map((node) => {
 								const active = node.id === activeNodeId;
 								const cleanName = sanitize(node.name.trim()) || node.id;
@@ -130,8 +122,8 @@ export function DesktopModeSidebar({
 											className={cx(ROW_CLS, !node.online && "opacity-65")}
 										>
 											<span className={cx("size-[6px] shrink-0 rounded-full", node.online ? "bg-green-glyph" : "bg-subtle/40")} data-node-status-dot={node.online ? "online" : "offline"} aria-hidden="true" />
-											<span className={cx("min-w-0 flex-1 truncate text-[12.5px]", active ? "font-medium text-ink" : "font-normal text-muted group-hover:text-ink")}>{cleanName}</span>
-											{statusHint && <span className="shrink-0 text-[11px] text-subtle">{statusHint}</span>}
+											<span className={cx("min-w-0 flex-1 truncate text-ui", active ? "font-medium text-ink" : "font-normal text-muted group-hover:text-ink")}>{cleanName}</span>
+											{statusHint && <span className="shrink-0 text-meta text-subtle">{statusHint}</span>}
 										</button>
 									</li>
 								);
@@ -144,16 +136,16 @@ export function DesktopModeSidebar({
 					title="Displays"
 					sectionAttr="data-desktop-displays-section"
 					right={
-						<span className={cx("inline-flex shrink-0 items-center gap-1.5 text-[11px]", interactive ? "font-medium text-ink" : "text-subtle")} data-desktop-lease-indicator={leaseMode} {...tip(leaseTip)}>
+						<span className={cx("inline-flex shrink-0 items-center gap-1.5 text-meta", interactive ? "font-medium text-ink" : "text-subtle")} data-desktop-lease-indicator={leaseMode} {...tip(leaseTip)}>
 							<span className={cx("size-[6px] shrink-0 rounded-full", interactive ? "bg-yellow-glyph" : "bg-subtle/40")} aria-hidden="true" />
 							<span>{interactive ? "Interactive" : "View-only"}</span>
 						</span>
 					}
 				>
 					{displays.length === 0 ? (
-						<p className="px-2.5 py-2 text-[11.5px] text-subtle" data-desktop-displays-empty="">No displays detected.</p>
+						<p className="px-2.5 py-2 text-meta text-subtle" data-desktop-displays-empty="">No displays detected.</p>
 					) : (
-						<ul className="space-y-0.5 p-1.5">
+						<ul className="space-y-0.5 py-1">
 							{displays.map((display) => {
 								const active = activeDisplayId !== undefined ? display.id === activeDisplayId : Boolean(display.active);
 								const cleanLabel = sanitize(display.label.trim()) || display.id;
@@ -169,9 +161,9 @@ export function DesktopModeSidebar({
 											{...tip(cleanResolution ? `${cleanLabel} (${cleanResolution})` : cleanLabel)}
 											className={ROW_CLS}
 										>
-											<Monitor size={13} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className={cx("shrink-0 transition-colors duration-[140ms]", active ? "text-ink" : "text-subtle group-hover:text-ink")} />
-											<span className={cx("min-w-0 flex-1 truncate text-[12.5px]", active ? "font-medium text-ink" : "font-normal text-muted group-hover:text-ink")}>{cleanLabel}</span>
-											{cleanResolution && <span className="shrink-0 text-[11px] text-subtle tnum">{cleanResolution}</span>}
+											<Monitor {...uiIcon(14)} className={cx("shrink-0 transition-colors duration-[140ms]", active ? "text-ink" : "text-subtle group-hover:text-ink")} />
+											<span className={cx("min-w-0 flex-1 truncate text-ui", active ? "font-medium text-ink" : "font-normal text-muted group-hover:text-ink")}>{cleanLabel}</span>
+											{cleanResolution && <span className="shrink-0 text-meta text-subtle tnum">{cleanResolution}</span>}
 										</button>
 									</li>
 								);
@@ -182,9 +174,9 @@ export function DesktopModeSidebar({
 
 				<ModeSidebarSectionCard title="Snapshots" sectionAttr="data-desktop-snapshots-section" count={snapshots.length}>
 					{snapshots.length === 0 ? (
-						<p className="px-2.5 py-2 text-[11.5px] text-subtle" data-desktop-snapshots-empty="">No snapshots yet. Use Attach Frame or Crop Region.</p>
+						<p className="px-2.5 py-2 text-meta text-subtle" data-desktop-snapshots-empty="">No snapshots yet. Use Attach Frame or Crop Region.</p>
 					) : (
-						<ul className="space-y-0.5 p-1.5">
+						<ul className="space-y-0.5 py-1">
 							{snapshots.map((snapshot) => {
 								const cleanLabel = sanitize(snapshot.label.trim()) || snapshot.id;
 								const age = formatSnapshotAge(snapshot.timestamp, clockNow);
@@ -195,12 +187,12 @@ export function DesktopModeSidebar({
 											data-desktop-snapshot-row={snapshot.id}
 											onClick={() => onSelectSnapshot?.(snapshot)}
 											{...tip(`Attach ${cleanLabel} to Agent`)}
-											className={cx("flex h-[28px] w-full items-center gap-2 rounded-[4px] px-2 text-left ws-nav-row", onRemoveSnapshot && "group-focus-within:pr-7 group-hover:pr-7")}
+											className={cx("flex h-7 w-full items-center gap-2 rounded-xs px-2 text-left ws-nav-row", onRemoveSnapshot && "group-focus-within:pr-7 group-hover:pr-7")}
 										>
-											<Image size={13} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className="shrink-0 text-subtle transition-colors duration-[140ms] group-hover:text-ink" />
-											<span className="min-w-0 flex-1 truncate text-[12.5px] text-muted group-hover:text-ink">{cleanLabel}</span>
+											<Image {...uiIcon(14)} className="shrink-0 text-subtle transition-colors duration-[140ms] group-hover:text-ink" />
+											<span className="min-w-0 flex-1 truncate text-ui text-muted group-hover:text-ink">{cleanLabel}</span>
 											{age && (
-												<span className={cx("shrink-0 text-[11px] text-subtle tnum", onRemoveSnapshot && "group-focus-within:hidden group-hover:hidden")} data-snapshot-age="">
+												<span className={cx("shrink-0 text-meta text-subtle tnum", onRemoveSnapshot && "group-focus-within:hidden group-hover:hidden")} data-snapshot-age="">
 													{age}
 												</span>
 											)}

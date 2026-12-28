@@ -123,7 +123,7 @@ describe("chatrooms page", () => {
 		await waitFor(() => expect($("[data-imessage-active-title]", messenger)?.textContent).toBe("Frontend"));
 
 		sendMsg(messenger, "Check the CSS tokens.", "ctrl");
-		await waitFor(() => expectLastPost(server, "messages", { to: "s-web", text: "Check the CSS tokens.", urgent: false }));
+		await waitFor(() => expectLastPost(server, "messages", { id: expect.stringMatching(/^msg_/), to: "s-web", text: "Check the CSS tokens.", urgent: false }));
 		await waitFor(() => expect($("[data-imessage-bubble]", messenger)?.textContent).toContain("Check the CSS tokens."));
 		// Once a relay message exists, the DM stays visible in the Direct section.
 		expect($('[data-imessage-thread="dm:s-web"]', messenger)).toBeTruthy();
@@ -160,7 +160,7 @@ describe("chatrooms page", () => {
 		click('[data-imessage-notify-chip="s-web"]', messenger);
 		sendMsg(messenger, "Please update the client types.");
 		await waitFor(() => expect($("[data-imessage-stream]", messenger)?.textContent).toContain("Notified Frontend"));
-		expectLastPost(server, "messages", { room: "auth-sync", text: "Please update the client types.", mentions: ["s-web"], urgent: false });
+		expectLastPost(server, "messages", { id: expect.stringMatching(/^msg_/), room: "auth-sync", text: "Please update the client types.", mentions: ["s-web"], urgent: false });
 	});
 
 	it("keeps an Edit topic click made as soon as a new room shows", async () => {
@@ -193,7 +193,7 @@ describe("chatrooms page", () => {
 		expect(document.activeElement).toBe($("[data-imessage-input]"));
 
 		sendMsg(document, "Yes, green across CI.");
-		await waitFor(() => expectLastPost(server, "messages", { room: "ops", text: "Yes, green across CI.", urgent: false, replyTo: "msg-parent-12345678" }));
+		await waitFor(() => expectLastPost(server, "messages", { id: expect.stringMatching(/^msg_/), room: "ops", text: "Yes, green across CI.", urgent: false, replyTo: "msg-parent-12345678" }));
 		expect($("[data-imessage-reply-banner]")).toBeNull();
 
 		const replyContext = await waitSel('[data-imessage-reply-context="msg-parent-12345678"]');

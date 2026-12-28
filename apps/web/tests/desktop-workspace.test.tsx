@@ -156,9 +156,12 @@ describe("window.electronAPI desktop integration & Dashboard ⇄ Deck workspace"
 		fireEvent.click(await screen.findByRole("link", { name: /Chatrooms/i }, firstRender));
 		await waitLoc("/workspace/chatrooms", firstRender);
 		const chatroomsSidebarHeader = await waitEl("[data-chatrooms-header]", firstRender);
-		expect([Boolean(q("[data-workspace-subview='chatrooms']")), Boolean(q("[data-workspace-bar]")), chatroomsSidebarHeader.closest(".ws-inset-sheet")]).toEqual([true, false, null]);
-		expect(chatroomsSidebarHeader.className).toContain("pl-7");
-		expect(chatroomsSidebarHeader.hasAttribute("data-electron-drag")).toBe(true);
+		const chatroomsBar = q("[data-imessage-header]")!;
+		expect([Boolean(q("[data-workspace-subview='chatrooms']")), Boolean(q("[data-workspace-bar]")), chatroomsSidebarHeader.closest(".ws-inset-sheet"), chatroomsBar.getAttribute("data-shell-titlebar")]).toEqual([true, false, null, null]);
+		// With the sidebar hidden, Chatrooms' own bar sits under the window buttons.
+		fireEvent.click(q("[data-toggle-rail]")!);
+		expect([q("[data-activity-rail]"), chatroomsBar.getAttribute("data-shell-titlebar"), chatroomsBar.className.includes("pl-[84px]")]).toEqual([null, "true", true]);
+		fireEvent.click(q("[data-toggle-rail]")!);
 
 		pressDeckToggle();
 		await waitLoc("/sessions", firstRender);

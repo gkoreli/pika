@@ -1,11 +1,13 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PortalContainer } from "../src/components/ui-shadcn/portal";
 import { ARC_HOLD_THRESHOLD_MS, ARC_MODE_ORDER, CTRL_HOLD_THRESHOLD_MS, type ModeActivityMap, ModeArcSwitcher } from "../src/nodes/chrome/ModeArcSwitcher";
 import { LIMITS } from "../src/nodes/contract";
+import { SidebarFrameProvider } from "../src/nodes/chrome/SidebarColumn";
 import { CompanionAgentPane, type CompanionSessionOption, DEFAULT_COMPANION_WIDTH } from "../src/nodes/workspace/CompanionAgentPane";
 import { computeDiffHunks, formatReviewCommentsPrompt, type ReviewComment, revertSingleHunk } from "../src/nodes/workspace/reviewComments";
-import { extractContextImages, formatSurfaceContextPrefix, prependSurfaceContext, type SurfaceContextChip } from "../src/nodes/workspace/surfaceContext";
+import { contextPictures, formatSurfaceContextPrefix, prependSurfaceContext, type SurfaceContextChip } from "../src/nodes/workspace/surfaceContext";
 import { installMatchMedia } from "./support/media";
 
 const FORBIDDEN_GLYPHS = /[⚡🛡💬⚠⊕⊞◔✦🌐🖥✎]/u;
@@ -302,7 +304,7 @@ describe("surfaceContext", () => {
 	it("returns empty string for empty chips and preserves message verbatim in prependSurfaceContext", () => {
 		expect(formatSurfaceContextPrefix([])).toBe("");
 		expect(prependSurfaceContext("Fix the race condition.", [])).toBe("Fix the race condition.");
-		expect(extractContextImages([])).toEqual([]);
+		expect(contextPictures([]).size).toBe(0);
 	});
 
 	it("formats all 7 chip kinds cleanly without leaking raw base64 into text prefix", () => {
@@ -331,7 +333,7 @@ describe("surfaceContext", () => {
 		expect(prependSurfaceContext("Please inspect this button.", chips)).toBe(`${prefix}\n\nPlease inspect this button.`);
 	});
 
-	it("extracts, normalizes, deduplicates, and caps attached images via extractContextImages", () => {
+	it("extracts and normalizes attached images by chip, and drops none silently", () => {
 		const chips: SurfaceContextChip[] = [
 			{ id: "pin-1", kind: "browser-pin", label: "Pin 1", image: { mimeType: "image/png", data: "AAA111" } },
 			{ id: "pin-dup", kind: "browser-pin", label: "Duplicate", image: { mimeType: "image/png", data: "data:image/png;base64,AAA111" } },
@@ -339,18 +341,16 @@ describe("surfaceContext", () => {
 			{ id: "invalid-mime", kind: "desktop-frame", label: "Not an image", image: { mimeType: "text/plain", data: "CCC333" } },
 			{ id: "empty-data", kind: "desktop-frame", label: "Empty", image: { mimeType: "image/png", data: "   " } },
 		];
-		expect(extractContextImages(chips)).toEqual([
-			{ type: "image", mimeType: "image/png", data: "AAA111" },
-			{ type: "image", mimeType: "image/webp", data: "BBB222" },
+		expect([...contextPictures(chips)]).toEqual([
+			["pin-1", { type: "image", mimeType: "image/png", data: "AAA111" }],
+			["pin-dup", { type: "image", mimeType: "image/png", data: "AAA111" }],
+			["frame-data-url", { type: "image", mimeType: "image/webp", data: "BBB222" }],
 		]);
 
 		const manyChips: SurfaceContextChip[] = Array.from({ length: LIMITS.maxAgentImages + 5 }, (_, i) => ({
 			id: `f-${i}`, kind: "desktop-frame", label: `Frame ${i}`, image: { mimeType: "image/png", data: `BASE64_${i}` },
 		}));
-		const extracted = extractContextImages(manyChips);
-		expect(extracted).toHaveLength(LIMITS.maxAgentImages);
-		expect(extracted[0]?.data).toBe("BASE64_0");
-		expect(extracted[LIMITS.maxAgentImages - 1]?.data).toBe(`BASE64_${LIMITS.maxAgentImages - 1}`);
+		expect(contextPictures(manyChips).size).toBe(LIMITS.maxAgentImages + 5);
 	});
 });
 
@@ -440,7 +440,7 @@ describe("CompanionAgentPane", () => {
 		return waitFor(() => { const el = q("[data-companion-session-menu]"); expect(el).not.toBeNull(); return el!; });
 	};
 
-	it("renders 340px docked panel with 36px top strip, hosts children, and collapses cleanly", () => {
+	it("renders 340px docked panel with 44px top strip on the ground of the page, hosts children, and collapses cleanly", () => {
 		const onCollapse = vi.fn();
 		const paneEl = (open = true) => (
 			<CompanionAgentPane open={open} sessions={SESSIONS} activeSessionId="s1" onSelectSession={vi.fn()} onCollapse={onCollapse}>
@@ -454,7 +454,7 @@ describe("CompanionAgentPane", () => {
 		expect(pane.style.width).toBe(`${DEFAULT_COMPANION_WIDTH}px`);
 		for (const cls of ["border-l", "border-line", "bg-page"]) expect(pane.className).toContain(cls);
 		expect(pane.textContent).not.toMatch(FORBIDDEN_GLYPHS);
-		expect(q("[data-companion-header]", pane)?.className).toContain("h-9");
+		expect(q("[data-companion-header]", pane)?.className).toContain("h-11");
 		expect(screen.getByTestId("embedded-thread")).toBeTruthy();
 		expect(q("[data-companion-session-picker]", pane)?.textContent).toContain("Fix auth token refresh race");
 
@@ -462,6 +462,25 @@ describe("CompanionAgentPane", () => {
 		expect(onCollapse).toHaveBeenCalledTimes(1);
 		rerender(paneEl(false));
 		expect(q("[data-companion-agent]")).toBeNull();
+	});
+
+	it("at the top of the window is a drag region of the desktop app, and leaves its button to the bar beside it", () => {
+		const frame = (darwinDesktop: boolean) => (
+			<SidebarFrameProvider column={{ open: false, onOpenChange: vi.fn(), width: null, onWidthChange: vi.fn() }} darwinDesktop={darwinDesktop} root={null}>
+				<CompanionAgentPane atWindowTop sessions={SESSIONS} activeSessionId="s1" width={340} onWidthChange={vi.fn()} onSelectSession={vi.fn()} onNewSession={vi.fn()} />
+			</SidebarFrameProvider>
+		);
+		const { rerender } = render(frame(true));
+		const header = q("[data-companion-header]")!;
+		expect([header.hasAttribute("data-electron-drag"), header.hasAttribute("data-shell-titlebar"), header.className.includes("h-11")]).toEqual([true, false, true]);
+		expect(q("[data-toggle-companion]")).toBeNull();
+		// The rule for drag regions frees only buttons and fields in them, in the order of the page.
+		for (const button of [q("[data-companion-session-picker]")!, q("[data-companion-new]")!]) expect([button.tagName, header.contains(button)]).toEqual(["BUTTON", true]);
+		const handle = q("[data-companion-resize]")!;
+		expect(header.compareDocumentPosition(handle) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+		expect(handle.className).toContain("[-webkit-app-region:no-drag]");
+		rerender(frame(false));
+		expect(q("[data-companion-header]")!.hasAttribute("data-electron-drag")).toBe(false);
 	});
 
 	it("switches bound sessions and creates a new session via the Base UI dropdown menu", async () => {
@@ -484,6 +503,18 @@ describe("CompanionAgentPane", () => {
 		expect(onNewSession).toHaveBeenCalledTimes(1);
 	});
 
+	it("has the dot of a working agent only while its session works", () => {
+		const paneEl = (activeSessionId: string) => (
+			<CompanionAgentPane sessions={SESSIONS} activeSessionId={activeSessionId} onSelectSession={vi.fn()} onCollapse={vi.fn()} />
+		);
+		const { rerender } = render(paneEl("s1"));
+		expect(q("[data-avatar-working]")).not.toBeNull();
+		expect(q("[data-companion-session-picker]")!.getAttribute("aria-label")).toContain("working");
+		rerender(paneEl("s3"));
+		expect(q("[data-avatar-working]")).toBeNull();
+		expect(q("[data-pane-mark='waiting']")).not.toBeNull();
+	});
+
 	it("supports optional drag resizing clamped within minWidth and maxWidth", () => {
 		const onWidthChange = vi.fn();
 		render(
@@ -498,5 +529,41 @@ describe("CompanionAgentPane", () => {
 			expect(onWidthChange).toHaveBeenLastCalledWith(expected);
 		}
 		fireEvent.pointerUp(window);
+	});
+
+	it("resizes with the keys of the focused divider, keeps the width, and stops at the limits", () => {
+		const Frame = () => {
+			const [width, setWidth] = useState(340);
+			const [open, setOpen] = useState(true);
+			return (
+				<>
+					<button type="button" data-testid="toggle" onClick={() => setOpen(!open)} />
+					<CompanionAgentPane open={open} sessions={SESSIONS} activeSessionId="s1" width={width} minWidth={280} maxWidth={500} onWidthChange={setWidth} onSelectSession={vi.fn()}>
+						<button type="button">Thread body</button>
+					</CompanionAgentPane>
+				</>
+			);
+		};
+		render(<Frame />);
+		const divider = screen.getByRole("separator", { name: "Resize companion agent" });
+		expect(["aria-orientation", "aria-valuemin", "aria-valuemax"].map((name) => divider.getAttribute(name))).toEqual(["vertical", "280", "500"]);
+		expect(divider.compareDocumentPosition(screen.getByText("Thread body")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+		divider.focus();
+		expect(document.activeElement).toBe(divider);
+
+		// The pane is right of its divider: left makes it wider.
+		for (const [key, shiftKey, expected] of [
+			["ArrowLeft", false, 356], ["ArrowRight", false, 340], ["ArrowLeft", true, 404], ["ArrowRight", true, 340],
+			["End", false, 500], ["ArrowLeft", false, 500], ["Home", false, 280], ["ArrowRight", true, 280], ["ArrowLeft", false, 296],
+		] as const) {
+			expect(fireEvent.keyDown(divider, { key, shiftKey })).toBe(false);
+			expect([q("[data-companion-agent]")!.style.width, divider.getAttribute("aria-valuenow")]).toEqual([`${expected}px`, `${expected}`]);
+		}
+		expect(fireEvent.keyDown(divider, { key: "ArrowUp" })).toBe(true);
+
+		fireEvent.click(screen.getByTestId("toggle"));
+		expect(q("[data-companion-agent]")).toBeNull();
+		fireEvent.click(screen.getByTestId("toggle"));
+		expect(q("[data-companion-agent]")!.style.width).toBe("296px");
 	});
 });

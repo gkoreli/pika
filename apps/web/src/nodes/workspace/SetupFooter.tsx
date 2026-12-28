@@ -1,6 +1,6 @@
 /**
  * The footer under an exited setup script's terminal (`role: "setup"`, NODE.md "Terminals"): its pane stays open with
- * the last screen, and this says how the script ended and offers what comes next (DESIGN.workspace.md, "Setup terminals").
+ * the last screen, and this says how the script ended and offers what comes next (DESIGN_SYSTEM.md, "Terminals").
  */
 import { useState } from "react";
 import { Button } from "../../components/ui-shadcn/button";
@@ -27,7 +27,7 @@ export function SetupFooter({ exited, onAction }: { exited: NonNullable<Terminal
 		void onAction(action).finally(() => setPending(undefined));
 	};
 	return (
-		<div className="flex h-8 shrink-0 items-center gap-2 border-t border-line bg-sidebar px-3 text-[12px]" data-setup-footer={mark}>
+		<div className="flex h-7 shrink-0 items-center gap-2 border-t border-line bg-sidebar px-3 text-meta" data-setup-footer={mark}>
 			<StatusGlyph mark={mark} />
 			<span className={TONE[mark] ?? "text-muted"} role="status" data-setup-outcome="">
 				{text}

@@ -13,7 +13,7 @@ import { deviceLabel, deviceOptions } from "../lib/devices";
 import { Badge } from "../components/ui-shadcn/badge";
 import { formatCost, formatCount, formatDateTime, formatDuration, formatRelative, plural, totalTokens } from "../lib/format";
 import { isLive } from "../lib/liveness";
-import type { SessionSummary, Tokens } from "../lib/types";
+import type { Facets, SessionSummary, Tokens } from "../lib/types";
 import { useScrollMargin } from "../lib/virtual";
 import { useFamily } from "../tree/data";
 import { continuesAt, defaultExpanded, visibleRows, type FamilyNode } from "../tree/model";
@@ -109,7 +109,7 @@ function TokenMeter({ tokens }: { tokens: Tokens }) {
 	return (
 		<span className={cx("flex min-w-0 flex-col items-end gap-0.5", WIDE)}>
 			<span className="flex items-center gap-1.5" title={breakdown}>
-				<span className="tnum text-[12.5px] whitespace-nowrap text-ink">{formatCount(total)} tokens</span>
+				<span className="tnum text-meta whitespace-nowrap text-ink">{formatCount(total)} tokens</span>
 				{total > 0 && (
 					<span className="flex h-[4px] w-8 overflow-hidden rounded-full bg-soft" aria-hidden="true">
 						{TOKEN_PARTS.map(([key, , color]) => (tokens[key] ? <span key={key} className={color} style={{ width: `${(tokens[key] / total) * 100}%` }} /> : null))}
@@ -117,7 +117,7 @@ function TokenMeter({ tokens }: { tokens: Tokens }) {
 				)}
 			</span>
 			{cached !== undefined && (
-				<span className="tnum text-[11px] whitespace-nowrap text-subtle" title="The share of the prompt tokens the prompt cache served">
+				<span className="tnum text-meta whitespace-nowrap text-subtle" title="The share of the prompt tokens the prompt cache served">
 					{Math.round(cached * 100)}% cached
 				</span>
 			)}
@@ -156,15 +156,15 @@ function SessionCard({ session, depth = 0, lines, tones, parent, tree, toggle, s
 	const card = (
 		<Link
 			to={`/s/${encodeURIComponent(session.id)}`}
-			className={cx(COLUMNS, "min-w-0 flex-1 items-start rounded-sm py-2 pr-2 pl-1.5 text-[13px] leading-5 transition-colors duration-100 hover:bg-hover")}
+			className={cx(COLUMNS, "min-w-0 flex-1 items-start rounded-sm py-2 pr-2 pl-1.5 text-ui transition-colors duration-100 hover:bg-hover")}
 			title={session.title && session.title !== title ? session.title : undefined}
 			data-session-row={nested ? undefined : session.id}
 		>
 			<span className="flex min-w-0 flex-col gap-0.5">
 				<span className="flex min-w-0 items-center gap-2">
 					{tree && <KindIcon kind={kind} />}
-					<span className="min-w-0 text-[13.5px] font-medium text-ink max-md:line-clamp-2 max-md:[overflow-wrap:anywhere] md:truncate">{title}</span>
-					<span className="mono shrink-0 text-[11.5px] leading-5 text-subtle max-md:hidden">{session.id.slice(0, 8)}</span>
+					<span className="min-w-0 text-ui font-medium text-ink max-md:line-clamp-2 max-md:[overflow-wrap:anywhere] md:truncate">{title}</span>
+					<span className="mono shrink-0 text-meta text-subtle max-md:hidden">{session.id.slice(0, 8)}</span>
 					{isLive(session.lastAt) && (
 						<span className="flex shrink-0" data-live="">
 							<Pill tone="green">Live</Pill>
@@ -176,47 +176,47 @@ function SessionCard({ session, depth = 0, lines, tones, parent, tree, toggle, s
 					{orphan && (
 						<span className="flex shrink-0" data-parent-missing="">
 							<Badge variant="yellow" className="max-w-[240px] shrink-0" title="pika has no record of the session that started this one: it was not uploaded, or not yet">
-								<Icon name="alert" size={11} className="shrink-0 opacity-75" />
+								<Icon name="alert" size={14} className="shrink-0 opacity-75" />
 								<span className="truncate">parent not recorded</span>
 							</Badge>
 						</span>
 					)}
 					{herder?.task && (
 						<Badge className="max-w-[240px] shrink-0" title="Herder task">
-							<Icon name="tag" size={11} className="shrink-0 opacity-75" />
+							<Icon name="tag" size={14} className="shrink-0 opacity-75" />
 							<span className="truncate">{herder.task}</span>
 						</Badge>
 					)}
 					{herder && herder.attempt > 1 && (
-						<Badge variant="yellow" className="max-w-[240px] shrink-0" title="Herder ran this step again after an earlier attempt">
+						<Badge className="max-w-[240px] shrink-0" title="Herder ran this step again after an earlier attempt">
 							<span className="truncate">attempt {herder.attempt}</span>
 						</Badge>
 					)}
 					{session.link?.workflowId && (
 						<Badge className="max-w-[240px] shrink-0" title={`Workflow ${session.link.workflowId}`}>
-							<Icon name="branch" size={11} className="shrink-0 opacity-75" />
+							<Icon name="branch" size={14} className="shrink-0 opacity-75" />
 							<span className="truncate">workflow</span>
 						</Badge>
 					)}
 				</span>
-				<span className={cx("flex min-w-0 items-center gap-x-2.5 text-[12px] text-muted", tree && "pl-6")}>
+				<span className={cx("flex min-w-0 items-center gap-x-2 text-meta text-muted", tree && "pl-6")}>
 					{/* Below the top, a row leaves out where it ran when that is where its parent ran. */}
 					{/* Conversations show a dedicated Conversation chip rather than a folder project chip. */}
 					{session.kind === "conversation" ? (
 						<span
-							className="flex h-[18px] max-w-[140px] min-w-0 shrink-0 items-center gap-1 rounded-sm bg-soft px-1.5 text-ink/85 sm:max-w-[180px]"
+							className="flex h-5 max-w-[140px] min-w-0 shrink-0 items-center gap-1 rounded-sm bg-soft px-1.5 text-ink/85 sm:max-w-[180px]"
 							data-session-kind="conversation"
 						>
-							<Icon name="message" size={11} className="shrink-0 text-muted max-sm:hidden" />
+							<Icon name="message" size={14} className="shrink-0 text-muted max-sm:hidden" />
 							<span className="min-w-0 truncate">Conversation</span>
 						</span>
 					) : showProject ? (
 						<span
-							className="flex h-[18px] max-w-[140px] min-w-0 shrink-0 items-center gap-1 rounded-sm bg-soft px-1.5 text-ink/85 sm:max-w-[180px]"
+							className="flex h-5 max-w-[140px] min-w-0 shrink-0 items-center gap-1 rounded-sm bg-soft px-1.5 text-ink/85 sm:max-w-[180px]"
 							title={session.projectKey ? `${session.project || "—"} (${session.projectKey})` : session.cwd}
 							data-project-label={session.project}
 						>
-							<Icon name="folder" size={11} className="shrink-0 text-muted max-sm:hidden" />
+							<Icon name="folder" size={14} className="shrink-0 text-muted max-sm:hidden" />
 							<span className="min-w-0 truncate">{session.project || "—"}</span>
 						</span>
 					) : null}
@@ -226,7 +226,7 @@ function SessionCard({ session, depth = 0, lines, tones, parent, tree, toggle, s
 						</Context>
 					)}
 					{session.models.slice(0, 2).map((model, index) => (
-						<ModelName key={model} model={model} className={cx("mono text-[11.5px]", index > 0 && "max-sm:hidden")} />
+						<ModelName key={model} model={model} className={cx("mono text-meta", index > 0 && "max-sm:hidden")} />
 					))}
 					{session.models.length > 2 && <Context title={session.models.slice(2).join(", ")} className="max-sm:hidden">+{session.models.length - 2}</Context>}
 					{session.childCount > 0 && (
@@ -285,7 +285,7 @@ function FamilyCards({ root, expanded, onExpand, full, onFull }: FamilyProps) {
 		if (family && !expanded) onExpand([...defaultExpanded(family, family.rootId, OPEN_FAMILY_LIMIT)]);
 	}, [family, expanded, onExpand]);
 	// Under the first level's caret, in line with the nested rows' text.
-	const note = "flex min-h-7 items-center gap-2 pl-[46px] text-[12.5px] text-muted";
+	const note = "flex min-h-7 items-center gap-2 pl-[46px] text-meta text-muted";
 	if (!family) {
 		const status =
 			tree.isError ? (
@@ -374,7 +374,7 @@ function BrowseSection({ title, items, param }: { title: string; items: FilterOp
 	if (items.length === 0) return null;
 	return (
 		<section className="min-w-0">
-			<h2 className="border-b border-line pb-1.5 px-2 text-[11.5px] font-semibold tracking-[0.04em] text-muted uppercase">{title}</h2>
+			<h2 className="border-b border-line pb-1.5 px-2 text-meta font-medium text-muted">{title}</h2>
 			<ul className="mt-1 space-y-0.5">
 				{items.slice(0, BROWSE_ITEMS).map((item) => {
 					const current = params.get(param) === item.value;
@@ -383,7 +383,7 @@ function BrowseSection({ title, items, param }: { title: string; items: FilterOp
 							<Link
 								to={`/?${param}=${encodeURIComponent(item.value)}`}
 								className={cx(
-									"relative flex h-7 min-w-0 items-center rounded-sm px-2 text-[13px] transition-colors duration-100",
+									"relative flex h-7 min-w-0 items-center rounded-sm px-2 text-ui transition-colors duration-100",
 									current
 										? "bg-accent-soft font-medium text-ink before:absolute before:inset-y-1 before:left-0 before:w-[2px] before:rounded-full before:bg-accent"
 										: "text-ink/85 hover:bg-hover hover:text-ink",
@@ -402,17 +402,15 @@ function BrowseSection({ title, items, param }: { title: string; items: FilterOp
 }
 
 /** The owner's index of projects and devices: a recessed rail left of the list on wide screens, above it on narrow ones. */
-function BrowseIndex() {
-	const api = useApi();
-	const facets = useQuery({ queryKey: ["facets"], queryFn: () => api.facets(), staleTime: 60_000 });
+function BrowseIndex({ facets }: { facets: Facets }) {
 	return (
 		<nav
 			aria-label="Browse"
 			className="grid grid-cols-2 gap-x-6 gap-y-4 rounded-md border border-line bg-sidebar p-3 max-md:hidden max-[1099px]:mb-6 min-[1100px]:grid-cols-1 min-[1100px]:content-start"
 			data-browse=""
 		>
-			<BrowseSection title="Projects" items={plainOptions(facets.data?.projects ?? [])} param="project" />
-			<BrowseSection title="Devices" items={deviceOptions(facets.data?.devices ?? [])} param="device" />
+			<BrowseSection title="Projects" items={plainOptions(facets.projects)} param="project" />
+			<BrowseSection title="Devices" items={deviceOptions(facets.devices)} param="device" />
 		</nav>
 	);
 }
@@ -436,7 +434,7 @@ function Filters() {
 			icon={icon}
 			label={label}
 			value={optionLabel(options, current(key))}
-			mark={key === "model" && current("model") ? <ModelMark model={current("model")!} size={13} /> : undefined}
+			mark={key === "model" && current("model") ? <ModelMark model={current("model")!} size={14} /> : undefined}
 		>
 			{(close) => (
 				<>
@@ -461,14 +459,14 @@ function Filters() {
 							{key === "model" ? (
 								<span className="inline-flex min-w-0 items-center gap-1.5">
 									<span className="truncate">{option.label}</span>
-									<ModelMark model={option.value} size={13} />
+									<ModelMark model={option.value} size={14} />
 								</span>
 							) : (
 								option.label
 							)}
 						</MenuOption>
 					))}
-					{facets.isLoading && <div className="px-2 py-1 text-[13px] text-muted">Loading…</div>}
+					{facets.isLoading && <div className="px-2 py-1 text-ui text-muted">Loading…</div>}
 				</>
 			)}
 		</FilterChip>
@@ -501,7 +499,7 @@ function Filters() {
 					role="group"
 					aria-label="Session kind"
 					data-session-kind-filter=""
-					className="inline-flex h-7 items-center rounded-sm border border-line bg-sidebar p-0.5 text-[12.5px]"
+					className="inline-flex h-7 items-center rounded-sm border border-line bg-sidebar p-0.5 text-meta"
 				>
 					{(
 						[
@@ -519,7 +517,7 @@ function Filters() {
 								data-session-kind-option={option.id}
 								onClick={() => setKind(option.id)}
 								className={cx(
-									"h-6 rounded-[4px] px-2 transition-colors duration-100",
+									"h-6 rounded-xs px-2 transition-colors duration-100",
 									selected ? "bg-page font-medium text-ink shadow-xs" : "text-muted hover:text-ink",
 								)}
 							>
@@ -534,7 +532,7 @@ function Filters() {
 			{facet("model", "Model", "model", plainOptions(facets.data?.models ?? []))}
 			<FilterChip icon="calendar" label="Date" value={dateValue}>
 				{() => (
-					<div className="space-y-2 p-2 text-[13px]">
+					<div className="space-y-2 p-2 text-ui">
 						<label className="flex items-center justify-between gap-3">
 							<span className="text-muted">From</span>
 							<input
@@ -542,7 +540,7 @@ function Filters() {
 								value={from}
 								max={to || undefined}
 								onChange={(event) => set("from", event.target.value || undefined)}
-								className="h-7 rounded-sm border border-line-strong bg-page px-1.5 focus:border-accent focus:outline-none"
+								className="h-7 rounded-sm border border-line-strong bg-page px-1.5 focus:border-blue-glyph focus:outline-none"
 							/>
 						</label>
 						<label className="flex items-center justify-between gap-3">
@@ -552,13 +550,13 @@ function Filters() {
 								value={to}
 								min={from || undefined}
 								onChange={(event) => set("to", event.target.value || undefined)}
-								className="h-7 rounded-sm border border-line-strong bg-page px-1.5 focus:border-accent focus:outline-none"
+								className="h-7 rounded-sm border border-line-strong bg-page px-1.5 focus:border-blue-glyph focus:outline-none"
 							/>
 						</label>
 					</div>
 				)}
 			</FilterChip>
-			<label className="ml-1 flex h-7 cursor-pointer items-center gap-2 rounded-sm px-1.5 text-[13px] text-ink hover:bg-hover">
+			<label className="ml-1 flex h-7 cursor-pointer items-center gap-2 rounded-sm px-1.5 text-ui text-ink hover:bg-hover">
 				<input
 					type="checkbox"
 					checked={includeChildren}
@@ -575,7 +573,7 @@ function Filters() {
 						if (includeChildren) next.set("children", "1");
 						setParams(next, { replace: true });
 					}}
-					className="h-7 rounded-sm px-1.5 text-[13px] text-accent underline decoration-accent/35 underline-offset-[3px] hover:decoration-accent"
+					className="h-7 rounded-sm px-1.5 text-ui text-accent underline decoration-accent/35 underline-offset-[3px] hover:decoration-accent"
 				>
 					Clear filters
 				</button>
@@ -596,6 +594,10 @@ export function SessionListPage() {
 		getNextPageParam: (last) => last.nextCursor ?? undefined,
 	});
 	const items = useMemo(() => sessions.data?.pages.flatMap((page) => page.items) ?? [], [sessions.data]);
+	const facets = useQuery({ queryKey: ["facets"], queryFn: () => api.facets(), staleTime: 60_000 });
+	const browsable = !api.publicView && facets.data !== undefined && facets.data.projects.length + facets.data.devices.length > 0;
+	// While the index loads its column stays reserved, so that the list does not move when it arrives.
+	const browseColumn = browsable || (!api.publicView && facets.isPending);
 	const showFamilies = params.get("children") === "1";
 	// Per family, kept here because the list unmounts rows that scroll away.
 	const [expanded, setExpanded] = useState<Record<string, string[]>>({});
@@ -678,11 +680,11 @@ export function SessionListPage() {
 			<div className="mt-5">
 				<Filters />
 			</div>
-			<div className={cx("mt-5", !api.publicView && "min-[1100px]:grid min-[1100px]:grid-cols-[196px_minmax(0,1fr)] min-[1100px]:gap-x-8")}>
-				{!api.publicView && <BrowseIndex />}
-				<div className="min-w-0">
+			<div className={cx("mt-5", browseColumn && "min-[1100px]:grid min-[1100px]:grid-cols-[196px_minmax(0,1fr)] min-[1100px]:gap-x-8")}>
+				{browsable && <BrowseIndex facets={facets.data} />}
+				<div className={cx("min-w-0", browseColumn && "min-[1100px]:col-start-2")}>
 					{/* The columns' names over the header rule; the rows below share their widths. */}
-					<div className={cx(COLUMNS, "h-7 items-end border-b border-line-strong pr-2 pb-1.5 pl-1.5 text-[12px] font-medium text-subtle", showFamilies && "ml-[18px]")} aria-hidden="true">
+					<div className={cx(COLUMNS, "h-7 items-end border-b border-line-strong pr-2 pb-1.5 pl-1.5 text-meta font-medium text-subtle", showFamilies && "ml-[18px]")} aria-hidden="true">
 						<span>Session</span>
 						<span className={cx("text-right", WIDE)}>Tokens</span>
 						<span className="text-right">Cost</span>

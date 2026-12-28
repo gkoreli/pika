@@ -91,11 +91,11 @@ function DeleteProjectDialog({ target, onDone, onCancel }: { target: DeletingTar
 					void confirm();
 				}}
 			>
-				<p className="mt-1 font-mono text-[12px] text-subtle" data-deletion-project-key={target.projectKey}>
+				<p className="mt-1 font-mono text-meta text-subtle" data-deletion-project-key={target.projectKey}>
 					{target.projectKey}
 				</p>
 
-				<p className="mt-2 text-[13px] text-muted" data-deletion-count="">
+				<p className="mt-2 text-talk text-muted" data-deletion-count="">
 					{count.isPending
 						? "Counting what it holds…"
 						: count.data
@@ -109,12 +109,12 @@ function DeleteProjectDialog({ target, onDone, onCancel }: { target: DeletingTar
 						<Callout tone="yellow" title={`${plural(crossChildren.length, "child session")} in other projects will also be deleted`}>
 							<ul className="mt-1 max-h-36 space-y-1 overflow-y-auto">
 								{crossChildren.map((child) => (
-									<li key={child.sessionId} data-cross-project-child={child.sessionId} className="flex items-center justify-between gap-2 text-[12px] text-muted">
+									<li key={child.sessionId} data-cross-project-child={child.sessionId} className="flex items-center justify-between gap-2 text-meta text-muted">
 										<span className="min-w-0 truncate">
 											<span className="font-mono text-ink">{child.sessionId.slice(0, 12)}</span>
 											{child.agentType ? ` · ${child.agentType}` : ""}
 										</span>
-										<span className="shrink-0 font-mono text-[11px] text-subtle">{child.projectName || child.projectKey || "other project"}</span>
+										<span className="shrink-0 font-mono text-meta text-subtle">{child.projectName || child.projectKey || "other project"}</span>
 									</li>
 								))}
 							</ul>
@@ -122,12 +122,12 @@ function DeleteProjectDialog({ target, onDone, onCancel }: { target: DeletingTar
 					</div>
 				)}
 
-				<label htmlFor={inputId} className="mt-3 block text-[12px] text-muted">
+				<label htmlFor={inputId} className="mt-3 block text-meta text-muted">
 					Type <code className="font-mono text-ink">{target.project}</code> to confirm
 				</label>
-				<Input ref={inputRef} id={inputId} value={typed} onChange={(e) => setTyped(e.target.value)} spellCheck={false} autoComplete="off" className="mt-1 font-sans text-[13px]" />
+				<Input ref={inputRef} id={inputId} value={typed} onChange={(e) => setTyped(e.target.value)} spellCheck={false} autoComplete="off" className="mt-1 font-sans text-ui" />
 				{cloudConflict && (
-					<div role="alert" className="mt-2 rounded-[6px] border border-red/25 bg-red-soft px-3 py-2 text-[12px] text-red" data-delete-project-error="" data-cloud-session-active-error="">
+					<div role="alert" className="mt-2 rounded-sm border border-red/25 bg-red-soft px-3 py-2 text-meta text-red" data-delete-project-error="" data-cloud-session-active-error="">
 						<p>{cloudConflict.message}</p>
 						<Link
 							to={cloudConflict.conversationId ? `/workspace/cloud/${encodeURIComponent(cloudConflict.conversationId)}` : "/workspace/cloud"}
@@ -140,7 +140,7 @@ function DeleteProjectDialog({ target, onDone, onCancel }: { target: DeletingTar
 					</div>
 				)}
 				{error && (
-					<div role="alert" className="mt-2 text-[12px] text-red" data-delete-project-error="">
+					<div role="alert" className="mt-2 text-meta text-red" data-delete-project-error="">
 						Could not delete it: {error}
 					</div>
 				)}
@@ -183,14 +183,14 @@ function AdoptLocalProjectsSection({ candidates, onAdopted }: { candidates: read
 
 	return (
 		<section className="mt-8" aria-labelledby="adopt-local-title" data-adopt-local-section="">
-			<h2 id="adopt-local-title" className="text-[14px] font-semibold text-ink">
+			<h2 id="adopt-local-title" className="text-ui font-semibold text-ink">
 				Adopt local projects
 			</h2>
-			<p className="mt-0.5 text-[12px] text-muted">
+			<p className="mt-0.5 text-meta text-muted">
 				Local directories that later gained a git remote can be adopted into their canonical repository key so older sessions, memories, and Herder runs stay together.
 			</p>
 			{error && (
-				<div role="alert" className="mt-3 text-[12px] text-red">
+				<div role="alert" className="mt-3 text-meta text-red">
 					{error}
 				</div>
 			)}
@@ -199,23 +199,23 @@ function AdoptLocalProjectsSection({ candidates, onAdopted }: { candidates: read
 					<li
 						key={`${candidate.fromKey}->${candidate.toKey}`}
 						data-adopt-candidate={candidate.fromKey}
-						className="flex flex-wrap items-center justify-between gap-3 border-b border-line py-2.5 text-[13px]"
+						className="flex flex-wrap items-center justify-between gap-3 border-b border-line py-2.5 text-ui"
 					>
 						<div className="min-w-0 flex-1 space-y-0.5">
 							<div className="flex flex-wrap items-center gap-2">
 								<span className="font-medium text-ink">{candidate.projectName || candidate.projectRoot}</span>
-								<span className="text-[12px] text-subtle tnum">
+								<span className="text-meta text-subtle tnum">
 									{plural(candidate.sessionCount, "local session")}
 									{candidate.herderRunCount > 0 ? ` · ${plural(candidate.herderRunCount, "Herder run")}` : ""}
 									{candidate.hasMemory ? " · memory" : ""}
 								</span>
 							</div>
-							<div className="truncate font-mono text-[11px] text-subtle">
+							<div className="truncate font-mono text-meta text-subtle">
 								{candidate.fromKey} → {candidate.toKey}
 							</div>
 						</div>
 						<Button type="button" variant="outline" disabled={busyKey !== null} onClick={() => void adopt(candidate)} data-adopt-local-btn={candidate.fromKey}>
-							<Icon name="link" size={12} />
+							<Icon name="link" size={14} />
 							<span>{busyKey === candidate.fromKey ? "Adopting…" : "Adopt into repository"}</span>
 						</Button>
 					</li>
@@ -261,26 +261,26 @@ export function DirectProvidersSection({
 				onToggle={() => setOpen((v) => !v)}
 				iconSize={14}
 				title={
-					<h2 id="direct-providers-title" className="text-[14px] font-semibold text-ink">
+					<h2 id="direct-providers-title" className="text-ui font-semibold text-ink">
 						Direct providers (per-node)
 					</h2>
 				}
 				titleClassName=""
 				subtitle="Optional local OAuth or API-key logins stored only on an individual node over E2E RPC."
-				badge={<span className="text-[11px] text-subtle">Advanced</span>}
+				badge={<span className="text-meta text-subtle">Advanced</span>}
 				buttonClassName="gap-3"
 				buttonAttrs={{ "data-direct-providers-toggle": "" }}
 				panelClassName="mt-3 pl-5"
 			>
 				{!activeNode ? (
-					<p className="text-[12px] text-muted">
+					<p className="text-meta text-muted">
 						Connect at least one online node in Workspace to configure direct per-node provider logins. Global Magpie settings above work even while nodes are offline.
 					</p>
 				) : (
 					<>
 						{readyNodes.length > 1 && (
 							<div className="mb-2.5 flex items-center justify-between gap-2">
-								<label htmlFor={nodeSelectId} className="text-[12px] text-muted">
+								<label htmlFor={nodeSelectId} className="text-meta text-muted">
 									Target node
 								</label>
 								<Select
@@ -338,7 +338,7 @@ export function AppearanceSection({ onFeedback, hideHeading = false }: { onFeedb
 	return (
 		<section aria-labelledby={hideHeading ? undefined : "appearance-title"} aria-label={hideHeading ? "Appearance" : undefined} data-appearance-section="">
 			{!hideHeading && (
-				<h2 id="appearance-title" className="text-[14px] font-semibold text-ink">
+				<h2 id="appearance-title" className="text-ui font-semibold text-ink">
 					Appearance
 				</h2>
 			)}
@@ -351,7 +351,7 @@ export function AppearanceSection({ onFeedback, hideHeading = false }: { onFeedb
 						<ToggleGroup size="sm" aria-label="Color theme" value={[pref]} onValueChange={(values) => values[0] && choose(values[0] as ThemePreference)}>
 							{THEME_OPTIONS.map((opt) => (
 								<ToggleGroupItem key={opt.id} size="sm" value={opt.id} role="radio" aria-checked={pref === opt.id} data-settings-theme-option={opt.id} className="gap-1.5">
-									<Icon name={opt.icon} size={13} />
+									<Icon name={opt.icon} size={14} />
 									<span>{opt.label}</span>
 								</ToggleGroupItem>
 							))}
@@ -409,7 +409,7 @@ export function PublishingDataSection({
 	const statsLinkBody = (
 		<>
 			<span>Statistics › Visitors</span>
-			<Icon name="arrowRight" size={12} />
+			<Icon name="arrowRight" size={14} />
 		</>
 	);
 
@@ -417,7 +417,7 @@ export function PublishingDataSection({
 		<div className={className} data-publishing-data-section="">
 			<section aria-labelledby="publishing-title">
 				<div className="flex flex-wrap items-center justify-between gap-2">
-					<h2 id="publishing-title" className="text-[14px] font-semibold text-ink">
+					<h2 id="publishing-title" className="text-ui font-semibold text-ink">
 						Published projects
 					</h2>
 					<div className="flex items-center gap-2">
@@ -428,10 +428,10 @@ export function PublishingDataSection({
 							to="/public"
 							target="_blank"
 							rel="noreferrer"
-							className="inline-flex h-7 items-center gap-1 rounded-[4px] border border-line-strong bg-raised px-2.5 text-[12px] font-medium text-ink transition-colors duration-[120ms] hover:bg-hover"
+							className="inline-flex h-7 items-center gap-1 rounded-xs border border-line-strong bg-raised px-2.5 text-meta font-medium text-ink transition-colors duration-[120ms] hover:bg-hover"
 						>
 							<span>Public gallery</span>
-							<Icon name="external" size={12} />
+							<Icon name="external" size={14} />
 						</Link>
 					</div>
 				</div>
@@ -467,7 +467,7 @@ export function PublishingDataSection({
 							return (
 								<li
 									key={projectKey}
-									className="flex items-center justify-between gap-3 border-b border-line py-2.5 text-[13px]"
+									className="flex items-center justify-between gap-3 border-b border-line py-2.5 text-ui"
 									data-publishing-project={project}
 									data-publishing-project-key={projectKey}
 								>
@@ -478,7 +478,7 @@ export function PublishingDataSection({
 										<div className="min-w-0 flex-1">
 											<div className="flex items-center gap-2">
 												<span className="truncate font-medium text-ink">{project}</span>
-												<span className="shrink-0 text-[11px] text-subtle tnum">
+												<span className="shrink-0 text-meta text-subtle tnum">
 													{formatCount(sessionCount)} {sessionCount === 1 ? "trajectory" : "trajectories"}
 													{hiddenCount > 0 && (
 														<>
@@ -491,7 +491,7 @@ export function PublishingDataSection({
 												</span>
 											</div>
 											{(duplicateName || projectKey.startsWith("repo:") || projectKey.startsWith("local:")) && (
-												<div className="truncate font-mono text-[11px] text-subtle">{projectKey}</div>
+												<div className="truncate font-mono text-meta text-subtle">{projectKey}</div>
 											)}
 										</div>
 									</div>
@@ -504,9 +504,9 @@ export function PublishingDataSection({
 												rel="noreferrer"
 												title={`View public ${project}`}
 												aria-label={`View public project ${project}`}
-												className="inline-flex size-6 items-center justify-center rounded-[4px] text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
+												className="inline-flex size-6 items-center justify-center rounded-xs text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
 											>
-												<Icon name="external" size={13} />
+												<Icon name="external" size={14} />
 											</Link>
 										) : (
 											<span className="w-6 shrink-0" aria-hidden="true" />
@@ -525,9 +525,9 @@ export function PublishingDataSection({
 											}}
 											title={`Delete project ${project}…`}
 											aria-label={`Delete project ${qualifiedLabel}`}
-											className="inline-flex size-6 items-center justify-center rounded-[4px] text-muted transition-colors duration-[120ms] hover:bg-red-soft hover:text-red"
+											className="inline-flex size-6 items-center justify-center rounded-xs text-muted transition-colors duration-[120ms] hover:bg-red-soft hover:text-red"
 										>
-											<Icon name="trash" size={13} />
+											<Icon name="trash" size={14} />
 										</button>
 									</div>
 								</li>
@@ -536,7 +536,7 @@ export function PublishingDataSection({
 					</ul>
 				)}
 
-				<p className="mt-2.5 text-[12px] text-muted">
+				<p className="mt-2.5 text-meta text-muted">
 					Publishing includes existing and future trajectories; captured raw provider requests stay private. Unpublishing removes public access but cannot recall copies visitors already saved.
 				</p>
 
@@ -554,7 +554,7 @@ export function PublishingDataSection({
 
 			<AdoptLocalProjectsSection candidates={adoptCandidates.data?.candidates ?? []} onAdopted={setNotice} />
 
-			<div className="mt-8 flex flex-wrap items-center justify-between gap-2 border-t border-line pt-4 text-[12px] text-muted">
+			<div className="mt-8 flex flex-wrap items-center justify-between gap-2 border-t border-line pt-4 text-meta text-muted">
 				<span>Public traffic &amp; visitor origins live in Statistics.</span>
 				{onOpenStatisticsVisitors ? (
 					<button type="button" onClick={onOpenStatisticsVisitors} data-open-statistics-visitors="" className={statsLinkCls}>

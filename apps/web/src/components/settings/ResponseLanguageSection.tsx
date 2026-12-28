@@ -83,15 +83,15 @@ export function ResponseLanguageSection({ onFeedback }: ResponseLanguageSectionP
 
 	return (
 		<section aria-labelledby="client-language-title" data-client-language-section="">
-			<h2 id="client-language-title" className="text-[14px] font-semibold text-ink">
+			<h2 id="client-language-title" className="text-ui font-semibold text-ink">
 				Response language
 			</h2>
 			<div className="mt-3 border-t border-line">
 				<div className="border-b border-line py-3">
 					<div className="flex items-start justify-between gap-4">
 						<div className="min-w-0 flex-1">
-							<div className="text-[13px] font-medium text-ink">Default language</div>
-							<div className="text-[12px] text-muted">
+							<div className="text-ui font-medium text-ink">Default language</div>
+							<div className="text-meta text-muted">
 								{activeLanguage ? (
 									<>
 										Pinned at the start of new threads without breaking prompt cache. Switch per thread with{" "}
@@ -154,7 +154,7 @@ export function ResponseLanguageSection({ onFeedback }: ResponseLanguageSectionP
 									aria-label="Custom response language"
 									maxLength={40}
 									data-default-language-custom-input=""
-									className="h-7 max-w-[240px] font-sans text-[12px]"
+									className="h-7 max-w-[240px] font-sans text-meta"
 								/>
 								<Button type="submit" data-default-language-custom-apply="">
 									Apply
@@ -174,7 +174,7 @@ export function ResponseLanguageSection({ onFeedback }: ResponseLanguageSectionP
 								)}
 							</div>
 							{customError && (
-								<p role="alert" data-default-language-custom-error="" className="text-[12px] text-red">
+								<p role="alert" data-default-language-custom-error="" className="text-meta text-red">
 									{customError}
 								</p>
 							)}

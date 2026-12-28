@@ -8,7 +8,7 @@ import { LIMITS, type AgentThinkingLevel, type Requests, type ServiceTier } from
 import { expandHome } from "../files";
 import { ModelPickerPopover } from "./ModelPickerPopover";
 import { findModelMetadata, loadDefaultLanguage, loadModelPreferences, saveLastSelection, type HarnessModelProvider, type ModelPreferences } from "./modelPreferences";
-import { ThinkingEffortPicker } from "./ThinkingEffortPicker";
+import { clampThinkingToSupported, ThinkingEffortPicker } from "./ThinkingEffortPicker";
 import { errorMessage } from "./threadCanvasHooks";
 
 const IDENT_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
@@ -60,7 +60,12 @@ export function AgentSpawnDialog({
 		const trimmedName = name.trim();
 		const trimmedProvider = (provider ?? "").trim();
 		const trimmedModel = (model ?? "").trim();
-		const effectiveThinking: AgentThinkingLevel | undefined = activeModelMeta?.reasoning === false ? undefined : thinking;
+		const effectiveThinking: AgentThinkingLevel | undefined =
+			activeModelMeta?.reasoning === false
+				? undefined
+				: activeModelMeta?.thinkingLevels
+					? clampThinkingToSupported(thinking, activeModelMeta.thinkingLevels)
+					: thinking;
 		const validationError = !expanded
 			? "Working directory must be an absolute path or start with ~."
 			: trimmedName.length > LIMITS.maxAgentName
@@ -102,7 +107,7 @@ export function AgentSpawnDialog({
 				<DialogDescription>Start a managed pi session on {nodeName} with a custom directory or name.</DialogDescription>
 				<form onSubmit={(e) => void submit(e)} className="mt-3 space-y-3">
 					<div>
-						<label htmlFor={cwdId} className="block text-[12px] font-medium text-muted">
+						<label htmlFor={cwdId} className="block text-ui font-medium text-muted">
 							Working directory
 						</label>
 						<FolderPathField
@@ -128,7 +133,7 @@ export function AgentSpawnDialog({
 						/>
 					</div>
 					<div>
-						<label htmlFor={nameId} className="block text-[12px] font-medium text-muted">
+						<label htmlFor={nameId} className="block text-ui font-medium text-muted">
 							Name <span className="font-normal text-subtle">(optional)</span>
 						</label>
 						<Input
@@ -145,10 +150,10 @@ export function AgentSpawnDialog({
 						/>
 					</div>
 					<div className="space-y-1.5">
-						<div className="text-[12px] font-medium text-muted">
+						<div className="text-meta font-medium text-muted">
 							Model &amp; thinking <span className="font-normal text-subtle">(optional)</span>
 						</div>
-						<div className="flex flex-wrap items-center gap-1.5 rounded-[4px] border border-line bg-soft px-2 py-1.5">
+						<div className="flex flex-wrap items-center gap-1.5 rounded-xs border border-line bg-soft px-2 py-1.5">
 							<ModelPickerPopover
 								providers={providers}
 								provider={provider}
@@ -191,6 +196,7 @@ export function AgentSpawnDialog({
 									setPrefs((cur) => saveLastSelection({ thinking: nextThinking }, cur));
 								}}
 								reasoningSupported={activeModelMeta?.reasoning}
+								{...(activeModelMeta?.thinkingLevels ? { supportedLevels: activeModelMeta.thinkingLevels } : {})}
 								disabled={busy}
 								side="bottom"
 								align="start"
@@ -205,7 +211,7 @@ export function AgentSpawnDialog({
 										setThinking(undefined);
 										setServiceTier(undefined);
 									}}
-									className="ml-auto text-[11px] text-subtle hover:text-ink"
+									className="ml-auto text-meta text-subtle hover:text-ink"
 									data-spawn-reset-model=""
 								>
 									Use default
@@ -214,7 +220,7 @@ export function AgentSpawnDialog({
 						</div>
 					</div>
 					{error && (
-						<p role="alert" className="text-[13px] text-red" data-spawn-error="">
+						<p role="alert" className="text-talk text-red" data-spawn-error="">
 							{error}
 						</p>
 					)}

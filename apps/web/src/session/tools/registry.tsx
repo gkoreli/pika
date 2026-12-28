@@ -104,7 +104,7 @@ function bashMetric(_call: ToolCall, result?: ToolResultMessage): ReactNode {
 			<span
 				title={`exit ${parsed.exitCode}`}
 				aria-label={`exit ${parsed.exitCode}`}
-				className={parsed.exitCode === 0 ? "text-subtle/80 tnum" : "font-medium text-red tnum"}
+				className={parsed.exitCode === 0 ? "text-subtle tnum" : "font-medium text-red tnum"}
 			>
 				→ {parsed.exitCode}
 			</span>
@@ -135,7 +135,7 @@ function agentsMdLintMetric(_call: ToolCall, result?: ToolResultMessage): ReactN
 	if (result.isError) return <span className="text-red">error</span>;
 	const text = resultText(result);
 	const findings = text.match(/(\d+)\s+findings?/i);
-	if (findings) return <span className="text-amber tnum">{findings[1]} {findings[1] === "1" ? "finding" : "findings"}</span>;
+	if (findings) return <span className="text-yellow tnum">{findings[1]} {findings[1] === "1" ? "finding" : "findings"}</span>;
 	if (/no findings/i.test(text)) return <span className="text-subtle">clean</span>;
 	return null;
 }

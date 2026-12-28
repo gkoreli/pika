@@ -1,12 +1,11 @@
 import { Check, Languages } from "lucide-react";
 import { type FormEvent, useMemo, useRef, useState } from "react";
-import { UI_ICON_STROKE } from "../../components/icons";
+import { PlainInput } from "../../components/PlainField";
+import { uiIcon } from "../../components/icons";
 import { cx } from "../../components/ui";
 import { Popover, PopoverContent } from "../../components/ui-shadcn/popover";
 import { normalizeAgentLanguage } from "../contract";
 import { COMPOSER_LANGUAGE_PRESETS } from "./sessionLanguage";
-
-const ICON = { strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true, "aria-hidden": true as const };
 
 const sameLang = (a: string | undefined, b: string | undefined): boolean =>
 	a !== undefined && b !== undefined && a.toLowerCase() === b.toLowerCase();
@@ -127,12 +126,12 @@ export function ComposerLanguagePicker({
 					});
 				}}
 				className={cx(
-					"inline-flex h-[28px] items-center gap-1.5 rounded-[6px] px-2 text-[12px] transition-colors duration-[120ms] outline-none select-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-45",
+					"inline-flex h-7 items-center gap-1.5 rounded-sm px-2 text-ui transition-colors duration-[120ms] outline-none select-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph disabled:opacity-45",
 					open && "bg-hover",
-					active ? (switched ? "font-medium text-ink" : "text-muted hover:text-ink") : "text-subtle hover:text-ink",
+					switched ? "font-medium text-ink" : "text-muted hover:text-ink",
 				)}
 			>
-				<Languages size={13} {...ICON} className="shrink-0 opacity-80" />
+				<Languages {...uiIcon(14)} className="shrink-0" />
 				{active ? (
 					<span className="max-w-[84px] truncate">{active}</span>
 				) : (
@@ -149,13 +148,13 @@ export function ComposerLanguagePicker({
 				data-language-menu=""
 			>
 				<div className="flex items-center justify-between gap-2 px-2 py-1">
-					<span className="text-[11px] font-medium text-subtle">Response language</span>
+					<span className="text-meta font-medium text-subtle">Response language</span>
 					{switched && (
 						<button
 							type="button"
 							onClick={() => commit(undefined)}
 							data-language-reset=""
-							className="rounded-[4px] px-1.5 py-0.5 text-[11px] font-medium text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
+							className="rounded-xs px-1.5 py-0.5 text-meta font-medium text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
 						>
 							Reset
 						</button>
@@ -169,13 +168,13 @@ export function ComposerLanguagePicker({
 							onClick={() => commit(undefined)}
 							data-language-option="auto"
 							data-selected={!active ? "true" : undefined}
-							className="flex w-full items-center gap-2 rounded-[4px] px-2 py-1.5 text-left text-[12px] text-ink transition-colors duration-[120ms] hover:bg-hover"
+							className="flex w-full items-center gap-2 rounded-xs px-2 py-1.5 text-left text-ui text-ink transition-colors duration-[120ms] hover:bg-hover"
 						>
 							<span className="inline-flex size-3.5 shrink-0 items-center justify-center text-ink">
-								{!active && <Check size={12} {...ICON} />}
+								{!active && <Check {...uiIcon(14)} />}
 							</span>
 							<span className={cx("min-w-0 flex-1 truncate", !active && "font-medium")}>Auto</span>
-							<span className="shrink-0 text-[11px] text-subtle">Follow prompt</span>
+							<span className="shrink-0 text-meta text-subtle">Follow prompt</span>
 						</button>
 					)}
 
@@ -189,13 +188,13 @@ export function ComposerLanguagePicker({
 								onClick={() => commit(isDefault ? undefined : name)}
 								data-language-option={name}
 								data-selected={isSelected ? "true" : undefined}
-								className="flex w-full items-center gap-2 rounded-[4px] px-2 py-1.5 text-left text-[12px] text-ink transition-colors duration-[120ms] hover:bg-hover"
+								className="flex w-full items-center gap-2 rounded-xs px-2 py-1.5 text-left text-ui text-ink transition-colors duration-[120ms] hover:bg-hover"
 							>
 								<span className="inline-flex size-3.5 shrink-0 items-center justify-center text-ink">
-									{isSelected && <Check size={12} {...ICON} />}
+									{isSelected && <Check {...uiIcon(14)} />}
 								</span>
 								<span className={cx("min-w-0 flex-1 truncate", isSelected && "font-medium")}>{name}</span>
-								{isDefault && <span className="shrink-0 text-[11px] text-subtle">Default</span>}
+								{isDefault && <span className="shrink-0 text-meta text-subtle">Default</span>}
 							</button>
 						);
 					})}
@@ -203,7 +202,7 @@ export function ComposerLanguagePicker({
 
 				<form onSubmit={handleCustomSubmit} className="mt-1 border-t border-line px-1.5 pt-1.5 pb-1">
 					<div className="flex items-center gap-1">
-						<input
+						<PlainInput
 							type="text"
 							value={customDraft}
 							onChange={(event) => {
@@ -214,20 +213,20 @@ export function ComposerLanguagePicker({
 							placeholder="Custom (e.g. Français)…"
 							aria-label="Custom response language"
 							data-language-custom-input=""
-							className="h-6 min-w-0 flex-1 rounded-[4px] border border-line bg-page px-2 font-sans text-[12px] text-ink outline-none placeholder:text-subtle focus:border-accent"
+							className="h-6 min-w-0 flex-1 rounded-xs border border-line bg-page px-2 font-sans text-ui text-ink outline-none placeholder:text-subtle focus:border-blue-glyph"
 						/>
 						<button
 							type="submit"
 							disabled={!customDraft.trim()}
 							aria-label="Apply custom language"
 							data-language-custom-apply=""
-							className="inline-flex size-6 shrink-0 items-center justify-center rounded-[4px] bg-ink text-page transition-opacity duration-[120ms] hover:opacity-85 disabled:opacity-30"
+							className="inline-flex size-6 shrink-0 items-center justify-center rounded-xs bg-ink text-page transition-opacity duration-[120ms] hover:opacity-85 disabled:opacity-30"
 						>
-							<Check size={12} {...ICON} />
+							<Check {...uiIcon(14)} />
 						</button>
 					</div>
 					{customError && (
-						<p role="alert" data-language-custom-error="" className="mt-1 px-0.5 text-[11px] text-red">
+						<p role="alert" data-language-custom-error="" className="mt-1 px-0.5 text-meta text-red">
 							{customError}
 						</p>
 					)}

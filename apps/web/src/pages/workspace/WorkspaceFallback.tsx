@@ -3,6 +3,7 @@ import { useNavigate } from "react-router";
 import { useSignOut } from "../../components/Layout";
 import { Callout } from "../../components/ui";
 import { useDesktop } from "../../lib/desktop";
+import { usePhoneViewport } from "../../lib/phone";
 import { hasCloudConversationsFeature, useHealth } from "../../lib/relay";
 import { ActivityRail } from "../../nodes/chrome/ActivityRail";
 import { WorkspaceTopStrip } from "../../nodes/chrome/Chrome";
@@ -12,22 +13,32 @@ import {
 	type PikaArchiveSection,
 	PikaArchiveSidebar,
 } from "../../nodes/chrome/PikaArchiveView";
+import type { SidebarColumnState } from "../../nodes/chrome/SidebarColumn";
 import type { NodesSnapshot } from "../../nodes/client";
 import { currentKeymap, focusOf, resolveKey } from "../../nodes/keys";
+import { loadLayout, type NodesLayout, saveLayout } from "../../nodes/layout";
 import type { MajorMode, ShellDomain } from "../../nodes/workspace/majorMode";
+import { documentWorkspaceUrl } from "./store";
 import { useOpenSettingsEvent } from "./useNodeWorkspaceHooks";
 import { ChatroomsWorkbenchSidebar, useChatroomsWorkspace } from "./useChatroomsWorkspace";
 import { renderWorkspaceSharedDomain, WorkspaceEmpty, WorkspaceFrame } from "./WorkspaceCanvas";
 
-/** Fallback workspace shell rendered while `/api/v1/health` is loading or when `PIKA_NODES=off`. */
-export function WorkspaceFallback() {
+/** Fallback workspace shell rendered while `/api/health` is loading or gets no answer, or when `PIKA_NODES=off`. */
+export function WorkspaceFallback({ documents, failure }: { documents: boolean; failure: Error | null }) {
 	const health = useHealth();
 	const desktop = useDesktop();
 	const navigate = useNavigate();
 	const signOut = useSignOut();
 	const [fallbackDomain, setFallbackDomain] = useState<ShellDomain>("agents");
 	const [fallbackPikaSection, setFallbackPikaSection] = useState<PikaArchiveSection>("sessions");
-	const [fallbackSidebarOpen, setFallbackSidebarOpen] = useState(true);
+	const phone = usePhoneViewport();
+	const [phoneRailOpen, setPhoneRailOpen] = useState(false);
+	const [layout, setLayout] = useState(loadLayout);
+	const patchLayout = (patch: Partial<NodesLayout>, persist = true) => {
+		const next = { ...layout, ...patch };
+		setLayout(next);
+		if (persist) saveLayout(next);
+	};
 	const [fallbackSettingsSection, setFallbackSettingsSection] = useState<ClientSettingsSection | null>(null);
 	const darwinDesktop = desktop.bridge?.platform === "darwin";
 	const cloudEnabled = hasCloudConversationsFeature(health.data);
@@ -46,6 +57,16 @@ export function WorkspaceFallback() {
 				setFallbackSettingsSection((current) => (current ? null : "general"));
 				return;
 			}
+			if (action === "sidebar.left") {
+				event.preventDefault();
+				event.stopPropagation();
+				setLayout((current) => {
+					const next = { ...current, railOpen: !current.railOpen };
+					saveLayout(next);
+					return next;
+				});
+				return;
+			}
 			if (action === "help" && !document.querySelector("[data-client-settings]")) {
 				event.preventDefault();
 				event.stopPropagation();
@@ -56,19 +77,30 @@ export function WorkspaceFallback() {
 		return () => window.removeEventListener("keydown", onKeyDown, true);
 	}, []);
 
-	const showSidebar = (fallbackDomain === "pika" || fallbackDomain === "chatrooms") && fallbackSidebarOpen;
+	const column: SidebarColumnState = {
+		open: phone ? phoneRailOpen : layout.railOpen,
+		onOpenChange: (railOpen) => (phone ? setPhoneRailOpen(railOpen) : patchLayout({ railOpen })),
+		width: layout.rail,
+		onWidthChange: (rail, commit) => patchLayout({ rail }, commit),
+	};
+	const closePhoneSidebar = () => {
+		if (phone) setPhoneRailOpen(false);
+	};
 	return (
 		<WorkspaceFrame
 			darwinDesktop={darwinDesktop}
+			column={column}
 			activityRail={
 				<ActivityRail
 					domain={fallbackDomain}
 					onSelectDomain={(next) => {
+						if (phone) setPhoneRailOpen(false);
+						if (next === "documents") return navigate(documentWorkspaceUrl());
 						setFallbackDomain((current) => (next === "fleet" && current === "fleet" ? "agents" : next));
-						if (next === "pika" || next === "chatrooms") setFallbackSidebarOpen(true);
+						if ((next === "pika" || next === "chatrooms") && !phone) patchLayout({ railOpen: true });
 					}}
-					darwinDesktop={darwinDesktop}
 					showConversations={cloudEnabled}
+					showDocuments={documents}
 					socket="loading"
 					online={0}
 					nodes={0}
@@ -77,26 +109,16 @@ export function WorkspaceFallback() {
 				/>
 			}
 			sidebar={
-				showSidebar ? (
-					<aside
-						className="flex w-[264px] shrink-0 flex-col bg-[var(--ws-shell,var(--color-sidebar))]"
-						aria-label={fallbackDomain === "chatrooms" ? "Chatrooms" : "Pika Archive"}
-					>
-						{fallbackDomain === "chatrooms" ? (
-							<ChatroomsWorkbenchSidebar
-								ctrl={chatroomsCtrl}
-								darwinDesktop={darwinDesktop}
-								onCollapse={() => setFallbackSidebarOpen(false)}
-							/>
-						) : (
-							<PikaArchiveSidebar
-								section={fallbackPikaSection}
-								onSelectSection={setFallbackPikaSection}
-								darwinDesktop={darwinDesktop}
-								onCollapse={() => setFallbackSidebarOpen(false)}
-							/>
-						)}
-					</aside>
+				fallbackDomain === "pika" ? (
+					<PikaArchiveSidebar
+						section={fallbackPikaSection}
+						onSelectSection={(next) => {
+							closePhoneSidebar();
+							setFallbackPikaSection(next);
+						}}
+					/>
+				) : fallbackDomain === "chatrooms" ? (
+					<ChatroomsWorkbenchSidebar ctrl={chatroomsCtrl} onNavigate={closePhoneSidebar} />
 				) : undefined
 			}
 			topStrip={
@@ -104,9 +126,6 @@ export function WorkspaceFallback() {
 					<WorkspaceTopStrip
 						domain={fallbackDomain}
 						majorMode="agent"
-						sidebarOpen={showSidebar}
-						{...(fallbackDomain === "pika" ? { onToggleSidebar: () => setFallbackSidebarOpen((open) => !open) } : {})}
-						darwinDesktop={darwinDesktop}
 						title={
 							fallbackDomain === "pika"
 								? getPikaArchiveSectionLabel(fallbackPikaSection)
@@ -141,7 +160,7 @@ export function WorkspaceFallback() {
 							setFallbackSettingsSection(null);
 							setFallbackDomain("pika");
 							setFallbackPikaSection("statistics");
-							setFallbackSidebarOpen(true);
+							patchLayout({ railOpen: true });
 							navigate("/workspace?view=visitors");
 						}}
 						{...(signOut ? { onSignOut: () => void signOut() } : {})}
@@ -163,12 +182,14 @@ export function WorkspaceFallback() {
 				},
 				chatrooms: {
 					ctrl: chatroomsCtrl,
-					sidebarOpen: showSidebar,
-					onToggleSidebar: () => setFallbackSidebarOpen((open) => !open),
-					darwinDesktop,
 				},
 			}) ??
-				(health.isPending ? (
+				(!health.data && failure ? (
+					<WorkspaceEmpty title="The server cannot be reached">
+						{documents && "The documents on this device are still there, under Documents. "}
+						This page goes on asking and returns when the server answers.
+					</WorkspaceEmpty>
+				) : health.isPending ? (
 					<div className="p-8 text-muted" role="status">
 						Loading…
 					</div>
@@ -187,6 +208,7 @@ export function WorkspaceConnectionError({
 	majorMode,
 	darwinDesktop,
 	activityRail,
+	column,
 	overlays,
 	snapshot,
 }: {
@@ -194,6 +216,7 @@ export function WorkspaceConnectionError({
 	majorMode: MajorMode;
 	darwinDesktop: boolean;
 	activityRail: ReactNode;
+	column: SidebarColumnState;
 	overlays: ReactNode;
 	snapshot: NodesSnapshot;
 }) {
@@ -201,12 +224,11 @@ export function WorkspaceConnectionError({
 		<WorkspaceFrame
 			darwinDesktop={darwinDesktop}
 			activityRail={activityRail}
+			column={column}
 			topStrip={
 				<WorkspaceTopStrip
 					domain={domain}
 					majorMode={majorMode}
-					sidebarOpen={false}
-					darwinDesktop={darwinDesktop}
 					title={domain === "conversations" ? "Conversations" : domain === "bots" ? "Bots" : "Agents"}
 				/>
 			}

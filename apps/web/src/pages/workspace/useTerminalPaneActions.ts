@@ -18,7 +18,7 @@ import {
 } from "../../nodes/panes/actions";
 import type { OpenAgentDraftOptions, RailOps } from "../../nodes/workspace/AgentRail";
 import { agentsForCheckoutRemoval, type ProjectGroupItem } from "../../nodes/workspace/agent-grouping";
-import { agentIdOfKey, splitKey } from "../../nodes/workspace/inbox";
+import { agentIdOfKey, agentInboxKey, splitKey } from "../../nodes/workspace/inbox";
 import type { MajorMode } from "../../nodes/workspace/majorMode";
 import {
 	activate,
@@ -56,7 +56,7 @@ import type { WorkspaceActions } from "../../nodes/workspace/WorkspaceView";
 import type { WorkspaceProjects } from "../../nodes/workspace-projects";
 import { errorMessage, isAgentActiveForRemoval, type RemovingProjectTarget, type WorkspaceShellStore, workspaceUrl } from "./store";
 import type { LatestWorkspaceRefs } from "./useAgentWorkspaceActions";
-import { byData, focusWhenShown, shown } from "./useNodeWorkspaceHooks";
+import { byData, EDITOR_FIELDS, focusWhenShown, shown } from "./useNodeWorkspaceHooks";
 
 export function useTerminalPaneActions(params: {
 	client: NodesClient | null;
@@ -78,7 +78,6 @@ export function useTerminalPaneActions(params: {
 	editors: EditorStore | undefined;
 	editorFor: (node: string) => EditorStore;
 	peekEditor?: (node: string) => EditorStore | undefined;
-	hasDirty: boolean;
 	majorMode: MajorMode;
 	codeTermOpen: boolean;
 	codeDrawerTerminal: TerminalInfo | undefined;
@@ -95,7 +94,6 @@ export function useTerminalPaneActions(params: {
 	openCodeSidebar: (sidebar: "files" | "search" | "changes", saveMode?: boolean) => void;
 	archiveAgent: (node: string, agentId: string, archived: boolean) => Promise<void>;
 	cancelSpawningTab: (node: string, agentId: string) => void;
-	clearAgentUnread: (node: string, agentId: string) => void;
 	setPicked: Dispatch<SetStateAction<{ key: string; root: string } | undefined>>;
 	pushBrowserConsoleError: (rawMessage: string, source?: string, line?: number) => void;
 	nodeClient: () => NodesClient;
@@ -120,7 +118,6 @@ export function useTerminalPaneActions(params: {
 		editors,
 		editorFor,
 		peekEditor,
-		hasDirty,
 		majorMode,
 		codeTermOpen,
 		codeDrawerTerminal,
@@ -137,7 +134,6 @@ export function useTerminalPaneActions(params: {
 		openCodeSidebar,
 		archiveAgent,
 		cancelSpawningTab,
-		clearAgentUnread,
 		setPicked,
 		pushBrowserConsoleError,
 		nodeClient,
@@ -156,6 +152,10 @@ export function useTerminalPaneActions(params: {
 		[hub, navigate, placeFor, revealed, shell, terminalOf],
 	);
 
+	/** Archived chats that an alert opened: their tab stays, though an archived chat has none else. */
+	const keptArchived = useRef(new Set<string>());
+	const keepArchived = useCallback((node: string, agentId: string) => void keptArchived.current.add(agentInboxKey(node, agentId)), []);
+
 	// A pane or RPC agent named in the address (a link, a notification, a reload) shows once the node lists it.
 	useEffect(() => {
 		if (!nodeId || !routeTerminal || !railNodes.has(nodeId)) return;
@@ -169,7 +169,6 @@ export function useTerminalPaneActions(params: {
 			revealed.current = key;
 			const nodeWs = hub.get(nodeId);
 			nodeWs.revealAgent(nodeWs.placeOfAgent(routeAgentId) ?? placeFor(nodeId, agent), routeAgentId);
-			clearAgentUnread(nodeId, routeAgentId);
 			return;
 		}
 		if (!selected?.listed) return;
@@ -178,7 +177,7 @@ export function useTerminalPaneActions(params: {
 		revealed.current = key;
 		const nodeWs = hub.get(nodeId);
 		nodeWs.reveal(nodeWs.placeOf(routeTerminal) ?? placeFor(nodeId, terminal), routeTerminal);
-	}, [nodeId, routeTerminal, selected, railNodes, hub, placeFor, clearAgentUnread, revealed]);
+	}, [nodeId, routeTerminal, selected, railNodes, hub, placeFor, revealed]);
 
 	// Each listed node's terminals and RPC agents in its workspaces: gone ones leave, new ones get a tab in their place.
 	useEffect(() => {
@@ -197,7 +196,7 @@ export function useTerminalPaneActions(params: {
 			);
 			nodeWs.reconcileAgents(
 				(view.agents ?? [])
-					.filter((agent) => !agent.archived)
+					.filter((agent) => !agent.archived || keptArchived.current.has(agentInboxKey(view.info.id, agent.agentId)))
 					.map((agent) => ({
 						agentId: agent.agentId,
 						place: nodeWs.placeOfAgent(agent.agentId) ?? placeOfTerminal(rail.places, agent),
@@ -239,6 +238,7 @@ export function useTerminalPaneActions(params: {
 			const store = visibleHere.size > 0 ? editorFor(node) : (peekEditor ? peekEditor(node) : allOpen.size > 0 ? editorFor(node) : undefined);
 			if (!store) continue;
 			store.setFiles(files);
+			store.setWorkspaceKeys(new Set(allOpen.keys()));
 			store.setPinnedKeys(new Set(visibleHere.keys()));
 
 			for (const [key, tab] of visibleHere) {
@@ -266,18 +266,10 @@ export function useTerminalPaneActions(params: {
 					else nodeWs.opened(key);
 				});
 			}
-			for (const tab of store.getSnapshot().tabs) if (!allOpen.has(tab.key)) store.close(tab.key);
+			for (const tab of store.getSnapshot().tabs) if (!allOpen.has(tab.key) && !store.isHeld(tab.key)) store.close(tab.key);
 			pruneCodeEditorModels(node, new Set(store.getSnapshot().tabs.map((tab) => tab.key)));
 		}
 	}, [client, snapshot, hub, hubVersion, editorFor, peekEditor, ready?.info.id, place]);
-
-	// Unsaved edits on any open node ask before the page goes.
-	useEffect(() => {
-		if (!hasDirty) return;
-		const warn = (event: BeforeUnloadEvent) => event.preventDefault();
-		window.addEventListener("beforeunload", warn);
-		return () => window.removeEventListener("beforeunload", warn);
-	}, [hasDirty]);
 
 	// Focus asked for by the workspace (a revealed pane, a new terminal, a draft thread, a file opened from the explorer).
 	const focus = ws?.getSnapshot().focus;
@@ -291,8 +283,9 @@ export function useTerminalPaneActions(params: {
 		return focusWhenShown(
 			() =>
 				byData("data-tab-body", focus.tabId)?.querySelector("[data-composer-textarea]") ??
-				[...(byData("data-tab-body", focus.tabId)?.querySelectorAll(".monaco-editor textarea") ?? [])].filter(shown).at(-1),
-			() => byData("data-tab-id", focus.tabId)?.querySelector("[role='tab']"),
+				[...(byData("data-tab-body", focus.tabId)?.querySelectorAll(EDITOR_FIELDS) ?? [])].filter(shown).at(-1),
+			// Never away from somebody who is in the tab already.
+			() => (byData("data-tab-body", focus.tabId)?.contains(document.activeElement) ? undefined : byData("data-tab-id", focus.tabId)?.querySelector("[role='tab']")),
 		);
 		// Each request once, by its serial.
 	}, [focus?.serial]);
@@ -468,9 +461,30 @@ export function useTerminalPaneActions(params: {
 			nodeWs.update(targetPlace, (current) => closeTab(current, tabId, { forget: true }));
 			return;
 		}
-		const editor = tab.kind === "file" ? editorFor(node).tab(tabId) : undefined;
-		if (editor && isDirty(editor)) {
-			shell.setClosing({ node, place: targetPlace, tabId, name: editor.name });
+		const store = tab.kind === "file" ? editorFor(node) : undefined;
+		const editor = store?.tab(tabId);
+		const dirtySiblings = store && tab.kind === "file" ? store.dirtyHeldTabs(tabId) : [];
+		if ((editor && isDirty(editor)) || dirtySiblings.length > 0) {
+			const primary = editor && isDirty(editor) ? editor : dirtySiblings[0]!;
+			const ask = (target = primary) => shell.setClosing({ node, place: targetPlace, tabId, name: target.name });
+			// A document saves by itself, only not yet. What cannot be saved now is kept, and the workspace tells of it: there
+			// is a question only if this browser cannot keep it.
+			if (editor && isDirty(editor) && (editor.kind !== "file" || !editor.document)) return ask(editor);
+			const toSave = [...(editor && isDirty(editor) ? [tabId] : []), ...dirtySiblings.map((sibling) => sibling.key)];
+			void Promise.all(toSave.map((key) => store!.save(key))).then((results) => {
+				if (results.every((saved) => saved === "saved" || saved === "skipped")) {
+					const stillDirty = store!.tab(tabId);
+					if (!(stillDirty && isDirty(stillDirty)) && !store!.hasDirtyHeldTabs(tabId)) {
+						nodeWs.update(targetPlace, (current) => closeTab(current, tabId));
+						return;
+					}
+				}
+				const unkept = toSave
+					.map((key) => store!.tab(key))
+					.find((now) => now?.kind === "file" && isDirty(now) && (!now.document || now.document.unkept !== undefined));
+				if (unkept) return ask(unkept);
+				nodeWs.update(targetPlace, (current) => closeTab(current, tabId));
+			});
 			return;
 		}
 		nodeWs.update(targetPlace, (current) => closeTab(current, tabId, { forget: tab.kind === "draft" || tab.kind === "lsp-target" }));
@@ -486,7 +500,7 @@ export function useTerminalPaneActions(params: {
 						const current = ws.layout(place);
 						const group = groupOf(current, tabId);
 						const dirtyOther = group?.tabOrder.find(
-							(id) => id !== tabId && !current.tabs[id]?.pinned && editors?.tab(id) && isDirty(editors.tab(id)!),
+							(id) => id !== tabId && !current.tabs[id]?.pinned && editors && ((editors.tab(id) && isDirty(editors.tab(id)!)) || editors.hasDirtyHeldTabs(id)),
 						);
 						if (dirtyOther) return requestClose(ready.info.id, place, dirtyOther);
 						for (const id of group?.tabOrder ?? []) {
@@ -854,6 +868,7 @@ export function useTerminalPaneActions(params: {
 	);
 
 	return {
+		keepArchived,
 		showPane,
 		openEditor,
 		openChange,

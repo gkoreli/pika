@@ -190,6 +190,8 @@ describe("search page", () => {
 			await waitFor(() => expect(document.querySelector("[data-ledger-row][data-seq='2'][data-kind='shell'][data-highlighted]")).toBeTruthy(), firstRender);
 			const row = document.querySelector<HTMLElement>("[data-ledger-row][data-highlighted]")!;
 			expect(row.getAttribute("aria-selected")).toBe("true");
+			// What was found is blue; amber waits for somebody.
+			expect(row.className).toContain("bg-blue-soft");
 			expect(row.textContent).toContain("grep -rn base src");
 			expect(document.querySelector("[data-inspector]")?.textContent).toContain("grep -rn base src");
 		}

@@ -9,7 +9,8 @@ import {
 	type ReactNode,
 	type WheelEvent,
 } from "react";
-import { Icon } from "../../components/icons";
+import { PlainInput } from "../../components/PlainField";
+import { Icon, uiIcon } from "../../components/icons";
 import { BUTTON, Callout, cx, Pill } from "../../components/ui";
 import type { NodeChannel } from "../channel";
 import { sanitize, type BrowserInputEvent, type BrowserInspectResult, type ControlMode } from "../contract";
@@ -477,8 +478,8 @@ export function BrowserTab({
 	return (
 		<div className="flex min-h-0 min-w-0 flex-1 flex-col bg-page text-ink" data-browser-tab={agentId} data-control-mode={mode}>
 			{!hideToolbar && (
-				<header className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line bg-sidebar/70 px-3 py-1.5 text-[12px]">
-					<Icon name="globe" size={14} className="shrink-0 text-muted" />
+				<header className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line bg-sidebar/70 px-3 py-1.5 text-meta">
+					<Icon name="globe" {...uiIcon(14)} className="shrink-0 text-muted" />
 					<span className="max-w-[180px] truncate font-medium" title={title || url || "Browser"}>
 						{title || "Agent Browser"}
 					</span>
@@ -497,7 +498,7 @@ export function BrowserTab({
 							type="button"
 							disabled={!interactive}
 							onClick={() => navigateUrl("back")}
-							className={cx(BUTTON.quiet, "h-6 px-1.5 text-[11px]")}
+							className={cx(BUTTON.quiet, "h-6 px-1.5 text-meta")}
 							aria-label="Back"
 						>
 							<NavSvg>
@@ -508,7 +509,7 @@ export function BrowserTab({
 							type="button"
 							disabled={!interactive}
 							onClick={() => navigateUrl("forward")}
-							className={cx(BUTTON.quiet, "h-6 px-1.5 text-[11px]")}
+							className={cx(BUTTON.quiet, "h-6 px-1.5 text-meta")}
 							aria-label="Forward"
 						>
 							<NavSvg>
@@ -519,7 +520,7 @@ export function BrowserTab({
 							type="button"
 							disabled={!interactive}
 							onClick={() => navigateUrl("reload")}
-							className={cx(BUTTON.quiet, "h-6 px-1.5 text-[11px]")}
+							className={cx(BUTTON.quiet, "h-6 px-1.5 text-meta")}
 							aria-label="Reload"
 						>
 							<NavSvg>
@@ -527,14 +528,14 @@ export function BrowserTab({
 								<path d="M21 3v5h-5" />
 							</NavSvg>
 						</button>
-						<input
+						<PlainInput
 							type="url"
 							value={urlDraft || url}
 							readOnly={!interactive}
 							onChange={(event) => setUrlDraft(event.target.value)}
 							placeholder="about:blank"
 							aria-label="Browser URL"
-							className="h-6 min-w-0 flex-1 rounded-[3px] border border-line bg-page px-2 font-mono text-[11.5px] text-ink outline-none focus:border-accent"
+							className="h-6 min-w-0 flex-1 rounded-xs border border-line bg-page px-2 font-mono text-meta text-ink outline-none focus:border-blue-glyph"
 							data-browser-url=""
 						/>
 					</form>
@@ -545,7 +546,7 @@ export function BrowserTab({
 									type="button"
 									disabled={!channel || busy}
 									onClick={() => void setControl("interactive", false)}
-									className={cx(BUTTON.secondary, "h-7 px-2 text-[12px]")}
+									className={cx(BUTTON.secondary, "h-7 px-2 text-ui")}
 									data-browser-take-control=""
 								>
 									Take Control
@@ -554,7 +555,7 @@ export function BrowserTab({
 									type="button"
 									disabled={!channel || busy}
 									onClick={() => void setControl("interactive", true)}
-									className={cx(BUTTON.primary, "h-7 px-2 text-[12px]")}
+									className={cx(BUTTON.primary, "h-7 px-2 text-ui")}
 									title={agentRunning ? "Pause active agent turn and acquire Human Browser Lease" : "Pause run and take control"}
 									data-browser-pause-take-control=""
 								>
@@ -566,7 +567,7 @@ export function BrowserTab({
 								type="button"
 								disabled={!channel || busy}
 								onClick={() => void setControl("view_only", false)}
-								className={cx(BUTTON.primary, "h-7 px-2 text-[12px]")}
+								className={cx(BUTTON.primary, "h-7 px-2 text-ui")}
 								data-browser-hand-back=""
 							>
 								Hand Back to Agent
@@ -577,13 +578,13 @@ export function BrowserTab({
 			)}
 
 			{interactive && !hideToolbar && (
-				<div className="shrink-0 border-b border-yellow-glyph/30 bg-yellow-glyph/10 px-3 py-1 text-[11.5px] text-ink" data-browser-lease-banner="">
+				<div className="shrink-0 border-b border-yellow-glyph/30 bg-yellow-glyph/10 px-3 py-1 text-meta text-ink" data-browser-lease-banner="">
 					Human Browser Lease active: all agent_browser observation and mutations are paused so credentials and 2FA codes stay out of transcripts.
 				</div>
 			)}
 
 			{!interactive && leaseActive && leaseHolder && (
-				<div className="shrink-0 border-b border-line bg-soft px-3 py-1 text-[11.5px] text-muted">
+				<div className="shrink-0 border-b border-line bg-soft px-3 py-1 text-meta text-muted">
 					Interactive lease currently held by {leaseHolder}.
 				</div>
 			)}
@@ -616,7 +617,7 @@ export function BrowserTab({
 							ref={imgRef}
 							src={`data:${frame.mimeType};base64,${frame.data}`}
 							alt={title ? `Browser view: ${title}` : "Agent browser screencast"}
-							className="max-h-full max-w-full rounded-[4px] border border-line bg-page shadow-sm select-none"
+							className="max-h-full max-w-full rounded-xs border border-line bg-page shadow-sm select-none"
 							draggable={false}
 							data-browser-frame={frame.seq}
 						/>
@@ -630,7 +631,7 @@ export function BrowserTab({
 					</div>
 				) : (
 					<>
-						<div className="text-center text-[13px] text-muted" data-browser-waiting="">
+						<div className="text-center text-ui text-muted" data-browser-waiting="">
 							{!channel
 								? `Connect to ${nodeName} to view the agent browser.`
 								: attached

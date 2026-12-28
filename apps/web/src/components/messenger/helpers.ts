@@ -42,7 +42,7 @@ export function formatError(cause: unknown): string {
 export const STATE_WORD: Record<PeerState, string> = { busy: "Busy", idle: "Idle", offline: "Offline" };
 
 export const FIELD =
-	"mt-1 block h-7 w-full rounded-[6px] border border-line-strong bg-raised px-2.5 text-[13px] text-ink outline-none placeholder:text-subtle focus-visible:border-accent";
+	"mt-1 block h-7 w-full rounded-sm border border-line-strong bg-raised px-2.5 text-ui text-ink outline-none placeholder:text-subtle focus:border-blue-glyph";
 
 export function senderName(sender: RelaySender): string {
 	return sender.kind === "web" ? "You" : relayName(sender);

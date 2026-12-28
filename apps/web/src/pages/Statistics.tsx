@@ -341,14 +341,14 @@ function UsageChart({ daily, split, onSplit, report, series }: { daily: UsageDay
 	return (
 		<section aria-labelledby="usage-chart-title" className="min-w-0" data-usage-chart="">
 			<div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
-				<h2 id="usage-chart-title" className="text-[16px] font-semibold">Usage over time</h2>
+				<h2 id="usage-chart-title" className="text-heading font-semibold">Usage over time</h2>
 				<div className="flex flex-wrap items-center gap-2">
 					<Segmented size="sm" label="Chart metric" value={metric} options={METRICS} onChange={setMetric} />
 					<Segmented size="sm" label="Split" value={split} options={SPLITS} onChange={onSplit} />
 				</div>
 			</div>
 			<div className="mt-11 grid grid-cols-[auto_minmax(0,1fr)] gap-x-2.5">
-				<div className="tnum relative w-11 text-right text-[11px] leading-none text-muted" aria-hidden="true">
+				<div className="tnum relative w-11 text-right text-meta leading-none text-muted" aria-hidden="true">
 					{ticks.map((tick) => (
 						<span key={tick} className="absolute right-0 translate-y-1/2" style={{ bottom: `${height(tick)}%` }}>
 							{tickText(tick)}
@@ -363,7 +363,7 @@ function UsageChart({ daily, split, onSplit, report, series }: { daily: UsageDay
 						<>
 							<span className="pointer-events-none absolute -top-2 z-[2] w-px -translate-x-1/2 bg-accent/55" style={{ left: `${at(selected)}%`, bottom: `${height(active.value)}%` }} aria-hidden="true" />
 							<span
-								className="pointer-events-none absolute bottom-[calc(100%+8px)] z-[2] flex items-baseline gap-2 rounded-sm border border-line-strong bg-raised px-2 py-1 text-[12px] leading-4 whitespace-nowrap text-ink shadow-xs"
+								className="pointer-events-none absolute bottom-[calc(100%+8px)] z-[2] flex items-baseline gap-2 rounded-sm border border-line-strong bg-raised px-2 py-1 text-meta whitespace-nowrap text-ink shadow-xs"
 								style={hang(at(selected), 12)}
 								aria-live="polite"
 								aria-atomic="true"
@@ -378,7 +378,7 @@ function UsageChart({ daily, split, onSplit, report, series }: { daily: UsageDay
 						<div
 							id={cardId}
 							role="tooltip"
-							className="pointer-events-none absolute top-2 z-[3] max-w-full rounded-md border border-line-strong bg-raised px-3 py-2 text-[12px] leading-[1.45] shadow-float"
+							className="pointer-events-none absolute top-2 z-[3] max-w-full rounded-md border border-line-strong bg-raised px-3 py-2 text-meta shadow-float"
 							// Beside the pin, toward the wider side of the plot, and never past its edges.
 							style={{
 								width: CARD_WIDTH,
@@ -447,7 +447,7 @@ function UsageChart({ daily, split, onSplit, report, series }: { daily: UsageDay
 					</div>
 				</div>
 				<span />
-				<div className="relative h-6 text-[11px] text-subtle" aria-hidden="true">
+				<div className="relative h-6 text-meta text-subtle" aria-hidden="true">
 					{dates.map((tick, n) => (
 						<span key={tick.index} className={cx("absolute top-0 flex flex-col", (dates.length - 1 - n) % 2 === 1 && dates.length > 5 && "max-sm:hidden")} style={hang(at(tick.index), 4)}>
 							<span className={cx("h-1.5 w-px bg-line-strong", at(tick.index) < 4 ? "self-start ml-[6px]" : at(tick.index) > 96 ? "self-end mr-[6px]" : "self-center")} />
@@ -457,7 +457,7 @@ function UsageChart({ daily, split, onSplit, report, series }: { daily: UsageDay
 				</div>
 			</div>
 			{layers.length > 0 && activeParts && (
-				<ul className="mt-3 flex flex-wrap gap-x-5 gap-y-1.5 text-[12px]" aria-label={active ? `${label(active)} by ${byType ? "token type" : split}` : "Layers"} data-chart-legend="">
+				<ul className="mt-3 flex flex-wrap gap-x-5 gap-y-1.5 text-meta" aria-label={active ? `${label(active)} by ${byType ? "token type" : split}` : "Layers"} data-chart-legend="">
 					{layers.map((s, k) => (
 						<li key={s.id} className={cx("flex min-w-0 items-center gap-1.5 transition-opacity duration-150", activeParts && !activeParts[k] && "opacity-45")} data-legend={s.label}>
 							<span className={SWATCH} style={{ background: s.fill }} aria-hidden="true" />
@@ -477,12 +477,12 @@ function UsageChart({ daily, split, onSplit, report, series }: { daily: UsageDay
 function Figure({ kpi, label, value, sub, detail, title }: { kpi: string; label: string; value: ReactNode; sub?: ReactNode; detail?: ReactNode; title?: string }) {
 	return (
 		<div className="grid min-w-0 content-start border-line px-5 py-4" data-kpi={kpi} title={title}>
-			<dt className="row-start-1 text-[12px] leading-none font-medium text-muted">{label}</dt>
+			<dt className="row-start-1 text-meta leading-none font-medium text-muted">{label}</dt>
 			<dd className="row-start-2 mt-2 flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1">
-				<span className="tnum text-[24px] leading-none font-semibold tracking-[-0.02em] text-ink" data-kpi-value="">{value}</span>
-				{sub && <span className="tnum text-[12px] leading-none whitespace-nowrap">{sub}</span>}
+				<span className="tnum text-title leading-none font-semibold text-ink" data-kpi-value="">{value}</span>
+				{sub && <span className="tnum text-meta leading-none whitespace-nowrap">{sub}</span>}
 			</dd>
-			<dd className="tnum row-start-3 mt-1.5 min-h-[1em] text-[12px] leading-none text-subtle" aria-hidden={detail ? undefined : true}>{detail}</dd>
+			<dd className="tnum row-start-3 mt-1.5 min-h-[1em] text-meta leading-none text-subtle" aria-hidden={detail ? undefined : true}>{detail}</dd>
 		</div>
 	);
 }
@@ -626,15 +626,15 @@ export function StatisticsPage() {
 					<div className="min-w-0">
 						<PageTitle>Statistics</PageTitle>
 						{view === "usage" ? (
-							<p className="tnum mt-1.5 text-[13px] text-muted" data-usage-range="">
+							<p className="tnum mt-1.5 text-talk text-muted" data-usage-range="">
 								{data ? `${formatDateRange(data.from, data.to)} · ${plural(data.daily.length, "UTC day")}` : "Dates are UTC days"}
 							</p>
 						) : view === "system" ? (
-							<p className="mt-1.5 text-[13px] text-muted">
+							<p className="mt-1.5 text-talk text-muted">
 								Owner-only DO SQLite runway, R2 efficiency, QueryTag hot paths, WebSocket &amp; WebRTC accounting, and gross USD estimates.
 							</p>
 						) : (
-							<p className="mt-1.5 text-[13px] text-muted">
+							<p className="mt-1.5 text-talk text-muted">
 								Owner-only public gallery and trajectory traffic over the last 30 UTC days.
 							</p>
 						)}
@@ -686,12 +686,12 @@ export function StatisticsPage() {
 							report={usage.data}
 							order={order.isError ? [] : order.data}
 							scope={
-								<div className="mt-5 flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-line pt-3 text-[13px]" data-usage-scope="">
+								<div className="mt-5 flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-line pt-3 text-ui" data-usage-scope="">
 									<label className="flex cursor-pointer items-center gap-2 font-medium">
 										<input type="checkbox" checked={exclude} onChange={(event) => change("excludeUnpublished", event.target.checked ? "true" : undefined)} className="size-3.5 accent-accent" />
 										Exclude unpublished trajectories
 									</label>
-									<span className="text-[12.5px] text-muted">
+									<span className="text-meta text-muted">
 										{exclude ? "Showing published, visible trajectories only." : "Includes unpublished and hidden trajectories. Only aggregate usage is public; their contents stay private."}
 									</span>
 								</div>

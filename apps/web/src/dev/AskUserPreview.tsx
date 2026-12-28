@@ -304,10 +304,10 @@ export function AskUserPreview() {
 		<div className="flex min-h-0 flex-1 flex-col bg-page text-ink" data-ask-user-preview="">
 			<div className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-line px-5">
 				<div className="flex min-w-0 items-center gap-3">
-					<h1 className="truncate text-[14px] font-semibold tracking-[-0.01em] text-ink">
-						Interactive Agent Questions <span className="font-mono text-[12px] font-normal text-muted">ask_user</span>
+					<h1 className="truncate text-ui font-semibold text-ink">
+						Interactive Agent Questions <span className="font-mono text-meta font-normal text-muted">ask_user</span>
 					</h1>
-					<span className="hidden items-center gap-2 text-[11px] text-subtle md:inline-flex">
+					<span className="hidden items-center gap-2 text-meta text-subtle md:inline-flex">
 						<span className="inline-flex items-center gap-1">
 							<Keycap token="1–9" tone="ghost" />
 							<span>select</span>
@@ -335,9 +335,9 @@ export function AskUserPreview() {
 					type="button"
 					onClick={resetAll}
 					data-ask-preview-reset=""
-					className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-[6px] bg-soft px-2.5 text-[12px] font-medium text-ink transition-colors hover:bg-hover"
+					className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-sm bg-soft px-2.5 text-meta font-medium text-ink transition-colors hover:bg-hover"
 				>
-					<Icon name="refresh" size={12} />
+					<Icon name="refresh" size={14} />
 					<span>Reset cards</span>
 				</button>
 			</div>
@@ -346,8 +346,8 @@ export function AskUserPreview() {
 				<div className="mx-auto max-w-[740px] space-y-6">
 					<section className="space-y-2">
 						<div className="flex items-baseline justify-between gap-2">
-							<h2 className="text-[13px] font-semibold text-ink">1 · Multi-Question Decision Card</h2>
-							<span className="text-[11px] text-subtle">Single-select · Multi-select · Optional free text · Built-in Other</span>
+							<h2 className="text-ui font-semibold text-ink">1 · Multi-Question Decision Card</h2>
+							<span className="text-meta text-subtle">Single-select · Multi-select · Optional free text · Built-in Other</span>
 						</div>
 						<ApprovalCard
 							key={`multi-${resetSeq}`}
@@ -360,8 +360,8 @@ export function AskUserPreview() {
 
 					<section className="space-y-2">
 						<div className="flex items-baseline justify-between gap-2">
-							<h2 className="text-[13px] font-semibold text-ink">2 · Single-Question Quick Choice</h2>
-							<span className="text-[11px] text-subtle">Zero tab bar chrome · Recommended badge</span>
+							<h2 className="text-ui font-semibold text-ink">2 · Single-Question Quick Choice</h2>
+							<span className="text-meta text-subtle">Zero tab bar chrome · Recommended badge</span>
 						</div>
 						<ApprovalCard
 							key={`single-${resetSeq}`}
@@ -373,12 +373,12 @@ export function AskUserPreview() {
 					</section>
 
 					{lastPayload && (
-						<section className="overflow-hidden rounded-[6px] border border-line bg-code/65" data-ask-preview-payload="">
-							<div className="flex items-center justify-between border-b border-line px-3 py-1.5 font-mono text-[11px] text-subtle">
+						<section className="overflow-hidden rounded-sm border border-line bg-code/65" data-ask-preview-payload="">
+							<div className="flex items-center justify-between border-b border-line px-3 py-1.5 font-mono text-meta text-subtle">
 								<span>Last AgentUIResponse → {lastPayload.requestId}</span>
 								<span className="text-green">E2E payload</span>
 							</div>
-							<pre className="m-0 overflow-x-auto px-3 py-2 font-mono text-[12px] leading-[1.5] text-ink">
+							<pre className="m-0 overflow-x-auto px-3 py-2 font-mono text-meta text-ink">
 								{JSON.stringify(lastPayload.response, null, 2)}
 							</pre>
 						</section>
@@ -386,20 +386,20 @@ export function AskUserPreview() {
 
 					<section className="space-y-2">
 						<div className="flex items-baseline justify-between gap-2">
-							<h2 className="text-[13px] font-semibold text-ink">
-								3 · Worklog <code className="font-mono text-[12px] font-normal text-muted">ask_user</code> Tool Record
+							<h2 className="text-ui font-semibold text-ink">
+								3 · Worklog <code className="font-mono text-meta font-normal text-muted">ask_user</code> Tool Record
 							</h2>
-							<span className="text-[11px] text-subtle">Expand the Asked row to inspect recorded Q&A</span>
+							<span className="text-meta text-subtle">Expand the Asked row to inspect recorded Q&A</span>
 						</div>
-						<div className="rounded-[6px] border border-line bg-page px-4 py-3">
+						<div className="rounded-sm border border-line bg-page px-4 py-3">
 							<WorklogGroupView block={SAMPLE_ASK_WORKLOG} layout="grouped" defaultExpanded />
 						</div>
 					</section>
 
 					<section className="space-y-3">
 						<div className="flex items-baseline justify-between gap-2">
-							<h2 className="text-[13px] font-semibold text-ink">4 · Unified Graphite Diff Review, Findings & Approval Cards</h2>
-							<span className="text-[11px] text-subtle">Same 3-surface Graphite card chrome + seamless @pierre/diffs</span>
+							<h2 className="text-ui font-semibold text-ink">4 · Unified Graphite Diff Review, Findings & Approval Cards</h2>
+							<span className="text-meta text-subtle">Same 3-surface Graphite card chrome + seamless @pierre/diffs</span>
 						</div>
 						<ApprovalCard
 							key={`diff-${resetSeq}`}

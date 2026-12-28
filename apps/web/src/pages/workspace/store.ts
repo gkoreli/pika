@@ -14,7 +14,7 @@ import { type AgentTab, closeTab, tabOfAgent } from "../../nodes/workspace/model
 import type { RailWorktree } from "../../nodes/workspace/places";
 import { type NodeWorkspaces, OTHER } from "../../nodes/workspace/store";
 
-export type WorkspaceRouteView = "workspace" | "active" | "chatrooms" | "cloud";
+export type WorkspaceRouteView = "workspace" | "active" | "chatrooms" | "cloud" | "documents";
 
 export interface KillingTarget {
 	node: string;
@@ -41,8 +41,12 @@ export interface RemovingProjectTarget {
 	agents: ReadonlyArray<{ node: string; agent: AgentInfo }>;
 }
 
+export type PhoneSheet = "sidebar" | "agent" | null;
+
 export interface WorkspaceShellSnapshot {
 	readonly layout: NodesLayout;
+	/** Ephemeral full-screen overlay open below 640 px; never persisted to desktop layout. */
+	readonly phoneSheet: PhoneSheet;
 	readonly domain: ShellDomain;
 	readonly pikaSection: PikaArchiveSection;
 	readonly machineOverviewNodeId: string | null;
@@ -98,13 +102,16 @@ export class WorkspaceShellStore {
 					? "fleet"
 					: initial.routeView === "cloud"
 						? "conversations"
-						: initial.hasNodeTarget
-							? "agents"
-							: (initial.defaultDomain ?? layout.domain);
+						: initial.routeView === "documents"
+							? "documents"
+							: initial.hasNodeTarget
+								? "agents"
+								: (initial.defaultDomain ?? layout.domain);
 		const pikaSection: PikaArchiveSection = "sessions";
 
 		this.store = createStore<WorkspaceShellSnapshot>()(() => ({
 			layout,
+			phoneSheet: null,
 			domain,
 			pikaSection,
 			machineOverviewNodeId: null,
@@ -170,9 +177,11 @@ export class WorkspaceShellStore {
 		this.patch({ ...(changed ? { layout: next } : {}), ...(clearMachine ? { machineOverviewNodeId: null } : {}) });
 	};
 
+	setPhoneSheet = (phoneSheet: PhoneSheet): void => this.patch({ phoneSheet });
+
 	setDomain = (domain: ShellDomain): void =>
-		this.patch({ domain, ...(domain !== "agents" ? { machineOverviewNodeId: null } : {}) });
-	setPikaSection = (pikaSection: PikaArchiveSection): void => this.patch({ pikaSection });
+		this.patch({ domain, phoneSheet: null, ...(domain !== "agents" ? { machineOverviewNodeId: null } : {}) });
+	setPikaSection = (pikaSection: PikaArchiveSection): void => this.patch({ pikaSection, phoneSheet: null });
 	setMachineOverviewNodeId = (machineOverviewNodeId: string | null): void => this.patch({ machineOverviewNodeId });
 
 	setQuickOpen = (quickOpen: boolean): void => this.patch({ quickOpen });
@@ -185,7 +194,7 @@ export class WorkspaceShellStore {
 	setClosing = (closing: ClosingTarget | null): void => this.patch({ closing });
 	setAddingCheckout = (addingCheckout: string | null): void => this.patch({ addingCheckout });
 	setCloningCheckout = (cloningCheckout: string | null): void => this.patch({ cloningCheckout });
-	setAddNodeOpen = (addNodeOpen: boolean): void => this.patch({ addNodeOpen });
+	setAddNodeOpen = (addNodeOpen: boolean): void => this.patch({ addNodeOpen, ...(addNodeOpen ? { phoneSheet: null } : {}) });
 	setCreatingWorktree = (creatingWorktree: { node: string; checkoutId: string } | null): void => this.patch({ creatingWorktree });
 	setRemovingWorktree = (removingWorktree: RemovingWorktreeTarget | null): void => this.patch({ removingWorktree });
 	setRemovingProject = (removingProject: RemovingProjectTarget | null): void => this.patch({ removingProject });
@@ -193,17 +202,17 @@ export class WorkspaceShellStore {
 	setSpawningAgent = (spawningAgent: { node: string; place: string } | null): void => this.patch({ spawningAgent });
 	setDeletingAgent = (deletingAgent: { node: string; agent: AgentInfo } | null): void => this.patch({ deletingAgent });
 	setRepairing = (repairing: string | null): void => this.patch({ repairing });
-	setCreatingWorkspace = (creatingWorkspace: boolean): void => this.patch({ creatingWorkspace });
+	setCreatingWorkspace = (creatingWorkspace: boolean): void => this.patch({ creatingWorkspace, ...(creatingWorkspace ? { phoneSheet: null } : {}) });
 	setRenamingWorkspace = (renamingWorkspace: WorkspaceSummary | null): void => this.patch({ renamingWorkspace });
 	setDeletingWorkspace = (deletingWorkspace: WorkspaceSummary | null): void => this.patch({ deletingWorkspace });
 	setNotice = (notice: UndoNotice | null): void => this.patch({ notice });
 
 	openClientSettings = (section: ClientSettingsSection = "general", directNodeId?: string): void => {
-		this.patch({ settingsDirectNodeId: directNodeId, clientSettingsSection: section });
+		this.patch({ settingsDirectNodeId: directNodeId, clientSettingsSection: section, phoneSheet: null });
 	};
 
 	closeClientSettings = (): void => {
-		this.patch({ clientSettingsSection: null, settingsDirectNodeId: undefined });
+		this.patch({ clientSettingsSection: null, settingsDirectNodeId: undefined, phoneSheet: null });
 	};
 
 	toggleClientSettings = (section: ClientSettingsSection = "general"): void => {
@@ -255,7 +264,16 @@ export const workspaceUrl = (node: string, target?: string): string =>
 export const cloudConversationWorkspaceUrl = (conversationId?: string): string =>
 	conversationId ? `/workspace/cloud/${encodeURIComponent(conversationId)}` : "/workspace/cloud";
 
+export const documentWorkspaceUrl = (documentId?: string): string =>
+	documentId ? `/workspace/documents/${encodeURIComponent(documentId)}` : "/workspace/documents";
+
+/** The page of the machine, which lists its agents. */
+export const machineWorkspaceUrl = (node: string): string => `${workspaceUrl(node)}?machine=1`;
+
 export const agentWorkspaceUrl = (node: string, agentId: string): string => workspaceUrl(node, `agent:${encodeURIComponent(agentId)}`);
+
+/** The thread of an agent as an alert opens it (`useAlertLinks`): from every place of the app, or with word that it is gone. */
+export const agentAlertUrl = (node: string, agentId: string): string => `${agentWorkspaceUrl(node, agentId)}?alert=1`;
 
 export const isAgentRunning = (runState: AgentInfo["runState"] | undefined): boolean =>
 	runState === "running" || runState === "waiting_approval" || runState === "queued";
@@ -291,13 +309,14 @@ export function optionalModelFields(params: {
 	};
 }
 
-export function buildFastSpawnFields(message: string, options?: { images?: AgentImage[] }) {
+export function buildFastSpawnFields(message: string, options?: { images?: AgentImage[]; messageId?: string }) {
 	return {
 		autoAttach: true,
 		deferHydration: true,
 		initialPrompt: {
 			message,
 			...(options?.images && options.images.length > 0 ? { images: options.images } : {}),
+			...(options?.messageId ? { messageId: options.messageId } : {}),
 		},
 	};
 }
@@ -310,6 +329,7 @@ export async function runPostSpawnBootstrap(
 	options: {
 		message: string;
 		images?: AgentImage[];
+		messageId?: string;
 		initialPromptId: string | undefined;
 		attach: boolean;
 		onError?: (error: unknown) => void;
@@ -328,6 +348,7 @@ export async function runPostSpawnBootstrap(
 					type: "prompt",
 					message: options.message,
 					...(options.images && options.images.length > 0 ? { images: options.images } : {}),
+					...(options.messageId ? { messageId: options.messageId } : {}),
 				},
 				{ ...(options.initialPromptId ? { optimisticPromptId: options.initialPromptId } : {}), bypassBootstrapQueue: true },
 			);

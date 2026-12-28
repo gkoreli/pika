@@ -96,7 +96,7 @@ function scopeCountLabel(scope: MemoryScopeSummary): string {
 function ArchivalPill({ tier }: { tier: MemoryTier | undefined }) {
 	if (noteTier(tier) !== "archival") return null;
 	return (
-		<Pill tone="yellow" title="Archival note: searchable, not pinned in the prompt index">
+		<Pill title="Archival note: searchable, not pinned in the prompt index">
 			archival
 		</Pill>
 	);
@@ -129,9 +129,7 @@ const PROVENANCE: Record<MemoryProvenance, string> = {
 function Provenance({ value }: { value: MemoryProvenance }) {
 	return (
 		<span data-provenance={value}>
-			<Pill tone={value === "dream" ? "yellow" : "neutral"} title={PROVENANCE[value]}>
-				{value}
-			</Pill>
+			<Pill title={PROVENANCE[value]}>{value}</Pill>
 		</span>
 	);
 }
@@ -140,7 +138,7 @@ function Provenance({ value }: { value: MemoryProvenance }) {
 function Sources({ sources }: { sources: MemorySource[] | undefined }) {
 	if (!sources?.length) return null;
 	return (
-		<div className="flex min-w-0 flex-wrap items-baseline gap-x-2 text-[12px] text-muted">
+		<div className="flex min-w-0 flex-wrap items-baseline gap-x-2 text-meta text-muted">
 			<span>Sources</span>
 			<ul aria-label="Sources" className="contents">
 				{sources.map((source) => (
@@ -157,8 +155,8 @@ function Sources({ sources }: { sources: MemorySource[] | undefined }) {
 
 /** Note text as written: plain text with its line breaks, never markup. */
 function Body({ text }: { text: string }) {
-	if (!text) return <div className="text-[13px] text-muted">No body</div>;
-	return <div className="text-[13.5px] leading-[1.55] break-words whitespace-pre-wrap">{text}</div>;
+	if (!text) return <div className="text-ui text-muted">No body</div>;
+	return <div className="text-talk break-words whitespace-pre-wrap">{text}</div>;
 }
 
 function ScopeRow({ scope, selected }: { scope: MemoryScopeSummary; selected: boolean }) {
@@ -169,7 +167,7 @@ function ScopeRow({ scope, selected }: { scope: MemoryScopeSummary; selected: bo
 			aria-current={selected ? "true" : undefined}
 			title={scope.key}
 			className={cx(
-				"relative block rounded-sm px-2.5 py-2 text-[13px] leading-5 transition-colors duration-100",
+				"relative block rounded-sm px-2.5 py-2 text-ui transition-colors duration-100",
 				selected
 					? "bg-accent-soft text-ink before:absolute before:inset-y-1.5 before:left-0 before:w-[2px] before:rounded-full before:bg-accent"
 					: "text-ink hover:bg-hover",
@@ -177,16 +175,16 @@ function ScopeRow({ scope, selected }: { scope: MemoryScopeSummary; selected: bo
 			data-memory-scope={scope.key}
 		>
 			<span className="flex min-w-0 items-center gap-2">
-				<span className={cx("min-w-0 flex-1 truncate text-[13px]", selected ? "font-semibold" : "font-medium")}>{scopeName(scope)}</span>
+				<span className={cx("min-w-0 flex-1 truncate text-ui", selected ? "font-semibold" : "font-medium")}>{scopeName(scope)}</span>
 				<Pill>{scope.kind}</Pill>
 			</span>
-			<span className="flex min-w-0 items-center gap-x-3 text-[12px] text-muted">
+			<span className="flex min-w-0 items-center gap-x-3 text-meta text-muted">
 				<span className="tnum">{scopeCountLabel(scope)}</span>
 				<span className="ml-auto text-subtle">{scope.updatedAt ? <When at={scope.updatedAt} /> : "never updated"}</span>
 			</span>
 			{budget && (
 				<span
-					className="mt-1.5 flex items-center gap-2 text-[11px]"
+					className="mt-1.5 flex items-center gap-2 text-meta"
 					data-scope-budget=""
 					data-budget-state={budget.state}
 					title={`Pinned index: ${budget.summary}`}
@@ -205,8 +203,8 @@ function RevisionRow({ revision }: { revision: MemoryRevision }) {
 	const tier = noteTier(revision.tier);
 	return (
 		<li className="border-b border-line py-1.5 last:border-b-0" data-revision={revision.revision} data-action={revision.action} data-tier={tier}>
-			<div className="flex min-w-0 flex-wrap items-center gap-2 text-[12px] text-muted">
-				<Pill tone={revision.action === "forget" ? "red" : revision.action === "revert" ? "yellow" : "neutral"}>{revision.action}</Pill>
+			<div className="flex min-w-0 flex-wrap items-center gap-2 text-meta text-muted">
+				<Pill tone={revision.action === "forget" ? "red" : "neutral"}>{revision.action}</Pill>
 				<span className="tnum">Revision {revision.revision}</span>
 				<When at={revision.at} />
 				<Pill>{revision.category}</Pill>
@@ -221,12 +219,12 @@ function RevisionRow({ revision }: { revision: MemoryRevision }) {
 					<SessionLink id={revision.sessionId} />
 				</span>
 			</div>
-			<div className="mt-1 text-[13.5px] font-medium">{revision.title}</div>
-			<div className="text-[13px] text-muted">{revision.hook}</div>
+			<div className="mt-1 text-ui font-medium">{revision.title}</div>
+			<div className="text-ui text-muted">{revision.hook}</div>
 			<div className="mt-1">
 				<Body text={revision.body} />
 			</div>
-			{revision.reason && <div className="mt-1 text-[12.5px] text-muted">Reason: {revision.reason}</div>}
+			{revision.reason && <div className="mt-1 text-meta text-muted">Reason: {revision.reason}</div>}
 			<div className="mt-1">
 				<Sources sources={revision.sources} />
 			</div>
@@ -240,7 +238,7 @@ function NoteHistory({ id }: { id: string }) {
 	const revisions = useQuery({ queryKey: ["memory-revisions", id], queryFn: () => api.memoryRevisions(id) });
 	if (revisions.isPending) return <SkeletonLines lines={2} />;
 	if (revisions.isError) return <ErrorState error={revisions.error} onRetry={() => void revisions.refetch()} />;
-	if (revisions.data.revisions.length === 0) return <div className="py-1 text-[13px] text-muted">No revisions</div>;
+	if (revisions.data.revisions.length === 0) return <div className="py-1 text-ui text-muted">No revisions</div>;
 	return (
 		<ol aria-label="Revisions" data-revisions={id}>
 			{revisions.data.revisions.map((revision) => (
@@ -257,16 +255,16 @@ function NoteRow({ note }: { note: MemoryNote }) {
 			<div className="flex min-w-0 flex-wrap items-center gap-2">
 				<Pill>{note.category}</Pill>
 				<ArchivalPill tier={note.tier} />
-				<h3 id={`memory-note-${note.id}`} className="min-w-0 flex-1 text-[14.5px] font-semibold break-words">
+				<h3 id={`memory-note-${note.id}`} className="min-w-0 flex-1 text-read font-semibold break-words">
 					{note.title}
 				</h3>
-				<span className="mono shrink-0 text-[11.5px] text-muted">{note.id}</span>
+				<span className="mono shrink-0 text-meta text-muted">{note.id}</span>
 			</div>
-			<div className="mt-0.5 text-[13.5px] text-muted">{note.hook}</div>
+			<div className="mt-0.5 text-ui text-muted">{note.hook}</div>
 			<div className="mt-2">
 				<Body text={note.body} />
 			</div>
-			<div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[12px] text-muted">
+			<div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-meta text-muted">
 				<Provenance value={note.provenance} />
 				<span className="tnum">Revision {note.revision}</span>
 				<span>
@@ -277,7 +275,7 @@ function NoteRow({ note }: { note: MemoryNote }) {
 			<div className="mt-1">
 				<Sources sources={note.sources} />
 			</div>
-			<Toggle className="mt-1.5 text-[13px]" label={<span className="text-muted">History</span>}>
+			<Toggle className="mt-1.5 text-ui" label={<span className="text-muted">History</span>}>
 				<NoteHistory id={note.id} />
 			</Toggle>
 		</article>
@@ -307,7 +305,7 @@ function undoError(batch: MemoryBatch, cause: unknown): string {
 function BatchRow({ batch, busy, error, onUndo }: { batch: MemoryBatch; busy: boolean; error: string | undefined; onUndo: () => void }) {
 	return (
 		<li className="border-b border-line py-3 last:border-b-0" data-memory-batch={batch.id} data-reverted={batch.revertedAt ? "true" : "false"}>
-			<div className="flex min-w-0 flex-wrap items-center gap-2 text-[12px] text-muted">
+			<div className="flex min-w-0 flex-wrap items-center gap-2 text-meta text-muted">
 				<Pill title={batch.mode === "auto" ? "Dreamt on its own after the sessions went idle" : "Dreamt on request"}>{batch.mode}</Pill>
 				<When at={batch.at} />
 				{batch.dreamSessionId && (
@@ -334,12 +332,12 @@ function BatchRow({ batch, busy, error, onUndo }: { batch: MemoryBatch; busy: bo
 				</span>
 			</div>
 			{batch.summary ? (
-				<div className="mt-1 text-[13.5px] leading-[1.55] break-words whitespace-pre-wrap">{batch.summary}</div>
+				<div className="mt-1 text-talk break-words whitespace-pre-wrap">{batch.summary}</div>
 			) : (
-				<div className="mt-1 text-[13px] text-muted">No summary</div>
+				<div className="mt-1 text-ui text-muted">No summary</div>
 			)}
 			{batch.sessions.length > 0 && (
-				<div className="mt-1 flex min-w-0 flex-wrap items-baseline gap-x-2 text-[12px] text-muted">
+				<div className="mt-1 flex min-w-0 flex-wrap items-baseline gap-x-2 text-meta text-muted">
 					<span>Consolidated {plural(batch.sessions.length, "session")}</span>
 					<ul aria-label="Consolidated sessions" className="contents">
 						{batch.sessions.map((id) => (
@@ -357,7 +355,7 @@ function BatchRow({ batch, busy, error, onUndo }: { batch: MemoryBatch; busy: bo
 					{batch.changes.map((change) => (
 						<li
 							key={`${change.noteId}:${change.revision}`}
-							className="flex min-w-0 items-center gap-2 py-0.5 text-[13px]"
+							className="flex min-w-0 items-center gap-2 py-0.5 text-ui"
 							data-change={change.noteId}
 							data-action={changeLabel(change)}
 						>
@@ -365,14 +363,14 @@ function BatchRow({ batch, busy, error, onUndo }: { batch: MemoryBatch; busy: bo
 							<span className="min-w-0 flex-1 truncate" title={change.title}>
 								{change.title}
 							</span>
-							<span className="tnum shrink-0 text-[12px] text-muted">Revision {change.revision}</span>
-							<span className="mono shrink-0 text-[11.5px] text-muted">{change.noteId}</span>
+							<span className="tnum shrink-0 text-meta text-muted">Revision {change.revision}</span>
+							<span className="mono shrink-0 text-meta text-muted">{change.noteId}</span>
 						</li>
 					))}
 				</ul>
 			)}
 			{error && (
-				<div role="alert" className="mt-1.5 text-[13px] text-red">
+				<div role="alert" className="mt-1.5 text-ui text-red">
 					{error}
 				</div>
 			)}
@@ -417,7 +415,7 @@ function ScopeDreams({ scope }: { scope: MemoryScopeSummary }) {
 	return (
 		<section aria-labelledby="memory-dreams-title" className="mt-10" data-memory-dreams={scope.key}>
 			<div className="flex min-h-7 items-center border-b border-line-strong pb-1.5">
-				<h3 id="memory-dreams-title" className="text-[14.5px] font-semibold">
+				<h3 id="memory-dreams-title" className="text-read font-semibold">
 					Dreams
 				</h3>
 			</div>
@@ -479,14 +477,14 @@ function ScopeNotes({ scope }: { scope: MemoryScopeSummary | undefined }) {
 	return (
 		<section aria-labelledby="memory-scope-title" data-memory-notes={scope.key}>
 			<div className="flex min-h-7 flex-wrap items-center gap-x-2 gap-y-1 border-b border-line-strong pb-1.5">
-				<h2 id="memory-scope-title" className="text-[16px] font-semibold">
+				<h2 id="memory-scope-title" className="text-heading font-semibold">
 					{scopeName(scope)}
 				</h2>
 				<Pill>{scope.kind}</Pill>
-				<span className="mono min-w-0 truncate text-[12px] text-subtle">{scope.key}</span>
+				<span className="mono min-w-0 truncate text-meta text-subtle">{scope.key}</span>
 				{budget && (
 					<span
-						className="ml-auto flex shrink-0 items-center gap-2 text-[12px]"
+						className="ml-auto flex shrink-0 items-center gap-2 text-meta"
 						data-scope-budget-header=""
 						data-budget-state={budget.state}
 						title={`Pinned index: ${budget.summary}`}
@@ -501,7 +499,7 @@ function ScopeNotes({ scope }: { scope: MemoryScopeSummary | undefined }) {
 			{hasArchival && (
 				<div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-b border-line pb-2" data-tier-filter="">
 					<Segmented label="Note tier" size="sm" value={activeTier} onChange={setTierFilter} options={TIER_OPTIONS} />
-					<span className="tnum text-[12px] text-muted">
+					<span className="tnum text-meta text-muted">
 						{formatCount(displayPinnedCount)} pinned · {formatCount(displayArchivalCount)} archival
 					</span>
 				</div>
@@ -542,7 +540,7 @@ export function MemoryPage() {
 		<Page className="pb-24">
 			<div data-memory-page="">
 				<PageTitle>Memory</PageTitle>
-				<p className="mt-2 max-w-[70ch] text-[14px] text-muted">Notes your agents keep for you, for each project, and for each chatroom. Agents save and forget them, and dreams consolidate yours and the projects’ from recent sessions; this page shows them and can undo a dream.</p>
+				<p className="mt-2 max-w-[70ch] text-talk text-muted">Notes your agents keep for you, for each project, and for each chatroom. Agents save and forget them, and dreams consolidate yours and the projects’ from recent sessions; this page shows them and can undo a dream.</p>
 				{scopes.isPending ? (
 					<div className="mt-6" aria-busy="true" aria-label="Loading memory">
 						{[0, 1, 2].map((i) => (
@@ -561,7 +559,7 @@ export function MemoryPage() {
 				) : (
 					<div className="mt-6 gap-8 lg:grid lg:grid-cols-[276px_minmax(0,1fr)]">
 						<nav aria-label="Memory scopes" className="self-start rounded-md border border-line bg-sidebar p-2 max-lg:mb-8">
-							<div className="border-b border-line px-2.5 pb-1.5 text-[11.5px] font-semibold tracking-[0.04em] text-muted uppercase">Scopes</div>
+							<div className="border-b border-line px-2.5 pb-1.5 text-meta font-medium text-muted">Scopes</div>
 							<div className="mt-1 space-y-0.5">
 								{items.map((scope) => (
 									<ScopeRow key={scope.key} scope={scope} selected={scope.key === selectedKey} />

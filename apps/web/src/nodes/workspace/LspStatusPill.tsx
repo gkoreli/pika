@@ -3,16 +3,16 @@
  * Mounted in `CodeStatusBar` for Code Mode and `WorkspaceView` `TabStrip` for non-code splits.
  * Zero `monaco-editor` imports; reads live status via `lsp-bridge-handle` + `NodeLspClient`.
  */
-import { AlertCircle, CheckCircle2, Download, Loader2, RefreshCw, ShieldAlert, Sparkles } from "lucide-react";
+import { AlertCircle, CheckCircle2, Download, RefreshCw, ShieldAlert, Sparkles } from "lucide-react";
 import { useCallback, useRef, useState, useSyncExternalStore } from "react";
-import { UI_ICON_STROKE } from "../../components/icons";
+import { uiIcon } from "../../components/icons";
 import { cx } from "../../components/ui";
 import { Popover, PopoverContent } from "../../components/ui-shadcn/popover";
 import { type NodesClient, type NodeView, nodeHasCapability } from "../client";
 import type { ClientRole } from "../contract";
 import { getLspBridge, type LspTabStatusSummary, subscribeLspBridge } from "../lsp-bridge-handle";
+import { WorkingRing } from "./status";
 
-const ICON = { strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true, "aria-hidden": true as const };
 const NOOP_UNSUB = () => () => {};
 const GET_ZERO = () => 0;
 const GET_NULL = () => null;
@@ -184,20 +184,20 @@ export function LspStatusPill({
 				data-lsp-state={status.state}
 				className={cx(
 					variant === "status-bar"
-						? "inline-flex h-[20px] shrink-0 items-center gap-1 rounded-[4px] px-1.5 text-[11px] font-medium transition-colors outline-none focus-visible:outline-2 focus-visible:outline-accent"
-						: "inline-flex h-[24px] shrink-0 items-center gap-1.5 rounded-[6px] px-2 text-[11px] font-medium transition-colors outline-none focus-visible:outline-2 focus-visible:outline-accent",
+						? "inline-flex h-5 shrink-0 items-center gap-1 rounded-xs px-1.5 text-meta font-medium transition-colors outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph"
+						: "inline-flex h-6 shrink-0 items-center gap-1.5 rounded-sm px-2 text-meta font-medium transition-colors outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph",
 					variant === "status-bar" ? STATUS_BAR_TONE_CLASS[pill.tone] : TONE_CLASS[pill.tone],
 					className,
 				)}
 			>
 				{pill.spinning ? (
-					<Loader2 size={11} {...ICON} className="shrink-0 animate-spin" />
+					<WorkingRing size={14} />
 				) : pill.tone === "ok" ? (
-					<CheckCircle2 size={11} {...ICON} className="shrink-0 text-green" />
+					<CheckCircle2 {...uiIcon(14)} className="shrink-0 text-green" />
 				) : pill.tone === "danger" ? (
-					<AlertCircle size={11} {...ICON} className="shrink-0" />
+					<AlertCircle {...uiIcon(14)} className="shrink-0" />
 				) : pill.tone === "warn" ? (
-					<ShieldAlert size={11} {...ICON} className="shrink-0" />
+					<ShieldAlert {...uiIcon(14)} className="shrink-0" />
 				) : null}
 				<span className="tnum whitespace-nowrap">{pill.label}</span>
 				{!hideDiagnosticsCount && status.errorCount > 0 && (
@@ -217,35 +217,35 @@ export function LspStatusPill({
 				side={popoverSide}
 				align={popoverAlign}
 				sideOffset={6}
-				className="surface-popover w-[264px] p-2.5 text-[12px]"
+				className="surface-popover w-[264px] p-2.5 text-meta"
 				data-lsp-status-popover=""
 			>
 				<div className="flex items-start justify-between gap-2 pb-2">
 					<div className="min-w-0">
-						<div className="truncate text-[13px] font-semibold text-ink">
+						<div className="truncate text-ui font-semibold text-ink">
 							{status.catalogEntry?.displayName ?? status.serverId ?? "Language Server"}
 						</div>
-						<div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 text-[11px] text-muted">
+						<div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 text-meta text-muted">
 							<span>{pill.label}</span>
 							{status.version && <span className="font-mono text-subtle">v{status.version}</span>}
 							{status.source && <span className="text-subtle">· {status.source}</span>}
 						</div>
 					</div>
 					{(status.errorCount > 0 || status.warningCount > 0) && (
-						<span className="tnum shrink-0 text-[11px] text-muted">
+						<span className="tnum shrink-0 text-meta text-muted">
 							{status.errorCount} err · {status.warningCount} warn
 						</span>
 					)}
 				</div>
 
 				{status.projectRoot && (
-					<div className="truncate border-t border-line py-1.5 font-mono text-[11px] text-subtle" title={status.projectRoot}>
+					<div className="truncate border-t border-line py-1.5 font-mono text-meta text-subtle" title={status.projectRoot}>
 						{status.projectRoot}
 					</div>
 				)}
 
 				{(status.error || actionError) && (
-					<p className="mt-1 rounded-[4px] bg-red-soft px-2 py-1 text-[11px] text-red" role="alert">
+					<p className="mt-1 rounded-xs bg-red-soft px-2 py-1 text-meta text-red" role="alert">
 						{actionError ?? status.error}
 					</p>
 				)}
@@ -262,9 +262,9 @@ export function LspStatusPill({
 								})
 							}
 							data-lsp-action="install"
-							className="flex h-[28px] w-full items-center gap-2 rounded-[4px] px-2 text-left text-[12px] font-medium text-ink transition-colors hover:bg-hover disabled:opacity-45"
+							className="flex h-7 w-full items-center gap-2 rounded-xs px-2 text-left text-ui font-medium text-ink transition-colors hover:bg-hover disabled:opacity-45"
 						>
-							<Download size={12} {...ICON} className="shrink-0 text-muted" />
+							<Download {...uiIcon(14)} className="shrink-0 text-muted" />
 							<span>{busyAction === "install" ? "Installing…" : `Install ${status.catalogEntry?.displayName ?? status.serverId}`}</span>
 						</button>
 					)}
@@ -280,9 +280,9 @@ export function LspStatusPill({
 								})
 							}
 							data-lsp-action="trust"
-							className="flex h-[28px] w-full items-center gap-2 rounded-[4px] px-2 text-left text-[12px] font-medium text-ink transition-colors hover:bg-hover disabled:opacity-45"
+							className="flex h-7 w-full items-center gap-2 rounded-xs px-2 text-left text-ui font-medium text-ink transition-colors hover:bg-hover disabled:opacity-45"
 						>
-							<ShieldAlert size={12} {...ICON} className="shrink-0 text-yellow" />
+							<ShieldAlert {...uiIcon(14)} className="shrink-0 text-yellow" />
 							<span>{busyAction === "trust" ? "Trusting…" : "Trust workspace for LSP"}</span>
 						</button>
 					)}
@@ -298,9 +298,9 @@ export function LspStatusPill({
 								})
 							}
 							data-lsp-action="claim"
-							className="flex h-[28px] w-full items-center gap-2 rounded-[4px] px-2 text-left text-[12px] font-medium text-ink transition-colors hover:bg-hover disabled:opacity-45"
+							className="flex h-7 w-full items-center gap-2 rounded-xs px-2 text-left text-ui font-medium text-ink transition-colors hover:bg-hover disabled:opacity-45"
 						>
-							<CheckCircle2 size={12} {...ICON} className="shrink-0 text-muted" />
+							<CheckCircle2 {...uiIcon(14)} className="shrink-0 text-muted" />
 							<span>{busyAction === "claim" ? "Syncing…" : "Use this tab for LSP"}</span>
 						</button>
 					)}
@@ -316,9 +316,9 @@ export function LspStatusPill({
 								})
 							}
 							data-lsp-action="recheck"
-							className="flex h-[28px] w-full items-center gap-2 rounded-[4px] px-2 text-left text-[12px] font-medium text-ink transition-colors hover:bg-hover disabled:opacity-45"
+							className="flex h-7 w-full items-center gap-2 rounded-xs px-2 text-left text-ui font-medium text-ink transition-colors hover:bg-hover disabled:opacity-45"
 						>
-							<RefreshCw size={12} {...ICON} className="shrink-0 text-muted" />
+							<RefreshCw {...uiIcon(14)} className="shrink-0 text-muted" />
 							<span>{busyAction === "recheck" ? "Re-checking…" : "Re-check diagnostics"}</span>
 						</button>
 					)}
@@ -332,9 +332,9 @@ export function LspStatusPill({
 								setOpen(false);
 							}}
 							data-lsp-action="fix-with-agent"
-							className="flex h-[28px] w-full items-center gap-2 rounded-[4px] px-2 text-left text-[12px] font-medium text-ink transition-colors hover:bg-hover disabled:opacity-45"
+							className="flex h-7 w-full items-center gap-2 rounded-xs px-2 text-left text-ui font-medium text-ink transition-colors hover:bg-hover disabled:opacity-45"
 						>
-							<Sparkles size={12} {...ICON} className="shrink-0 text-muted" />
+							<Sparkles {...uiIcon(14)} className="shrink-0 text-muted" />
 							<span>Fix with Agent</span>
 						</button>
 					)}
@@ -350,9 +350,9 @@ export function LspStatusPill({
 								})
 							}
 							data-lsp-action="reopen"
-							className="flex h-[28px] w-full items-center gap-2 rounded-[4px] px-2 text-left text-[12px] font-medium text-ink transition-colors hover:bg-hover disabled:opacity-45"
+							className="flex h-7 w-full items-center gap-2 rounded-xs px-2 text-left text-ui font-medium text-ink transition-colors hover:bg-hover disabled:opacity-45"
 						>
-							<RefreshCw size={12} {...ICON} className="shrink-0 text-muted" />
+							<RefreshCw {...uiIcon(14)} className="shrink-0 text-muted" />
 							<span>{busyAction === "reopen" ? "Reconnecting…" : "Reconnect LSP"}</span>
 						</button>
 					)}
@@ -368,15 +368,15 @@ export function LspStatusPill({
 								})
 							}
 							data-lsp-action="restart"
-							className="flex h-[28px] w-full items-center gap-2 rounded-[4px] px-2 text-left text-[12px] text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-45"
+							className="flex h-7 w-full items-center gap-2 rounded-xs px-2 text-left text-ui text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-45"
 						>
-							<RefreshCw size={12} {...ICON} className="shrink-0" />
+							<RefreshCw {...uiIcon(14)} className="shrink-0" />
 							<span>{busyAction === "restart" ? "Restarting…" : "Restart language server"}</span>
 						</button>
 					)}
 
 					{!isAdmin && (canInstall || canTrust || canRestart) && (
-						<p className="px-2 pt-1 text-[11px] text-subtle">Admin access required to install, trust, or restart servers.</p>
+						<p className="px-2 pt-1 text-meta text-subtle">Admin access required to install, trust, or restart servers.</p>
 					)}
 				</div>
 			</PopoverContent>

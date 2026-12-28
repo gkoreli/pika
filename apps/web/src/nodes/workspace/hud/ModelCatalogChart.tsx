@@ -687,7 +687,7 @@ export const ModelCatalogChart = memo(function ModelCatalogChart({
 
 	const renderDelta = (delta: number, positiveGood: boolean, suffix = "") =>
 		!isSameAsEquipped && delta !== 0 ? (
-			<span className="text-[11px] font-medium tnum" style={{ color: (positiveGood ? delta > 0 : delta < 0) ? "var(--color-green)" : "var(--color-red)" }}>
+			<span className="text-meta font-medium tnum" style={{ color: (positiveGood ? delta > 0 : delta < 0) ? "var(--color-green)" : "var(--color-red)" }}>
 				{delta > 0 ? "+" : ""}
 				{delta}
 				{suffix}
@@ -696,7 +696,7 @@ export const ModelCatalogChart = memo(function ModelCatalogChart({
 
 	const tierBadgeStyle =
 		hoveredMetrics?.tier === "fast"
-			? { background: "var(--color-yellow-soft)", color: "var(--color-yellow)" }
+			? { background: "var(--color-soft)", color: "var(--color-ink)" }
 			: hoveredMetrics?.tier === "flex"
 				? { background: "var(--color-green-soft)", color: "var(--color-green)" }
 				: { background: "var(--color-soft)", color: "var(--color-subtle)" };
@@ -752,7 +752,7 @@ export const ModelCatalogChart = memo(function ModelCatalogChart({
 			{hoveredPt && hoveredMetrics && tooltipPos && (
 				<div
 					data-chart-tooltip=""
-					className="surface-popover pointer-events-none absolute top-0 left-0 z-30 w-[220px] overflow-hidden rounded-[12px] border border-menu-line bg-float text-[11px] text-ink shadow-[var(--shadow-popover,var(--shadow-float))] transition-transform duration-100 ease-out will-change-transform motion-reduce:transition-none"
+					className="surface-popover pointer-events-none absolute top-0 left-0 z-30 w-[220px] overflow-hidden rounded-md border border-menu-line bg-float text-meta text-ink shadow-[var(--shadow-popover,var(--shadow-float))] transition-transform duration-100 ease-out will-change-transform motion-reduce:transition-none"
 					style={{
 						transform: `translate3d(${tooltipPos.left.toFixed(1)}px, ${tooltipPos.top.toFixed(1)}px, 0)`,
 					}}
@@ -760,49 +760,49 @@ export const ModelCatalogChart = memo(function ModelCatalogChart({
 					<div>
 						<div className="flex items-center justify-between gap-2 border-b border-line px-2.5 py-2" style={{ background: "var(--color-tip-head)" }}>
 							<div className="flex min-w-0 items-center gap-1.5">
-								<MakerLogo maker={hoveredPt.model.maker} size={13} />
-								<span className="hud-model-title truncate text-[12px] font-semibold text-ink">{hoveredPt.model.short}</span>
+								<MakerLogo maker={hoveredPt.model.maker} size={14} />
+								<span className="hud-model-title truncate text-meta font-semibold text-ink">{hoveredPt.model.short}</span>
 							</div>
 							<div className="flex shrink-0 items-center gap-1">
 								{renderDelta(dScore, true)}
-								<span className="inline-flex h-[20px] min-w-[26px] items-center justify-center rounded-[4px] bg-soft px-1.5 text-[12px] leading-none font-semibold tnum" style={{ color: hoveredColor }}>
+								<span className="inline-flex h-5 min-w-[26px] items-center justify-center rounded-xs bg-soft px-1.5 text-meta leading-none font-semibold tnum" style={{ color: hoveredColor }}>
 									{hoveredMetrics.score}
 								</span>
 							</div>
 						</div>
 
 						<div className="flex items-center gap-1.5 px-2.5 pt-2">
-							<span className="rounded-[4px] bg-soft px-1.5 py-0.5 text-[11px] font-medium text-muted">{EFFORT_LABELS[hoveredPt.effort]}</span>
-							<span className="inline-flex items-center gap-1 rounded-[4px] px-1.5 py-0.5 text-[11px] font-medium" style={tierBadgeStyle}>
-								<ServiceTierIcon tier={hoveredMetrics.tier} size={10} />
+							<span className="rounded-xs bg-soft px-1.5 py-0.5 text-meta font-medium text-muted">{EFFORT_LABELS[hoveredPt.effort]}</span>
+							<span className="inline-flex items-center gap-1 rounded-xs px-1.5 py-0.5 text-meta font-medium" style={tierBadgeStyle}>
+								<ServiceTierIcon tier={hoveredMetrics.tier} size={14} />
 								<span>{TIER_META[hoveredMetrics.tier].name}</span>
 							</span>
 						</div>
 
-						<div className="grid grid-cols-2 gap-x-2.5 gap-y-1.5 px-2.5 py-2 text-[11px]">
+						<div className="grid grid-cols-2 gap-x-2.5 gap-y-1.5 px-2.5 py-2 text-meta">
 							<div>
-								<div className="text-[11px] text-subtle">Cost / Task</div>
+								<div className="text-meta text-subtle">Cost / Task</div>
 								<div className="flex items-baseline gap-1 tnum">
-									<span className="text-[12px] font-semibold text-ink">{fmtCost(hoveredMetrics.taskCost)}</span>
+									<span className="text-meta font-semibold text-ink">{fmtCost(hoveredMetrics.taskCost)}</span>
 									{renderDelta(dCostPct, false, "%")}
 								</div>
 							</div>
 							<div>
-								<div className="text-[11px] text-subtle">Speed</div>
+								<div className="text-meta text-subtle">Speed</div>
 								<div className="flex items-baseline gap-1 tnum">
-									<span className="text-[12px] font-semibold text-ink">{hoveredMetrics.tps} tok/s</span>
+									<span className="text-meta font-semibold text-ink">{hoveredMetrics.tps} tok/s</span>
 									{renderDelta(dTps, true)}
 								</div>
 							</div>
 							<div>
-								<div className="text-[11px] text-subtle">Duration / TTFT</div>
-								<div className="text-[11px] text-muted tnum">
+								<div className="text-meta text-subtle">Duration / TTFT</div>
+								<div className="text-meta text-muted tnum">
 									{fmtSec(hoveredMetrics.taskSec)} / {hoveredMetrics.ttft.toFixed(2)}s
 								</div>
 							</div>
 							<div>
-								<div className="text-[11px] text-subtle">Thinking</div>
-								<div className="text-[11px] text-muted tnum">{hoveredPt.model.thinkTokByEffort[hoveredPt.effort]}</div>
+								<div className="text-meta text-subtle">Thinking</div>
+								<div className="text-meta text-muted tnum">{hoveredPt.model.thinkTokByEffort[hoveredPt.effort]}</div>
 							</div>
 						</div>
 					</div>

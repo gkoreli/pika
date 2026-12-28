@@ -108,15 +108,15 @@ export function AccountSessionsSection({ onSignOut, onFeedback }: AccountSession
 		<div className="space-y-8" data-account-sessions-section="">
 			{hasDesktopBridge && (
 				<section aria-labelledby="desktop-pairing-title" data-desktop-pairing-section="">
-					<h2 id="desktop-pairing-title" className="text-[14px] font-semibold text-ink">
+					<h2 id="desktop-pairing-title" className="text-ui font-semibold text-ink">
 						Desktop client pairing
 					</h2>
-					<p className="mt-0.5 text-[12px] text-muted">Connection and pairing details for this native desktop client.</p>
+					<p className="mt-0.5 text-meta text-muted">Connection and pairing details for this native desktop client.</p>
 
 					{desktop.config?.storageWarning && (
 						<div className="mt-3">
 							<Callout tone="red" title="Credential storage warning">
-								<p className="text-[12px]">{desktop.config.storageWarning}</p>
+								<p className="text-meta">{desktop.config.storageWarning}</p>
 							</Callout>
 						</div>
 					)}
@@ -124,10 +124,10 @@ export function AccountSessionsSection({ onSignOut, onFeedback }: AccountSession
 					<div className="mt-3 border-t border-line">
 						<div className="flex flex-wrap items-center justify-between gap-3 border-b border-line py-3">
 							<div className="min-w-0 flex-1">
-								<div className="text-[13px] font-medium text-ink">Paired server</div>
-								<div className="text-[12px] text-muted">Origin and base path this client syncs with.</div>
+								<div className="text-ui font-medium text-ink">Paired server</div>
+								<div className="text-meta text-muted">Origin and base path this client syncs with.</div>
 							</div>
-							<span className="shrink-0 font-mono text-[12px] text-ink" data-desktop-server-origin="">
+							<span className="shrink-0 font-mono text-meta text-ink" data-desktop-server-origin="">
 								{desktop.config?.origin
 									? `${desktop.config.origin}${desktop.config.basePath && desktop.config.basePath !== "/" ? desktop.config.basePath : ""}`
 									: "Not configured"}
@@ -136,10 +136,10 @@ export function AccountSessionsSection({ onSignOut, onFeedback }: AccountSession
 
 						<div className="flex flex-wrap items-center justify-between gap-3 border-b border-line py-3">
 							<div className="min-w-0 flex-1">
-								<div className="text-[13px] font-medium text-ink">Client name</div>
-								<div className="text-[12px] text-muted">Label shown in your paired devices allowlist.</div>
+								<div className="text-ui font-medium text-ink">Client name</div>
+								<div className="text-meta text-muted">Label shown in your paired devices allowlist.</div>
 							</div>
-							<span className="shrink-0 text-[12px] text-ink" data-desktop-client-name="">
+							<span className="shrink-0 text-meta text-ink" data-desktop-client-name="">
 								{desktop.config?.clientName || "pika Desktop"}
 							</span>
 						</div>
@@ -147,11 +147,11 @@ export function AccountSessionsSection({ onSignOut, onFeedback }: AccountSession
 						{onSignOut && (
 							<div className="flex flex-wrap items-center justify-between gap-3 border-b border-line py-3">
 								<div className="min-w-0 flex-1">
-									<div className="text-[13px] font-medium text-ink">Unpair desktop client</div>
-									<div className="text-[12px] text-muted">Sign out and return to the server pairing screen.</div>
+									<div className="text-ui font-medium text-ink">Unpair desktop client</div>
+									<div className="text-meta text-muted">Sign out and return to the server pairing screen.</div>
 								</div>
 								<Button type="button" variant="outline" onClick={onSignOut} data-desktop-sign-out="">
-									<Icon name="signOut" size={13} />
+									<Icon name="signOut" size={14} />
 									<span>Unpair</span>
 								</Button>
 							</div>
@@ -164,10 +164,10 @@ export function AccountSessionsSection({ onSignOut, onFeedback }: AccountSession
 				<section aria-labelledby="browser-sessions-title" data-browser-sessions-section="">
 					<div className="flex flex-wrap items-center justify-between gap-2">
 						<div>
-							<h2 id="browser-sessions-title" className="text-[14px] font-semibold text-ink">
+							<h2 id="browser-sessions-title" className="text-ui font-semibold text-ink">
 								Browser sessions
 							</h2>
-							<p className="mt-0.5 text-[12px] text-muted">Active web logins signed in to your Pika server.</p>
+							<p className="mt-0.5 text-meta text-muted">Active web logins signed in to your Pika server.</p>
 						</div>
 						{items.length > 0 && !restricted && !confirmAll && (
 							<Button
@@ -177,7 +177,7 @@ export function AccountSessionsSection({ onSignOut, onFeedback }: AccountSession
 								data-sign-out-everywhere=""
 								className="text-red hover:bg-red-soft hover:text-red"
 							>
-								<Icon name="signOut" size={13} />
+								<Icon name="signOut" size={14} />
 								<span>Sign out all</span>
 							</Button>
 						)}
@@ -186,7 +186,7 @@ export function AccountSessionsSection({ onSignOut, onFeedback }: AccountSession
 					{notice && (
 						<div className="mt-3">
 							<Callout tone={notice.tone}>
-								<span className="text-[12px]">{notice.text}</span>
+								<span className="text-meta">{notice.text}</span>
 							</Callout>
 						</div>
 					)}
@@ -194,7 +194,7 @@ export function AccountSessionsSection({ onSignOut, onFeedback }: AccountSession
 					{confirmAll && (
 						<div className="mt-3" data-sign-out-everywhere-confirm="">
 							<Callout tone="red" title="Sign out everywhere?">
-								<p className="text-[12px] text-muted">
+								<p className="text-meta text-muted">
 									Every browser signed in to Pika, this one included, will have to sign in again. Nodes keep running.
 								</p>
 								<div className="mt-2.5 flex items-center gap-1.5">
@@ -226,7 +226,7 @@ export function AccountSessionsSection({ onSignOut, onFeedback }: AccountSession
 					) : restricted ? (
 						<div className="mt-3" data-browser-sessions-token-notice="">
 							<Callout tone="neutral">
-								<p className="text-[12px] text-muted">
+								<p className="text-meta text-muted">
 									Managing browser sessions requires interactive browser sign-in (cookie auth; desktop{" "}
 									<code className="code-chip">pko_</code> tokens are excluded).
 								</p>
@@ -248,27 +248,27 @@ export function AccountSessionsSection({ onSignOut, onFeedback }: AccountSession
 										<div className="flex min-w-0 flex-1 items-center gap-2.5">
 											<Icon
 												name={isMobileOrTablet(session.userAgent ?? "") ? "tablet" : "laptop"}
-												size={15}
+												size={16}
 												className="shrink-0 text-subtle"
 											/>
 											<div className="min-w-0 flex-1">
 												<div className="flex items-center gap-2">
-													<span className="truncate text-[13px] font-medium text-ink" title={session.userAgent}>
+													<span className="truncate text-ui font-medium text-ink" title={session.userAgent}>
 														{label}
 													</span>
 													{session.current && <Pill tone="green">Current</Pill>}
 												</div>
-												<div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-subtle tnum">
+												<div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-meta text-subtle tnum">
 													<span className="inline-flex items-center gap-1 font-mono" title="IP address">
-														<Icon name="globe" size={11} />
+														<Icon name="globe" size={14} />
 														<span>{session.ip || "—"}</span>
 													</span>
 													<span className="inline-flex items-center gap-1" title={`Signed in ${created}`}>
-														<Icon name="calendar" size={11} />
+														<Icon name="calendar" size={14} />
 														<span>{created}</span>
 													</span>
 													<span className="inline-flex items-center gap-1" title={`Last active ${lastSeenFull}`}>
-														<Icon name="clock" size={11} />
+														<Icon name="clock" size={14} />
 														<span>{lastSeenRel}</span>
 													</span>
 												</div>
@@ -281,7 +281,7 @@ export function AccountSessionsSection({ onSignOut, onFeedback }: AccountSession
 											title={session.current ? "Sign out this browser" : `Sign out ${label}`}
 											aria-label={session.current ? "Sign out this browser" : `Sign out ${label}`}
 											data-sign-out-browser={session.id}
-											className="inline-flex size-6 shrink-0 items-center justify-center rounded-[4px] text-muted transition-colors duration-[120ms] hover:bg-red-soft hover:text-red disabled:opacity-50"
+											className="inline-flex size-6 shrink-0 items-center justify-center rounded-xs text-muted transition-colors duration-[120ms] hover:bg-red-soft hover:text-red disabled:opacity-50"
 										>
 											<Icon name="signOut" size={14} />
 										</button>

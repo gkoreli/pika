@@ -56,15 +56,15 @@ export function AgentTool({ call, result }: ToolRenderProps) {
 		<div className="border-l border-k-agent py-1 pl-3" data-agent-card="">
 			<div className="flex flex-wrap items-center gap-2">
 				<KindBullet family="agent" />
-				<span className="mono shrink-0 text-[12.5px] text-ink">{type}</span>
+				<span className="mono shrink-0 text-meta text-ink">{type}</span>
 				<span className="min-w-0 flex-1 truncate font-medium">{description ?? "Subagent"}</span>
 				<Pill tone={statusTone(status)}>{status}</Pill>
 			</div>
-			<div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[13px] text-muted">
+			<div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-ui text-muted">
 				{model && (
 					<span title="Model" className="inline-flex items-center gap-1">
 						{model}
-						<ModelMark model={model} size={12} />
+						<ModelMark model={model} size={14} />
 					</span>
 				)}
 				{tokens && <span>{tokens} tokens</span>}
@@ -76,15 +76,15 @@ export function AgentTool({ call, result }: ToolRenderProps) {
 					</Link>
 				)}
 			</div>
-			{details.error && <div className="mt-2 text-[13px] text-red">{details.error}</div>}
+			{details.error && <div className="mt-2 text-ui text-red">{details.error}</div>}
 			{prompt && (
-				<Toggle className="mt-2 text-[14px]" label={<span className="text-muted">Prompt</span>}>
-					<Markdown text={prompt} className="text-[14px]" />
+				<Toggle className="mt-2 text-ui" label={<span className="text-muted">Prompt</span>}>
+					<Markdown text={prompt} className="text-talk" />
 				</Toggle>
 			)}
 			{report && (
-				<Toggle className="mt-1 text-[14px]" label={<span className="text-muted">Report</span>}>
-					<Markdown text={report} className="text-[14px]" />
+				<Toggle className="mt-1 text-ui" label={<span className="text-muted">Report</span>}>
+					<Markdown text={report} className="text-talk" />
 				</Toggle>
 			)}
 			{child && AgentChild && <AgentChild child={child} toolCallId={call.id} />}
@@ -109,11 +109,11 @@ export function GenericTool({ call, result }: ToolRenderProps) {
 			{hasArgs ? (
 				<CodeBlock code={JSON.stringify(call.arguments, null, 2)} language="json" />
 			) : (
-				<div className="text-[13px] text-muted italic">No arguments</div>
+				<div className="text-ui text-muted italic">No arguments</div>
 			)}
 			{ok && (
 				<div className="mt-2">
-					<div className="mb-1 text-[13px] text-muted">Result</div>
+					<div className="mb-1 text-ui text-muted">Result</div>
 					<OutputBlock text={resultText(ok)} />
 				</div>
 			)}

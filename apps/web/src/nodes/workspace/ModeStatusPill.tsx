@@ -1,6 +1,6 @@
 import { Layers, Shield, X } from "lucide-react";
 import { useMemo } from "react";
-import { UI_ICON_STROKE } from "../../components/icons";
+import { uiIcon } from "../../components/icons";
 import { cx } from "../../components/ui";
 import type { BotPermissionMode, OrchestrationStateSnapshot } from "../contract";
 import { type AgentStreamTarget, useOptionalTargetAgentStream } from "./AgentStreamContext";
@@ -27,7 +27,6 @@ const BOT_PERMISSION_INFO: Readonly<Record<BotPermissionMode, { label: string; d
 	},
 };
 
-const ICON = { strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true, "aria-hidden": true as const };
 
 function runtimeModeMeta(mode: string): { label: string; description: string } {
 	return (
@@ -122,7 +121,7 @@ export function ModeStatusPill({
 
 	const swarmChipBody = (
 		<>
-			<Layers size={12} {...ICON} className="shrink-0 opacity-80" />
+			<Layers {...uiIcon(14)} className="shrink-0 opacity-80" />
 			<span>Swarm</span>
 			{swarmBadgeText && <span className={cx("tnum", hasSwarmAlert ? "font-semibold" : "text-subtle")}>{swarmBadgeText}</span>}
 		</>
@@ -137,13 +136,13 @@ export function ModeStatusPill({
 					data-bot-permission-pill={botPermissionMode}
 					data-tip={botPermissionMeta.description}
 					className={cx(
-						"inline-flex h-[24px] items-center gap-1 rounded-[6px] px-2 text-[11px] font-medium select-none",
+						"inline-flex h-6 items-center gap-1 rounded-sm px-2 text-meta font-medium select-none",
 						botPermissionMode === "full-access"
 							? "bg-yellow-soft text-yellow"
 							: "bg-[var(--ws-subtle,var(--color-soft))] text-muted",
 					)}
 				>
-					<Shield size={11} {...ICON} className="shrink-0 opacity-80" />
+					<Shield {...uiIcon(14)} className="shrink-0 opacity-80" />
 					<span>{botPermissionMeta.label}</span>
 				</span>
 			)}
@@ -161,7 +160,7 @@ export function ModeStatusPill({
 							data-swarm-conflict={summary.conflictWorkers > 0 ? summary.conflictWorkers : undefined}
 							data-tip={swarmTooltip}
 							className={cx(
-								"inline-flex h-[24px] items-center gap-1 rounded-[6px] px-1.5 text-[11px] font-medium transition-colors duration-[120ms] outline-none select-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent",
+								"inline-flex h-6 items-center gap-1 rounded-sm px-1.5 text-meta font-medium transition-colors duration-[120ms] outline-none select-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph",
 								hasSwarmAlert
 									? "bg-yellow-soft text-yellow hover:opacity-85"
 									: summary.doingCards > 0
@@ -181,7 +180,7 @@ export function ModeStatusPill({
 							data-swarm-conflict={summary.conflictWorkers > 0 ? summary.conflictWorkers : undefined}
 							data-tip={swarmTooltip}
 							className={cx(
-								"inline-flex h-[24px] items-center gap-1 rounded-[6px] px-1.5 text-[11px] font-medium select-none",
+								"inline-flex h-6 items-center gap-1 rounded-sm px-1.5 text-meta font-medium select-none",
 								hasSwarmAlert ? "bg-yellow-soft text-yellow" : "bg-[var(--ws-subtle,var(--color-soft))] text-muted",
 							)}
 						>
@@ -196,9 +195,9 @@ export function ModeStatusPill({
 							aria-label="Turn off Swarm mode"
 							data-mode-option="swarm"
 							data-tip="Turn off Swarm mode"
-							className="inline-flex size-6 items-center justify-center rounded-[6px] text-subtle transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-45"
+							className="inline-flex size-6 items-center justify-center rounded-sm text-muted transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph disabled:opacity-45"
 						>
-							<X size={11} {...ICON} className="shrink-0" />
+							<X {...uiIcon(14)} className="shrink-0" />
 						</button>
 					)}
 				</div>
@@ -213,7 +212,7 @@ export function ModeStatusPill({
 						aria-label={`${meta.label}: ${meta.description}`}
 						data-runtime-mode={mode}
 						data-tip={meta.description}
-						className="inline-flex h-[24px] items-center rounded-[6px] bg-[var(--ws-subtle,var(--color-soft))] px-1.5 text-[11px] font-medium text-muted select-none"
+						className="inline-flex h-6 items-center rounded-sm bg-[var(--ws-subtle,var(--color-soft))] px-1.5 text-meta font-medium text-muted select-none"
 					>
 						{meta.label}
 					</span>

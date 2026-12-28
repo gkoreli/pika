@@ -3,7 +3,7 @@ import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, use
 import { CodeBlock, OutputBlock } from "../../components/code";
 import { classifyCliToolLogo, CliToolLogo, formatMcpServerName } from "../../components/CliToolLogo";
 import { FileTypeIcon, formatFileLinkTitle } from "../../components/FileTypeIcon";
-import { Icon } from "../../components/icons";
+import { Icon, uiIcon } from "../../components/icons";
 import { MarkdownFileOpenerContext, MarkdownFileResolverContext, type MarkdownFileTarget } from "../../components/Markdown";
 import { StreamingMarkdown } from "../../components/StreamingMarkdown";
 import { cx } from "../../components/ui";
@@ -15,7 +15,8 @@ import { asRecord } from "../../session/timeline";
 import { parseBashOutput } from "../../session/tools/bash";
 import { editDiffCounts, findToolRenderer, parseToolName } from "../../session/tools/registry";
 import { argNumber, argString, Chevron } from "../../session/tools/shared";
-import { AlignedSpan, parseEpochMs, resolveToolCallSummary, resolveToolDurationMs, TranscriptToolRow } from "../../session/transcript";
+import { parseEpochMs } from "../../lib/epoch";
+import { AlignedSpan, resolveToolCallSummary, resolveToolDurationMs, TranscriptToolRow } from "../../session/transcript";
 import { formatSpan } from "../../trace/format";
 import { firstStringArg } from "../../trace/kinds";
 import {
@@ -97,9 +98,9 @@ const APPROVAL_RESOLUTION_METHODS: ReadonlySet<PendingAgentUIRequest["method"]> 
 ]);
 const APPROVAL_OUTCOME_TONES: ReadonlySet<ApprovalResolutionItem["outcomeTone"]> = new Set(["positive", "neutral", "negative"]);
 const SUMMARY_TRIGGER_CLASS =
-	"group/wl -ml-1.5 inline-flex max-w-full min-h-[24px] items-center gap-2 rounded-[5px] px-1.5 py-0.5 text-left text-[12px] text-subtle outline-none transition-colors duration-100 hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-accent";
+	"group/wl -ml-1.5 inline-flex max-w-full min-h-6 items-center gap-2 rounded-xs px-1.5 py-0.5 text-left text-meta text-subtle outline-none transition-colors duration-100 hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph";
 const STEP_TRIGGER_CLASS =
-	"group/step flex min-h-[26px] w-full items-center gap-2 rounded-[4px] px-1.5 text-left text-[12px] outline-none transition-colors duration-100 hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent";
+	"group/step flex min-h-7 w-full items-center gap-2 rounded-xs px-1.5 text-left text-meta outline-none transition-colors duration-100 hover:bg-hover focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph";
 const WORKLOG_PANEL_CLASS = "ml-[5px] border-l border-line py-1 pl-3.5";
 const FILE_TOOL_IDS = new Set(["read", "edit", "write"]);
 const READ_ONLY_TOOL_IDS = new Set(["read", "fff", "recall", "agents-md-lint"]);
@@ -111,7 +112,7 @@ function isMcpToolName(name: string | undefined): boolean {
 	return parseToolName(name).server !== undefined || MCP_RESOURCE_TOOLS.has(name);
 }
 
-function parseMcpCall(call: ToolCall): { server: string; tool: string } | null {
+export function parseMcpCall(call: ToolCall): { server: string; tool: string } | null {
 	const parsed = parseToolName(call.name);
 	if (parsed.server) return { server: parsed.server, tool: parsed.base };
 	if (MCP_RESOURCE_TOOLS.has(call.name)) {
@@ -179,7 +180,7 @@ export function stripCwdFromBashCommand(command: string, cwd?: string): string {
 	return command.replace(re, "");
 }
 
-function resolveWorklogFilePath(rawPath: string | undefined, cwd: string | undefined): string | undefined {
+export function resolveWorklogFilePath(rawPath: string | undefined, cwd: string | undefined): string | undefined {
 	if (!rawPath) return undefined;
 	const cleaned = rawPath.replace(/:\d+(?:-\d+)?$/, "").replace(/\\/g, "/").trim();
 	if (!cleaned) return undefined;
@@ -201,7 +202,7 @@ function resolveWorklogFilePath(rawPath: string | undefined, cwd: string | undef
 	return `/${parts.join("/")}`;
 }
 
-function extractReadLineRange(call: ToolCall, rawSummary: string): { line?: number; endLine?: number } {
+export function extractReadLineRange(call: ToolCall, rawSummary: string): { line?: number; endLine?: number } {
 	const offset = argNumber(call, "offset", "startLine");
 	const limit = argNumber(call, "limit");
 	const explicitEnd = argNumber(call, "endLine");
@@ -230,7 +231,7 @@ const finiteNonNegative = (value: unknown): number | undefined =>
 const cleanString = (value: unknown): string | undefined =>
 	typeof value === "string" ? sanitize(value).trim() || undefined : undefined;
 
-function truncateLine(text: string, max = 88): string {
+export function truncateLine(text: string, max = 88): string {
 	const collapsed = (text.split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? "").replace(/\s+/g, " ").trim();
 	return collapsed.length <= max ? collapsed : `${collapsed.slice(0, max - 1)}…`;
 }
@@ -905,7 +906,7 @@ function useControllableOpen(
 	return [open, handleOpenChange] as const;
 }
 
-function WorklogThinkingRow({
+export function WorklogThinkingRow({
 	step, isLive, defaultExpanded = false,
 }: { step: WorklogStep; isLive: boolean; defaultExpanded?: boolean }) {
 	const [open, setOpen] = useState(defaultExpanded);
@@ -917,32 +918,32 @@ function WorklogThinkingRow({
 		<>
 			<span className="inline-flex w-4 shrink-0 items-center justify-center" aria-hidden="true">
 				{step.status === "running" && isLive ? (
-					<StatusGlyph mark="working" size={11} />
+					<StatusGlyph mark="working" size={14} />
 				) : (
-					<Icon name="sparkle" size={11} className="text-hud-think/80 transition-colors group-hover/step:text-hud-think" />
+					<Icon name="sparkle" {...uiIcon(14)} className="text-hud-think/80 transition-colors group-hover/step:text-hud-think" />
 				)}
 			</span>
 			<span className="shrink-0 font-medium text-hud-think/85 transition-colors group-hover/step:text-hud-think">
 				{step.status === "running" && isLive ? "Thinking" : "Thought"}
 			</span>
-			<span className="flex min-w-0 flex-1 items-center gap-2 pr-3">
+			<span className="flex min-w-0 flex-1 items-center gap-2 pr-1">
 				{heading && (
-					<span className="min-w-0 truncate text-[12px] text-muted transition-colors group-hover/step:text-ink" data-thinking-heading="">
+					<span className="min-w-0 truncate text-meta text-muted transition-colors group-hover/step:text-ink" data-thinking-heading="">
 						{heading}
 					</span>
 				)}
 				{step.thinkingTokens !== undefined && (
-					<span className="shrink-0 font-mono text-[11px] text-subtle/80 tnum" data-step-tokens="">
+					<span className="shrink-0 font-mono text-meta text-subtle tnum" data-step-tokens="">
 						{formatCount(step.thinkingTokens)} tok
 					</span>
 				)}
 			</span>
 			{(hasDetail || visibleDuration !== undefined) && (
-				<span className="ml-auto flex shrink-0 items-center justify-end gap-1.5 font-mono text-[11px] text-subtle tnum">
+				<span className="ml-auto flex shrink-0 items-center justify-end gap-1.5 font-mono text-meta text-subtle tnum">
 					<AlignedSpan ms={visibleDuration} dataAttr />
 					{hasDetail && (
 						<span className={cx("inline-flex w-3 shrink-0 items-center justify-center transition-opacity duration-100", !open && "opacity-0 group-hover/step:opacity-100 group-focus-visible/step:opacity-100")}>
-							<Chevron open={open} size={9} />
+							<Chevron open={open} size={14} />
 						</span>
 					)}
 				</span>
@@ -953,7 +954,7 @@ function WorklogThinkingRow({
 	if (!hasDetail) {
 		return (
 			<div
-				className="group/step flex min-h-[26px] items-center gap-2 rounded-[4px] px-1.5 text-[12px] text-muted"
+				className="group/step flex min-h-7 items-center gap-2 rounded-xs px-1.5 text-meta text-muted"
 				data-worklog-step={step.id}
 				data-step-kind="thinking"
 				data-step-status={step.status}
@@ -993,7 +994,7 @@ function ToolEntityChip({ name, kind }: { name: string; kind: "bash" | "mcp" }) 
 	if (logoKind) {
 		return (
 			<span {...attrs} className={cx("cli-chip cli-chip-branded", mcpClass)}>
-				<CliToolLogo kind={logoKind} size={12} />
+				<CliToolLogo kind={logoKind} size={14} />
 				<span>{displayLabel}</span>
 			</span>
 		);
@@ -1013,7 +1014,7 @@ function BashCliChips({ commands, max = 4 }: { commands: readonly string[]; max?
 			{visible.map((cmd) => (
 				<ToolEntityChip key={cmd} name={cmd} kind="bash" />
 			))}
-			{overflow > 0 && <span className="shrink-0 font-mono text-[11px] text-subtle tnum">+{overflow}</span>}
+			{overflow > 0 && <span className="shrink-0 font-mono text-meta text-subtle tnum">+{overflow}</span>}
 		</span>
 	);
 }
@@ -1036,7 +1037,7 @@ function WorklogFileTargetLabel({
 				{...(fileTarget.line !== undefined ? { "data-worklog-open-line": String(fileTarget.line) } : {})}
 				title={`Open ${formatFileLinkTitle(fileTarget)}`}
 				onClick={() => onOpenFile(fileTarget)}
-				className="group/file pointer-events-auto relative z-10 min-w-0 max-w-full cursor-pointer truncate rounded-[3px] text-left font-mono text-[11px] outline-none transition-colors hover:underline underline-offset-2 focus-visible:outline-2 focus-visible:outline-accent"
+				className="group/file pointer-events-auto relative z-10 min-w-0 max-w-full cursor-pointer truncate rounded-xs text-left font-mono text-meta outline-none transition-colors hover:underline underline-offset-2 focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph"
 			>
 				{dir && <span className="text-subtle transition-colors group-hover/file:text-blue/80">{dir}</span>}
 				<span className="font-medium text-ink transition-colors group-hover/file:text-blue">{base}</span>
@@ -1125,8 +1126,8 @@ function WorklogToolRow({ step, isLive, cwd }: { step: WorklogStep; isLive: bool
 				node: (
 					<span className="inline-flex max-w-full min-w-0 items-center gap-1.5 overflow-hidden align-middle">
 						<ToolEntityChip name={mcp.server} kind="mcp" />
-						<span className="shrink-0 font-mono text-[11px] font-medium text-ink">{mcp.tool}</span>
-						{argPreview && <span className="min-w-0 truncate font-mono text-[11px] text-subtle">{argPreview}</span>}
+						<span className="shrink-0 font-mono text-meta font-medium text-ink">{mcp.tool}</span>
+						{argPreview && <span className="min-w-0 truncate font-mono text-meta text-subtle">{argPreview}</span>}
 					</span>
 				),
 				title: `${mcp.server} / ${mcp.tool}${argPreview ? ` — ${argPreview}` : ""}`,
@@ -1150,12 +1151,12 @@ function WorklogToolRow({ step, isLive, cwd }: { step: WorklogStep; isLive: bool
 			interactiveSummary={display.interactive}
 			triggerAriaLabel={display.triggerAriaLabel}
 			summaryClassName={cx(
-				display.isChips ? "inline-flex items-center" : "text-[11px]",
+				display.isChips ? "inline-flex items-center" : "text-meta",
 				!display.isChips &&
 					(summaryTone === "blue"
 						? "text-blue"
 						: renderer.id === "bash"
-							? "text-ink/85"
+							? "text-ink"
 							: "text-muted"),
 			)}
 			inlineMetric={metric}
@@ -1171,13 +1172,13 @@ function WorklogToolRow({ step, isLive, cwd }: { step: WorklogStep; isLive: bool
 				<>
 					<span className="inline-flex w-4 shrink-0 items-center justify-center" aria-hidden="true">
 						{step.status === "error" || (step.status === "running" && isLive) ? (
-							<StatusGlyph mark={stepPaneMark(step, isLive)} size={11} />
+							<StatusGlyph mark={stepPaneMark(step, isLive)} size={14} />
 						) : mcp ? (
-							<Icon name="plug" size={12} className="text-blue/80 transition-colors group-hover/step:text-blue" />
+							<Icon name="plug" {...uiIcon(14)} className="text-subtle transition-colors group-hover/step:text-muted" />
 						) : display.fileIconPath ? (
-							<FileTypeIcon path={display.fileIconPath} size={13} />
+							<FileTypeIcon path={display.fileIconPath} size={14} />
 						) : (
-							<Icon name={renderer.icon} size={12} className="text-subtle transition-colors group-hover/step:text-muted" />
+							<Icon name={renderer.icon} {...uiIcon(14)} className="text-subtle transition-colors group-hover/step:text-muted" />
 						)}
 					</span>
 					<span
@@ -1185,18 +1186,16 @@ function WorklogToolRow({ step, isLive, cwd }: { step: WorklogStep; isLive: bool
 							"shrink-0 font-medium transition-colors",
 							step.status === "error"
 								? "text-red"
-								: mcp
-									? "text-blue/90 group-hover/step:text-blue"
-									: display.hasTarget
-										? "text-muted group-hover/step:text-ink"
-										: "text-ink",
+								: mcp || display.hasTarget
+									? "text-muted group-hover/step:text-ink"
+									: "text-ink",
 						)}
 					>
 						{label}
 					</span>
 				</>
 			}
-			trailingClassName="font-mono text-[11px]"
+			trailingClassName="font-mono text-meta"
 			triggerClassName={STEP_TRIGGER_CLASS}
 			panelClassName="mt-1.5 mb-2 ml-[13px] border-l border-line pl-3"
 			chevronSize={9}
@@ -1416,39 +1415,39 @@ function WorklogBundleRow({ bundle, isLive, cwd }: { bundle: BundledToolRun; isL
 		<>
 			<span className="inline-flex w-4 shrink-0 items-center justify-center" aria-hidden="true">
 				{singleFilePath ? (
-					<FileTypeIcon path={singleFilePath} size={13} />
+					<FileTypeIcon path={singleFilePath} size={14} />
 				) : (
 					<Icon
 						name={meta.icon}
-						size={12}
-						className={isMcpBundle ? "text-blue/80 transition-colors group-hover/step:text-blue" : "text-subtle group-hover/step:text-muted"}
+						{...uiIcon(14)}
+						className="text-subtle group-hover/step:text-muted"
 					/>
 				)}
 			</span>
-			<span className={cx("shrink-0 font-medium tnum transition-colors", isMcpBundle ? "text-blue/90 group-hover/step:text-blue" : "text-muted group-hover/step:text-ink")}>
+			<span className="shrink-0 font-medium tnum transition-colors text-muted group-hover/step:text-ink">
 				{bundle.steps.length} {meta.noun}
 			</span>
-			<span className="flex min-w-0 flex-1 items-center gap-2 pr-3">
+			<span className="flex min-w-0 flex-1 items-center gap-2 pr-1">
 				{isMcpBundle && mcpServers.length > 0 ? (
 					<span className="inline-flex max-w-full min-w-0 items-center gap-1 overflow-hidden align-middle">
 						{mcpServers.slice(0, 4).map((server) => (
 							<ToolEntityChip key={server} name={server} kind="mcp" />
 						))}
-						{mcpServers.length > 4 && <span className="shrink-0 font-mono text-[11px] text-subtle tnum">+{mcpServers.length - 4}</span>}
+						{mcpServers.length > 4 && <span className="shrink-0 font-mono text-meta text-subtle tnum">+{mcpServers.length - 4}</span>}
 					</span>
 				) : bundle.bucket === "bash" && bashCommands.length > 0 ? (
 					<span className="inline-flex min-w-0 max-w-full items-center" title={bashFullTitle}>
 						<BashCliChips commands={bashCommands} />
 					</span>
 				) : singleFilePath ? (
-					<span className={cx("min-w-0 font-mono text-[11px]", interactive ? "flex max-w-full items-center" : "truncate text-subtle")}>
+					<span className={cx("min-w-0 font-mono text-meta", interactive ? "flex max-w-full items-center" : "truncate text-subtle")}>
 						<WorklogFileTargetLabel displayPath={singleFilePath} fileTarget={singleFileTarget} onOpenFile={openFile} />
 					</span>
 				) : preview ? (
-					<span className="min-w-0 truncate font-mono text-[11px] text-subtle">{preview}</span>
+					<span className="min-w-0 truncate font-mono text-meta text-subtle">{preview}</span>
 				) : null}
 				{(diffAdded > 0 || diffRemoved > 0) && (
-					<span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-[11px] tnum">
+					<span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-meta tnum">
 						{diffAdded > 0 && <span className="text-green">+{formatCount(diffAdded)}</span>}
 						{diffRemoved > 0 && <span className="text-red">-{formatCount(diffRemoved)}</span>}
 					</span>
@@ -1457,7 +1456,7 @@ function WorklogBundleRow({ bundle, isLive, cwd }: { bundle: BundledToolRun; isL
 					<span
 						title={`exit ${bashExitCode}`}
 						aria-label={`exit ${bashExitCode}`}
-						className="shrink-0 font-mono text-[11px] text-subtle/80 tnum"
+						className="shrink-0 font-mono text-meta text-subtle tnum"
 					>
 						→ {bashExitCode}
 					</span>
@@ -1467,7 +1466,7 @@ function WorklogBundleRow({ bundle, isLive, cwd }: { bundle: BundledToolRun; isL
 	);
 
 	const trailingContent = (
-		<span className={cx("ml-auto flex shrink-0 items-center justify-end gap-1.5 font-mono text-[11px] tnum", interactive && "pointer-events-none relative z-10")}>
+		<span className={cx("ml-auto flex shrink-0 items-center justify-end gap-1.5 font-mono text-meta tnum", interactive && "pointer-events-none relative z-10")}>
 			<AlignedSpan ms={totalDurationMs} />
 			<span
 				className={cx(
@@ -1475,7 +1474,7 @@ function WorklogBundleRow({ bundle, isLive, cwd }: { bundle: BundledToolRun; isL
 					!open && "opacity-0 group-hover/step:opacity-100 group-focus-visible/step:opacity-100 group-has-[:focus-visible]/step:opacity-100",
 				)}
 			>
-				<Chevron open={open} size={9} />
+				<Chevron open={open} size={14} />
 			</span>
 		</span>
 	);
@@ -1487,7 +1486,7 @@ function WorklogBundleRow({ bundle, isLive, cwd }: { bundle: BundledToolRun; isL
 					<CollapsibleTrigger
 						type="button"
 						aria-label={`Toggle ${bundle.steps.length} ${meta.noun} for ${singleFilePath}`}
-						className="absolute inset-0 cursor-pointer rounded-[4px] outline-none focus-visible:outline-2 focus-visible:outline-accent"
+						className="absolute inset-0 cursor-pointer rounded-xs outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph"
 					/>
 					<span className="pointer-events-none relative z-10 flex min-w-0 flex-1 items-center gap-2">
 						{mainContent}
@@ -1596,8 +1595,8 @@ export const WorklogGroupView = memo(function WorklogGroupView({
 			data-worklog-expanded={expanded ? "true" : "false"}
 		>
 			<CollapsibleTrigger type="button" data-worklog-summary="" className={SUMMARY_TRIGGER_CLASS}>
-				<Chevron open={expanded} size={10} />
-				{isLive ? <StatusGlyph mark="working" size={11} /> : block.errorCount > 0 ? <StatusGlyph mark="error" size={11} /> : null}
+				<Chevron open={expanded} size={14} />
+				{isLive ? <StatusGlyph mark="working" size={14} /> : block.errorCount > 0 ? <StatusGlyph mark="error" size={14} /> : null}
 
 				{displayThinkingCount > 0 && (
 					<span className={cx("shrink-0 font-medium tnum transition-colors", isLive ? "text-ink" : "text-muted group-hover/wl:text-ink")} data-worklog-thinking-summary="">
@@ -1617,7 +1616,7 @@ export const WorklogGroupView = memo(function WorklogGroupView({
 								</span>
 							)}
 							{stats.mcpCount > 0 && (
-								<span className="shrink-0 font-medium text-blue/90 tnum transition-colors group-hover/wl:text-blue" data-worklog-mcp-summary="">
+								<span className="shrink-0 font-medium text-muted tnum transition-colors group-hover/wl:text-ink" data-worklog-mcp-summary="">
 									{stats.mcpCount} MCP
 									{localToolCount === 0 && durSuffix ? ` ${durSuffix}` : ""}
 								</span>
@@ -1632,7 +1631,7 @@ export const WorklogGroupView = memo(function WorklogGroupView({
 				})()}
 
 				{(stats.diffAdded > 0 || stats.diffRemoved > 0) && (
-					<span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-[11px] tnum" data-worklog-diff="">
+					<span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-meta tnum" data-worklog-diff="">
 						{stats.diffAdded > 0 && <span className="text-green">+{formatCount(stats.diffAdded)}</span>}
 						{stats.diffRemoved > 0 && <span className="text-red">-{formatCount(stats.diffRemoved)}</span>}
 					</span>
@@ -1645,12 +1644,12 @@ export const WorklogGroupView = memo(function WorklogGroupView({
 				)}
 
 				{livePreview && (
-					<span className={cx("min-w-0 truncate text-[11px] text-subtle", livePreview.mono && "font-mono")} data-worklog-live-preview="">
+					<span className={cx("min-w-0 truncate text-meta text-subtle", livePreview.mono && "font-mono")} data-worklog-live-preview="">
 						{livePreview.text}
 					</span>
 				)}
 
-				<span className="shrink-0 text-[11px] text-subtle/80 opacity-0 transition-opacity duration-100 group-hover/wl:opacity-100 group-focus-visible/wl:opacity-100" data-worklog-toggle-label="">
+				<span className="shrink-0 text-meta text-subtle opacity-0 transition-opacity duration-100 group-hover/wl:opacity-100 group-focus-visible/wl:opacity-100" data-worklog-toggle-label="">
 					{expanded ? "Collapse" : "Expand"}
 				</span>
 			</CollapsibleTrigger>
@@ -1659,19 +1658,19 @@ export const WorklogGroupView = memo(function WorklogGroupView({
 				{expanded && (
 					<div className={cx(WORKLOG_PANEL_CLASS, "space-y-1")}>
 						{layout === "actions" && displayThinkingCount > 0 && (
-							<div className="mb-1 flex items-center justify-between px-1.5 text-[11px] text-subtle">
+							<div className="mb-1 flex items-center justify-between px-1.5 text-meta text-subtle">
 								<span>{showActionsThinking ? "All steps" : "Actions only"}</span>
 								<button
 									type="button"
 									onClick={() => setShowActionsThinking((prev) => !prev)}
 									data-worklog-toggle-thoughts=""
-									className="rounded-[4px] px-1.5 py-0.5 text-[11px] font-medium text-muted transition-colors hover:bg-hover hover:text-ink"
+									className="rounded-xs px-1.5 py-0.5 text-meta font-medium text-muted transition-colors hover:bg-hover hover:text-ink"
 								>
 									{showActionsThinking ? `Hide thoughts (${displayThinkingCount})` : `Show thoughts (${displayThinkingCount})`}
 								</button>
 							</div>
 						)}
-						<div className="space-y-0.5">
+						<div>
 							{buildFlatWorklogItems(block.steps, {
 								cwd,
 								bundleTools: layout === "grouped" || layout === "actions",
@@ -1694,11 +1693,11 @@ export const WorklogGroupView = memo(function WorklogGroupView({
 							)}
 							{liveActivity?.pendingToolsLabel && (
 								<div
-									className="flex min-h-[26px] items-center gap-2 rounded-[4px] px-1.5 text-[12px] text-subtle"
+									className="flex min-h-7 items-center gap-2 rounded-xs px-1.5 text-meta text-subtle"
 									data-streaming-toolcall={liveActivity.messageId}
 								>
 									<span className="inline-flex w-4 shrink-0 items-center justify-center">
-										<StatusGlyph mark="working" size={11} />
+										<StatusGlyph mark="working" size={14} />
 									</span>
 									<span>{liveActivity.pendingToolsLabel}</span>
 								</div>
@@ -1713,9 +1712,9 @@ export const WorklogGroupView = memo(function WorklogGroupView({
 										aria-label="Fork from checkpoint"
 										{...tip("Fork from checkpoint")}
 										data-worklog-fork={block.lastEntryId}
-										className="inline-flex size-6 cursor-pointer items-center justify-center rounded-[5px] text-muted transition-colors hover:bg-hover hover:text-ink"
+										className="inline-flex size-6 cursor-pointer items-center justify-center rounded-xs text-muted transition-colors hover:bg-hover hover:text-ink"
 									>
-										<GitFork size={12} strokeWidth={1.6} absoluteStrokeWidth aria-hidden="true" />
+										<GitFork {...uiIcon(14)} />
 									</button>
 								)}
 								{onNavigateTree && (
@@ -1725,9 +1724,9 @@ export const WorklogGroupView = memo(function WorklogGroupView({
 										aria-label="Navigate branch tree"
 										{...tip("Navigate branch tree")}
 										data-worklog-navigate={block.lastEntryId}
-										className="inline-flex size-6 cursor-pointer items-center justify-center rounded-[5px] text-muted transition-colors hover:bg-hover hover:text-ink"
+										className="inline-flex size-6 cursor-pointer items-center justify-center rounded-xs text-muted transition-colors hover:bg-hover hover:text-ink"
 									>
-										<GitBranch size={12} strokeWidth={1.6} absoluteStrokeWidth aria-hidden="true" />
+										<GitBranch {...uiIcon(14)} />
 									</button>
 								)}
 							</div>
@@ -1761,13 +1760,13 @@ export const StreamingThinkingBlock = memo(function StreamingThinkingBlock({
 	return (
 		<Collapsible open={open} onOpenChange={handleOpenChange} className="space-y-1" data-thinking-block="" data-thinking-live={isLive ? "true" : "false"} data-thinking-expanded={open ? "true" : "false"}>
 			<CollapsibleTrigger type="button" data-thinking-trigger="" className={SUMMARY_TRIGGER_CLASS}>
-				<Chevron open={open} size={10} />
-				{isLive && <StatusGlyph mark="working" size={11} />}
+				<Chevron open={open} size={14} />
+				{isLive && <StatusGlyph mark="working" size={14} />}
 				<span className={cx("shrink-0 font-medium tnum transition-colors", isLive ? "text-ink" : "text-muted group-hover/wl:text-ink")}>
 					{durationMs !== undefined && durationMs > 0 ? `${verb} ${formatSpan(durationMs)}` : verb}
 				</span>
-				{!open && isLive && preview && <span className="min-w-0 truncate text-[11px] text-subtle">{preview}</span>}
-				<span className="flex shrink-0 items-center gap-2 text-[11px] text-subtle tnum">
+				{!open && isLive && preview && <span className="min-w-0 truncate text-meta text-subtle">{preview}</span>}
+				<span className="flex shrink-0 items-center gap-2 text-meta text-subtle tnum">
 					{tokens !== undefined && <span className="font-mono">{formatCount(tokens)} tok</span>}
 					<span className="opacity-0 transition-opacity duration-100 group-hover/wl:opacity-100 group-focus-visible/wl:opacity-100">{open ? "Collapse" : "Expand"}</span>
 				</span>
@@ -1793,20 +1792,20 @@ export const StreamingBashBlock = memo(function StreamingBashBlock({
 			<CollapsibleTrigger
 				type="button"
 				data-bash-trigger=""
-				className="-mx-2 flex min-h-[28px] w-[calc(100%+16px)] items-center gap-2.5 rounded-[4px] px-2 py-1 text-left text-[12px] text-muted outline-none transition-colors duration-100 hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
+				className="-mx-2 flex min-h-7 w-[calc(100%+16px)] items-center gap-2.5 rounded-xs px-2 py-1 text-left text-ui text-muted outline-none transition-colors duration-100 hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph"
 			>
-				<Chevron open={open} size={10} />
-				<StatusGlyph mark="working" size={11} />
+				<Chevron open={open} size={14} />
+				<StatusGlyph mark="working" size={14} />
 				<span className="shrink-0 font-medium text-ink">Bash</span>
-				<span className="min-w-0 flex-1 truncate font-mono text-[11px] text-muted">{truncateLine(command ?? "bash", 80)}</span>
-				<span className="ml-auto shrink-0 text-[11px] text-subtle">{open ? "Collapse" : "Expand"}</span>
+				<span className="min-w-0 flex-1 truncate font-mono text-meta text-muted">{truncateLine(command ?? "bash", 80)}</span>
+				<span className="ml-auto shrink-0 text-meta text-subtle">{open ? "Collapse" : "Expand"}</span>
 			</CollapsibleTrigger>
 			<CollapsiblePanel className="my-0 py-0" data-bash-body="">
 				{open && (
 					<div className={cx(WORKLOG_PANEL_CLASS, "space-y-2")}>
 						{command && <CodeBlock code={command} language="bash" wrap />}
 						{stdout && <OutputBlock text={stdout} />}
-						{stderr && <pre className="max-h-60 overflow-auto rounded-[4px] border border-red/25 bg-red-soft p-2 font-mono text-[12px] whitespace-pre-wrap text-red">{stderr}</pre>}
+						{stderr && <pre className="max-h-60 overflow-auto rounded-xs border border-red/25 bg-red-soft p-2 font-mono text-meta whitespace-pre-wrap text-red">{stderr}</pre>}
 					</div>
 				)}
 			</CollapsiblePanel>

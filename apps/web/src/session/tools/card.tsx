@@ -1,4 +1,5 @@
 import { type ReactNode, useMemo, useRef, useState } from "react";
+import { PlainInput } from "../../components/PlainField";
 import { Icon } from "../../components/icons";
 import { cx } from "../../components/ui";
 import { useCopyFeedback } from "../../lib/clipboard";
@@ -20,7 +21,7 @@ export function ToolCopyIconButton({
 	onClick,
 	dataAttr,
 	className,
-	size = 12,
+	size = 14,
 }: {
 	copied: boolean;
 	label: string;
@@ -36,7 +37,7 @@ export function ToolCopyIconButton({
 			title={copied ? "Copied" : label}
 			aria-label={copied ? "Copied" : label}
 			className={cx(
-				"inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-[4px] transition-colors hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent",
+				"inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-xs transition-colors hover:bg-hover focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph",
 				copied ? "text-green" : "text-subtle hover:text-ink",
 				className,
 			)}
@@ -66,7 +67,7 @@ export function ToolCardSegmentedToggle<T extends string>({
 	return (
 		<div
 			className={cx(
-				"inline-flex items-center rounded-[4px] p-0.5 font-sans text-[11px]",
+				"inline-flex items-center rounded-xs p-0.5 font-sans text-meta",
 				surface === "code" ? "bg-line/70" : "bg-hover/80",
 			)}
 			role="group"
@@ -80,7 +81,7 @@ export function ToolCardSegmentedToggle<T extends string>({
 					onClick={() => onChange(option.value)}
 					aria-pressed={value === option.value}
 					className={cx(
-						"cursor-pointer rounded-[3px] px-1.5 py-px transition-colors",
+						"cursor-pointer rounded-xs px-1.5 py-px transition-colors",
 						value === option.value ? "bg-page font-medium text-ink" : "text-subtle hover:text-ink",
 					)}
 				>
@@ -103,7 +104,7 @@ export function ToolCardStatusBadge({
 	return (
 		<span
 			className={cx(
-				"inline-flex shrink-0 items-center gap-1.5 rounded-[4px] px-1.5 py-px font-mono text-[11px] leading-[1.45] tnum",
+				"inline-flex shrink-0 items-center gap-1.5 rounded-xs px-1.5 py-px font-mono text-meta tnum",
 				tone === "green" ? "bg-green-soft text-green" : "bg-red-soft font-medium text-red",
 			)}
 			{...dataAttr}
@@ -145,7 +146,7 @@ function renderHighlightedLine(line: string, matcher: RegExp | string): ReactNod
 		while (idx !== -1) {
 			if (idx > cursor) parts.push(line.slice(cursor, idx));
 			parts.push(
-				<mark key={key++} className="rounded-[2px] bg-yellow/25 px-0.5 text-ink">
+				<mark key={key++} className="rounded-xs bg-(--selection) px-0.5 text-ink">
 					{line.slice(idx, idx + lowerNeedle.length)}
 				</mark>,
 			);
@@ -167,7 +168,7 @@ function renderHighlightedLine(line: string, matcher: RegExp | string): ReactNod
 		if (!text) continue;
 		if (start > cursor) parts.push(line.slice(cursor, start));
 		parts.push(
-			<mark key={key++} className="rounded-[2px] bg-yellow/25 px-0.5 text-ink">
+			<mark key={key++} className="rounded-xs bg-(--selection) px-0.5 text-ink">
 				{text}
 			</mark>,
 		);
@@ -259,7 +260,7 @@ export function ToolCardOutputSection({
 	const renderedFull = tooManyChars ? output.slice(0, DISPLAY_CHAR_LIMIT) : output;
 
 	const preClass = cx(
-		"m-0 font-mono text-[12px] leading-[1.5] whitespace-pre-wrap break-words",
+		"m-0 font-mono text-meta whitespace-pre-wrap break-words",
 		isError ? "text-ink" : "text-ink/90",
 	);
 
@@ -268,10 +269,10 @@ export function ToolCardOutputSection({
 		return (
 			<div className="border-t border-line bg-code/65 px-3 py-1.5" {...{ [`data-${attrPrefix}-output`]: "" }}>
 				<div className="flex items-center justify-between gap-2">
-					<div className="flex min-w-0 items-center gap-1.5 font-sans text-[11px]">
+					<div className="flex min-w-0 items-center gap-1.5 font-sans text-meta">
 						<span className="font-medium text-subtle">{title}</span>
-						<span className="text-subtle/60">·</span>
-						<span className="italic text-subtle/75">No output</span>
+						<span className="text-subtle">·</span>
+						<span className="italic text-subtle">No output</span>
 					</div>
 					{statusBadge}
 				</div>
@@ -310,13 +311,13 @@ export function ToolCardOutputSection({
 					{isError ? (
 						<>
 							<span className="size-1.5 shrink-0 rounded-full bg-red" aria-hidden="true" />
-							<span className="text-[12px] font-medium text-red">{errorTitle}</span>
-							{combinedMeta && <span className="font-mono text-[11px] text-muted tnum">· {combinedMeta}</span>}
+							<span className="text-meta font-medium text-red">{errorTitle}</span>
+							{combinedMeta && <span className="font-mono text-meta text-muted tnum">· {combinedMeta}</span>}
 						</>
 					) : (
 						<>
-							<span className="font-sans text-[11px] font-medium text-subtle">{title}</span>
-							{combinedMeta && <span className="font-mono text-[11px] text-subtle/80 tnum">· {combinedMeta}</span>}
+							<span className="font-sans text-meta font-medium text-subtle">{title}</span>
+							{combinedMeta && <span className="font-mono text-meta text-subtle tnum">· {combinedMeta}</span>}
 						</>
 					)}
 				</div>
@@ -331,11 +332,11 @@ export function ToolCardOutputSection({
 							aria-label={filterOpen ? "Close output filter" : "Filter output lines"}
 							{...{ [`data-${attrPrefix}-filter-toggle`]: "" }}
 							className={cx(
-								"inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-[4px] transition-colors focus-visible:outline-2 focus-visible:outline-accent",
+								"inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-xs transition-colors focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph",
 								filterOpen ? "bg-page text-ink" : "text-subtle hover:bg-hover hover:text-ink",
 							)}
 						>
-							<Icon name="search" size={12} />
+							<Icon name="search" size={14} />
 						</button>
 					)}
 					{isLong && expanded && !filterResult.active && (
@@ -343,7 +344,7 @@ export function ToolCardOutputSection({
 							type="button"
 							onClick={() => setExpanded(false)}
 							{...{ [`data-${attrPrefix}-collapse-output`]: "" }}
-							className="cursor-pointer font-sans text-[11px] text-subtle transition-colors hover:text-ink"
+							className="cursor-pointer font-sans text-meta text-subtle transition-colors hover:text-ink"
 						>
 							Collapse
 						</button>
@@ -364,13 +365,13 @@ export function ToolCardOutputSection({
 			{canFilter && filterOpen && (
 				<div
 					className={cx(
-						"mb-1.5 flex items-center gap-1.5 rounded-[4px] border bg-page/90 px-2 py-1",
+						"mb-1.5 flex items-center gap-1.5 rounded-xs border bg-page/90 px-2 py-1",
 						filterResult.error ? "border-red/50" : "border-line",
 					)}
 					{...{ [`data-${attrPrefix}-filter-bar`]: "" }}
 				>
-					<Icon name="search" size={11} className="shrink-0 text-subtle" />
-					<input
+					<Icon name="search" size={14} className="shrink-0 text-subtle" />
+					<PlainInput
 						ref={filterInputRef}
 						type="text"
 						value={filterQuery}
@@ -385,12 +386,12 @@ export function ToolCardOutputSection({
 						placeholder={filterRegex ? "Filter by regex…" : "Filter lines…"}
 						aria-label="Filter output lines"
 						{...{ [`data-${attrPrefix}-filter-input`]: "" }}
-						className="min-w-0 flex-1 bg-transparent font-mono text-[11px] text-ink outline-none placeholder:text-subtle"
+						className="min-w-0 flex-1 bg-transparent font-mono text-meta text-ink outline-none placeholder:text-subtle"
 					/>
 					{filterResult.active && (
 						<span
 							className={cx(
-								"shrink-0 font-mono text-[11px] tnum",
+								"shrink-0 font-mono text-meta tnum",
 								filterResult.error || filterResult.matches.length === 0 ? "text-red" : "text-subtle",
 							)}
 							{...{ [`data-${attrPrefix}-filter-count`]: "" }}
@@ -406,7 +407,7 @@ export function ToolCardOutputSection({
 						aria-label="Use regular expression"
 						{...{ [`data-${attrPrefix}-filter-regex`]: "" }}
 						className={cx(
-							"inline-flex h-4 shrink-0 cursor-pointer items-center rounded-[3px] px-1 font-mono text-[11px] transition-colors",
+							"inline-flex h-4 shrink-0 cursor-pointer items-center rounded-xs px-1 font-mono text-meta transition-colors",
 							filterRegex ? "bg-blue/15 font-medium text-blue" : "text-subtle hover:bg-hover hover:text-ink",
 						)}
 					>
@@ -418,9 +419,9 @@ export function ToolCardOutputSection({
 							onClick={() => setFilterQuery("")}
 							title="Clear filter"
 							aria-label="Clear filter"
-							className="inline-flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-[3px] text-subtle hover:bg-hover hover:text-ink"
+							className="inline-flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-xs text-subtle hover:bg-hover hover:text-ink"
 						>
-							<Icon name="close" size={10} />
+							<Icon name="close" size={14} />
 						</button>
 					)}
 				</div>
@@ -430,25 +431,25 @@ export function ToolCardOutputSection({
 				customBody
 			) : filterResult.active ? (
 				filterResult.error ? (
-					<div className="font-sans text-[11px] text-red" {...{ [`data-${attrPrefix}-filter-error`]: "" }}>
+					<div className="font-sans text-meta text-red" {...{ [`data-${attrPrefix}-filter-error`]: "" }}>
 						{filterResult.error}
 					</div>
 				) : filterResult.matches.length === 0 ? (
-					<div className="py-1 font-sans text-[11px] italic text-subtle" {...{ [`data-${attrPrefix}-filter-empty`]: "" }}>
+					<div className="py-1 font-sans text-meta italic text-subtle" {...{ [`data-${attrPrefix}-filter-empty`]: "" }}>
 						No lines match “{filterQuery.trim()}”.
 					</div>
 				) : (
-					<div className="max-h-[420px] overflow-auto pr-1 font-mono text-[12px] leading-[1.5]" {...{ [`data-${attrPrefix}-filter-matches`]: "" }}>
+					<div className="max-h-[420px] overflow-auto pr-1 font-mono text-meta" {...{ [`data-${attrPrefix}-filter-matches`]: "" }}>
 						{filterResult.matches.slice(0, 500).map((item) => (
 							<div key={item.lineNo} className="flex items-start gap-2.5">
-								<span className="w-[4ch] shrink-0 select-none text-right text-[11px] text-subtle/70 tnum">{item.lineNo}</span>
+								<span className="w-[4ch] shrink-0 select-none text-right text-meta text-subtle tnum">{item.lineNo}</span>
 								<span className={cx("min-w-0 flex-1 whitespace-pre-wrap break-words", isError ? "text-ink" : "text-ink/90")}>
 									{filterResult.matcher ? renderHighlightedLine(item.text, filterResult.matcher) : item.text}
 								</span>
 							</div>
 						))}
 						{filterResult.matches.length > 500 && (
-							<div className="mt-1 font-sans text-[11px] italic text-subtle">
+							<div className="mt-1 font-sans text-meta italic text-subtle">
 								Showing first 500 of {formatCount(filterResult.matches.length)} matching lines.
 							</div>
 						)}
@@ -467,7 +468,7 @@ export function ToolCardOutputSection({
 								type="button"
 								onClick={() => setShowAllChars(true)}
 								{...{ [`data-${attrPrefix}-show-all-chars`]: "" }}
-								className="mt-1.5 cursor-pointer font-sans text-[11px] text-muted underline decoration-line-strong underline-offset-2 transition-colors hover:text-ink"
+								className="mt-1.5 cursor-pointer font-sans text-meta text-muted underline decoration-line-strong underline-offset-2 transition-colors hover:text-ink"
 							>
 								Show all {formatCount(output.length)} characters
 							</button>
@@ -480,10 +481,10 @@ export function ToolCardOutputSection({
 							type="button"
 							onClick={() => setExpanded(true)}
 							{...{ [`data-${attrPrefix}-expand-output`]: "" }}
-							className="group/fold my-1.5 flex w-full cursor-pointer items-center gap-2 rounded-[4px] py-0.5 text-left font-sans text-[11px] text-subtle outline-none transition-colors hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
+							className="group/fold my-1.5 flex w-full cursor-pointer items-center gap-2 rounded-xs py-0.5 text-left font-sans text-meta text-subtle outline-none transition-colors hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-[-2px] focus-visible:outline-blue-glyph"
 						>
 							<span className="h-px flex-1 bg-line-strong/80 transition-colors group-hover/fold:bg-subtle/60" />
-							<span className="shrink-0 rounded-[4px] bg-page/80 px-2 py-0.5 font-mono text-[11px] text-muted transition-colors group-hover/fold:bg-page group-hover/fold:text-ink tnum">
+							<span className="shrink-0 rounded-xs bg-page/80 px-2 py-0.5 font-mono text-meta text-muted transition-colors group-hover/fold:bg-page group-hover/fold:text-ink tnum">
 								{canFoldLines
 									? `··· ${formatCount(hiddenLineCount)} lines hidden · Show all ${formatCount(lines.length)} lines`
 									: `··· ${formatCount(hiddenChars)} chars hidden · Show full output`}

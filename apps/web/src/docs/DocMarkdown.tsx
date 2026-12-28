@@ -77,7 +77,7 @@ export function DocCode({ code, language }: { code: string; language?: string })
 		<div className="docs-code-tools">
 			{displayLang ? <span className="docs-code-lang">{displayLang}</span> : null}
 			<span className="docs-code-status" role="status">{status === "failed" ? "Select and copy the code below" : status === "copied" ? "Code copied" : ""}</span>
-			<button type="button" onClick={() => void copy(code)} aria-label="Copy code"><Icon name={status === "copied" ? "check" : "copy"} size={13} /><span>{status === "copied" ? "Copied" : "Copy"}</span></button>
+			<button type="button" onClick={() => void copy(code)} aria-label="Copy code"><Icon name={status === "copied" ? "check" : "copy"} size={14} /><span>{status === "copied" ? "Copied" : "Copy"}</span></button>
 		</div>
 		<div className="docs-code-scroll" role="region" aria-label="Code example" tabIndex={0}>
 			{useCliHighlighter ? (

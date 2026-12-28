@@ -1,14 +1,20 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from "react";
 import { useApi } from "../../lib/api";
+import { isComposing } from "../../lib/composition";
 import { plural } from "../../lib/format";
 import { MAX_TEXT_BYTES, RELAY_EVENTS_KEY, RELAY_ROOMS_KEY, relayRoomKey, utf8Length } from "../../lib/relay";
+import { sendRelayIdempotent } from "../../lib/relaySend";
 import type { RelayRoom } from "../../lib/types";
+import type { ThreadDraftMeta } from "../../nodes/message-drafts";
 import { buildMentionCandidates, detectActiveMention, formatError, names } from "./helpers";
 import type { DmThread, MentionCandidate, ReplyDraft, SendFeedback, ThreadSelection } from "./types";
+import { useThreadDraft } from "./useThreadDraft";
 
 export interface ComposerController {
 	inputRef: RefObject<HTMLTextAreaElement | null>;
+	/** For the field: what an input method needs, and the draft. */
+	fieldProps: Partial<ReturnType<typeof useThreadDraft>["fieldProps"]>;
 	text: string;
 	urgent: boolean;
 	selectedMentions: ReadonlySet<string>;
@@ -39,6 +45,9 @@ export function useComposer({
 	activeDm,
 	replyTo,
 	onClearReply,
+	onReplySent,
+	onRestoreReply,
+	onWrite,
 	onMessageSent,
 }: {
 	resolvedSelection: ThreadSelection | null;
@@ -48,28 +57,74 @@ export function useComposer({
 	activeDm?: DmThread;
 	replyTo: ReplyDraft | null;
 	onClearReply: () => void;
+	/** Its message is posted. The owner can have chosen another one meanwhile. */
+	onReplySent: (sent: ReplyDraft | null) => void;
+	/** Restores a persisted reply target when returning to a thread or after a failed send. */
+	onRestoreReply?: (reply: ReplyDraft | null) => void;
+	onWrite: () => void;
 	onMessageSent: () => void;
 }): ComposerController {
 	const api = useApi();
 	const queryClient = useQueryClient();
 	const inputRef = useRef<HTMLTextAreaElement>(null);
 
-	const [text, setText] = useState("");
+	const { text, meta, setMeta, setText, composingRef, send, fieldProps } = useThreadDraft(resolvedKey, inputRef);
 	const [cursorPos, setCursorPos] = useState(0);
 	const [dismissedMentionAt, setDismissedMentionAt] = useState<number | null>(null);
 	const [activeMentionIndex, setActiveMentionIndex] = useState(0);
-	const [urgent, setUrgent] = useState(false);
-	const [selectedMentions, setSelectedMentions] = useState<ReadonlySet<string>>(() => new Set());
+	const [urgent, setUrgent] = useState(() => Boolean(meta?.urgent));
+	const [selectedMentions, setSelectedMentions] = useState<ReadonlySet<string>>(() => new Set(meta?.mentions ?? []));
 	const [sending, setSending] = useState(false);
 	const [sendFeedback, setSendFeedback] = useState<SendFeedback | null>(null);
 
 	const [prevThreadKey, setPrevThreadKey] = useState(resolvedKey);
 	if (prevThreadKey !== resolvedKey) {
 		setPrevThreadKey(resolvedKey);
-		setSelectedMentions(new Set());
+		setSelectedMentions(new Set(meta?.mentions ?? []));
 		setSendFeedback(null);
 		setDismissedMentionAt(null);
+		setCursorPos(0);
+		setUrgent(Boolean(meta?.urgent));
 	}
+
+	const buildMeta = (next: { mentions?: ReadonlySet<string>; urgent?: boolean; reply?: ReplyDraft | null } = {}): ThreadDraftMeta | undefined => {
+		const m = [...(next.mentions ?? selectedMentions)];
+		const u = next.urgent ?? urgent;
+		const r = next.reply !== undefined ? next.reply : replyTo;
+		if (m.length === 0 && !u && !r) return undefined;
+		return {
+			...(m.length > 0 ? { mentions: m } : {}),
+			...(u ? { urgent: true } : {}),
+			...(r ? { replyTo: { id: r.id, text: r.preview, sender: r.sender } } : {}),
+		};
+	};
+
+	// Keep mentions, urgency ("Notify"), and reply target synced when switching threads, reloading, or after a failed send.
+	const lastMetaSigRef = useRef<string>("");
+	useEffect(() => {
+		const sig = `${resolvedKey}\0${JSON.stringify(meta ?? null)}`;
+		if (lastMetaSigRef.current === sig) return;
+		lastMetaSigRef.current = sig;
+		if (!meta) return;
+		if (meta.urgent !== undefined) setUrgent(Boolean(meta.urgent));
+		if (meta.mentions && meta.mentions.length > 0) setSelectedMentions(new Set(meta.mentions));
+		if (meta.replyTo && onRestoreReply) {
+			onRestoreReply({
+				id: meta.replyTo.id,
+				sender: meta.replyTo.sender ?? "",
+				preview: meta.replyTo.text ?? "",
+			});
+		}
+	}, [meta, onRestoreReply, resolvedKey]);
+
+	// Persist replyTo changes into the thread's outbox entry metadata.
+	const prevReplyIdRef = useRef<string | undefined>(replyTo?.id);
+	useEffect(() => {
+		if (prevReplyIdRef.current === replyTo?.id) return;
+		prevReplyIdRef.current = replyTo?.id;
+		setMeta(buildMeta({ reply: replyTo }));
+		// eslint-disable-next-line react-hooks/exhaustive-deps
+	}, [replyTo]);
 
 	// Inline @mention detection at the cursor inside rooms
 	const activeMentionMatch = useMemo(() => {
@@ -87,7 +142,7 @@ export function useComposer({
 	}, [activeMentionMatch?.query, activeMentionMatch?.atIndex]);
 
 	const insertMentionCandidate = (candidate: MentionCandidate) => {
-		if (!activeMentionMatch) return;
+		if (!activeMentionMatch || composingRef.current) return;
 		const before = text.slice(0, activeMentionMatch.atIndex);
 		const after = text.slice(cursorPos);
 		const inserted = `@${candidate.token} `;
@@ -105,20 +160,19 @@ export function useComposer({
 	};
 
 	const toggleMention = (token: string) => {
-		setSelectedMentions((current) => {
-			const next = new Set(current);
-			if (token === "all") {
-				if (next.has("all")) next.delete("all");
-				else {
-					next.clear();
-					next.add("all");
-				}
-				return next;
+		const next = new Set(selectedMentions);
+		if (token === "all") {
+			if (next.has("all")) next.delete("all");
+			else {
+				next.clear();
+				next.add("all");
 			}
+		} else {
 			next.delete("all");
 			if (!next.delete(token)) next.add(token);
-			return next;
-		});
+		}
+		setSelectedMentions(next);
+		setMeta(buildMeta({ mentions: next }));
 	};
 
 	const bytes = utf8Length(text);
@@ -132,24 +186,30 @@ export function useComposer({
 			: "History only unless @mentioned";
 
 	const handleSend = async () => {
-		if (!canSend || !resolvedSelection) return;
+		if (!canSend || !resolvedSelection || composingRef.current) return;
 		const targetKey = resolvedKey;
 		setSending(true);
 		setSendFeedback(null);
+		const sendMeta = buildMeta();
+		const message = send(sendMeta);
+		setCursorPos(0);
 		try {
 			if (resolvedSelection.kind === "dm") {
-				const sent = await api.sendRelayMessage({
-					to: resolvedSelection.sessionId,
-					text,
-					urgent,
-					...(replyTo ? { replyTo: replyTo.id } : {}),
-				});
+				const sent = await sendRelayIdempotent(
+					api,
+					{
+						to: resolvedSelection.sessionId,
+						text,
+						urgent,
+						...(replyTo ? { replyTo: replyTo.id } : {}),
+					},
+					{ ...(message ? { id: message.id, sentAt: message.sentAt } : {}) },
+				);
+				message?.taken();
 				if (resolvedKeyRef.current === targetKey) {
 					onMessageSent();
-					setText("");
-					setCursorPos(0);
 					setUrgent(false);
-					onClearReply();
+					onReplySent(replyTo);
 					setSendFeedback({
 						tone: sent.status === "delivered" ? "ok" : "queued",
 						message:
@@ -161,20 +221,23 @@ export function useComposer({
 				await queryClient.invalidateQueries({ queryKey: RELAY_EVENTS_KEY });
 			} else {
 				const mentions = [...selectedMentions];
-				const sent = await api.sendRelayMessage({
-					room: resolvedSelection.room,
-					text,
-					...(mentions.length > 0 ? { mentions } : {}),
-					urgent,
-					...(replyTo ? { replyTo: replyTo.id } : {}),
-				});
+				const sent = await sendRelayIdempotent(
+					api,
+					{
+						room: resolvedSelection.room,
+						text,
+						...(mentions.length > 0 ? { mentions } : {}),
+						urgent,
+						...(replyTo ? { replyTo: replyTo.id } : {}),
+					},
+					{ ...(message ? { id: message.id, sentAt: message.sentAt } : {}) },
+				);
+				message?.taken();
 				if (resolvedKeyRef.current === targetKey) {
 					onMessageSent();
-					setText("");
-					setCursorPos(0);
 					setUrgent(false);
-					onClearReply();
-					setSelectedMentions(new Set());
+					onReplySent(replyTo);
+					setSelectedMentions((current) => (current === selectedMentions ? new Set() : current));
 					const notified = sent.notified?.length ?? 0;
 					const ambiguous = sent.ambiguous ?? [];
 					// The server lists an ambiguous token among the unmatched too, for older clients.
@@ -196,6 +259,7 @@ export function useComposer({
 				]);
 			}
 		} catch (cause) {
+			message?.failed();
 			if (resolvedKeyRef.current === targetKey) {
 				setSendFeedback({
 					tone: "error",
@@ -208,7 +272,7 @@ export function useComposer({
 	};
 
 	const onComposerKeyDown = (e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
-		if (e.nativeEvent.isComposing) return;
+		if (composingRef.current || isComposing(e)) return;
 		if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
 			e.preventDefault();
 			void handleSend();
@@ -246,6 +310,7 @@ export function useComposer({
 
 	return {
 		inputRef,
+		fieldProps,
 		text,
 		urgent,
 		selectedMentions,
@@ -259,12 +324,17 @@ export function useComposer({
 		canSend,
 		mentionHint,
 		onTextChange: (value, cursor) => {
+			onWrite();
 			setText(value);
 			setCursorPos(cursor);
 			setDismissedMentionAt(null);
 		},
 		onCursorChange: setCursorPos,
-		onToggleUrgent: () => setUrgent((v) => !v),
+		onToggleUrgent: () => {
+			const next = !urgent;
+			setUrgent(next);
+			setMeta(buildMeta({ urgent: next }));
+		},
 		onToggleMention: toggleMention,
 		onInsertMention: insertMentionCandidate,
 		onKeyDown: onComposerKeyDown,

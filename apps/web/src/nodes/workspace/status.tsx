@@ -1,10 +1,10 @@
 import { Moon } from "lucide-react";
 import type { AnimationEvent } from "react";
-import { UI_ICON_STROKE } from "../../components/icons";
+import { uiIcon } from "../../components/icons";
 import { cx } from "../../components/ui";
 import { tip } from "../chrome/Tooltips";
 import type { AgentInfo, AgentRunState, TerminalInfo } from "../contract";
-import { agentRawSection, rawSection, type Section } from "./inbox";
+import { agentRawSection, cutOffByRestart, rawSection, type Section, type UnreadTurn } from "./inbox";
 
 /** A pane's state as the agent rail and the tabs mark it. `stale` is a working agent with no news for 30 minutes. */
 export type PaneMark = "waiting" | "working" | "stale" | "done" | "error" | "idle" | "exited";
@@ -23,8 +23,9 @@ export function paneMark(terminal: TerminalInfo | undefined): PaneMark {
 }
 
 /** A managed `AgentSession`'s mark. */
-export function agentMark(agent: AgentInfo | undefined, unread = false): PaneMark {
+export function agentMark(agent: AgentInfo | undefined, unread?: UnreadTurn): PaneMark {
 	if (!agent) return "idle";
+	if (cutOffByRestart(agent)) return "error";
 	const section = agentRawSection(agent, unread);
 	if (section === "quiet" && agent.runState === "hibernated") return "exited";
 	return SECTION_MARKS[section];
@@ -33,6 +34,8 @@ export function agentMark(agent: AgentInfo | undefined, unread = false): PaneMar
 /** The mark of a row in `section`, which the exit grace or a hold may have kept from its own status. */
 export function sectionMark(section: Section, target: TerminalInfo | AgentInfo, stale: boolean): PaneMark {
 	if (section === "working") return stale ? "stale" : "working";
+	// It waits for the owner, but its sign says that it broke off.
+	if ("agentId" in target && cutOffByRestart(target)) return "error";
 	const exited = "agentId" in target ? target.runState === "hibernated" || Boolean(target.exited) : Boolean(target.exited);
 	if (section === "quiet" && exited) return "exited";
 	return SECTION_MARKS[section];
@@ -85,7 +88,7 @@ export function WorkingRing({ size = 12, className }: WorkingRingProps) {
 			fill="none"
 			aria-hidden="true"
 			data-working-ring=""
-			className={cx("ws-working-ring block shrink-0 text-signal motion-reduce:animate-none", className)}
+			className={cx("ws-working-ring block shrink-0 text-blue-glyph motion-reduce:animate-none", className)}
 			onAnimationStart={syncPhase}
 		>
 			<circle cx="6" cy="6" r="4.4" stroke="currentColor" strokeOpacity="0.2" strokeWidth="1.5" className="motion-reduce:opacity-45" />
@@ -178,9 +181,9 @@ export function AgentStatusBadge({ agent, runState }: { agent: AgentInfo; runSta
 				data-pane-badge={mark}
 				data-agent-header-status={runState}
 				{...tip("Hibernated · 0 MB RAM · wakes automatically when you type")}
-				className="inline-flex h-7 w-7 shrink-0 cursor-default items-center justify-center rounded-[6px] text-subtle transition-colors duration-[120ms] hover:bg-hover hover:text-muted"
+				className="inline-flex h-7 w-7 shrink-0 cursor-default items-center justify-center rounded-sm text-subtle transition-colors duration-[120ms] hover:bg-hover hover:text-muted"
 			>
-				<Moon size={13} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className="shrink-0" />
+				<Moon {...uiIcon(14)} className="shrink-0" />
 			</span>
 		);
 	}
@@ -189,18 +192,18 @@ export function AgentStatusBadge({ agent, runState }: { agent: AgentInfo; runSta
 		waiting: "text-yellow",
 		error: "text-red",
 		done: "text-green",
-		working: "rounded-[5px] bg-signal-soft px-2 text-signal",
+		working: "rounded-xs bg-blue-soft px-2 text-blue",
 	};
 	const label = mark === "waiting" ? "Needs approval" : mark === "error" ? "Interrupted" : AGENT_HEADER_STATUS_LABELS[runState];
 
 	return (
 		<span
 			role="status"
-			className={cx("inline-flex h-[24px] shrink-0 items-center gap-1.5 px-1.5 text-[12px] font-medium", ink[mark] ?? "text-muted")}
+			className={cx("inline-flex h-6 shrink-0 items-center gap-1.5 px-1.5 text-meta font-medium", ink[mark] ?? "text-muted")}
 			data-pane-badge={mark}
 			data-agent-header-status={runState}
 		>
-			<StatusGlyph mark={mark} size={11} />
+			<StatusGlyph mark={mark} size={14} />
 			<span>{label}</span>
 		</span>
 	);

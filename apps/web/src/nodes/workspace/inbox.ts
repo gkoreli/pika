@@ -1,5 +1,5 @@
 import type { NodeView } from "../client";
-import { sanitize, type AgentInfo, type TerminalInfo } from "../contract";
+import { sanitize, type AgentInfo, type InterruptedByRestart, type TerminalInfo } from "../contract";
 
 export type Section = "needs" | "failed" | "done" | "working" | "quiet";
 export const SECTIONS: readonly Section[] = ["needs", "failed", "done", "working", "quiet"];
@@ -18,17 +18,33 @@ export function rawSection(terminal: TerminalInfo): Section {
 	return "quiet";
 }
 
-export function agentRawSection(agent: AgentInfo, unread = false): Section {
+/** The restart that cut the agent off, until the owner acts on it. Another agent may wake this one: then it works. */
+export const cutOffByRestart = (agent: AgentInfo): InterruptedByRestart | undefined =>
+	agent.runState === "interrupted" ? agent.interruptedByRestart : undefined;
+
+/** How a turn ended that the owner has not read. One that failed is told as such until it is read, also after a later good one. */
+export type UnreadTurn = "finished" | "failed";
+
+export function agentRawSection(agent: AgentInfo, unread?: UnreadTurn): Section {
 	if (agent.runState === "waiting_approval" || agent.pendingRequests.length > 0) return "needs";
+	// Only the owner can say whether it goes on.
+	if (cutOffByRestart(agent)) return "needs";
 	if (agent.runState === "interrupted") return "failed";
 	if (agent.exited && ((agent.exited.code !== null && agent.exited.code !== undefined && agent.exited.code !== 0) || Boolean(agent.exited.signal))) {
 		return "failed";
 	}
 	if (agent.runState === "running" || agent.runState === "queued") return "working";
+	if (unread === "failed") return "failed";
 	return unread ? "done" : "quiet";
 }
 
-const isAgentEntry = (entry: InboxEntry): entry is { key: string; agent: AgentInfo; unread?: boolean } => Boolean(entry.agent);
+const failedTurnText = (agent: AgentInfo): string => ["A turn failed", sanitize(agent.failedTurn?.reason)].filter(Boolean).join(". ");
+
+/** What an interrupted agent did since for another agent, and the owner has not read. */
+export const unreadBesideCutOff = (agent: AgentInfo, unread: UnreadTurn | undefined): string | undefined =>
+	unread && cutOffByRestart(agent) ? (unread === "failed" ? failedTurnText(agent) : "Finished a turn you have not read") : undefined;
+
+const isAgentEntry = (entry: InboxEntry): entry is { key: string; agent: AgentInfo; unread?: UnreadTurn } => Boolean(entry.agent);
 const entryRawSection = (entry: InboxEntry): Section =>
 	isAgentEntry(entry) ? agentRawSection(entry.agent, entry.unread) : entry.terminal ? rawSection(entry.terminal) : "quiet";
 const entryExited = (entry: InboxEntry): boolean =>
@@ -46,13 +62,21 @@ function entryReportedAt(entry: InboxEntry): number | undefined {
 	return undefined;
 }
 
+/** Since when an agent waits for the owner: its oldest open request, or the restart. Unknown when it waits without one. */
+function entryWaitingSince(entry: InboxEntry): number | undefined {
+	const cutOff = entry.agent && cutOffByRestart(entry.agent);
+	if (cutOff) return cutOff.at;
+	const asked = entry.agent?.pendingRequests.map((r) => r.createdAt).filter(Number.isFinite) ?? [];
+	return asked.length > 0 ? Math.min(...asked) : undefined;
+}
+
 function entrySignature(entry: InboxEntry): string {
 	if (isAgentEntry(entry)) {
 		const { agent } = entry;
 		const reqs = agent.pendingRequests;
 		const reqIds = reqs.length === 0 ? "" : reqs.length === 1 ? reqs[0]!.id : reqs.map((r) => r.id).join(",");
 		const exited = agent.exited ? `${agent.exited.code ?? ""}:${agent.exited.signal ?? ""}` : "";
-		return `${agent.runState}|${exited}|${agent.leafId ?? ""}|${agent.generation}|${reqIds}|${entry.unread ? "1" : "0"}`;
+		return `${agent.runState}|${exited}|${agent.leafId ?? ""}|${agent.generation}|${reqIds}|${entry.unread ?? ""}`;
 	}
 	if (!entry.terminal) return "empty";
 	return entry.terminal.exited ? `${entry.terminal.exited.code ?? ""}:${entry.terminal.exited.signal ?? ""}` : "";
@@ -62,7 +86,7 @@ export interface InboxEntry {
 	key: string;
 	terminal?: TerminalInfo;
 	agent?: AgentInfo;
-	unread?: boolean;
+	unread?: UnreadTurn;
 }
 
 export interface Placement {
@@ -118,7 +142,8 @@ export class InboxTracker {
 				section = "done";
 				held = true;
 			}
-			const since = !prev ? first : prev.section === section ? prev.since : now;
+			const waitingSince = section === "needs" ? entryWaitingSince(entry) : undefined;
+			const since = waitingSince !== undefined ? Math.min(now, waitingSince) : !prev ? first : prev.section === section ? prev.since : now;
 			this.#tracked.set(key, { section, since, changedAt, signature: sig, deadline: section === "working" ? deadline : null });
 			placements.set(key, { section, since, changedAt, held, stale: section === "working" && !held && now - changedAt >= STALE_MS });
 		}
@@ -131,6 +156,7 @@ export type InboxLayout = Record<Section, string[]>;
 export const emptyLayout = (): InboxLayout => ({ needs: [], failed: [], done: [], working: [], quiet: [] });
 export const flatLayout = (layout: InboxLayout): string[] => SECTIONS.flatMap((section) => layout[section]);
 
+/** Who needs the owner comes in the order of waiting, the longest first; what came back, the newest first. */
 export function layoutInbox(entries: readonly InboxEntry[], placements: ReadonlyMap<string, Placement>): InboxLayout {
 	const layout = emptyLayout();
 	const created = new Map(entries.map((entry) => [entry.key, entryCreatedAt(entry)]));
@@ -138,12 +164,23 @@ export function layoutInbox(entries: readonly InboxEntry[], placements: Readonly
 		const p = placements.get(key);
 		if (p) layout[p.section].push(key);
 	}
+	const since = (key: string) => placements.get(key)!.since;
 	for (const section of SECTIONS) {
 		layout[section].sort((l, r) =>
-			(section === "working" ? created.get(l)! - created.get(r)! : placements.get(r)!.since - placements.get(l)!.since) || l.localeCompare(r),
+			(section === "working" ? created.get(l)! - created.get(r)! : section === "needs" ? since(l) - since(r) : since(r) - since(l)) || l.localeCompare(r),
 		);
 	}
 	return layout;
+}
+
+/** How many that need the owner are listed before the rest folds into one row. */
+export const NEEDS_SHOWN = 5;
+
+/** The first of `needs`; the `selected` one takes the last place when it would be hidden. */
+export function shortNeeds(needs: readonly string[], selected: string | undefined): readonly string[] {
+	if (needs.length <= NEEDS_SHOWN) return needs;
+	const hidden = selected !== undefined && needs.indexOf(selected) >= NEEDS_SHOWN;
+	return hidden ? [...needs.slice(0, NEEDS_SHOWN - 1), selected] : needs.slice(0, NEEDS_SHOWN);
 }
 
 export function holdLayout(previous: InboxLayout, next: InboxLayout): InboxLayout {
@@ -222,9 +259,12 @@ export const NEED_LABELS = { permission: "Permission", question: "Question", aut
 
 export function attentionText(target: TerminalInfo | AgentInfo, placement: Placement, now: number): string | undefined {
 	if ("agentId" in target) {
+		const cutOff = cutOffByRestart(target);
+		if (cutOff) return ["Interrupted by a restart", cutOff.doing].filter(Boolean).join(" · ");
 		if (placement.section === "needs") return sanitize(target.pendingRequests[0]?.title) || "Waiting for approval";
 		if (placement.section === "failed") {
 			if (target.runState === "interrupted") return "Worker exited · click Continue";
+			if (!target.exited && target.failedTurn) return failedTurnText(target);
 			if (target.exited?.code !== null && target.exited?.code !== undefined) return `Exited with code ${target.exited.code}`;
 			return target.exited?.signal ? `Exited with ${sanitize(target.exited.signal)}` : "Agent interrupted";
 		}

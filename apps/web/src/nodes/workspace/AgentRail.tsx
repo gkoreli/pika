@@ -3,10 +3,10 @@ import {
 	MessageSquare, Monitor, Plus, SquarePen, X,
 } from "lucide-react";
 import {
-	memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore,
-	type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type MutableRefObject, type ReactNode,
+	memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore,
+	type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type MutableRefObject, type ReactNode, type RefObject,
 } from "react";
-import { Icon, UI_ICON_STROKE } from "../../components/icons";
+import { Icon, uiIcon } from "../../components/icons";
 import { ShortcutKeys } from "../../components/Keycap";
 import { cx } from "../../components/ui";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuIcon, DropdownMenuItem, DropdownMenuTrigger } from "../../components/ui-shadcn/dropdown-menu";
@@ -24,9 +24,9 @@ import {
 	groupAgentsByWorkspace, groupByLabel, isAgentGroupBy, type AgentGroupBy, type DirectoryGroupItem, type ProjectGroupItem,
 } from "./agent-grouping";
 import {
-	agentInboxKey, attentionText, elapsed, emptyLayout, flatLayout, holdLayout, InboxTracker,
-	layoutInbox, NEED_LABELS, needKind, NODE_STATE_LABELS, nodeLinkState, SECTION_LABELS, SECTIONS, shortAgo, STALE_MS,
-	type InboxEntry, type InboxLayout, type NodeLinkState, type Placement, type Section,
+	agentInboxKey, attentionText, cutOffByRestart, elapsed, emptyLayout, flatLayout, holdLayout, InboxTracker,
+	layoutInbox, NEED_LABELS, needKind, NODE_STATE_LABELS, nodeLinkState, SECTION_LABELS, SECTIONS, shortAgo, shortNeeds, STALE_MS,
+	type InboxEntry, type InboxLayout, type NodeLinkState, type Placement, type Section, unreadBesideCutOff, type UnreadTurn,
 } from "./inbox";
 import { placeKey, type RailNode, type RailProject, type RailWorktree } from "./places";
 import {
@@ -36,22 +36,33 @@ import {
 } from "./rail-menus";
 import { installRailTree } from "./rail-tree";
 import { SidebarSearch } from "./SidebarSearch";
-import { HOVER_ACTIONS_CLASS, SidebarHeader, useDebouncedAgentPrefetch, useSidebarSearch } from "./sidebarShared";
-import { markLabel, sectionMark, StatusGlyph, WorkingRing, type PaneMark } from "./status";
+import { HOVER_ACTIONS_CLASS, ROW_END, RowDraft, SidebarHeader, useDebouncedAgentPrefetch, useSidebarSearch } from "./sidebarShared";
+import { markLabel, sectionMark, WorkingRing, type PaneMark } from "./status";
 import { OTHER } from "./store";
 
-const RAIL_ICON = { strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true, "aria-hidden": true as const };
 const SECTION_HEADING_LABELS: Record<AgentGroupBy, string> = { workspace: "Workspaces", machine: "Machines", directory: "Directories", recents: "Recents", project: "Projects" };
 const VIEW_FOLD_PREFIX: Record<AgentGroupBy, string | null> = { workspace: "ws:", machine: "machine:", directory: "dir:", project: "proj:", recents: null };
 const CARD_HEADING_BTN =
-	"flex h-[28px] min-w-0 flex-1 items-center gap-1.5 rounded-[6px] px-1.5 text-left outline-none transition-colors duration-[120ms] hover:bg-[var(--ws-hover,var(--color-hover))] focus-visible:outline-2 focus-visible:outline-accent";
-const CARD_TITLE = "min-w-0 flex-1 truncate text-[13px] font-medium tracking-[-0.01em] text-ink";
-const TREE_BRANCH_LIST = "mt-0.5 ml-[11px] border-l border-[var(--ws-line,var(--color-line))] pl-2";
+	"flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded-sm px-1.5 text-left outline-none transition-colors duration-[120ms] hover:bg-[var(--ws-hover,var(--color-hover))] focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph";
+const CARD_TITLE = "min-w-0 flex-1 truncate text-ui font-medium text-ink";
+const TREE_BRANCH_LIST = "mt-0.5 ml-[11px] border-l border-[var(--ws-line,var(--color-line))] pl-1";
 const isDefaultBranch = (branch: string | undefined): boolean => !branch || branch === "main" || branch === "master";
-const ROW_TAG_PILL = "shrink-0 rounded-[4px] bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-px text-[11px] text-subtle";
-const ROW_TAG_PILL_ACTIVE = "shrink-0 rounded-[4px] bg-[var(--ws-inset,var(--color-page))]/60 px-1.5 py-px text-[11px] text-muted";
+const ROW_TAG_PILL = "shrink-0 rounded-xs bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-px text-meta text-subtle";
+const ROW_TAG_PILL_ACTIVE = "shrink-0 rounded-xs bg-[var(--ws-inset,var(--color-page))]/60 px-1.5 py-px text-meta text-muted";
+/** Tags give way to the name unless the sidebar was dragged wider than its default; the row's tooltip says them too. */
+const ROW_TAG_ROOM = "hidden max-w-[76px] truncate @min-[280px]/sidebar:inline-block";
+/** What waits for the owner is the one part of the sidebar with a ground of colour. `ws-needs` keeps its greys readable. */
+const NEEDS_GROUND = "ws-needs rounded-sm bg-yellow-soft";
 const HOVER_HIDE = "group-has-[:focus-visible]:hidden group-hover:hidden";
-const QUICK_NAV_BTN = "group flex h-[30px] w-full items-center gap-2 rounded-[6px] px-2 text-left text-[13px] font-medium transition-colors duration-[120ms] ws-nav-row";
+/**
+ * The end of a session's row: its time, as wide as it is, and the name has the rest. While the row is hovered or has
+ * keyboard focus its two buttons lie over the time and the end of the name, on the ground of the row (`workspace.css`), so
+ * nothing changes its width; the time only turns transparent, so screen readers keep it.
+ */
+const ROW_ACTIONS = "absolute inset-y-0.5 right-0.5 rounded-xs pr-1 pl-1";
+/** `.ws-row` and folded sections clip what they paint, so the focus ring of a row lies inside it. */
+const RING_INSIDE = "focus-visible:-outline-offset-2";
+const QUICK_NAV_BTN = "group flex h-7 w-full items-center gap-2 rounded-sm px-2 text-left text-ui font-medium transition-colors duration-[120ms] ws-nav-row";
 
 function opt<T extends object>(obj: T): { [K in keyof T]?: Exclude<T[K], undefined> } {
 	const out: Record<string, unknown> = {};
@@ -65,7 +76,7 @@ export interface RailAgent {
 	key: string;
 	node: NodeView;
 	agent: AgentInfo;
-	unread?: boolean;
+	unread?: UnreadTurn;
 	place: string;
 	where?: string;
 }
@@ -86,7 +97,9 @@ export interface RailPrefs {
 
 const railItemLabel = (item: RailAgent): string => agentLabel(item.agent);
 const railItemCwd = (item: RailAgent): string => sanitize(item.agent.cwd);
-const railItemExited = (item: RailAgent): boolean => item.agent.runState === "hibernated" || Boolean(item.agent.exited);
+/** Nothing runs that one could stop. */
+const railItemExited = (item: RailAgent): boolean =>
+	item.agent.runState === "hibernated" || Boolean(item.agent.exited) || Boolean(cutOffByRestart(item.agent));
 const railItemId = (item: RailAgent): string => `agent:${item.agent.agentId}`;
 
 function createSharedClock(intervalMs: number) {
@@ -138,7 +151,7 @@ export function useInbox(agents: readonly RailAgent[], selected: string | undefi
 	const [tick, setTick] = useState(0);
 	const observed = useMemo(() => {
 		const now = Date.now();
-		const entries: InboxEntry[] = agents.map((item) => ({ key: item.key, agent: item.agent, ...(item.unread ? { unread: true } : {}) }));
+		const entries: InboxEntry[] = agents.map((item) => ({ key: item.key, agent: item.agent, ...(item.unread ? { unread: item.unread } : {}) }));
 		const { placements, nextAt } = tracker.current.observe(entries, now, selected);
 		let nextWakeAt = nextAt;
 		for (const placement of placements.values()) {
@@ -212,13 +225,10 @@ export interface AgentRailProps {
 	canClosePane: (key: string) => boolean;
 	onClosePane: (key: string) => void;
 	onKill: (key: string, confirm: boolean) => void;
-	header?: ReactNode;
-	darwinDesktop?: boolean;
 	onNewThread?: () => void;
 	canNewThread?: boolean;
 	onAddNode?: () => void;
 	onManageNodes?: () => void;
-	onCollapse?: () => void;
 	workspaces?: readonly WorkspaceSummary[];
 	agentWorkspaceOverrides?: ReadonlyMap<string, string | null>;
 	onCreateWorkspace?: () => void;
@@ -787,22 +797,7 @@ export function AgentRail(props: AgentRailProps) {
 
 	return (
 		<>
-			<SidebarHeader
-				{...opt({ darwinDesktop: props.darwinDesktop, onCollapse: props.onCollapse })}
-				left={props.header ?? <span className="truncate text-[14px] font-semibold tracking-[-0.015em] text-ink" data-sidebar-heading="">Agents</span>}
-				right={
-					hasOptionsItems ? (
-						<button
-							type="button" className="flex size-7 shrink-0 items-center justify-center rounded-[6px] ws-ghost"
-							aria-label="Sidebar options" aria-haspopup="menu" aria-expanded={rowMenu.openFor === "Sidebar"}
-							data-rail-view={prefs.view} data-rail-menu="" {...tip("Sidebar options")}
-							onClick={(e) => (rowMenu.openFor === "Sidebar" ? rowMenu.close() : onOptionsMenu(e.currentTarget))}
-						>
-							<Ellipsis size={15} {...RAIL_ICON} className="shrink-0" />
-						</button>
-					) : undefined
-				}
-			/>
+			<SidebarHeader heading="Agents" quiet />
 
 			<SidebarSearch
 				inputRef={filterField} open={filterOpen} value={filter} onChange={setFilter} onClose={() => setFilterOpen(false)}
@@ -822,10 +817,10 @@ export function AgentRail(props: AgentRailProps) {
 						data-new-rpc-agent=""
 						className={cx(QUICK_NAV_BTN, "text-ink disabled:cursor-not-allowed disabled:opacity-45")}
 					>
-						<SquarePen size={14} {...RAIL_ICON} className="shrink-0 text-muted transition-colors duration-[140ms] group-hover:text-ink" />
+						<SquarePen {...uiIcon()} className="shrink-0 text-muted transition-colors duration-[140ms] group-hover:text-ink" />
 						<span className="min-w-0 flex-1 truncate">New Agent</span>
 						{!newAgentEnabled ? (
-							<span className="shrink-0 text-[11px] text-subtle">Offline</span>
+							<span className="shrink-0 text-meta text-subtle">Offline</span>
 						) : newThreadShortcut ? (
 							<ShortcutKeys chord={newThreadShortcut} tone="plain" size="xs" />
 						) : null}
@@ -833,33 +828,33 @@ export function AgentRail(props: AgentRailProps) {
 				</div>
 			)}
 
-			<div className="flex shrink-0 items-center gap-1 border-t border-[var(--ws-line,var(--color-line))] px-2 pt-2 pb-1.5" data-group-by-bar="">
+			<div className="flex shrink-0 items-center gap-1 px-2 pb-1.5" data-group-by-bar="">
 				<DropdownMenu modal={false}>
 					<DropdownMenuTrigger
-						type="button" aria-label={`Group agents by ${groupByLabel(prefs.view)}`} data-group-by-trigger="" data-group-by-current={prefs.view}
-						className="inline-flex h-[26px] min-w-0 items-center gap-1 rounded-[6px] px-1.5 text-[12px] font-medium text-muted transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
+						type="button" aria-label={`Group agents by ${groupByLabel(prefs.view)}`} data-group-by-trigger="" data-group-by-current={prefs.view} {...tip(`Group agents by ${groupByLabel(prefs.view)}`)}
+						className="inline-flex h-7 min-w-0 items-center gap-1 rounded-sm pr-1 pl-2 text-meta font-medium text-muted transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph"
 					>
 						<span className="truncate">{SECTION_HEADING_LABELS[prefs.view]}</span>
-						<ChevronDown size={12} {...RAIL_ICON} className="shrink-0 opacity-65" />
+						<ChevronDown {...uiIcon(14)} className="shrink-0 opacity-65" />
 					</DropdownMenuTrigger>
 					<DropdownMenuContent side="bottom" align="start" sideOffset={4} className="min-w-[164px]" data-group-by-menu="">
 						{AGENT_GROUP_BY_OPTIONS.map((option) => (
 							<DropdownMenuItem key={option.id} data-group-by-option={option.id} onClick={() => setPrefs({ view: option.id })}>
-								<DropdownMenuIcon>{prefs.view === option.id ? <Icon name="check" size={12} /> : null}</DropdownMenuIcon>
+								<DropdownMenuIcon>{prefs.view === option.id ? <Icon name="check" {...uiIcon(14)} /> : null}</DropdownMenuIcon>
 								<span className={cx(prefs.view === option.id && "font-medium text-ink")}>{option.label}</span>
 							</DropdownMenuItem>
 						))}
 					</DropdownMenuContent>
 				</DropdownMenu>
 
-				<div className="ml-auto flex shrink-0 items-center gap-0.5">
+				<div className="ml-auto flex shrink-0 items-center">
 					<ToolbarButton
 						label={onlyNeeds ? "Show all agents" : "Filter needs attention"}
 						tipText={onlyNeeds ? "Showing agents needing attention (click to show all)" : needsCount > 0 ? `Needs attention (${needsCount})` : "Filter agents needing attention"}
 						onClick={() => setOnlyNeeds((prev) => !prev)} className="relative"
 						attrs={{ "aria-pressed": onlyNeeds, "data-active": onlyNeeds ? "true" : undefined, "data-rail-needs-filter": "" }}
 					>
-						<Bell size={14} {...RAIL_ICON} className="shrink-0" />
+						<Bell {...uiIcon(14)} className="shrink-0" />
 						{needsCount > 0 && <span className="pointer-events-none absolute top-1 right-1 size-[6px] rounded-full bg-yellow-glyph" aria-hidden="true" />}
 					</ToolbarButton>
 					<ToolbarButton
@@ -867,13 +862,23 @@ export function AgentRail(props: AgentRailProps) {
 						onClick={(e) => (rowMenu.openFor === "Create" ? rowMenu.close() : onCreateMenu(e.currentTarget))}
 						attrs={{ "aria-haspopup": "menu", "aria-expanded": rowMenu.openFor === "Create", "data-rail-add": "", "data-rail-quick-add": "" }}
 					>
-						<Plus size={14} {...RAIL_ICON} className="shrink-0" />
+						<Plus {...uiIcon(14)} className="shrink-0" />
 					</ToolbarButton>
+					{hasOptionsItems && (
+						<button
+							type="button" className="flex size-7 shrink-0 items-center justify-center rounded-sm ws-ghost"
+							aria-label="Sidebar options" aria-haspopup="menu" aria-expanded={rowMenu.openFor === "Sidebar"}
+							data-rail-view={prefs.view} data-rail-menu="" {...tip("Sidebar options")}
+							onClick={(e) => (rowMenu.openFor === "Sidebar" ? rowMenu.close() : onOptionsMenu(e.currentTarget))}
+						>
+							<Ellipsis {...uiIcon()} className="shrink-0" />
+						</button>
+					)}
 				</div>
 			</div>
 
 			<div
-				ref={list} className="min-h-0 flex-1 space-y-1.5 overflow-y-auto px-2 pt-0.5 pb-3" data-rail-list={prefs.view}
+				ref={list} className="min-h-0 flex-1 space-y-1.5 overflow-y-auto px-2 pt-0.5 pb-3" data-rail-list={prefs.view} data-tip-side="right"
 				onPointerEnter={() => props.onHover(true)} onPointerLeave={() => props.onHover(false)}
 				onContextMenu={(event) => {
 					event.preventDefault();
@@ -932,14 +937,14 @@ function ToolbarButton({
 	className?: string | undefined; attrs?: Record<string, string | boolean | undefined>; children: ReactNode;
 }) {
 	return (
-		<button type="button" aria-label={label} disabled={disabled} onClick={onClick} {...tip(tipText)} className={cx("flex size-[26px] items-center justify-center rounded-[6px] ws-ghost", className)} {...attrs}>
+		<button type="button" aria-label={label} disabled={disabled} onClick={onClick} {...tip(tipText)} className={cx("flex size-7 items-center justify-center rounded-sm ws-ghost", className)} {...attrs}>
 			{children}
 		</button>
 	);
 }
 
 function Chevron({ open }: { open: boolean }) {
-	return <ChevronRight size={11} {...RAIL_ICON} className={cx("shrink-0 text-subtle/80 transition-transform duration-[140ms] motion-reduce:transition-none", open && "rotate-90")} />;
+	return <ChevronRight {...uiIcon(14)} className={cx("shrink-0 text-subtle transition-transform duration-[140ms] motion-reduce:transition-none", open && "rotate-90")} />;
 }
 
 interface GroupCardProps {
@@ -990,18 +995,18 @@ function GroupCard({
 
 function RailEmptyNotice({ filter, empty, showNoThreads = false }: { filter: string; empty: boolean; showNoThreads?: boolean }) {
 	if (!empty) return null;
-	if (filter) return <p className="px-2 py-2 text-[12px] text-subtle" role="status" data-no-matches="">No threads match “{filter}”</p>;
-	return showNoThreads ? <p className="px-2 py-2 text-[12px] text-subtle" data-empty-threads="">No threads yet</p> : null;
+	if (filter) return <p className="px-2 py-2 text-talk text-subtle" role="status" data-no-matches="">No threads match “{filter}”</p>;
+	return showNoThreads ? <p className="px-2 py-2 text-talk text-subtle" data-empty-threads="">No threads yet</p> : null;
 }
 
 function AgentRowList({
-	viewProps, agents, parent, indent = "flat", ariaLabel, className = "space-y-0.5 p-1", showNodeBadge, secondaryTagOf,
+	viewProps, agents, parent, indent = "flat", id, ariaLabel, className = "space-y-0.5 p-1", showNodeBadge, secondaryTagOf,
 }: {
-	viewProps: ViewProps; agents: readonly RailAgent[]; parent: string; indent?: RowIndent; ariaLabel?: string | undefined;
+	id?: string | undefined; viewProps: ViewProps; agents: readonly RailAgent[]; parent: string; indent?: RowIndent; ariaLabel?: string | undefined;
 	className?: string; showNodeBadge?: boolean | undefined; secondaryTagOf?: ((agent: RailAgent) => string | undefined) | undefined;
 }) {
 	return (
-		<ul className={className} aria-label={ariaLabel}>
+		<ul id={id} className={className} aria-label={ariaLabel}>
 			{agents.map((agent) => {
 				const placement = viewProps.inbox.placements.get(agent.key);
 				return placement ? (
@@ -1015,7 +1020,7 @@ function AgentRowList({
 function CardMoreButton({ label, rowKey, onClick, attrs = { "data-card-more": "" } }: { label: string; rowKey: string; onClick: (button: HTMLElement) => void; attrs?: Record<string, string> }) {
 	return (
 		<RailActionButton label={label} rowKey={rowKey} onClick={onClick} hasPopup attrs={attrs}>
-			<Ellipsis size={13} {...RAIL_ICON} className="shrink-0" />
+			<Ellipsis {...uiIcon(14)} className="shrink-0" />
 		</RailActionButton>
 	);
 }
@@ -1023,7 +1028,7 @@ function CardMoreButton({ label, rowKey, onClick, attrs = { "data-card-more": ""
 function NewThreadButton({ label, rowKey, onClick, attrs }: { label: string; rowKey: string; onClick: () => void; attrs: Record<string, string> }) {
 	return (
 		<RailActionButton label={label} rowKey={rowKey} onClick={onClick} attrs={attrs}>
-			<Plus size={13} {...RAIL_ICON} className="shrink-0" />
+			<Plus {...uiIcon(14)} className="shrink-0" />
 		</RailActionButton>
 	);
 }
@@ -1053,7 +1058,7 @@ function compactProjectTag(agent: RailAgent): string | undefined {
 function RunningCountPill({ count }: { count: number }) {
 	if (count <= 0) return null;
 	return (
-		<span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-blue-soft px-1.5 py-0.5 text-[11px] font-medium text-blue tnum" data-running-count={count}>
+		<span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-blue-soft px-1.5 py-0.5 text-meta font-medium text-blue tnum" data-running-count={count}>
 			<span className="size-1.5 rounded-full bg-blue-glyph" aria-hidden="true" />
 			{count}
 		</span>
@@ -1069,6 +1074,90 @@ function shownByFilter(props: ViewProps, agent: RailAgent | undefined): boolean 
 	return !props.filter || agentMatches(agent, props.filter);
 }
 
+const SECTION_TOGGLE =
+	"flex h-7 w-full items-center gap-1.5 rounded-sm px-2 text-left text-meta font-medium text-subtle transition-colors duration-[120ms] hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink";
+
+/** The same amber dot and number as the Bots row of `ActivityRail`. */
+function NeedsCount({ count }: { count: number }) {
+	return (
+		<span className="flex shrink-0 items-center gap-1.5 text-meta font-medium text-yellow tnum" data-needs-count="">
+			<span className="size-1.5 shrink-0 rounded-full bg-yellow-glyph" aria-hidden="true" />
+			{count}
+		</span>
+	);
+}
+
+interface NeedsFold {
+	shown: readonly RailAgent[];
+	/** Undefined when nothing is hidden, open or closed. */
+	more: { hidden: number; open: boolean; toggle: () => void; listId: string; button: RefObject<HTMLButtonElement | null> } | undefined;
+}
+
+/** Folds all but the first few that need the owner. Opening moves the focus to the first row that came in. */
+function useNeedsFold(needs: readonly RailAgent[], selected: string | undefined): NeedsFold {
+	const [open, setOpen] = useState(false);
+	const button = useRef<HTMLButtonElement>(null);
+	const listId = useId();
+	const toggled = useRef(false);
+	const short = new Set(shortNeeds(needs.map((item) => item.key), selected));
+	const hidden = needs.length - short.size;
+	const firstHidden = needs.findIndex((item) => !short.has(item.key));
+	useLayoutEffect(() => {
+		if (!toggled.current) return;
+		toggled.current = false;
+		if (open) document.getElementById(listId)?.children[firstHidden]?.querySelector<HTMLElement>("[data-sidebar-row]")?.focus();
+		else button.current?.scrollIntoView({ block: "nearest" });
+	}, [open, firstHidden, listId]);
+	const toggle = () => {
+		toggled.current = true;
+		setOpen(!open);
+	};
+	return {
+		shown: open ? needs : needs.filter((item) => short.has(item.key)),
+		more: hidden > 0 ? { hidden, open, toggle, listId, button } : undefined,
+	};
+}
+
+function NeedsMoreRow({ more, parent }: { more: NeedsFold["more"]; parent?: string }) {
+	if (!more) return null;
+	return (
+		<button
+			ref={more.button} type="button" aria-expanded={more.open} aria-controls={more.listId} onClick={more.toggle}
+			aria-label={more.open ? "Fewer agents that need you" : `${more.hidden} more ${more.hidden === 1 ? "agent that needs" : "agents that need"} you`}
+			data-sidebar-row="needs-more" data-sidebar-parent={parent} data-needs-more=""
+			className={cx("mt-0.5 flex h-7 w-full items-center gap-2 rounded-sm px-2 text-left text-meta text-subtle ws-nav-row", RING_INSIDE)}
+		>
+			<span className="inline-flex size-3 shrink-0 items-center justify-center"><Chevron open={more.open} /></span>
+			{more.open ? "Fewer" : `${more.hidden} more`}
+		</button>
+	);
+}
+
+function NeedsSection(props: ViewProps & { needs: readonly RailAgent[]; showNodeBadge: boolean; secondaryTagOf: ((agent: RailAgent) => string | undefined) | undefined }) {
+	const { needs, showNodeBadge, secondaryTagOf, prefs, setPrefs, filter, selected } = props;
+	const { shown, more } = useNeedsFold(needs, selected);
+	const open = Boolean(filter) || !prefs.collapsed.includes("needs");
+	const id = "section:needs";
+	return (
+		<section aria-label={SECTION_LABELS.needs} data-rail-section="needs" className={cx("overflow-hidden ws-card", NEEDS_GROUND)}>
+			<button
+				type="button" aria-expanded={open} onClick={() => setPrefs({ collapsed: toggled(prefs.collapsed, "needs") })}
+				data-sidebar-row={id} data-section-toggle="needs" className={SECTION_TOGGLE}
+			>
+				<Chevron open={open} />
+				<span className="flex-1 truncate text-muted">{SECTION_LABELS.needs}</span>
+				<NeedsCount count={needs.length} />
+			</button>
+			{open && (
+				<div className="p-1">
+					<AgentRowList id={more?.listId} viewProps={props} agents={shown} parent={id} className="space-y-0.5" showNodeBadge={showNodeBadge} secondaryTagOf={secondaryTagOf} />
+					<NeedsMoreRow more={more} parent={id} />
+				</div>
+			)}
+		</section>
+	);
+}
+
 function StatusView(props: ViewProps) {
 	const { inbox, prefs, setPrefs, filter, nodes } = props;
 	const multiNode = nodes.length > 1;
@@ -1081,23 +1170,19 @@ function StatusView(props: ViewProps) {
 			{SECTIONS.map((section) => {
 				const sectionAgents = inbox.layout[section].map((key) => props.agents.get(key)).filter((a): a is RailAgent => shownByFilter(props, a));
 				if (sectionAgents.length === 0) return null;
+				if (section === "needs") return <NeedsSection key={section} {...props} needs={sectionAgents} showNodeBadge={multiNode} secondaryTagOf={secondaryTagOf} />;
 				const open = Boolean(filter) || !prefs.collapsed.includes(section);
 				const id = `section:${section}`;
-				const isNeeds = section === "needs";
 				return (
-					<section key={section} aria-label={SECTION_LABELS[section]} data-rail-section={section} className={cx("overflow-hidden", isNeeds ? "rounded-[6px] border border-yellow-glyph/25 bg-yellow-soft" : "ws-card")}>
+					<section key={section} aria-label={SECTION_LABELS[section]} data-rail-section={section} className="overflow-hidden ws-card">
 						<button
 							type="button" aria-expanded={open} onClick={() => setPrefs({ collapsed: toggled(prefs.collapsed, section) })}
 							data-sidebar-row={id} data-section-toggle={section}
-							className={cx(
-								"flex h-7 w-full items-center gap-1.5 rounded-[6px] px-2 text-left text-[11px] font-medium text-subtle transition-colors duration-[120ms]",
-								isNeeds ? "hover:bg-yellow-glyph/10" : "hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink",
-								open && isNeeds && "rounded-b-none border-b border-yellow-glyph/15",
-							)}
+							className={SECTION_TOGGLE}
 						>
 							<Chevron open={open} />
-							<span className={cx("flex-1 truncate", isNeeds ? "font-semibold text-yellow" : "text-muted")}>{SECTION_LABELS[section]}</span>
-							<span className={cx("shrink-0 font-normal tnum", isNeeds ? "text-yellow" : "text-subtle")}>{sectionAgents.length}</span>
+							<span className="flex-1 truncate text-muted">{SECTION_LABELS[section]}</span>
+							<span className="shrink-0 font-normal text-subtle tnum">{sectionAgents.length}</span>
 						</button>
 						{open && <AgentRowList viewProps={props} agents={sectionAgents} parent={id} showNodeBadge={multiNode} secondaryTagOf={secondaryTagOf} />}
 					</section>
@@ -1119,7 +1204,7 @@ function NodeStrip({ nodes, currentNode, onNode, onNodeMenu }: ViewProps) {
 					<button
 						key={view.info.id} type="button" aria-current={current ? "page" : undefined} data-active={current ? "true" : undefined}
 						className={cx(
-							"flex h-[24px] max-w-full items-center gap-1.5 rounded-[6px] px-1.5 text-[11px] ws-nav-row",
+							"flex h-6 max-w-full items-center gap-1.5 rounded-sm px-1.5 text-meta ws-nav-row",
 							current ? "font-medium text-ink" : "text-muted hover:text-ink",
 						)}
 						{...tip(`${view.info.name}: ${NODE_STATE_LABELS[state]}${view.info.host ? ` (${view.info.host})` : ""}`)}
@@ -1136,22 +1221,31 @@ function NodeStrip({ nodes, currentNode, onNode, onNodeMenu }: ViewProps) {
 	);
 }
 
+/** What the tip of a session says, one line each: its name, what it waits for, branch and machine, and its path once. */
+function sessionTip(agent: RailAgent, attention: string | undefined, nodeLabel: string, home: string): string {
+	const cwd = railItemCwd(agent);
+	const path = homePath(cwd, home);
+	const place = agent.where?.split(" · ").filter((part) => part !== path && part !== cwd) ?? [];
+	return [railItemLabel(agent), attention, unreadBesideCutOff(agent.agent, agent.unread), [...place, nodeLabel].join(" · "), path].filter(Boolean).join("\n");
+}
+
 function PinnedNeedsYou(props: ViewProps) {
 	const { inbox, agents, selected, onAgent, onRowMenu, nodes } = props;
-	const keys = inbox.layout.needs.filter((key) => shownByFilter(props, agents.get(key)));
-	if (keys.length === 0) return null;
+	const needs = inbox.layout.needs.map((key) => agents.get(key)).filter((a): a is RailAgent => shownByFilter(props, a));
+	const { shown, more } = useNeedsFold(needs, selected);
+	if (needs.length === 0) return null;
 	const multiNode = nodes.length > 1;
 	return (
-		<section aria-label="Needs you" data-pinned-needs-you="" className="rounded-[6px] border border-yellow-glyph/25 bg-yellow-soft p-1">
-			<div className="flex items-center justify-between gap-2 px-2 pt-0.5 pb-1">
-				<span className="text-[11px] font-semibold tracking-tight text-yellow">Needs you</span>
-				<span className="rounded-full bg-yellow-soft px-1.5 py-px text-[11px] font-semibold text-yellow tnum">{keys.length}</span>
+		<section aria-label="Needs you" className={NEEDS_GROUND} data-pinned-needs-you="">
+			<div className="flex h-7 items-center justify-between gap-2 px-2">
+				<span className="text-meta font-medium text-muted">Needs you</span>
+				<NeedsCount count={needs.length} />
 			</div>
-			<ul className="space-y-0.5">
-				{keys.map((key) => {
-					const agent = agents.get(key);
+			<ul id={more?.listId} className="mt-0.5 space-y-0.5">
+				{shown.map((agent) => {
+					const { key } = agent;
 					const placement = inbox.placements.get(key);
-					if (!agent || !placement) return null;
+					if (!placement) return null;
 					const target = agent.agent;
 					const current = key === selected;
 					const attention = attentionText(target, placement, inbox.now) ?? NEED_LABELS[needKind(target)];
@@ -1160,20 +1254,21 @@ function PinnedNeedsYou(props: ViewProps) {
 						<li key={key} className="ws-row group relative">
 							<button
 								type="button" aria-current={current ? "true" : undefined} data-active={current ? "true" : undefined}
-								className="flex h-[28px] w-full items-center gap-2 rounded-[6px] px-2 text-left ws-nav-row"
-								{...tip([attention, agent.where, agent.node.info.name].filter(Boolean).join(" · "))}
+								className={cx("flex h-7 w-full items-center gap-2 rounded-sm px-2 text-left ws-nav-row", RING_INSIDE)}
+								{...tip(sessionTip(agent, attention, agent.node.info.name, props.homeOf(agent.node.info.id)))}
 								onClick={() => onAgent(key)} {...menuEvents((at) => onRowMenu(key, at))}
 								data-sidebar-row={`needs:${key}`} data-pinned-needs-row={railItemId(agent)}
 							>
 								<ThreadGlyph mark={sectionMark(placement.section, target, placement.stale)} />
-								<span className="min-w-0 flex-1 truncate text-[13px] font-medium text-ink">{railItemLabel(agent)}</span>
-								{tag && <span className={current ? ROW_TAG_PILL_ACTIVE : ROW_TAG_PILL}>{tag}</span>}
-								<span className="shrink-0 text-[11px] text-yellow tnum"><StatusSlot placement={placement} now={inbox.now} /></span>
+								<span className="min-w-0 flex-1 truncate text-ui font-medium text-ink">{railItemLabel(agent)}</span>
+								{tag && <span className={cx(ROW_TAG_ROOM, current ? ROW_TAG_PILL_ACTIVE : ROW_TAG_PILL)}>{tag}</span>}
+								<span className="shrink-0 text-meta text-subtle tnum" data-status-slot=""><StatusSlot placement={placement} now={inbox.now} /></span>
 							</button>
 						</li>
 					);
 				})}
 			</ul>
+			<NeedsMoreRow more={more} />
 		</section>
 	);
 }
@@ -1195,7 +1290,7 @@ function WorkspaceGroupView(props: ViewProps) {
 			<NodeStrip {...props} />
 			<RailEmptyNotice filter={filter} empty={visibleGroups.length === 0 && ungrouped.length === 0} />
 			{!filter && workspaces.length === 0 && (
-				<div className="rounded-[6px] border border-[var(--ws-line,var(--color-line))] p-3 text-[12px] text-subtle" data-no-workspaces="">
+				<div className="rounded-sm border border-[var(--ws-line,var(--color-line))] p-3 text-meta text-subtle" data-no-workspaces="">
 					<p className="mb-1.5 leading-relaxed">Organize coding agents across repositories into Workspaces with dedicated chatrooms.</p>
 					{onCreateWorkspace && (
 						<button type="button" onClick={onCreateWorkspace} data-empty-create-workspace="" className="font-medium text-accent hover:underline">Create Workspace…</button>
@@ -1235,7 +1330,7 @@ function WorkspaceGroupView(props: ViewProps) {
 								<span className="size-1.5 shrink-0 rounded-full bg-blue-glyph" aria-label={`${running} running`} data-running-count={running} />
 							) : null}
 							{activeMemberCount > 0 && (
-								<span className={cx("text-[11px] tnum", running > 0 ? "font-medium text-blue" : "text-subtle")} data-workspace-count="">
+								<span className={cx("text-meta tnum", running > 0 ? "font-medium text-blue" : "text-subtle")} data-workspace-count="">
 									{activeMemberCount}
 								</span>
 							)}
@@ -1245,7 +1340,7 @@ function WorkspaceGroupView(props: ViewProps) {
 					<GroupCard
 						key={workspace.id} label={workspace.name} open={open} row={row}
 						sectionClassName="ws-tree-group"
-						icon={<Layers size={13} {...RAIL_ICON} className="shrink-0 text-subtle transition-colors group-hover:text-muted" />}
+						icon={<Layers {...uiIcon(14)} className="shrink-0 text-subtle transition-colors group-hover:text-muted" />}
 						title={workspace.name} titleAttrs={{ "data-workspace-name": "" }} tipText={workspaceTip}
 						onToggle={() => {
 							if (hasMembers) fold(foldKey);
@@ -1265,7 +1360,7 @@ function WorkspaceGroupView(props: ViewProps) {
 										onClick={() => onOpenWorkspaceChatroom(workspace)}
 										attrs={{ "data-workspace-open-chatroom": workspace.id }}
 									>
-										<MessageSquare size={12} {...RAIL_ICON} className="shrink-0" />
+										<MessageSquare {...uiIcon(14)} className="shrink-0" />
 									</RailActionButton>
 								)}
 								{canCreateAgent && (
@@ -1292,12 +1387,12 @@ function WorkspaceGroupView(props: ViewProps) {
 				<GroupCard
 					label="Ungrouped" open={ungroupedOpen} row="workspace:ungrouped" title="Ungrouped"
 					sectionClassName="ws-tree-group"
-					icon={<Folder size={13} {...RAIL_ICON} className="shrink-0 text-subtle opacity-75" />}
-					titleClassName="min-w-0 flex-1 truncate text-[13px] font-medium text-muted"
+					icon={<Folder {...uiIcon(14)} className="shrink-0 text-subtle opacity-75" />}
+					titleClassName="min-w-0 flex-1 truncate text-ui font-medium text-muted"
 					onToggle={() => fold("ws:ungrouped")} onMenu={(at) => props.onUngroupedWorkspaceMenu(at)}
 					sectionAttrs={{ "data-workspace-group": "ungrouped" }}
 					headerExtra={<FoldedSummary list={ungrouped} inbox={inbox} open={ungroupedOpen} />}
-					restRight={ungroupedOpen ? <span className="text-[11px] text-subtle tnum">{ungrouped.length}</span> : undefined}
+					restRight={ungroupedOpen ? <span className="text-meta text-subtle tnum">{ungrouped.length}</span> : undefined}
 				>
 					<div className={TREE_BRANCH_LIST}>
 						<AgentRowList viewProps={props} agents={ungrouped} parent="workspace:ungrouped" ariaLabel="Ungrouped agents" className="space-y-0.5" showNodeBadge={multiNode} secondaryTagOf={secondaryTagOf} />
@@ -1348,8 +1443,8 @@ function MachineGroupView(props: ViewProps) {
 				const restRight = !online ? (
 					<span
 						className={cx(
-							"text-[11px]",
-							state === "error" ? "rounded-[4px] bg-red-soft px-1.5 py-px font-medium text-red" : "text-subtle",
+							"text-meta",
+							state === "error" ? "rounded-xs bg-red-soft px-1.5 py-px font-medium text-red" : "text-subtle",
 						)}
 						data-machine-status-pill={state}
 					>
@@ -1359,7 +1454,7 @@ function MachineGroupView(props: ViewProps) {
 					running > 0 ? (
 						<RunningCountPill count={running} />
 					) : (
-						<span className="text-[11px] text-subtle tnum">{list.length}</span>
+						<span className="text-meta text-subtle tnum">{list.length}</span>
 					)
 				) : undefined;
 				return (
@@ -1383,7 +1478,7 @@ function MachineGroupView(props: ViewProps) {
 								<>
 									{online && (
 										<RailActionButton label={`Add repository on ${view.info.name}`} rowKey={row} onClick={() => ops.addCheckout(nodeId)} attrs={{ "data-machine-add-checkout": nodeId }}>
-											<FolderPlus size={12} {...RAIL_ICON} className="shrink-0" />
+											<FolderPlus {...uiIcon(14)} className="shrink-0" />
 										</RailActionButton>
 									)}
 									{canCreateThread && (
@@ -1405,9 +1500,9 @@ function MachineGroupView(props: ViewProps) {
 			{props.onAddNode && !filter && (
 				<button
 					type="button" onClick={props.onAddNode} data-machine-add-cta=""
-					className="mt-1 flex h-[28px] w-full items-center justify-center gap-1.5 rounded-[6px] border border-dashed border-[var(--ws-line-strong,var(--color-line-strong))] px-3 text-[12px] font-medium text-muted transition-colors duration-[120ms] hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink"
+					className="mt-1 flex h-7 w-full items-center justify-center gap-1.5 rounded-sm border border-dashed border-[var(--ws-line-strong,var(--color-line-strong))] px-3 text-ui font-medium text-muted transition-colors duration-[120ms] hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink"
 				>
-					<Monitor size={13} {...RAIL_ICON} className="shrink-0" />
+					<Monitor {...uiIcon(14)} className="shrink-0" />
 					<span>Add machine</span>
 				</button>
 			)}
@@ -1437,19 +1532,19 @@ function DirectoryGroupView(props: ViewProps) {
 					running > 0 ? (
 						<RunningCountPill count={running} />
 					) : branch && !isDefaultBranch(branch) ? (
-						<span className="max-w-[84px] shrink-0 truncate font-mono text-[11px] text-subtle">{sanitize(branch)}</span>
+						<span className="block max-w-14 shrink-0 truncate font-mono @min-[280px]/sidebar:max-w-[84px] text-meta text-subtle">{sanitize(branch)}</span>
 					) : multiNode ? (
-						<span className="max-w-[76px] shrink-0 truncate text-[11px] text-subtle">{group.nodeName}</span>
+						<span className="max-w-[76px] shrink-0 truncate text-meta text-subtle">{group.nodeName}</span>
 					) : (
-						<span className="text-[11px] text-subtle tnum">{group.agents.length}</span>
+						<span className="text-meta text-subtle tnum">{group.agents.length}</span>
 					);
 				const dirTip = [group.cwd, branch ? sanitize(branch) : undefined, group.nodeName].filter(Boolean).join(" · ");
 				return (
 					<GroupCard
 						key={group.key} label={group.label} open={open} row={row}
 						sectionClassName="ws-tree-group"
-						icon={<Folder size={13} {...RAIL_ICON} className="shrink-0 text-subtle transition-colors group-hover:text-muted" />}
-						title={group.label} titleClassName="min-w-0 flex-1 truncate font-mono text-[12px] font-medium text-ink"
+						icon={<Folder {...uiIcon(14)} className="shrink-0 text-subtle transition-colors group-hover:text-muted" />}
+						title={group.label} titleClassName="min-w-0 flex-1 truncate font-mono text-meta font-medium text-ink"
 						titleAttrs={{ "data-directory-label": "" }} tipText={dirTip}
 						onToggle={() => fold(row)} onMenu={(at) => props.onDirectoryMenu(group, at)}
 						sectionAttrs={{ "data-directory-group": group.key, "data-directory-cwd": group.cwd }}
@@ -1486,7 +1581,7 @@ export function NodeGlyph({ state, labelled = false }: { state: NodeLinkState; l
 			{state === "online" ? (
 				<span className="size-[6px] rounded-full bg-green-glyph" />
 			) : state === "connecting" ? (
-				<WorkingRing size={10} className="text-subtle" />
+				<WorkingRing size={14} className="text-subtle" />
 			) : state === "error" ? (
 				<svg width="12" height="12" viewBox="0 0 12 12" className="text-red-glyph" aria-hidden="true">
 					<path d="M6 1 11.2 10.4H.8z" fill="currentColor" strokeLinejoin="round" />
@@ -1506,14 +1601,14 @@ export function NodeGlyph({ state, labelled = false }: { state: NodeLinkState; l
 }
 
 function RailActionButton({
-	label, tipText, rowKey, onClick, action, hasPopup = false, attrs, children,
+	label, tipText, rowKey, onClick, action, hasPopup = false, slim = false, attrs, children,
 }: {
 	label: string; tipText?: string; rowKey: string; onClick: (button: HTMLElement) => void;
-	action?: string; hasPopup?: boolean; attrs?: Record<string, string>; children: ReactNode;
+	action?: string; hasPopup?: boolean; /** Two of them fit in the end of a session's row. */ slim?: boolean; attrs?: Record<string, string>; children: ReactNode;
 }) {
 	return (
 		<button
-			type="button" tabIndex={-1} className="flex size-[22px] items-center justify-center rounded-[6px] ws-ghost"
+			type="button" tabIndex={-1} className={cx("flex h-6 items-center justify-center rounded-sm ws-ghost", slim ? "w-5" : "w-6")}
 			aria-label={label} aria-haspopup={hasPopup ? "menu" : undefined} {...tip(tipText ?? label)}
 			onClick={(event) => {
 				event.stopPropagation();
@@ -1555,7 +1650,7 @@ function WorktreeMarkers({ worktree }: { worktree: RailWorktree }) {
 	return (
 		<>
 			{marks.map((mark) => (
-				<span key={mark} className="ml-1.5 text-[11px] text-subtle" {...tip(MARK_TIPS[mark])} data-worktree-mark={mark}>{mark}</span>
+				<span key={mark} className="ml-1.5 text-meta text-subtle" {...tip(MARK_TIPS[mark])} data-worktree-mark={mark}>{mark}</span>
 			))}
 		</>
 	);
@@ -1673,9 +1768,9 @@ function ProjectGroupView(props: ViewProps) {
 						);
 				const nodeMeta = (
 					<>
-						{ready && !rail && <p className="px-2 py-1.5 text-[12px] text-subtle" role="status">Listing repositories…</p>}
+						{ready && !rail && <p className="px-2 py-1.5 text-talk text-subtle" role="status">Listing repositories…</p>}
 						{ready && rail && rail.projects.length === 0 && !nodesWithAgents.has(nodeId) && !hasProjectsAbove && !filter && ops && (
-							<div className="px-2 py-2 text-[12px] text-subtle" data-no-projects={nodeId}>
+							<div className="px-2 py-2 text-meta text-subtle" data-no-projects={nodeId}>
 								<div className="space-y-1.5">
 									<p>{soleNode ? "No repositories yet." : `No repositories on ${view.info.name} yet.`}</p>
 									<div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
@@ -1692,7 +1787,7 @@ function ProjectGroupView(props: ViewProps) {
 								<button
 									type="button" aria-expanded={more === nodeId} onClick={() => setMore(more === nodeId ? undefined : nodeId)}
 									data-sidebar-row={`more:${nodeId}`} data-more-projects=""
-									className="flex h-7 w-full items-center gap-1.5 rounded-[6px] px-2 text-left text-[11px] text-subtle ws-nav-row"
+									className="flex h-7 w-full items-center gap-1.5 rounded-sm px-2 text-left text-meta text-subtle ws-nav-row"
 								>
 									{more === nodeId ? "Fewer projects" : `${rest.length} more ${rest.length === 1 ? "project" : "projects"}`}
 								</button>
@@ -1732,15 +1827,15 @@ function ProjectCard({ isGitRepo, qualifier, metaBadge, list, inbox, hideRight, 
 			sectionClassName={cx("ws-tree-group", sectionClassName)}
 			icon={
 				isGitRepo ? (
-					<FolderGit2 size={13} {...RAIL_ICON} className="shrink-0 text-subtle transition-colors group-hover:text-muted" />
+					<FolderGit2 {...uiIcon(14)} className="shrink-0 text-subtle transition-colors group-hover:text-muted" />
 				) : (
-					<Folder size={13} {...RAIL_ICON} className="shrink-0 text-subtle transition-colors group-hover:text-muted" />
+					<Folder {...uiIcon(14)} className="shrink-0 text-subtle transition-colors group-hover:text-muted" />
 				)
 			}
 			buttonAttrs={{ "data-project-heading": "" }}
 			headerExtra={
 				<>
-					{qualifier && <span className="shrink-0 truncate text-[11px] text-subtle" data-project-qualifier="">{qualifier}</span>}
+					{qualifier && <span className="shrink-0 truncate text-meta text-subtle" data-project-qualifier="">{qualifier}</span>}
 					<FoldedSummary list={list} inbox={inbox} open={card.open} />
 				</>
 			}
@@ -1802,11 +1897,11 @@ function CanonicalProjectBlock(
 	const singleNodeName = group.nodeIds.length === 1 && multiNode ? nodes.find((v) => v.info.id === group.nodeIds[0])?.info.name : undefined;
 	const canonicalMetaBadge =
 		group.nodeIds.length > 1 ? (
-			<span className="shrink-0 text-[11px] text-subtle tnum">{group.nodeIds.length} machines</span>
+			<span className="shrink-0 text-meta text-subtle tnum">{group.nodeIds.length} machines</span>
 		) : totalWorktrees > 1 ? (
-			<span className="shrink-0 text-[11px] text-subtle tnum">{totalWorktrees} wt</span>
+			<span className="shrink-0 text-meta text-subtle tnum">{totalWorktrees} wt</span>
 		) : firstWorktree?.branch && !isDefaultBranch(firstWorktree.branch) ? (
-			<span className="max-w-[84px] shrink-0 truncate font-mono text-[11px] text-subtle" data-project-branch="">
+			<span className="block max-w-14 shrink-0 truncate font-mono @min-[280px]/sidebar:max-w-[84px] text-meta text-subtle" data-project-branch="">
 				{sanitize(firstWorktree.branch)}
 			</span>
 		) : undefined;
@@ -1863,7 +1958,7 @@ function FoldedSummary({ list, inbox, open }: { list: readonly RailAgent[]; inbo
 	return (
 		<span className="flex shrink-0 items-center gap-1.5 group-has-[:focus-visible]:hidden group-hover:hidden">
 			{strongest && <ThreadGlyph mark={STRONGEST_MARK[strongest]} />}
-			{list.length > 0 && <span className="text-[11px] text-subtle tnum">{list.length}</span>}
+			{list.length > 0 && <span className="text-meta text-subtle tnum">{list.length}</span>}
 		</span>
 	);
 }
@@ -1891,11 +1986,11 @@ function ProjectBlock(props: BlockProps & { project: RailProject; displayName?: 
 
 	const projectMetaBadge =
 		totalWorktrees > 1 ? (
-			<span className="shrink-0 text-[11px] text-subtle tnum" data-project-worktrees="">{totalWorktrees} wt</span>
+			<span className="shrink-0 text-meta text-subtle tnum" data-project-worktrees="">{totalWorktrees} wt</span>
 		) : project.checkouts.length > 1 ? (
-			<span className="shrink-0 text-[11px] text-subtle tnum">{project.checkouts.length} checkouts</span>
+			<span className="shrink-0 text-meta text-subtle tnum">{project.checkouts.length} checkouts</span>
 		) : primaryWorktree?.branch && !isDefaultBranch(primaryWorktree.branch) ? (
-			<span className="max-w-[84px] shrink-0 truncate font-mono text-[11px] text-subtle" data-project-branch="">
+			<span className="block max-w-14 shrink-0 truncate font-mono @min-[280px]/sidebar:max-w-[84px] text-meta text-subtle" data-project-branch="">
 				{sanitize(primaryWorktree.branch)}
 			</span>
 		) : undefined;
@@ -1911,7 +2006,7 @@ function ProjectBlock(props: BlockProps & { project: RailProject; displayName?: 
 			sectionAttrs={{ "data-project": project.id, ...(projectKey ? { "data-project-key": projectKey } : {}) }} hideRight={editing}
 			headerOverride={
 				editing && ops ? (
-					<div className="flex h-[28px] min-w-0 flex-1 items-center pl-4">
+					<div className="flex h-7 min-w-0 flex-1 items-center pl-4">
 						<InlineRename
 							initial={renaming === row && project.serverKey ? project.name : sanitize(only?.name ?? project.name)}
 							label={`Rename ${headingLabel}`} onCommit={(next) => commitRename(renaming, next)} onCancel={() => setRenaming(undefined)}
@@ -1936,7 +2031,7 @@ function ProjectBlock(props: BlockProps & { project: RailProject; displayName?: 
 						{singleWorktreeAgents.length > 0 && (
 							<AgentRowList viewProps={props} agents={singleWorktreeAgents} parent={row} ariaLabel={`Threads in ${headingLabel}`} className="space-y-0.5" />
 						)}
-						{onlyEntry?.checkout.truncated && <p className="px-2 py-1 text-[11px] text-subtle">More worktrees than the node lists</p>}
+						{onlyEntry?.checkout.truncated && <p className="px-2 py-1 text-meta text-subtle">More worktrees than the node lists</p>}
 					</div>
 				)
 			) : (
@@ -1965,15 +2060,15 @@ function CheckoutBlock(props: BlockProps & { checkout: Checkout; worktrees: read
 						</div>
 					) : (
 						<button
-							type="button" className={cx("flex h-6 w-full items-center gap-1.5 rounded-[6px] px-2 text-left text-[12px] text-subtle ws-nav-row", ops && "group-has-[:focus-visible]:pr-8 group-hover:pr-8")}
+							type="button" className={cx("flex h-6 w-full items-center gap-1.5 rounded-sm px-2 text-left text-ui text-subtle ws-nav-row", ops && "group-has-[:focus-visible]:pr-8 group-hover:pr-8")}
 							{...tip(checkout.path)} onClick={() => main && onPlace(node, main.place)}
 							onDoubleClick={() => ops?.connected(node) && setRenaming(row)}
 							{...(ops ? menuEvents((at) => onCheckoutMenu(node, checkout, at)) : {})}
 							data-sidebar-row={row} data-sidebar-parent={parent} data-checkout-row=""
 						>
-							<Icon name="folder" size={11} className="shrink-0 text-subtle" />
-							<span className="min-w-0 flex-1 truncate font-mono text-[11px]" data-checkout-path="">{path}</span>
-							{checkout.named && <span className="shrink-0 truncate text-[11px]">{sanitize(checkout.name)}</span>}
+							<Icon name="folder" {...uiIcon(14)} className="shrink-0 text-subtle" />
+							<span className="min-w-0 flex-1 truncate font-mono text-meta" data-checkout-path="">{path}</span>
+							{checkout.named && <span className="shrink-0 truncate text-meta">{sanitize(checkout.name)}</span>}
 						</button>
 					)}
 					{ops && renaming !== row && (
@@ -1986,7 +2081,7 @@ function CheckoutBlock(props: BlockProps & { checkout: Checkout; worktrees: read
 			{worktrees.map((worktree) => (
 				<WorktreeCard key={worktree.place} {...props} checkout={checkout} worktree={worktree} parent={showPath ? row : parent} />
 			))}
-			{checkout.truncated && <p className="px-2 py-0.5 text-[11px] text-subtle">More worktrees than the node lists</p>}
+			{checkout.truncated && <p className="px-2 py-0.5 text-meta text-subtle">More worktrees than the node lists</p>}
 		</div>
 	);
 }
@@ -2004,12 +2099,12 @@ function WorktreeCard(props: BlockProps & { checkout: Checkout; worktree: RailWo
 			<div className="group relative flex items-center">
 				<button
 					type="button" aria-current={current ? "true" : undefined} data-active={current ? "true" : undefined}
-					className={cx("flex h-[28px] w-full items-center gap-1.5 rounded-[6px] px-2 text-left text-[12px] ws-nav-row", hoverRightPad, worktree.prunable && "text-subtle")}
+					className={cx("flex h-7 w-full items-center gap-1.5 rounded-sm px-2 text-left text-ui ws-nav-row", hoverRightPad, worktree.prunable && "text-subtle")}
 					{...tip(`${worktree.title} · ${homePath(sanitize(worktree.path), home)}`)} onClick={() => onPlace(node, worktree.place)}
 					{...(ops ? menuEvents((at) => onWorktreeMenu(node, checkout, worktree, at)) : {})}
 					data-sidebar-row={row} data-sidebar-parent={parent} data-worktree-open="" data-main={worktree.isMain ? "" : undefined}
 				>
-					<Icon name={checkout.kind === "folder" ? "folder" : "branch"} size={12} className="shrink-0 text-subtle" />
+					<Icon name={checkout.kind === "folder" ? "folder" : "branch"} {...uiIcon(14)} className="shrink-0 text-subtle" />
 					<span className="min-w-0 flex-1 truncate">
 						<span className="font-medium" data-worktree-title="" {...(worktree.meta ? { "data-worktree-meta": "" } : {})}>{worktree.label}</span>
 						<WorktreeMarkers worktree={worktree} />
@@ -2043,8 +2138,8 @@ function OtherCard(props: BlockProps & { list: readonly RailAgent[] }) {
 		<GroupCard
 			label="Other" open={open} row={row} parent={parent} title="Other"
 			sectionClassName="ws-tree-group"
-			icon={<Folder size={13} {...RAIL_ICON} className="shrink-0 text-subtle opacity-75" />}
-			titleClassName="min-w-0 flex-1 truncate text-[13px] font-medium text-muted"
+			icon={<Folder {...uiIcon(14)} className="shrink-0 text-subtle opacity-75" />}
+			titleClassName="min-w-0 flex-1 truncate text-ui font-medium text-muted"
 			tipText={nodeLabel ? `Threads outside listed repositories · ${nodeLabel}` : "Threads outside listed repositories"} onToggle={() => fold(foldKey)} onMenu={ops ? (at) => onOtherMenu(node, at) : undefined}
 			sectionAttrs={{ "data-worktree-card": OTHER }}
 			buttonAttrs={{ "aria-current": active ? "true" : undefined, "data-active": active ? "true" : undefined, "data-worktree-open": "" }}
@@ -2085,7 +2180,7 @@ function ThreadGlyph({ mark, unread = false }: { mark: PaneMark; unread?: boolea
 	if (mark === "idle" || mark === "exited") return null;
 	return (
 		<span className="inline-flex size-3 shrink-0 items-center justify-center" role="img" aria-label={unread ? "Unread" : markLabel(mark)} data-pane-mark={mark} {...(unread ? { "data-unread": "" } : {})}>
-			{mark === "working" ? <WorkingRing size={11} /> : <span className={cx("block rounded-full", MARK_DOT_CLASS[mark])} />}
+			{mark === "working" ? <WorkingRing size={14} /> : <span className={cx("block rounded-full", MARK_DOT_CLASS[mark])} />}
 		</span>
 	);
 }
@@ -2097,7 +2192,7 @@ function StatusSlot({ placement, now }: { placement: Placement; now: number }) {
 }
 
 type RowIndent = "flat" | "project" | "worktree";
-const ROW_INDENT_CLASS: Record<RowIndent, string> = { flat: "px-2", project: "px-2", worktree: "pr-2 pl-5" };
+const ROW_INDENT_CLASS: Record<RowIndent, string> = { flat: "px-2", project: "px-2", worktree: "pr-2 pl-3" };
 
 function AgentRow({
 	agent, placement, parent, indent, showNodeBadge = false, secondaryTag, inbox, selected, homeOf, onAgent,
@@ -2111,10 +2206,12 @@ function AgentRow({
 	const mark = sectionMark(placement.section, target, placement.stale);
 	const current = key === selected;
 	const unread = placement.section === "done" && !placement.held;
+	// One that is in Done says so by its sign; the others keep their red one.
+	const strong = unread || (Boolean(agent.unread) && (placement.section === "failed" || placement.section === "needs"));
 	const label = railItemLabel(agent);
 	const attention = attentionText(target, placement, inbox.now) ?? (placement.section === "needs" ? NEED_LABELS[needKind(target)] : undefined);
 	const nodeLabel = state !== "online" ? `${node.info.name} (${NODE_STATE_LABELS[state]})` : node.info.name;
-	const tooltipText = [attention, agent.where, nodeLabel, homePath(railItemCwd(agent), homeOf(node.info.id))].filter(Boolean).join(" · ");
+	const tooltipText = sessionTip(agent, attention, nodeLabel, homeOf(node.info.id));
 	const closable = canClosePane(key);
 	const showKillAction = !closable && !exited;
 	const scheduleThis = state === "online" ? () => onSchedulePrefetch?.(node.info.id, agent.agent.agentId) : undefined;
@@ -2125,10 +2222,10 @@ function AgentRow({
 			<button
 				type="button" aria-current={current ? "true" : undefined} data-active={current ? "true" : undefined}
 				className={cx(
-					"flex h-[28px] w-full items-center gap-2 rounded-[6px] text-left ws-nav-row",
+					"flex h-7 w-full items-center gap-1.5 rounded-sm text-left ws-nav-row",
+					RING_INSIDE,
 					ROW_INDENT_CLASS[indent],
-					closable || showKillAction ? "group-has-[:focus-visible]:pr-[54px] group-hover:pr-[54px]" : "group-has-[:focus-visible]:pr-8 group-hover:pr-8",
-					state !== "online" && "opacity-60",
+					state !== "online" && "*:opacity-60",
 				)}
 				{...tip(tooltipText)} onClick={() => onAgent(key)}
 				onMouseEnter={scheduleThis} onMouseLeave={cancelThis} onFocus={scheduleThis} onBlur={cancelThis}
@@ -2137,25 +2234,26 @@ function AgentRow({
 				{...(state !== "online" ? { "data-row-node-state": state } : {})}
 			>
 				<ThreadGlyph mark={mark} unread={unread} />
-				<span className={cx("min-w-0 flex-1 truncate text-[13px]", current || unread ? "font-medium text-ink" : "font-normal text-muted group-hover:text-ink")} data-agent-label="">
+				<span className={cx("min-w-0 flex-1 truncate text-ui", current || strong ? "font-medium text-ink" : "font-normal text-muted group-hover:text-ink")} data-agent-label="">
 					{label}
 				</span>
-				{showNodeBadge && <span className={cx("max-w-[76px] truncate", current ? ROW_TAG_PILL_ACTIVE : ROW_TAG_PILL, HOVER_HIDE)} data-agent-node-badge={node.info.id}>{node.info.name}</span>}
-				{!showNodeBadge && secondaryTag && <span className={cx("max-w-[76px] truncate", current ? ROW_TAG_PILL_ACTIVE : ROW_TAG_PILL, HOVER_HIDE)} data-agent-project-tag="">{secondaryTag}</span>}
-				<span className={cx("shrink-0 text-[11px] text-subtle tnum", HOVER_HIDE)} data-status-slot=""><StatusSlot placement={placement} now={inbox.now} /></span>
+				{showNodeBadge && <span className={cx(ROW_TAG_ROOM, current ? ROW_TAG_PILL_ACTIVE : ROW_TAG_PILL)} data-agent-node-badge={node.info.id}>{node.info.name}</span>}
+				{!showNodeBadge && secondaryTag && <span className={cx(ROW_TAG_ROOM, current ? ROW_TAG_PILL_ACTIVE : ROW_TAG_PILL)} data-agent-project-tag="">{secondaryTag}</span>}
+				<RowDraft node={node.info.id} conversation={target.agentId} />
+				<span className={ROW_END} data-status-slot=""><StatusSlot placement={placement} now={inbox.now} /></span>
 			</button>
-			<span className={cx("absolute inset-y-0 right-1.5", HOVER_ACTIONS_CLASS)} data-row-actions="">
-				<RailActionButton label={`Actions for ${label}`} onClick={(btn) => onRowMenu(key, menuBelow(btn))} rowKey={key} action="more" hasPopup>
-					<Ellipsis size={13} {...RAIL_ICON} className="shrink-0" />
+			<span className={cx(ROW_ACTIONS, HOVER_ACTIONS_CLASS)} data-row-actions="">
+				<RailActionButton label={`Actions for ${label}`} onClick={(btn) => onRowMenu(key, menuBelow(btn))} rowKey={key} action="more" hasPopup slim>
+					<Ellipsis {...uiIcon(14)} className="shrink-0" />
 				</RailActionButton>
 				{closable && (
-					<RailActionButton label={`Close ${label}'s pane`} onClick={() => onClosePane(key)} rowKey={key} action="close-pane">
-						<X size={12} {...RAIL_ICON} />
+					<RailActionButton label={`Close ${label}'s pane`} onClick={() => onClosePane(key)} rowKey={key} action="close-pane" slim>
+						<X {...uiIcon(14)} />
 					</RailActionButton>
 				)}
 				{showKillAction && (
-					<RailActionButton label={`Kill ${label}`} onClick={() => onKill(key, ops ? killNeedsConfirm(placement.section) : true)} rowKey={key} action="kill">
-						<X size={12} {...RAIL_ICON} />
+					<RailActionButton label={`Kill ${label}`} onClick={() => onKill(key, ops ? killNeedsConfirm(placement.section) : true)} rowKey={key} action="kill" slim>
+						<X {...uiIcon(14)} />
 					</RailActionButton>
 				)}
 			</span>
@@ -2179,12 +2277,3 @@ export function railAgents(
 	);
 }
 
-export function InboxBadge({ badge }: { badge: { kind: "attention" | "working"; count: number } | undefined }) {
-	if (!badge) return null;
-	return (
-		<span className="inline-flex items-center gap-1 text-[12px] tnum" data-inbox-badge={badge.kind}>
-			<StatusGlyph mark={badge.kind === "attention" ? "waiting" : "working"} size={11} />
-			<span className={badge.kind === "attention" ? "font-medium text-yellow" : "text-muted"}>{badge.count}</span>
-		</span>
-	);
-}

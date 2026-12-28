@@ -1,5 +1,6 @@
 import type {
 	BotAutomation,
+	BotNeedFailure,
 	BotNeedKind,
 	BotNeedRecord,
 	BotPermissionMode,
@@ -83,6 +84,8 @@ export const BOT_NEED_KIND_LABELS: Readonly<Record<BotNeedKind, string>> = {
 	question: "Question",
 };
 
+export const BOT_NEED_FAILURE_LABELS: Readonly<Record<BotNeedFailure["kind"], string>> = { failed: "Failed", missed: "Missed" };
+
 export const BOT_RUN_STATUS_LABELS: Readonly<Record<BotRunStatus, string>> = {
 	queued: "Queued",
 	running: "Running",
@@ -154,6 +157,9 @@ export function needKindBadgeClass(kind: BotNeedKind): string {
 			return "bg-yellow-soft text-yellow";
 	}
 }
+
+/** Red failed; amber waits for the owner. */
+export const needFailureBadgeClass = (kind: BotNeedFailure["kind"]): string => (kind === "failed" ? "bg-red-soft text-red" : "bg-yellow-soft text-yellow");
 
 /** Derives a valid `BOT_SLUG` (`^[a-z0-9][a-z0-9_-]{0,63}$`) from a human bot name. */
 export function deriveBotSlug(name: string): string {

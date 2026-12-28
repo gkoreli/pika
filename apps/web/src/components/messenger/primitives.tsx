@@ -35,7 +35,7 @@ export function RepBadge({ inverted = false }: { inverted?: boolean }) {
 			title="Representative"
 			data-imessage-representative=""
 			className={cx(
-				"inline-flex h-4 shrink-0 items-center rounded-[4px] px-1.5 text-[11px] leading-none font-medium",
+				"inline-flex h-4 shrink-0 items-center rounded-xs px-1.5 text-meta leading-none font-medium",
 				inverted ? "bg-page/20 text-page" : "bg-soft text-muted",
 			)}
 		>
@@ -55,7 +55,7 @@ export function DeliveryStatus({ message }: { message: ChatMessage }) {
 		case "queued":
 			return (
 				<span
-					className="inline-flex items-center rounded-[4px] bg-yellow-soft px-1.5 py-0.5 text-[11px] font-medium text-yellow"
+					className="inline-flex items-center rounded-xs bg-yellow-soft px-1.5 py-0.5 text-meta font-medium text-yellow"
 					title="Waiting for the session to take it; dropped after 5 minutes"
 				>
 					Queued
@@ -64,7 +64,7 @@ export function DeliveryStatus({ message }: { message: ChatMessage }) {
 		case "expired":
 			return (
 				<span
-					className="inline-flex items-center rounded-[4px] bg-soft px-1.5 py-0.5 text-[11px] font-medium text-muted"
+					className="inline-flex items-center rounded-xs bg-soft px-1.5 py-0.5 text-meta font-medium text-muted"
 					title="Not delivered within 5 minutes, so it was dropped"
 				>
 					Expired
@@ -73,7 +73,7 @@ export function DeliveryStatus({ message }: { message: ChatMessage }) {
 		case "rejected":
 			return (
 				<span
-					className="inline-flex items-center rounded-[4px] bg-red-soft px-1.5 py-0.5 text-[11px] font-medium text-red"
+					className="inline-flex items-center rounded-xs bg-red-soft px-1.5 py-0.5 text-meta font-medium text-red"
 					title={reasonMessage(message.reason ?? "")}
 				>
 					Not delivered: {shortReason(message.reason)}

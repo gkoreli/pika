@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useMediaQuery } from "../../lib/hooks";
 import { plainLine } from "../../lib/relay";
 import type { OnlineSession, RelayEvent } from "../../lib/types";
-import { READER_QUERY, senderName } from "./helpers";
+import { READER_QUERY, senderName, threadSelectionKey } from "./helpers";
 import { useTopicEditor } from "./ThreadHeader";
 import type { ChatMessage, ReplyDraft, ThreadSelection } from "./types";
 import { useComposer } from "./useComposer";
@@ -41,9 +41,14 @@ export function useMessengerController({
 		if (hasUrlSelection) setMobileView("chat");
 	}, [hasUrlSelection, selectedThread]);
 
-	const activeThread = selectedThread !== undefined ? selectedThread : internalThread;
+	const chosenThread = selectedThread !== undefined ? selectedThread : internalThread;
+	/** When none is chosen the newest thread is open. A message elsewhere must not put another one under the hands of the owner. */
+	const [writingIn, setWritingIn] = useState<ThreadSelection | null>(null);
+	if (writingIn && (chosenThread || !enabled)) setWritingIn(null);
+	const activeThread = chosenThread ?? writingIn;
 	const selectThread = (next: ThreadSelection | null) => {
 		setInternalThread(next);
+		setWritingIn(null);
 		if (next) setMobileView("chat");
 		onSelectThread?.(next);
 	};
@@ -131,6 +136,11 @@ export function useMessengerController({
 		activeDm,
 		replyTo,
 		onClearReply: () => setReplyTo(null),
+		onReplySent: (sent) => setReplyTo((current) => (current === sent ? null : current)),
+		onRestoreReply: (restored) => setReplyTo((current) => current ?? restored),
+		onWrite: () => {
+			if (!chosenThread) setWritingIn((current) => (threadSelectionKey(current) === resolvedKey ? current : resolvedSelection));
+		},
 		onMessageSent: () => {
 			stickToBottom.current = true;
 		},

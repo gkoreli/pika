@@ -142,7 +142,7 @@ export function EffortBars({ bars, muted = false, className }: { bars: number; m
 		<span className={cx("inline-flex h-2.5 items-end gap-[1.5px]", className)} aria-hidden="true" data-hud-effort-bars={activeCount}>
 			{EFFORT_BAR_HEIGHTS.map((height, idx) => {
 				const lit = !muted && idx < activeCount;
-				return <span key={height} className="w-[2px] rounded-[0.5px]" style={{ height: `${height}px`, background: lit ? "var(--color-hud-think)" : "var(--color-line-strong)", opacity: lit ? 1 : 0.45 }} />;
+				return <span key={height} className="w-[2px]" style={{ height: `${height}px`, background: lit ? "var(--color-hud-think)" : "var(--color-line-strong)", opacity: lit ? 1 : 0.45 }} />;
 			})}
 		</span>
 	);

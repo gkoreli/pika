@@ -23,6 +23,7 @@ import {
 import { agentLabel, type NodesClient, type NodesSnapshot, type NodeView, paneLabel } from "../../nodes/client";
 import { type AgentModelProviderCatalog, type Checkout, sanitize, type TerminalInfo } from "../../nodes/contract";
 import type { QuickOpenChatroomItem, QuickOpenConversationItem, QuickOpenThreadItem } from "../../nodes/QuickOpen";
+import { useMessageDrafts } from "../../nodes/message-drafts";
 import type { Renderer } from "../../nodes/renderer";
 import type { RailAgent } from "../../nodes/workspace/AgentRail";
 import { AgentSpawnDialog } from "../../nodes/workspace/AgentSpawnDialog";
@@ -84,6 +85,10 @@ export function ClientSettingsOverlay({
 			onSelectSection={(next) => {
 				shell.patch({ settingsDirectNodeId: undefined, clientSettingsSection: next });
 			}}
+			selectedNodeId={clientSettingsSection === "nodes" ? (settingsDirectNodeId ?? null) : null}
+			onSelectNodeId={(nodeId) => {
+				shell.patch({ settingsDirectNodeId: nodeId ?? undefined });
+			}}
 			onClose={shell.closeClientSettings}
 			darwinDesktop={darwinDesktop}
 			workspace={{
@@ -93,7 +98,7 @@ export function ClientSettingsOverlay({
 				onRefreshAllModels: refreshAllModels,
 				onAddNode: () => shell.setAddNodeOpen(true),
 			}}
-			{...(settingsDirectNodeId ? { initialDirectProvidersNodeId: settingsDirectNodeId } : {})}
+			{...(clientSettingsSection === "models" && settingsDirectNodeId ? { initialDirectProvidersNodeId: settingsDirectNodeId } : {})}
 			notificationPermission={permission}
 			onEnableNotifications={requestPermission}
 			socket={snapshot.status}
@@ -154,10 +159,13 @@ export interface WorkspaceDialogsLayerProps extends ClientSettingsOverlayProps {
 	workspaceSyncSeqRef: MutableRefObject<number>;
 	setAgentWorkspaceOverrides: Dispatch<SetStateAction<Map<string, string | null>>>;
 	onConfirmRemoveProject: (target: RemovingProjectTarget) => void;
+	/** Before a tab is closed without saving. */
+	discardUnsaved: (node: string, tabId: string) => void;
 }
 
 /** Modal, dialog, popover, toast, and dev HUD layer extracted out of `NodesWorkspace`. */
 export function WorkspaceDialogsLayer(props: WorkspaceDialogsLayerProps) {
+	const drafts = useMessageDrafts();
 	const shell = useWorkspaceShell();
 	const {
 		api,
@@ -192,6 +200,7 @@ export function WorkspaceDialogsLayer(props: WorkspaceDialogsLayerProps) {
 		workspaceSyncSeqRef,
 		setAgentWorkspaceOverrides,
 		onConfirmRemoveProject,
+		discardUnsaved,
 	} = props;
 
 	const finishCheckoutMutation = (node: string, added: Checkout, close: () => void) => {
@@ -329,7 +338,7 @@ export function WorkspaceDialogsLayer(props: WorkspaceDialogsLayerProps) {
 				<ConfirmDialog
 					title={killing.agent ? "Stop this agent?" : killing.terminal!.exited ? "Remove this terminal?" : "Kill this terminal?"}
 					confirmLabel={killing.agent ? "Stop" : killing.terminal!.exited ? "Remove" : "Kill"}
-					busy={busy}
+					locked={busy}
 					onCancel={() => shell.setKilling(null)}
 					onConfirm={() =>
 						void shell.run(async () => {
@@ -376,6 +385,7 @@ export function WorkspaceDialogsLayer(props: WorkspaceDialogsLayerProps) {
 					confirmLabel="Close without saving"
 					onCancel={() => shell.setClosing(null)}
 					onConfirm={() => {
+						discardUnsaved(closing.node, closing.tabId);
 						hub.get(closing.node).update(closing.place, (current) => closeTab(current, closing.tabId));
 						shell.setClosing(null);
 					}}
@@ -409,6 +419,7 @@ export function WorkspaceDialogsLayer(props: WorkspaceDialogsLayerProps) {
 								} else {
 									await client?.stopAgent(node, agent.agentId);
 								}
+								drafts?.forget({ node, conversation: agent.agentId });
 							} catch (error) {
 								if (closed) targetWs.update(closed.owner, (current) => addTab(current, closed.tab));
 								throw error;
@@ -561,7 +572,7 @@ export function WorkspaceDialogsLayer(props: WorkspaceDialogsLayerProps) {
 				<ConfirmDialog
 					title={`Pair ${viewOf(repairing)?.info.name ?? "the node"} again?`}
 					confirmLabel="Forget the Key"
-					busy={busy}
+					locked={busy}
 					onCancel={() => shell.setRepairing(null)}
 					onConfirm={() => {
 						const node = repairing;

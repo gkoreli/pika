@@ -30,9 +30,9 @@ export function DevLatencyHud() {
 			aria-label="Dev relay latency simulator"
 			data-dev-latency-hud=""
 			data-dev-latency-active={state.preset}
-			className="fixed right-3 bottom-3 z-50 flex items-center gap-1 rounded-[6px] border border-menu-line bg-float/95 px-2 py-1 font-mono text-[11px] text-ink shadow-[var(--ws-float-shadow,var(--shadow-float))] backdrop-blur-xs select-none"
+			className="fixed right-3 bottom-3 z-50 flex items-center gap-1 rounded-sm border border-menu-line bg-float/95 px-2 py-1 font-mono text-meta text-ink shadow-[var(--ws-float-shadow,var(--shadow-float))] backdrop-blur-xs select-none"
 		>
-			<span className="pr-1 text-[10px] font-medium tracking-wide text-subtle uppercase">RTT</span>
+			<span className="pr-1 text-meta font-medium text-subtle">RTT</span>
 			<div className="flex items-center gap-0.5" role="group" aria-label="Latency presets">
 				{PRESET_OPTIONS.map((option) => {
 					const active = state.preset === option.preset;
@@ -44,7 +44,7 @@ export function DevLatencyHud() {
 							data-dev-latency-preset={option.preset}
 							onClick={() => controller.setPreset(option.preset)}
 							className={cx(
-								"h-[22px] rounded-[4px] px-1.5 text-[11px] transition-colors duration-(--dur-micro) outline-none focus-visible:outline-2 focus-visible:outline-accent",
+								"h-6 rounded-xs px-1.5 text-meta transition-colors duration-(--dur-micro) outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph",
 								active
 									? option.preset === "off"
 										? "bg-ink font-medium text-page"
@@ -62,7 +62,7 @@ export function DevLatencyHud() {
 				aria-label="Hide Dev Latency HUD"
 				data-dev-latency-close=""
 				onClick={() => controller.setHudEnabled(false)}
-				className="ml-0.5 inline-flex size-[20px] items-center justify-center rounded-[4px] text-subtle transition-colors duration-(--dur-micro) hover:bg-hover hover:text-ink"
+				className="ml-0.5 inline-flex size-5 items-center justify-center rounded-xs text-subtle transition-colors duration-(--dur-micro) hover:bg-hover hover:text-ink"
 			>
 				<svg
 					width="10"

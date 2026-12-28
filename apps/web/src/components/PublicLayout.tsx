@@ -43,7 +43,7 @@ export function PublicLayout() {
 								<Link to={`/login?next=${encodeURIComponent(ownerPage)}`} onClick={() => setGuestView(false)} className={BAND_CONTROL}>
 									{guestView ? (
 										<>
-											<Icon name="eye" size={15} />
+											<Icon name="eye" size={16} />
 											Exit guest view
 										</>
 									) : (

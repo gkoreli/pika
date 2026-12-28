@@ -22,7 +22,7 @@ import { Link } from "react-router";
 import { useCopyFeedback } from "../../lib/clipboard";
 import { formatDateTime, formatRelative, plural } from "../../lib/format";
 import { formatBytes, messageShape, plainLine, previewSource, relayName, relayTitle, shortId } from "../../lib/relay";
-import { UI_ICON_STROKE } from "../icons";
+import { uiIcon } from "../icons";
 import { Markdown } from "../Markdown";
 import { cx } from "../ui";
 import { Button } from "../ui-shadcn/button";
@@ -31,7 +31,6 @@ import { DeliveryStatus } from "./primitives";
 import type { ChatMessage } from "./types";
 
 const MESSAGE_OVERSCAN = 8;
-const ICON = { strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true, "aria-hidden": true as const };
 
 function estimateMessageRow(message: ChatMessage | undefined, isExpanded: boolean): number {
 	if (!message) return 104;
@@ -133,80 +132,94 @@ function MessageRecord({
 			)}
 		>
 			<div className="mx-auto w-full max-w-[780px]">
-				<div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px] leading-5">
-					<span className="inline-flex size-6 shrink-0 items-center justify-center rounded-[6px] bg-soft text-muted">
-						{message.from.kind === "web" ? <User size={13} {...ICON} /> : <Terminal size={13} {...ICON} />}
+				<div data-imessage-msg-head="" className="flex flex-wrap items-center gap-x-2 gap-y-1 text-ui leading-5 max-sm:flex-nowrap max-sm:gap-x-1.5">
+					<span className="inline-flex size-6 shrink-0 items-center justify-center rounded-sm bg-soft text-muted">
+						{message.from.kind === "web" ? <User {...uiIcon(14)} /> : <Terminal {...uiIcon(14)} />}
 					</span>
-					{message.from.kind === "session" && canLinkSender ? (
-						<Link
-							to={`/s/${encodeURIComponent(message.from.sessionId)}`}
-							data-sender=""
-							title={message.from.sessionId}
-							className={cx(
-								"text-[13px] font-semibold text-ink underline decoration-line underline-offset-[3px] hover:decoration-accent",
-								bareSender && "mono",
-							)}
-						>
-							{senderName(message.from)}
-						</Link>
-					) : (
-						<span
-							className={cx("text-[13px] font-semibold text-ink", bareSender && "mono")}
-							data-sender=""
-							title={message.from.kind === "session" ? message.from.sessionId : undefined}
-						>
-							{senderName(message.from)}
-						</span>
-					)}
-					{senderTitle && (
-						<span className="max-w-[30ch] min-w-0 truncate text-[12px] text-subtle" title={senderTitle}>
-							{senderTitle}
-						</span>
-					)}
-					{where && <span className="text-[12px] text-subtle">{where}</span>}
-					{message.to && (
-						<>
-							<span aria-hidden="true" className="text-subtle">
-								→
+					<span className="sm:contents max-sm:flex max-sm:min-w-0 max-sm:flex-1 max-sm:items-center max-sm:gap-x-1.5 max-sm:overflow-hidden">
+						{message.from.kind === "session" && canLinkSender ? (
+							<Link
+								to={`/s/${encodeURIComponent(message.from.sessionId)}`}
+								data-sender=""
+								title={message.from.sessionId}
+								className={cx(
+									"text-ui font-semibold text-ink underline decoration-line underline-offset-[3px] hover:decoration-accent max-sm:max-w-[60%] max-sm:shrink-0 max-sm:truncate",
+									bareSender && "mono",
+								)}
+							>
+								{senderName(message.from)}
+							</Link>
+						) : (
+							<span
+								className={cx("text-ui font-semibold text-ink max-sm:max-w-[60%] max-sm:shrink-0 max-sm:truncate", bareSender && "mono")}
+								data-sender=""
+								title={message.from.kind === "session" ? message.from.sessionId : undefined}
+							>
+								{senderName(message.from)}
 							</span>
-							<span className="sr-only">to</span>
-							{canLinkRecipient ? (
-								<Link
-									to={`/s/${encodeURIComponent(message.to.sessionId)}`}
-									title={message.to.sessionId}
-									className={cx(
-										"text-[13px] font-semibold text-ink underline decoration-line underline-offset-[3px] hover:decoration-accent",
-										bareRecipient && "mono",
-									)}
-								>
-									{relayName(message.to)}
-								</Link>
-							) : (
-								<span className={cx("text-[13px] font-semibold text-ink", bareRecipient && "mono")} title={message.to.sessionId}>
-									{relayName(message.to)}
+						)}
+						{senderTitle && (
+							<span
+								data-sender-title=""
+								className="max-w-[30ch] min-w-0 truncate text-meta text-subtle max-sm:shrink-[99]"
+								title={senderTitle}
+							>
+								{senderTitle}
+							</span>
+						)}
+						{where && (
+							<span
+								data-sender-where=""
+								className="text-meta text-subtle max-sm:min-w-0 max-sm:shrink-[99] max-sm:truncate"
+								title={where}
+							>
+								{where}
+							</span>
+						)}
+						{message.to && (
+							<>
+								<span aria-hidden="true" className="text-subtle max-sm:shrink-0">
+									→
 								</span>
-							)}
-							{recipientTitle && (
-								<span className="max-w-[30ch] min-w-0 truncate text-[12px] text-subtle max-sm:hidden" title={recipientTitle}>
-									{recipientTitle}
-								</span>
-							)}
-						</>
-					)}
-					{message.urgent && (
-						<span className="inline-flex h-4 items-center rounded-[4px] bg-red-soft px-1.5 text-[11px] font-medium text-red">
-							Urgent
-						</span>
-					)}
+								<span className="sr-only">to</span>
+								{canLinkRecipient ? (
+									<Link
+										to={`/s/${encodeURIComponent(message.to.sessionId)}`}
+										title={message.to.sessionId}
+										className={cx(
+											"text-ui font-semibold text-ink underline decoration-line underline-offset-[3px] hover:decoration-accent max-sm:min-w-0 max-sm:truncate",
+											bareRecipient && "mono",
+										)}
+									>
+										{relayName(message.to)}
+									</Link>
+								) : (
+									<span className={cx("text-ui font-semibold text-ink max-sm:min-w-0 max-sm:truncate", bareRecipient && "mono")} title={message.to.sessionId}>
+										{relayName(message.to)}
+									</span>
+								)}
+								{recipientTitle && (
+									<span className="max-w-[30ch] min-w-0 truncate text-meta text-subtle max-sm:hidden" title={recipientTitle}>
+										{recipientTitle}
+									</span>
+								)}
+							</>
+						)}
+						{message.urgent && (
+							<span className="inline-flex h-4 items-center rounded-xs bg-red-soft px-1.5 text-meta font-medium text-red max-sm:shrink-0">
+								Urgent
+							</span>
+						)}
+					</span>
 
-					<span className="ml-auto flex shrink-0 items-center gap-2">
-						<time className="tnum text-[11px] text-subtle" dateTime={message.at} title={formatDateTime(message.at)}>
+					<span className="ml-auto flex shrink-0 items-center gap-2 max-sm:gap-0.5">
+						<time className="tnum text-meta text-subtle max-sm:whitespace-nowrap" dateTime={message.at} title={formatDateTime(message.at)}>
 							{formatRelative(message.at, now)}
 						</time>
 						<span
 							className={cx(
 								"inline-flex items-center gap-0.5 transition-opacity duration-[120ms]",
-								selected ? "opacity-100" : "opacity-0 group-focus-within:opacity-100 group-hover:opacity-100",
+								selected ? "opacity-100" : "opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 max-sm:opacity-100",
 							)}
 						>
 							<button
@@ -214,9 +227,9 @@ function MessageRecord({
 								onClick={() => onReply(message)}
 								data-imessage-reply={message.id}
 								title="Reply to this message"
-								className="inline-flex h-6 items-center gap-1 rounded-[6px] px-1.5 text-[12px] font-medium text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
+								className="inline-flex h-6 items-center gap-1 rounded-sm px-1.5 text-meta font-medium text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink max-sm:h-11 max-sm:px-2.5"
 							>
-								<Reply size={12} {...ICON} />
+								<Reply {...uiIcon(14)} />
 								<span className="max-sm:sr-only">Reply</span>
 							</button>
 							<button
@@ -224,9 +237,9 @@ function MessageRecord({
 								onClick={handleCopy}
 								aria-label={copied ? "Copied message" : "Copy message"}
 								title={copied ? "Copied" : "Copy message"}
-								className="inline-flex size-6 items-center justify-center rounded-[6px] text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
+								className="inline-flex size-6 items-center justify-center rounded-sm text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink max-sm:size-11"
 							>
-								{copied ? <Check size={12} {...ICON} /> : <Copy size={12} {...ICON} />}
+								{copied ? <Check {...uiIcon(14)} /> : <Copy {...uiIcon(14)} />}
 							</button>
 							{readerMode && (
 								<button
@@ -236,11 +249,11 @@ function MessageRecord({
 									aria-label={selected ? "Close inspector" : "Inspect message"}
 									title={selected ? "Close inspector" : "Open in message reader"}
 									className={cx(
-										"inline-flex size-6 items-center justify-center rounded-[6px] transition-colors duration-[120ms]",
+										"inline-flex size-6 items-center justify-center rounded-sm transition-colors duration-[120ms]",
 										selected ? "bg-accent-soft text-ink" : "text-muted hover:bg-hover hover:text-ink",
 									)}
 								>
-									<PanelRight size={12} {...ICON} />
+									<PanelRight {...uiIcon(14)} />
 								</button>
 							)}
 						</span>
@@ -254,19 +267,19 @@ function MessageRecord({
 								<button
 									type="button"
 									onClick={() => onJumpToMessage(parentMessage.id)}
-									className="flex w-full items-center gap-2 rounded-[6px] border-l-2 border-l-ink/35 bg-soft px-2.5 py-1 text-left text-[12px] text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
+									className="flex w-full items-center gap-2 rounded-sm border-l-2 border-l-ink/35 bg-soft px-2.5 py-1 text-left text-meta text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink max-sm:min-h-11"
 								>
-									<Reply size={12} {...ICON} className="shrink-0 text-subtle" />
+									<Reply {...uiIcon(14)} className="shrink-0 text-subtle" />
 									<span className="sr-only">replying to </span>
 									<span className="shrink-0 font-medium text-ink">{senderName(parentMessage.from)}</span>
-									<span className="mono shrink-0 !text-[11px] text-subtle">{shortId(message.replyTo)}</span>
+									<span className="mono shrink-0 text-meta text-subtle">{shortId(message.replyTo)}</span>
 									<span className="min-w-0 flex-1 truncate">{plainLine(parentMessage.text)}</span>
 								</button>
 							) : (
-								<div className="flex w-full items-center gap-2 rounded-[6px] border-l-2 border-l-ink/35 bg-soft px-2.5 py-1 text-[12px] text-muted">
-									<Reply size={12} {...ICON} className="shrink-0 text-subtle" />
+								<div className="flex w-full items-center gap-2 rounded-sm border-l-2 border-l-ink/35 bg-soft px-2.5 py-1 text-meta text-muted">
+									<Reply {...uiIcon(14)} className="shrink-0 text-subtle" />
 									<span>replying to</span>
-									<span className="mono shrink-0 !text-[11px]">{shortId(message.replyTo)}</span>
+									<span className="mono shrink-0 text-meta">{shortId(message.replyTo)}</span>
 								</div>
 							)}
 						</div>
@@ -276,7 +289,7 @@ function MessageRecord({
 						id={bodyId}
 						data-message-body=""
 						className={cx(
-							"font-reading mt-1.5 min-w-0 text-[14px] leading-[1.6] text-ink",
+							"font-reading mt-1.5 min-w-0 text-talk leading-[1.6] text-ink",
 							!whole && "max-h-[12.5rem] overflow-hidden [mask-image:linear-gradient(to_bottom,#000_64%,transparent)]",
 						)}
 					>
@@ -293,8 +306,8 @@ function MessageRecord({
 								? { "aria-pressed": selected }
 								: { "aria-expanded": expanded, "aria-controls": bodyId })}
 							className={cx(
-								"mt-2 flex w-full flex-wrap items-center gap-x-2.5 gap-y-1 rounded-[6px] bg-soft px-3 py-1.5 text-left text-[12px] text-muted transition-colors duration-[120ms] hover:bg-hover",
-								!readerMode && expanded && "sticky bottom-2 z-10 border border-line-strong bg-raised shadow-xs",
+								"mt-2 flex w-full flex-wrap items-center gap-x-2.5 gap-y-1 rounded-sm bg-soft px-3 py-1.5 text-left text-meta text-muted transition-colors duration-[120ms] hover:bg-hover max-sm:min-h-11",
+								!readerMode && expanded && "sticky bottom-2 z-10 border border-line-strong bg-raised shadow-float",
 							)}
 						>
 							<span id={readLabelId} className="font-medium text-ink">
@@ -312,7 +325,7 @@ function MessageRecord({
 					)}
 
 					{(message.notified || message.status) && (
-						<div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-subtle">
+						<div className="mt-2 flex flex-wrap items-center gap-2 text-meta text-subtle">
 							{message.status && <DeliveryStatus message={message} />}
 							{message.notified && (
 								<span data-notified="">
@@ -518,13 +531,16 @@ export function MessageList({
 		}
 	}, [highlightedId, virtualized, scrollToMessage]);
 
+	/** As in `JumpToBottomChip`: room of its own, which the end of the list has while the button is hidden. */
+	const showJump = scrolledUp && messages.length > 0;
+
 	return (
 		<div className="relative flex min-h-0 flex-1 flex-col">
 			{roomLoadError !== null && roomLoadError !== undefined && messages.length > 0 && (
 				<div
 					role="alert"
 					data-imessage-room-error=""
-					className="flex shrink-0 items-center justify-between gap-2 border-b border-line bg-red-soft px-5 py-2 text-[12px] text-red max-sm:px-4"
+					className="flex shrink-0 items-center justify-between gap-2 border-b border-line bg-red-soft px-5 py-2 text-meta text-red max-sm:px-4"
 				>
 					<span className="min-w-0 flex-1">Couldn’t refresh room history: {formatError(roomLoadError)}</span>
 					<button
@@ -541,7 +557,7 @@ export function MessageList({
 				<div
 					role="alert"
 					data-imessage-dm-error=""
-					className="flex shrink-0 items-center justify-between gap-2 border-b border-line bg-red-soft px-5 py-2 text-[12px] text-red max-sm:px-4"
+					className="flex shrink-0 items-center justify-between gap-2 border-b border-line bg-red-soft px-5 py-2 text-meta text-red max-sm:px-4"
 				>
 					<span className="min-w-0 flex-1">Couldn’t load session details: {formatError(dmLoadError)}</span>
 					<button
@@ -564,16 +580,16 @@ export function MessageList({
 					userScrolledUpRef.current = !atBottom;
 					onAtBottomChange(atBottom);
 				}}
-				className="min-h-0 flex-1 overflow-y-auto py-3"
+				className={cx("min-h-0 flex-1 overflow-y-auto pt-3", showJump ? "pb-1" : "pb-10")}
 			>
 				{messages.length === 0 ? (
 					roomLoadError !== null && roomLoadError !== undefined ? (
 						<div
 							role="alert"
 							data-imessage-room-error=""
-							className="mx-auto max-w-[54ch] px-6 py-16 text-center text-[13px] text-muted"
+							className="mx-auto max-w-[54ch] px-6 py-16 text-center text-ui text-muted"
 						>
-							<p className="text-[14px] font-medium text-red">Couldn’t load room history</p>
+							<p className="text-talk font-medium text-red">Couldn’t load room history</p>
 							<p className="mt-1">{formatError(roomLoadError)}</p>
 							<Button type="button" variant="outline" disabled={retryingRoom} onClick={onRetryRoom} className="mt-3">
 								{retryingRoom ? "Retrying…" : "Retry"}
@@ -639,16 +655,18 @@ export function MessageList({
 				)}
 			</div>
 
-			{scrolledUp && messages.length > 0 && (
-				<button
-					type="button"
-					data-imessage-jump-latest=""
-					onClick={onJumpLatest}
-					className="absolute bottom-3 left-1/2 z-10 inline-flex h-7 -translate-x-1/2 items-center gap-1.5 rounded-full border border-menu-line bg-float px-3 text-[12px] font-medium whitespace-nowrap text-ink shadow-[var(--shadow-float)] transition-colors duration-[120ms] hover:bg-hover"
-				>
-					<ArrowDown size={12} {...ICON} />
-					Jump to latest
-				</button>
+			{showJump && (
+				<div className="flex shrink-0 justify-center py-1">
+					<button
+						type="button"
+						data-imessage-jump-latest=""
+						onClick={onJumpLatest}
+						className="inline-flex h-7 items-center gap-1.5 rounded-full border border-line-strong bg-raised px-3 text-meta font-medium whitespace-nowrap text-ink shadow-float transition-colors duration-[120ms] hover:bg-hover max-sm:h-11"
+					>
+						<ArrowDown {...uiIcon(14)} />
+						Jump to latest
+					</button>
+				</div>
 			)}
 		</div>
 	);

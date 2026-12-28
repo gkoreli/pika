@@ -8,10 +8,9 @@ import {
 	type ThreadSelection,
 	useMessengerController,
 } from "../../components/Messenger";
-import { ErrorState, SkeletonLines } from "../../components/ui";
+import { cx, ErrorState, SkeletonLines } from "../../components/ui";
 import { useRelayLiveFeed } from "../../lib/relay";
-import { BAR_BUTTON, SidebarGlyph } from "../../nodes/chrome/Chrome";
-import { tip } from "../../nodes/chrome/Tooltips";
+import { ShowSidebarButton, useTopBar } from "../../nodes/chrome/SidebarColumn";
 import type { PageCommands } from "../../nodes/keys";
 import { SidebarHeader } from "../../nodes/workspace/sidebarShared";
 import { RelayOff } from "../ActiveSessions";
@@ -91,25 +90,18 @@ export function useChatroomsWorkspace({
 
 export function ChatroomsWorkbenchSidebar({
 	ctrl,
-	darwinDesktop = false,
-	onCollapse,
 	commands,
+	onNavigate,
 }: {
 	ctrl: ChatroomsWorkspaceController;
-	darwinDesktop?: boolean;
-	onCollapse?: () => void;
 	commands?: MutableRefObject<PageCommands>;
+	onNavigate?: () => void;
 }) {
 	if (ctrl.availability !== "on") {
 		return (
 			<div className="flex min-h-0 flex-1 flex-col select-none" data-chatrooms-sidebar="">
-				<SidebarHeader
-					darwinDesktop={darwinDesktop}
-					headerAttr="data-chatrooms-header"
-					left={<h1 className="truncate text-[14px] font-semibold tracking-[-0.015em] text-ink">Chatrooms</h1>}
-					onCollapse={onCollapse}
-				/>
-				<div className="px-3 py-4 text-[12px] text-subtle">
+				<SidebarHeader heading="Chatrooms" headerAttr="data-chatrooms-header" />
+				<div className="px-3 py-4 text-meta text-subtle">
 					{ctrl.availability === "loading" ? "Loading chatrooms…" : "Relay is unavailable."}
 				</div>
 			</div>
@@ -119,44 +111,24 @@ export function ChatroomsWorkbenchSidebar({
 		<MessengerSidebarView
 			ctrl={ctrl.messenger}
 			embeddedInShell
-			darwinDesktop={darwinDesktop}
-			onCollapse={onCollapse}
 			commands={commands}
+			onNavigate={onNavigate}
 		/>
 	);
 }
 
-export function ChatroomsWorkbenchCanvas({
-	ctrl,
-	sidebarOpen,
-	onToggleSidebar,
-	darwinDesktop = false,
-}: {
-	ctrl: ChatroomsWorkspaceController;
-	sidebarOpen?: boolean;
-	onToggleSidebar?: () => void;
-	darwinDesktop?: boolean;
-}) {
-	const fallbackBar =
-		sidebarOpen === false && onToggleSidebar ? (
-			<header
-				className="flex h-11 shrink-0 items-center gap-2 border-b border-line bg-page px-4"
-				{...(darwinDesktop ? { "data-electron-drag": "" } : {})}
-			>
-				<button
-					type="button"
-					className={BAR_BUTTON}
-					aria-pressed={false}
-					aria-label="Show sidebar"
-					onClick={onToggleSidebar}
-					{...tip("Show sidebar", "sidebar.left")}
-					data-toggle-rail=""
-				>
-					<SidebarGlyph open={false} />
-				</button>
-				<span className="text-[14px] font-semibold text-ink">Chatrooms</span>
-			</header>
-		) : null;
+export function ChatroomsWorkbenchCanvas({ ctrl }: { ctrl: ChatroomsWorkspaceController }) {
+	const topBar = useTopBar();
+	const fallbackBar = (
+		<header
+			data-imessage-header=""
+			className={cx("flex h-11 shrink-0 items-center gap-2 border-b border-line bg-page px-4 max-sm:px-3", topBar.className)}
+			{...topBar.attrs}
+		>
+			<ShowSidebarButton />
+			<span className="text-ui font-semibold text-ink">Chatrooms</span>
+		</header>
+	);
 
 	if (ctrl.availability === "loading") {
 		return (
@@ -193,13 +165,7 @@ export function ChatroomsWorkbenchCanvas({
 
 	return (
 		<div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-page text-ink" data-chatrooms-page="" data-imessage="">
-			<MessengerCanvasView
-				ctrl={ctrl.messenger}
-				embeddedInShell
-				{...(sidebarOpen !== undefined ? { sidebarOpen } : {})}
-				{...(onToggleSidebar ? { onToggleSidebar } : {})}
-				darwinDesktop={darwinDesktop}
-			/>
+			<MessengerCanvasView ctrl={ctrl.messenger} embeddedInShell />
 		</div>
 	);
 }

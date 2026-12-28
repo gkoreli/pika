@@ -138,10 +138,10 @@ export function SessionDefaultsSection({ providers, onFeedback }: SessionDefault
 
 	return (
 		<section aria-labelledby="client-defaults-title" data-client-defaults-section="">
-			<h2 id="client-defaults-title" className="text-[14px] font-semibold text-ink">
+			<h2 id="client-defaults-title" className="text-ui font-semibold text-ink">
 				New session defaults
 			</h2>
-			<p className="mt-0.5 text-[12px] text-muted">
+			<p className="mt-0.5 text-meta text-muted">
 				Preselected model, reasoning effort, and service tier when starting a new Agent or Conversation thread.
 			</p>
 
@@ -150,8 +150,8 @@ export function SessionDefaultsSection({ providers, onFeedback }: SessionDefault
 				<div className="border-b border-line py-3">
 					<div className="flex flex-col justify-between gap-2.5 sm:flex-row sm:items-center">
 						<div className="min-w-0 flex-1">
-							<div className="text-[13px] font-medium text-ink">Default model</div>
-							<div className="text-[12px] text-muted">
+							<div className="text-ui font-medium text-ink">Default model</div>
+							<div className="text-meta text-muted">
 								{choices.length > 0
 									? "Choose a default model or star quick-pick favorites."
 									: "Connect a node or configure Magpie below to browse available models."}
@@ -171,15 +171,15 @@ export function SessionDefaultsSection({ providers, onFeedback }: SessionDefault
 									: activeModelKey || (choices.length > 0 ? "Select model" : "Auto")}
 							</span>
 							{activeChoice && <span className="font-normal text-muted">{activeChoice.providerName}</span>}
-							<Icon name={pickerOpen ? "chevronDown" : "chevronRight"} size={12} className="text-subtle" />
+							<Icon name={pickerOpen ? "chevronDown" : "chevronRight"} size={14} className="text-subtle" />
 						</Button>
 					</div>
 
 					{/* Favorites strip */}
 					{prefs.favorites.length > 0 && (
 						<div className="mt-2.5 flex flex-wrap items-center gap-1.5" data-favorite-models-strip="">
-							<span className="inline-flex items-center text-yellow-glyph" title="Favorite models">
-								<Icon name="starFill" size={12} />
+							<span className="inline-flex items-center text-ink" title="Favorite models">
+								<Icon name="starFill" size={14} />
 							</span>
 							{prefs.favorites.map((key) => {
 								const choice = choiceByKey.get(key);
@@ -199,7 +199,7 @@ export function SessionDefaultsSection({ providers, onFeedback }: SessionDefault
 										}}
 										data-favorite-model-chip={key}
 										className={cx(
-											"inline-flex h-6 items-center rounded-[4px] px-2 text-[12px] font-medium transition-colors duration-[120ms]",
+											"inline-flex h-6 items-center rounded-xs px-2 text-meta font-medium transition-colors duration-[120ms]",
 											isDefault
 												? "bg-accent text-on-accent"
 												: "border border-line bg-page text-ink hover:bg-hover",
@@ -225,7 +225,7 @@ export function SessionDefaultsSection({ providers, onFeedback }: SessionDefault
 							/>
 							<div className="mt-2 max-h-[210px] overflow-y-auto border-t border-line">
 								{filteredChoices.length === 0 ? (
-									<p className="py-2.5 text-[12px] text-muted">No models match “{filter}”.</p>
+									<p className="py-2.5 text-meta text-muted">No models match “{filter}”.</p>
 								) : (
 									filteredChoices.map((choice) => {
 										const isFav = prefs.favorites.includes(choice.key);
@@ -243,14 +243,14 @@ export function SessionDefaultsSection({ providers, onFeedback }: SessionDefault
 													data-pick-default-model={choice.key}
 													className="flex min-w-0 flex-1 items-center gap-2 text-left"
 												>
-													<span className="truncate text-[13px] font-medium text-ink">{choice.modelName}</span>
-													<span className="shrink-0 text-[11px] text-subtle tnum">
+													<span className="truncate text-ui font-medium text-ink">{choice.modelName}</span>
+													<span className="shrink-0 text-meta text-subtle tnum">
 														{choice.providerName}
 														{ctx ? ` · ${ctx}` : ""}
 													</span>
 													{isDef && (
 														<span className="inline-flex items-center text-green" title="Current default model">
-															<Icon name="checkCircle" size={13} />
+															<Icon name="checkCircle" size={14} />
 														</span>
 													)}
 												</button>
@@ -261,11 +261,11 @@ export function SessionDefaultsSection({ providers, onFeedback }: SessionDefault
 													aria-label={isFav ? `Remove ${choice.modelName} from favorites` : `Star ${choice.modelName}`}
 													data-toggle-favorite-model={choice.key}
 													className={cx(
-														"inline-flex size-6 shrink-0 items-center justify-center rounded-[4px] transition-colors duration-[120ms] hover:bg-hover",
-														isFav ? "text-yellow-glyph" : "text-subtle hover:text-ink",
+														"inline-flex size-6 shrink-0 items-center justify-center rounded-xs transition-colors duration-[120ms] hover:bg-hover",
+														isFav ? "text-ink" : "text-subtle hover:text-ink",
 													)}
 												>
-													<Icon name={isFav ? "starFill" : "star"} size={13} />
+													<Icon name={isFav ? "starFill" : "star"} size={14} />
 												</button>
 											</div>
 										);
@@ -279,8 +279,8 @@ export function SessionDefaultsSection({ providers, onFeedback }: SessionDefault
 				{/* Thinking effort */}
 				<div className="flex flex-col justify-between gap-2.5 border-b border-line py-3 sm:flex-row sm:items-center">
 					<div className="min-w-0 flex-1">
-						<div className="text-[13px] font-medium text-ink">Thinking effort</div>
-						<div className="text-[12px] text-muted">Adjustable per thread in the bottom composer.</div>
+						<div className="text-ui font-medium text-ink">Thinking effort</div>
+						<div className="text-meta text-muted">Adjustable per thread in the bottom composer.</div>
 					</div>
 					<ToggleGroup
 						size="sm"
@@ -308,8 +308,8 @@ export function SessionDefaultsSection({ providers, onFeedback }: SessionDefault
 				{/* Service tier */}
 				<div className="flex flex-col justify-between gap-2.5 border-b border-line py-3 sm:flex-row sm:items-center">
 					<div className="min-w-0 flex-1">
-						<div className="text-[13px] font-medium text-ink">Service tier</div>
-						<div className="text-[12px] text-muted">Speed vs. cost preference when supported by the provider.</div>
+						<div className="text-ui font-medium text-ink">Service tier</div>
+						<div className="text-meta text-muted">Speed vs. cost preference when supported by the provider.</div>
 					</div>
 					<ToggleGroup
 						size="sm"

@@ -16,8 +16,8 @@ import { KindBullet } from "../trace/parts";
 import { Caret, KIND_CLASSES, KindPill, lineTones, rowLabel, TreeLines, TreeStub, type Kind } from "./parts";
 import { AgentTreeSkeleton } from "./Skeleton";
 
-/** Fixed row height matching `h-8` (32px) so `@tanstack/react-virtual` needs no per-row DOM measurement. */
-const TREE_ROW_HEIGHT = 32;
+/** Fixed row height matching `h-7` (28px) so `@tanstack/react-virtual` needs no per-row DOM measurement. */
+const TREE_ROW_HEIGHT = 28;
 
 /** Narrower pages drop the tokens column, then the timeline and subtree columns; see `WIDE` and `WIDEST`. */
 const GRID =
@@ -25,7 +25,7 @@ const GRID =
 const WIDE = "hidden lg:block";
 const WIDEST = "hidden xl:block";
 /** Half a row's height: where its caret and its branch meet. */
-const ROW_ELBOW = 16;
+const ROW_ELBOW = 14;
 /** A branch ends at its row's caret, or past a leaf's empty caret column, just before its tag. */
 const CARET_REACH = 2;
 const LEAF_REACH = 20;
@@ -53,7 +53,7 @@ function TimelineBar({ node, family, kind }: { node: FamilyNode; family: FamilyT
 
 function Num({ children, title, className }: { children: string; title?: string; className?: string }) {
 	return (
-		<span className={cx("tnum truncate text-right text-[12.5px]", className)} title={title}>
+		<span className={cx("tnum truncate text-right text-meta", className)} title={title}>
 			{children}
 		</span>
 	);
@@ -93,7 +93,7 @@ function TreeRow({ node, lines, family, current, open, focused, style, virtualIn
 			className={cx(
 				GRID,
 				style && "absolute top-0 left-0 w-full",
-				"group h-8 border-b border-line px-2 text-[13px] outline-none focus-visible:ring-1 focus-visible:ring-accent",
+				"group h-7 border-b border-line px-2 text-ui outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-[-2px] focus-visible:outline-blue-glyph",
 				current ? "bg-hover font-medium" : "hover:bg-hover",
 			)}
 			data-index={virtualIndex}
@@ -127,12 +127,12 @@ function TreeRow({ node, lines, family, current, open, focused, style, virtualIn
 					</Link>
 				)}
 				{expandable && !open && (
-					<span className="tnum shrink-0 text-[12px] text-muted" title={`${plural(node.descendants, "session")} below`} data-tree-hidden="">
+					<span className="tnum shrink-0 text-meta text-muted" title={`${plural(node.descendants, "session")} below`} data-tree-hidden="">
 						+{formatCount(node.descendants)}
 					</span>
 				)}
 				{current && (
-					<span className="shrink-0 text-[11.5px] text-muted" data-this-session="">
+					<span className="shrink-0 text-meta text-muted" data-this-session="">
 						this session
 					</span>
 				)}
@@ -149,7 +149,7 @@ function TreeRow({ node, lines, family, current, open, focused, style, virtualIn
 					className="ml-auto inline-flex size-[18px] shrink-0 items-center justify-center rounded-sm text-muted opacity-0 group-hover:opacity-100 hover:bg-hover hover:text-ink focus-visible:opacity-100"
 					data-open-trajectory=""
 				>
-					<Icon name="external" size={12} />
+					<Icon name="external" size={14} />
 				</Link>
 			</span>
 			<TimelineBar node={node} family={family} kind={kind} />
@@ -161,7 +161,7 @@ function TreeRow({ node, lines, family, current, open, focused, style, virtualIn
 				{costStep(node.session.cost, "session") > 0 && <CostDot cost={node.session.cost} scale="session" />}
 				<Num className={costStep(node.session.cost, "session") === 0 ? "text-subtle" : undefined}>{formatCost(node.session.cost)}</Num>
 			</span>
-			<span className={cx("tnum truncate text-right text-[12.5px] text-muted", WIDE)} data-tree-subtree="">
+			<span className={cx("tnum truncate text-right text-meta text-muted", WIDE)} data-tree-subtree="">
 				{expandable ? formatCost(node.subtreeCost) : ""}
 			</span>
 		</div>
@@ -290,11 +290,11 @@ function TreeView({ sessionId, family }: { sessionId: string; family: FamilyTree
 		event.preventDefault();
 	};
 
-	const button = "inline-flex h-6 items-center rounded-sm px-1.5 text-[12.5px] text-muted hover:bg-hover hover:text-ink";
+	const button = "inline-flex h-6 items-center rounded-sm px-1.5 text-meta text-muted hover:bg-hover hover:text-ink";
 	return (
 		<div className="px-6 pt-3 pb-8" data-agent-tree="">
 			<div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-				<span className="tnum text-[13px] text-muted" data-tree-summary="">
+				<span className="tnum text-ui text-muted" data-tree-summary="">
 					{plural(totals.sessions, "session")} · {plural(totals.levels, "level")} · {formatCost(totals.cost)} · {formatCount(totals.tokens)} tokens across the tree
 				</span>
 				<span className="ml-auto flex items-center gap-0.5">
@@ -309,13 +309,13 @@ function TreeView({ sessionId, family }: { sessionId: string; family: FamilyTree
 			{family.truncated && (
 				<div className="mt-2" data-tree-truncated="">
 					<Callout title="Only part of this family is shown">
-						<div className="text-[13px]">Only the first 2,000 sessions, at most 32 levels deep, are listed; the rest of the tree was left out.</div>
+						<div className="text-ui">Only the first 2,000 sessions, at most 32 levels deep, are listed; the rest of the tree was left out.</div>
 					</Callout>
 				</div>
 			)}
 			{/* The header scrolls with the rows when even the narrowest grid does not fit. */}
 			<div className="mt-2 overflow-x-auto">
-				<div className={cx(GRID, "h-7 border-b border-line bg-sidebar/60 px-2 text-[12px] font-medium text-muted")} aria-hidden="true">
+				<div className={cx(GRID, "h-7 border-b border-line bg-sidebar/60 px-2 text-meta font-medium text-muted")} aria-hidden="true">
 					<span>Session</span>
 					<span className={WIDE}>Timeline</span>
 					<span className="text-right">Duration</span>

@@ -4,6 +4,7 @@ import { CostDot } from "../components/CostDot";
 import { FilterChip, MenuCheck } from "../components/FilterChip";
 import { ModelMark } from "../components/ModelName";
 import { PikaLink as Link } from "../components/PikaLink";
+import { PlainInput } from "../components/PlainField";
 import { Icon } from "../components/icons";
 import { Keycap } from "../components/Keycap";
 import { cx, Skeleton } from "../components/ui";
@@ -79,7 +80,7 @@ function columnsFor(width: number): Columns {
 
 function Num({ children, className, title }: { children: ReactNode; className?: string; title?: string }) {
 	return (
-		<span className={cx("tnum truncate text-right text-[12.5px]", className)} title={title}>
+		<span className={cx("tnum truncate text-right text-meta", className)} title={title}>
 			{children}
 		</span>
 	);
@@ -115,7 +116,7 @@ function SummaryText({ record, calls }: { record: TraceRecord; calls?: string[] 
 		if (summaryIsPath(record)) return <PathChip path={text} className="min-w-0" />;
 		if (family === "shell") {
 			return (
-				<span className="mono min-w-0 truncate text-[12px] text-ink/80" title={text}>
+				<span className="mono min-w-0 truncate text-meta text-ink/80" title={text}>
 					<span className="text-muted select-none">$ </span>
 					{text}
 				</span>
@@ -125,7 +126,7 @@ function SummaryText({ record, calls }: { record: TraceRecord; calls?: string[] 
 		if (host) {
 			const rest = text.replace(/^https?:\/\/[^/]+/, "");
 			return (
-				<span className="mono min-w-0 truncate text-[12px]" title={text}>
+				<span className="mono min-w-0 truncate text-meta" title={text}>
 					<span className="text-ink/80">{host}</span>
 					<span className="text-muted">{rest}</span>
 				</span>
@@ -133,7 +134,7 @@ function SummaryText({ record, calls }: { record: TraceRecord; calls?: string[] 
 		}
 		if (family === "read") {
 			return (
-				<span className="mono min-w-0 truncate text-[12px] text-ink/80" title={text}>
+				<span className="mono min-w-0 truncate text-meta text-ink/80" title={text}>
 					{text}
 				</span>
 			);
@@ -143,7 +144,7 @@ function SummaryText({ record, calls }: { record: TraceRecord; calls?: string[] 
 		return (
 			<span className="min-w-0 truncate text-muted" title={calls.join(", ")}>
 				<span className="select-none">→ </span>
-				<span className="mono text-[12px]">{calls.join(" · ")}</span>
+				<span className="mono text-meta">{calls.join(" · ")}</span>
 			</span>
 		);
 	}
@@ -169,15 +170,15 @@ function Status({ record, sessionId, running }: { record: TraceRecord; sessionId
 	const resultEntry = useLoadedEntry(sessionId, family === "shell" && failed && record.kind === "tool" ? record.resultSeq : undefined);
 	if (record.kind === "llm") {
 		// Only the unusual endings; a normal stop or tool use says nothing.
-		if (record.stopReason === "aborted") return <span className="text-[12px] font-normal text-red">aborted</span>;
-		if (recordIsError(record)) return <span className="text-[12px] font-normal text-red">error</span>;
+		if (record.stopReason === "aborted") return <span className="text-meta font-normal text-red">aborted</span>;
+		if (recordIsError(record)) return <span className="text-meta font-normal text-red">error</span>;
 		if (record.stopReason === "length") return <Chip tone="muted">length</Chip>;
 		return null;
 	}
 	if (record.kind !== "tool") return null;
 	if (record.resultSeq === undefined && record.end === undefined) {
 		return running ? (
-			<span className="inline-flex items-center gap-1.5 text-[12px] text-ink">
+			<span className="inline-flex items-center gap-1.5 text-meta text-ink">
 				<RunningDot />
 				running
 			</span>
@@ -192,9 +193,9 @@ function Status({ record, sessionId, running }: { record: TraceRecord; sessionId
 	}
 	if (family === "shell") {
 		if (!record.isError) return <Chip tone="muted">exit 0</Chip>;
-		return <span className="tnum text-[12px] font-normal text-red">{failedShellExitLabel(resultEntry)}</span>;
+		return <span className="tnum text-meta font-normal text-red">{failedShellExitLabel(resultEntry)}</span>;
 	}
-	if (record.isError) return <span className="text-[12px] font-normal text-red">error</span>;
+	if (record.isError) return <span className="text-meta font-normal text-red">error</span>;
 	return null;
 }
 
@@ -203,10 +204,10 @@ function OpenSessionLink({ sessionId, title }: { sessionId: string; title?: stri
 		<Link
 			to={`/s/${encodeURIComponent(sessionId)}`}
 			onClick={(event) => event.stopPropagation()}
-			className="ml-auto hidden shrink-0 items-center gap-1 rounded-sm px-1 text-[12px] font-normal text-ink underline decoration-ink/30 underline-offset-[3px] group-hover:flex hover:decoration-ink"
+			className="ml-auto hidden shrink-0 items-center gap-1 rounded-sm px-1 text-meta font-normal text-ink underline decoration-ink/30 underline-offset-[3px] group-hover:flex hover:decoration-ink"
 			title={title}
 		>
-			<Icon name="external" size={12} />
+			<Icon name="external" size={14} />
 			Open as page
 		</Link>
 	);
@@ -231,10 +232,11 @@ interface RowState {
 	fresh: boolean;
 }
 
-const rowBase = "group relative grid h-full items-center gap-x-2 border-b border-line/50 pr-4 text-[12.5px] leading-none";
+const rowBase = "group relative grid h-full items-center gap-x-2 border-b border-line/50 pr-4 text-meta";
 
 function rowTone(state: RowState): string {
-	if (state.highlighted) return "bg-yellow-soft";
+	// What a search or a link found.
+	if (state.highlighted) return "bg-blue-soft";
 	// Selected and replaying rows share a soft tint and crisp left accent bar.
 	if (state.selected || state.replaying) return "bg-hover font-medium shadow-[inset_2px_0_0_var(--color-accent)]";
 	return "hover:bg-hover/70";
@@ -312,7 +314,7 @@ const RecordRow = memo(function RecordRow({
 					<>
 						{showsToolName(record) && <span className="max-w-[40%] shrink-0 truncate font-medium">{recordName(record)}</span>}
 						{record.kind === "llm" && record.thinking && (
-							<span title="Thought before answering" className="-mx-0.5 shrink-0 text-[11px] font-normal text-subtle italic">
+							<span title="Thought before answering" className="-mx-0.5 shrink-0 text-meta font-normal text-subtle italic">
 								thinking
 							</span>
 						)}
@@ -321,9 +323,9 @@ const RecordRow = memo(function RecordRow({
 							<Status record={record} sessionId={row.sessionId} running={running} />
 						</span>
 						{record.kind === "llm" && record.model && record.model !== primaryModel && (
-							<span className="mono ml-auto inline-flex shrink-0 items-center gap-1 pl-1 text-[11.5px] font-normal text-muted">
+							<span className="mono ml-auto inline-flex shrink-0 items-center gap-1 pl-1 text-meta font-normal text-muted">
 								<span className="max-w-[16ch] truncate">{record.model}</span>
-								<ModelMark model={record.model} size={12} />
+								<ModelMark model={record.model} size={14} />
 							</span>
 						)}
 					</>
@@ -342,7 +344,7 @@ const RecordRow = memo(function RecordRow({
 				</span>
 			)}
 			<Num className="text-ink">{running ? "…" : formatSpan(recordDuration(record)).replace("—", "")}</Num>
-			{columns.performance && <Num title={performance ? `TTFT ${formatSpan(performance.ttftMs)} · ${formatTokenRate(performance.tokensPerSecond)} output tok/s over the whole call` : undefined} className="text-muted">{performance && <span data-call-performance="">{formatSpan(performance.ttftMs)} · {formatTokenRate(performance.tokensPerSecond)}<span className="text-[11px]">/s</span></span>}</Num>}
+			{columns.performance && <Num title={performance ? `TTFT ${formatSpan(performance.ttftMs)} · ${formatTokenRate(performance.tokensPerSecond)} output tok/s over the whole call` : undefined} className="text-muted">{performance && <span data-call-performance="">{formatSpan(performance.ttftMs)} · {formatTokenRate(performance.tokensPerSecond)}<span className="text-meta">/s</span></span>}</Num>}
 			{columns.tokens && (
 				<span className="flex min-w-0 items-center justify-end gap-1.5">
 					{record.kind === "llm" ? (
@@ -455,7 +457,7 @@ const TurnRow = memo(function TurnRow({
 	return (
 		<div
 			className={cx(
-				"relative grid h-full cursor-default items-center gap-x-2 border-b border-line pr-4 text-[12.5px] leading-none",
+				"relative grid h-full cursor-default items-center gap-x-2 border-b border-line pr-4 text-meta",
 				selected ? "bg-hover shadow-[inset_2px_0_0_var(--color-accent)]" : "bg-sidebar",
 				sticky && "shadow-[0_2px_6px_-2px_rgb(0_0_0/0.12)] dark:shadow-[0_4px_10px_-2px_rgb(0_0_0/0.4)]",
 			)}
@@ -469,10 +471,10 @@ const TurnRow = memo(function TurnRow({
 		>
 			<span className="flex min-w-0 items-center gap-1 pl-2" style={{ gridColumn: TURN_LABEL_SPAN }}>
 				<Chevron open={row.expanded} onClick={() => onToggle(turn)} label={row.expanded ? `Collapse turn ${turn.index + 1}` : `Expand turn ${turn.index + 1}`} />
-				<span className="shrink-0 text-[13px] font-semibold text-ink" title={turn.customType ?? start.label} data-turn-start={turn.customType ?? "prompt"}>
+				<span className="shrink-0 text-ui font-semibold text-ink" title={turn.customType ?? start.label} data-turn-start={turn.customType ?? "prompt"}>
 					Turn {turn.index + 1}
 				</span>
-				<span className="tnum ml-1 truncate text-[12px] text-muted" title={formatInstant(turn.at)}>
+				<span className="tnum ml-1 truncate text-meta text-muted" title={formatInstant(turn.at)}>
 					{formatClockTime(turn.at, false)}
 				</span>
 			</span>
@@ -482,13 +484,13 @@ const TurnRow = memo(function TurnRow({
 					{firstLine || <span className="text-muted italic">(empty prompt)</span>}
 				</span>
 				<span
-					className="tnum shrink-0 text-[12px] text-muted"
+					className="tnum shrink-0 text-meta text-muted"
 					title={`${plural(turn.modelCalls, "model call")} · ${plural(turn.toolCalls, "tool call")}`}
 					data-turn-counts=""
 				>
 					{plural(records, "record")}
 				</span>
-				{turn.toolErrors > 0 && <span className="tnum shrink-0 text-[12px] text-red">{turn.toolErrors} err</span>}
+				{turn.toolErrors > 0 && <span className="tnum shrink-0 text-meta text-red">{turn.toolErrors} err</span>}
 			</span>
 			<Num className="font-medium text-ink">{formatSpan(turn.durationMs)}</Num>
 			{columns.performance && <span />}
@@ -503,7 +505,7 @@ function StatusRow({ row, columns }: { row: Extract<LedgerRow, { type: "status" 
 		<div className={rowBase} style={{ gridTemplateColumns: columns.template }} data-ledger-status={row.status}>
 			<span />
 			<span />
-			<span className="relative flex h-full min-w-0 items-center gap-2 text-[12px] text-muted" style={{ paddingLeft: row.depth * INDENT }}>
+			<span className="relative flex h-full min-w-0 items-center gap-2 text-meta text-muted" style={{ paddingLeft: row.depth * INDENT }}>
 				<Rails depth={row.depth} />
 				{row.status === "loading" ? (
 					<span className="flex w-full items-center gap-2" aria-busy="true" aria-label="Loading subagent">
@@ -580,7 +582,7 @@ function KindGlyph({ families, familyCounts }: { families: readonly Family[]; fa
 	if (chosen.length === 1) {
 		return (
 			<span className="flex items-center gap-1.5 font-medium">
-				<KindBullet family={chosen[0]} size={15} />
+				<KindBullet family={chosen[0]} size={16} />
 				{FAMILY_LABELS[chosen[0]]}
 			</span>
 		);
@@ -589,7 +591,7 @@ function KindGlyph({ families, familyCounts }: { families: readonly Family[]; fa
 		return (
 			<span className="flex items-center pl-0.5">
 				{chosen.map((family) => (
-					<KindBullet key={family} family={family} size={15} className="-ml-0.5 ring-[1.5px] ring-ink first:ml-0" />
+					<KindBullet key={family} family={family} size={16} className="-ml-0.5 ring-[1.5px] ring-ink first:ml-0" />
 				))}
 			</span>
 		);
@@ -612,7 +614,7 @@ function KindMenu({ filter, onFilter, familyCounts, close }: Pick<LedgerProps, "
 		onFilter({ ...filter, families: filter.families.includes(family) ? filter.families.filter((f) => f !== family) : [...filter.families, family] });
 	return (
 		<div className="w-[292px]">
-			<div className="flex h-7 items-center justify-between border-b border-line px-2 text-[11.5px] text-muted" aria-hidden="true">
+			<div className="flex h-7 items-center justify-between border-b border-line px-2 text-meta text-muted" aria-hidden="true">
 				<span>Record kind</span>
 				{familyCounts && <span>Records</span>}
 			</div>
@@ -633,14 +635,14 @@ function KindMenu({ filter, onFilter, familyCounts, close }: Pick<LedgerProps, "
 											<span className={cx("block h-full", FAMILY_CLASSES[family].bar)} style={{ width: `max(2px, ${(count / Math.max(1, total)) * 100}%)` }} />
 										)}
 									</span>
-									<span className="tnum w-9 shrink-0 text-right text-[12px] text-muted">{formatCount(count)}</span>
+									<span className="tnum w-9 shrink-0 text-right text-meta text-muted">{formatCount(count)}</span>
 								</>
 							)}
 						</MenuCheck>
 					);
 				})}
 			</div>
-			<div className="flex h-9 items-end border-t border-line">
+			<div className="flex items-end pt-2 border-t border-line">
 				{filter.families.length > 0 ? (
 					<button
 						type="button"
@@ -649,12 +651,12 @@ function KindMenu({ filter, onFilter, familyCounts, close }: Pick<LedgerProps, "
 							onFilter({ ...filter, families: [] });
 							close();
 						}}
-						className="flex h-7 w-full items-center rounded-sm px-2 text-left text-[13px] text-ink hover:bg-hover"
+						className="flex h-7 w-full items-center rounded-sm px-2 text-left text-ui text-ink hover:bg-hover"
 					>
 						Show every kind
 					</button>
 				) : (
-					<p className="flex h-7 items-center px-2 text-[12px] text-muted">Tick kinds to show only their records.</p>
+					<p className="flex h-7 items-center px-2 text-meta text-muted">Tick kinds to show only their records.</p>
 				)}
 			</div>
 		</div>
@@ -681,15 +683,15 @@ function FilterBar({
 	const active = filterActive(filter) || range !== undefined;
 	return (
 		// Shared 40px top bar aligned with the Inspector's header rule across the split.
-		<div className="flex min-h-10 shrink-0 flex-wrap items-center gap-x-1.5 gap-y-1 border-b border-line bg-page px-4 py-1" data-ledger-filter="">
+		<div className="flex min-h-11 shrink-0 flex-wrap items-center gap-x-1.5 gap-y-1 border-b border-line bg-page px-4 py-1" data-ledger-filter="">
 			<label
 				className={cx(
-					"flex h-7 shrink-0 items-center gap-1.5 rounded-sm border border-line-strong bg-raised px-2 text-muted focus-within:border-accent",
+					"flex h-7 shrink-0 items-center gap-1.5 rounded-sm border border-line-strong bg-raised px-2 text-muted focus-within:border-blue-glyph",
 					narrow ? "w-[150px]" : "w-[200px]",
 				)}
 			>
-				<Icon name="search" size={13} />
-				<input
+				<Icon name="search" size={14} />
+				<PlainInput
 					ref={filterRef}
 					type="search"
 					value={filter.text}
@@ -705,7 +707,7 @@ function FilterBar({
 					}}
 					placeholder="Filter records"
 					aria-label="Filter records"
-					className="min-w-0 flex-1 bg-transparent text-[13px] text-ink outline-none placeholder:text-subtle"
+					className="min-w-0 flex-1 bg-transparent text-ui text-ink outline-none placeholder:text-subtle"
 				/>
 				<Keycap token="/" tone="subtle" />
 			</label>
@@ -719,21 +721,21 @@ function FilterBar({
 					onClick={() => onFilter({ ...filter, errorsOnly: !filter.errorsOnly })}
 					aria-pressed={filter.errorsOnly}
 					className={cx(
-						"inline-flex h-7 items-center gap-1.5 rounded-sm border px-2 text-[13px] transition-colors duration-150",
+						"inline-flex h-7 items-center gap-1.5 rounded-sm border px-2 text-ui transition-colors duration-150",
 						filter.errorsOnly
 							? "border-red/40 bg-red-soft font-medium text-red hover:border-red/60"
 							: "border-line-strong bg-raised text-ink hover:bg-hover",
 					)}
 					data-errors-filter=""
 				>
-					<Icon name="alert" size={12} className="text-red" />
+					<Icon name="alert" size={14} className="text-red" />
 					{narrow ? <span className="sr-only">Errors only</span> : "Errors"}
 					{errorCount !== undefined && (
-						<span className={cx("tnum text-[12px]", filter.errorsOnly ? "text-red/80" : "text-muted")}>{formatCount(errorCount)}</span>
+						<span className={cx("tnum text-meta", filter.errorsOnly ? "text-red/80" : "text-muted")}>{formatCount(errorCount)}</span>
 					)}
 				</button>
 			</div>
-			<div className="ml-auto flex shrink-0 items-center gap-1.5 pl-2 text-[12px] text-muted">
+			<div className="ml-auto flex shrink-0 items-center gap-1.5 pl-2 text-meta text-muted">
 				{range && (
 					<button
 						type="button"
@@ -742,7 +744,7 @@ function FilterBar({
 						title="Clear the time range (Esc)"
 						data-clear-range=""
 					>
-						<span className="tnum text-[12px]">{rangeLabel}</span>
+						<span className="tnum text-meta">{rangeLabel}</span>
 						<span aria-hidden="true">×</span>
 						<span className="sr-only">Clear range</span>
 					</button>
@@ -765,7 +767,7 @@ function FilterBar({
 }
 
 function ColumnHeader({ columns }: { columns: Columns }) {
-	const cell = "truncate text-[11.5px] font-medium text-muted";
+	const cell = "truncate text-meta font-medium text-muted";
 	return (
 		<div
 			className="sticky top-0 z-[3] grid h-7 items-center gap-x-2 border-b border-line bg-sidebar pr-4"
@@ -960,7 +962,7 @@ export const Ledger = memo(forwardRef<LedgerHandle, LedgerProps>(function Ledger
 			>
 				<ColumnHeader columns={columns} />
 				{rows.length === 0 ? (
-					<div className="px-4 py-10 text-center text-[13px] text-muted" data-ledger-empty="">
+					<div className="px-4 py-10 text-center text-ui text-muted" data-ledger-empty="">
 						No records match.
 					</div>
 				) : (

@@ -23,7 +23,7 @@ export { CostDot, KindBullet };
 
 /**
  * The kind of a record: `variant="bullet"` renders the landmark icon badge; `variant="dot"` (used in repeating Ledger
- * rows) renders a crisp 6px rounded dot in `--color-k-<kind>` + `11.5px` mono kind label without corporate logo clutter.
+ * rows) renders a crisp 6px rounded-xs dot in `--color-k-<kind>` + `11.5px` mono kind label without corporate logo clutter.
  */
 export function KindBadge({
 	record,
@@ -56,7 +56,7 @@ export function KindBadge({
 					className={cx("size-[6px] shrink-0 rounded-full", failed ? "bg-k-error" : FAMILY_CLASSES[kind].dot)}
 					data-kind-dot={kind}
 				/>
-				<span className={cx("mono min-w-0 truncate text-[11.5px] leading-none lowercase", failed ? "font-medium text-red" : "text-muted")} data-badge={kind}>
+				<span className={cx("mono min-w-0 truncate text-meta lowercase", failed ? "font-medium text-red" : "text-muted")} data-badge={kind}>
 					{text}
 				</span>
 			</span>
@@ -71,7 +71,7 @@ export function KindBadge({
 				error={failed}
 			/>
 			{/* The bullet names the kind; the text beside it is the stop's own name (the tool), so it is set as a quiet label. */}
-			<span className={cx("mono min-w-0 truncate text-[11px] leading-none lowercase", failed ? "text-red" : "text-muted")} data-badge={kind}>
+			<span className={cx("mono min-w-0 truncate text-meta lowercase", failed ? "text-red" : "text-muted")} data-badge={kind}>
 				{text}
 			</span>
 		</span>
@@ -84,7 +84,7 @@ export function PathChip({ path, className }: { path: string; className?: string
 	const dir = slash >= 0 ? path.slice(0, slash + 1) : "";
 	const file = slash >= 0 ? path.slice(slash + 1) : path;
 	return (
-		<span className={cx("mono inline-flex min-w-0 items-center truncate text-[12px]", className)} title={path}>
+		<span className={cx("mono inline-flex min-w-0 items-center truncate text-meta", className)} title={path}>
 			<span className="text-muted">{dir}</span>
 			<span className="text-ink">{file}</span>
 		</span>
@@ -121,7 +121,7 @@ export function DiffStat({ value }: { value: DiffStatValue }) {
 	const green = total ? Math.round((value.added / total) * 5) : 0;
 	const red = total ? Math.min(5 - green, Math.round((value.removed / total) * 5)) : 0;
 	return (
-		<span className="mono tnum inline-flex items-center gap-1 text-[11px]" data-diffstat={`+${value.added} -${value.removed}`}>
+		<span className="mono tnum inline-flex items-center gap-1 text-meta" data-diffstat={`+${value.added} -${value.removed}`}>
 			<span className="font-medium text-green">+{value.added}</span>
 			<span className="font-medium text-red">−{value.removed}</span>
 			<span aria-hidden="true" className="ml-0.5 inline-flex gap-px">
@@ -138,7 +138,7 @@ export function Chip({ tone = "neutral", children, title }: { tone?: "neutral" |
 		<span
 			title={title}
 			className={cx(
-				"mono tnum inline-flex h-[18px] items-center rounded-sm px-1.5 text-[11px] leading-none whitespace-nowrap",
+				"mono tnum inline-flex h-5 items-center rounded-sm px-1.5 text-meta leading-none whitespace-nowrap",
 				tone === "red" && "bg-red-soft text-red",
 				tone === "green" && "bg-green-soft text-green",
 				tone === "accent" && "bg-accent-soft text-accent",
@@ -174,11 +174,11 @@ export function Tag({
 		<span
 			title={title}
 			className={cx(
-				"tnum inline-flex h-[22px] max-w-full min-w-0 shrink-0 items-center gap-1.5 rounded-sm border px-2 text-[11.5px] leading-none whitespace-nowrap",
+				"tnum inline-flex h-6 max-w-full min-w-0 shrink-0 items-center gap-1.5 rounded-sm border px-1.5 text-meta leading-none whitespace-nowrap",
 				tone === "neutral" && "border-line bg-soft text-ink/85",
 				tone === "error" && "border-red/35 bg-red-soft font-medium text-red",
 				tinted && "font-medium text-ink",
-				lead !== undefined && "pl-1.5",
+				lead !== undefined && "gap-1",
 				className,
 			)}
 			style={

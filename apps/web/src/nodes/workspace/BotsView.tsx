@@ -1,6 +1,6 @@
 import { Check, ChevronDown, Plus, Server } from "lucide-react";
 import { type MutableRefObject, useMemo, useRef, useState } from "react";
-import { UI_ICON_STROKE } from "../../components/icons";
+import { uiIcon } from "../../components/icons";
 import { KubaiBotsEmptyHero } from "../../components/KubaiIcons";
 import { cx } from "../../components/ui";
 import { Button } from "../../components/ui-shadcn/button";
@@ -25,14 +25,12 @@ import type {
 	UpdateBotRequest,
 	UpdateBotWebhookRequest,
 } from "../../lib/api";
-import { BAR_BUTTON, SidebarGlyph } from "../chrome/Chrome";
-import { tip } from "../chrome/Tooltips";
+import { ShowSidebarButton, useTopBar } from "../chrome/SidebarColumn";
 import type { AgentThreadState, NodeView } from "../client";
 import {
 	type AgentCommand,
 	type AgentContextCategory,
 	type AgentContextDetailsResult,
-	type AgentInfo,
 	type AgentSignal,
 	type AgentSlashCommand,
 	type AgentStopTaskResult,
@@ -50,11 +48,13 @@ import type { PageCommands } from "../keys";
 import type { AgentMutationMeta } from "../optimistic-ledger";
 import { BotAutomationsTab } from "./bots/BotAutomationsTab";
 import { type BotChatSpawnInput, BotChatTab } from "./bots/BotChatTab";
+import { openBotChat } from "./bots/chat";
 import { BotIdentityTab } from "./bots/BotIdentityTab";
 import { BotOverviewTab } from "./bots/BotOverviewTab";
 import { MoveHostDialog } from "./bots/MoveHostDialog";
 import { NewBotDialog } from "./bots/NewBotDialog";
 import { BOT_WORKSPACE_TABS, type BotDetailData, type BotWorkspaceTab, resolveNodeName, type WebhookDeliveriesMap } from "./bots/types";
+import type { UnreadTurn } from "./inbox";
 import type { HarnessModelProvider } from "./modelPreferences";
 import { SidebarSearch } from "./SidebarSearch";
 import { SidebarHeader, useSidebarSearch } from "./sidebarShared";
@@ -64,18 +64,27 @@ export { MoveHostDialog } from "./bots/MoveHostDialog";
 export { NewBotDialog } from "./bots/NewBotDialog";
 export type { BotDetailData, BotWorkspaceTab, WebhookDeliveriesMap } from "./bots/types";
 
-const ICON = { strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true, "aria-hidden": true as const };
 
 export interface BotsSidebarProps {
 	bots: readonly BotRecord[];
 	nodes: readonly NodeView[];
 	selectedBotId?: string;
 	loading?: boolean;
-	darwinDesktop?: boolean;
+	/** By bot: how the unread turn of the chat ended that its page opens. */
+	unreadChats?: ReadonlyMap<string, UnreadTurn>;
 	onSelectBot: (botId: string) => void;
 	onCreateBot: (input: CreateBotRequest) => Promise<void>;
-	onCollapse?: () => void;
 	commands?: MutableRefObject<PageCommands>;
+}
+
+function UnreadMark({ how }: { how: UnreadTurn }) {
+	const failed = how === "failed";
+	return (
+		<span className={cx("ml-auto flex shrink-0 items-center gap-1.5 pl-2 font-medium tnum", failed ? "text-red" : "text-muted")} data-bot-unread="">
+			<span className={cx("size-1.5 shrink-0 rounded-full", failed ? "bg-red-glyph" : "bg-green-glyph")} aria-hidden="true" data-bot-unread-dot="" />
+			{failed ? "1 failed" : "1 unread"}
+		</span>
+	);
 }
 
 export function BotsSidebar({
@@ -83,10 +92,9 @@ export function BotsSidebar({
 	nodes,
 	selectedBotId,
 	loading = false,
-	darwinDesktop = false,
+	unreadChats,
 	onSelectBot,
 	onCreateBot,
-	onCollapse,
 	commands,
 }: BotsSidebarProps) {
 	const { query, setQuery, open: searchOpen, setOpen: setSearchOpen, inputRef: searchField } = useSidebarSearch(commands);
@@ -109,12 +117,7 @@ export function BotsSidebar({
 
 	return (
 		<div className="flex min-h-0 flex-1 flex-col" data-bots-sidebar="">
-			<SidebarHeader
-				darwinDesktop={darwinDesktop}
-				headerAttr="data-bots-header"
-				left={<h2 className="truncate text-[14px] font-semibold tracking-[-0.015em] text-ink">Bots</h2>}
-				onCollapse={onCollapse}
-			/>
+			<SidebarHeader headerAttr="data-bots-header" heading="Bots" quiet />
 
 			<SidebarSearch
 				inputRef={searchField}
@@ -133,18 +136,18 @@ export function BotsSidebar({
 					type="button"
 					onClick={() => setCreateOpen(true)}
 					data-new-bot=""
-					className="group flex h-[28px] w-full items-center gap-2 rounded-[6px] px-2 text-left text-[13px] font-medium text-ink transition-colors duration-[120ms] ws-nav-row"
+					className="group flex h-7 w-full items-center gap-2 rounded-sm px-2 text-left text-ui font-medium text-ink transition-colors duration-[120ms] ws-nav-row"
 				>
-					<Plus size={14} {...ICON} className="shrink-0 text-muted transition-colors duration-[140ms] group-hover:text-ink" />
+					<Plus {...uiIcon()} className="shrink-0 text-muted transition-colors duration-[140ms] group-hover:text-ink" />
 					<span className="min-w-0 flex-1 truncate">New bot</span>
 				</button>
 			</div>
 
 			<div ref={listRef} className="min-h-0 flex-1 overflow-y-auto px-2 pb-3" data-bots-list="">
 				{loading && bots.length === 0 ? (
-					<p className="px-2 py-2 text-[12px] text-subtle">Loading bots…</p>
+					<p className="px-2 py-2 text-talk text-subtle">Loading bots…</p>
 				) : filtered.length === 0 ? (
-					<p className="px-2 py-2 text-[12px] text-subtle" data-bots-sidebar-empty="">
+					<p className="px-2 py-2 text-talk text-subtle" data-bots-sidebar-empty="">
 						{needle ? `No bots match “${query.trim()}”` : "No bots yet"}
 					</p>
 				) : (
@@ -155,6 +158,7 @@ export function BotsSidebar({
 							const online = Boolean(host?.info.online);
 							const hostName = host?.info.name ?? (bot.hostNodeId || "Unassigned");
 							const needsCount = bot.openNeedsCount ?? 0;
+							const unread = unreadChats?.get(bot.id);
 							return (
 								<li key={bot.id}>
 									<button
@@ -163,7 +167,7 @@ export function BotsSidebar({
 										data-active={active ? "true" : undefined}
 										data-bot-row={bot.id}
 										onClick={() => onSelectBot(bot.id)}
-										className="group flex min-h-[38px] w-full items-center gap-2 rounded-[6px] px-2 py-1.5 text-left ws-nav-row"
+										className="group flex min-h-11 w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left ws-nav-row focus-visible:-outline-offset-2"
 									>
 										<span
 											className={cx(
@@ -174,17 +178,18 @@ export function BotsSidebar({
 											aria-hidden="true"
 										/>
 										<span className="min-w-0 flex-1">
-											<span className={cx("block truncate text-[13px] leading-[1.3]", active ? "font-medium text-ink" : "text-muted group-hover:text-ink")}>
+											<span className={cx("block truncate text-ui", active ? "font-medium text-ink" : "text-muted group-hover:text-ink")}>
 												{sanitize(bot.name)}
 											</span>
-											<span className="block truncate text-[11px] leading-[1.3] text-subtle">
-												{sanitize(hostName)}
-												{!bot.enabled ? " · Paused" : bot.hostNodeId && !online ? " · Offline" : ""}
+											<span className="flex min-w-0 text-meta text-subtle">
+												<span className="min-w-0 truncate">{sanitize(hostName)}</span>
+												<span className="shrink-0 whitespace-pre">{!bot.enabled ? " · Paused" : bot.hostNodeId && !online ? " · Offline" : ""}</span>
+												{unread && <UnreadMark how={unread} />}
 											</span>
 										</span>
 										{needsCount > 0 && (
 											<span
-												className="inline-flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-[4px] bg-yellow-soft px-1 text-[11px] font-medium text-yellow tnum"
+												className="inline-flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-xs bg-yellow-soft px-1 text-meta font-medium text-yellow tnum"
 												data-bot-needs-badge={bot.id}
 											>
 												{needsCount}
@@ -212,9 +217,6 @@ export interface BotsCanvasProps {
 	onDismissError?: () => void;
 	activeTab: BotWorkspaceTab;
 	onSelectTab: (tab: BotWorkspaceTab) => void;
-	sidebarOpen: boolean;
-	onToggleSidebar?: () => void;
-	darwinDesktop?: boolean;
 	deliveriesByWebhook: WebhookDeliveriesMap;
 	providersByNode?: ReadonlyMap<string, readonly HarnessModelProvider[]>;
 	clientRoleOf?: (nodeId: string) => ClientRole | undefined;
@@ -247,6 +249,8 @@ export interface BotsCanvasProps {
 	onPrewarmAgent?: (nodeId: string, agentId: string) => void;
 	onRespondAgent: (nodeId: string, agentId: string, requestId: string, response: AgentUIResponse) => Promise<void>;
 	onStopAgent: (nodeId: string, agentId: string, signal?: AgentSignal) => Promise<void>;
+	/** The way to dismiss the notice of a restart on a node; undefined for a node that is too old for it. */
+	dismissInterruptionOn?: (nodeId: string) => ((agentId: string) => Promise<void>) | undefined;
 	onStopAgentTask?: (nodeId: string, agentId: string, target: StopTaskTarget) => Promise<AgentStopTaskResult>;
 	onChangeServiceTier?: (nodeId: string, agentId: string, tier: ServiceTier) => void | Promise<void>;
 	onSelectChatroom?: (roomName: string) => void;
@@ -261,9 +265,6 @@ export function BotsCanvas({
 	onDismissError,
 	activeTab,
 	onSelectTab,
-	sidebarOpen,
-	onToggleSidebar,
-	darwinDesktop = false,
 	deliveriesByWebhook,
 	providersByNode,
 	clientRoleOf,
@@ -296,10 +297,12 @@ export function BotsCanvas({
 	onPrewarmAgent,
 	onRespondAgent,
 	onStopAgent,
+	dismissInterruptionOn,
 	onStopAgentTask,
 	onChangeServiceTier,
 	onSelectChatroom,
 }: BotsCanvasProps) {
+	const topBar = useTopBar();
 	const [createOpen, setCreateOpen] = useState(false);
 	const [pendingMoveTarget, setPendingMoveTarget] = useState<{ nodeId: string | null; name: string; online: boolean } | null>(null);
 	const [hostMenuOpen, setHostMenuOpen] = useState(false);
@@ -321,33 +324,36 @@ export function BotsCanvas({
 		return detail.needs.filter((item) => item.status === "open").length;
 	}, [detail]);
 
-	const chatAgent = useMemo<AgentInfo | undefined>(() => {
-		if (!bot || !hostNode) return undefined;
-		const matching = (hostNode.agents ?? []).filter(
-			(a) => !a.archived && a.kind === "bot" && a.botId === bot.id && (!a.botTriggerKind || a.botTriggerKind === "chat"),
-		);
-		if (matching.length === 0) return undefined;
-		return [...matching].sort((a, b) => (b.updatedAt ?? b.createdAt ?? 0) - (a.updatedAt ?? a.createdAt ?? 0))[0];
-	}, [bot, hostNode]);
+	const chatAgent = useMemo(() => (bot ? openBotChat(bot, nodes) : undefined), [bot, nodes]);
 
 	const chatThread: AgentThreadState | undefined = chatAgent ? hostNode?.agentThreads?.get(chatAgent.agentId) : undefined;
 	const chatMutationMeta: AgentMutationMeta | undefined = chatAgent ? hostNode?.agentMutationMeta?.get(chatAgent.agentId) : undefined;
 	const hostProviders = hostNode && providersByNode ? (providersByNode.get(hostNode.info.id) ?? []) : [];
 
+	const errorBar = error && (
+		<div className="shrink-0 border-b border-line bg-red-soft px-4 py-2 text-meta text-red" role="alert" data-bots-error="">
+			<div className="mx-auto flex max-w-[820px] items-center justify-between gap-2">
+				<span>{error}</span>
+				{onDismissError && (
+					<button type="button" onClick={onDismissError} className="text-ui underline">
+						Dismiss
+					</button>
+				)}
+			</div>
+		</div>
+	);
+
 	if (!bot) {
 		return (
 			<div className="flex min-h-0 flex-1 flex-col bg-[var(--ws-inset,var(--color-page))] text-ink" data-bots-canvas="">
-				<header className="flex h-11 shrink-0 items-center gap-2 border-b border-line px-3" data-bots-top-strip="">
-					{!sidebarOpen && onToggleSidebar && (
-						<button type="button" className={BAR_BUTTON} aria-label="Show sidebar" onClick={onToggleSidebar} data-toggle-rail="">
-							<SidebarGlyph open={false} />
-						</button>
-					)}
-					<span className="text-[14px] font-semibold text-ink">Bots</span>
+				<header className={cx("flex h-11 shrink-0 items-center gap-2 border-b border-line pr-3", topBar.className ?? "pl-4")} data-bots-top-strip="" {...topBar.attrs}>
+					<ShowSidebarButton />
+					<span className="text-ui font-semibold text-ink">Bots</span>
 				</header>
+				{errorBar}
 				<div className="flex min-h-0 flex-1 items-center justify-center p-8" data-bots-empty="">
 					{loading && bots.length > 0 ? (
-						<p className="text-[13px] text-subtle" role="status">
+						<p className="text-talk text-subtle" role="status">
 							Loading bot…
 						</p>
 					) : (
@@ -355,17 +361,17 @@ export function BotsCanvas({
 							<div className="flex justify-center">
 								<KubaiBotsEmptyHero size={44} />
 							</div>
-							<h2 className="text-[16px] font-semibold tracking-[-0.015em] text-ink">
+							<h2 className="text-heading font-semibold text-ink">
 								{bots.length === 0 ? "Create your first Bot" : "Select a Bot"}
 							</h2>
-							<p className="text-[13px] leading-[1.55] text-muted">
+							<p className="text-talk text-muted">
 								Named autonomous assistants with portable <code className="code-chip">SOUL.md</code> and{" "}
 								<code className="code-chip">MEMORY.md</code>, runtime-enforced permissions, schedules, signed webhooks, and a cross-machine
 								Needs you inbox.
 							</p>
 							<div className="pt-1">
 								<Button type="button" size="md" onClick={() => setCreateOpen(true)} data-empty-new-bot="">
-									<Plus size={13} {...ICON} />
+									<Plus {...uiIcon(14)} />
 									<span>New bot</span>
 								</Button>
 							</div>
@@ -384,31 +390,18 @@ export function BotsCanvas({
 		<div className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--ws-inset,var(--color-page))] text-ink" data-bots-canvas="" data-bot-id={bot.id}>
 			{/* 44px calm top strip with Bot name, Host Machine Switcher, and 4 borderless tabs */}
 			<header
-				className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-line bg-[var(--ws-inset,var(--color-page))] px-3"
+				className={cx("flex h-11 shrink-0 items-center justify-between gap-2 border-b border-line bg-[var(--ws-inset,var(--color-page))] pr-3", topBar.className ?? "pl-4")}
 				data-bots-top-strip=""
-				{...(darwinDesktop ? { "data-electron-drag": "" } : {})}
+				{...topBar.attrs}
 			>
 				<div className="flex min-w-0 items-center gap-1.5">
-					{!sidebarOpen && onToggleSidebar && (
-						<button
-							type="button"
-							className={BAR_BUTTON}
-							aria-pressed={false}
-							aria-label="Show sidebar"
-							onClick={onToggleSidebar}
-							{...tip("Show sidebar", "sidebar.left")}
-							data-toggle-rail=""
-						>
-							<SidebarGlyph open={false} />
-						</button>
-					)}
-
-					<h1 className="min-w-0 truncate text-[14px] font-semibold tracking-[-0.014em] text-ink" data-bot-title="">
+					<ShowSidebarButton />
+					<h1 className="min-w-0 truncate text-ui font-semibold text-ink" data-bot-title="">
 						{sanitize(bot.name)}
 					</h1>
 
 					{!bot.enabled && (
-						<span className="shrink-0 rounded-[4px] bg-soft px-1.5 py-0.5 text-[11px] font-medium text-subtle">Paused</span>
+						<span className="shrink-0 rounded-xs bg-soft px-1.5 py-0.5 text-meta font-medium text-subtle">Paused</span>
 					)}
 
 					<span className="mx-0.5 h-3.5 w-px shrink-0 bg-line" aria-hidden="true" />
@@ -420,7 +413,7 @@ export function BotsCanvas({
 							aria-label={`Host machine: ${hostName}. Move to machine`}
 							data-bot-host-switcher=""
 							className={cx(
-								"inline-flex h-7 max-w-[240px] min-w-0 items-center gap-1.5 rounded-[6px] px-2 text-[12px] ws-ghost",
+								"inline-flex h-7 max-w-[240px] min-w-0 items-center gap-1.5 rounded-sm px-2 text-ui ws-ghost",
 								hostMenuOpen && "bg-[var(--ws-active,var(--color-hover))] text-ink",
 							)}
 						>
@@ -428,10 +421,10 @@ export function BotsCanvas({
 								className={cx("size-1.5 shrink-0 rounded-full", bot.hostNodeId ? (hostOnline ? "bg-green-glyph" : "bg-subtle") : "bg-subtle/60")}
 								aria-hidden="true"
 							/>
-							<Server size={12} {...ICON} className="shrink-0 text-muted" />
+							<Server {...uiIcon(14)} className="shrink-0 text-muted" />
 							<span className="min-w-0 truncate text-ink">{sanitize(hostName)}</span>
-							{bot.hostNodeId && !hostOnline && <span className="shrink-0 text-[11px] text-subtle">offline</span>}
-							<ChevronDown size={11} {...ICON} className="shrink-0 opacity-65" />
+							{bot.hostNodeId && !hostOnline && <span className="shrink-0 text-meta text-subtle">offline</span>}
+							<ChevronDown {...uiIcon(14)} className="shrink-0 opacity-65" />
 						</DropdownMenuTrigger>
 						<DropdownMenuContent side="bottom" align="start" sideOffset={6} className="min-w-[230px]" data-bot-host-menu="">
 							<DropdownMenuGroup>
@@ -448,7 +441,7 @@ export function BotsCanvas({
 											data-bot-host-option={node.info.id}
 											data-selected={isCurrent ? "true" : undefined}
 										>
-											<DropdownMenuIcon>{isCurrent ? <Check size={12} {...ICON} /> : null}</DropdownMenuIcon>
+											<DropdownMenuIcon>{isCurrent ? <Check {...uiIcon(14)} /> : null}</DropdownMenuIcon>
 											<span
 												className={cx("size-1.5 shrink-0 rounded-full", node.info.online ? "bg-green-glyph" : "bg-subtle")}
 												aria-hidden="true"
@@ -493,7 +486,7 @@ export function BotsCanvas({
 									<span>{tab.label}</span>
 									{tab.id === "overview" && openNeedsCount > 0 && (
 										<span
-											className="inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-[4px] bg-yellow-soft px-1 text-[11px] font-medium text-yellow tnum"
+											className="inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-xs bg-yellow-soft px-1 text-meta font-medium text-yellow tnum"
 											data-bot-tab-needs-count={openNeedsCount}
 										>
 											{openNeedsCount}
@@ -506,18 +499,7 @@ export function BotsCanvas({
 				</Tabs>
 			</header>
 
-			{error && (
-				<div className="shrink-0 border-b border-line bg-red-soft px-4 py-2 text-[12px] text-red" role="alert" data-bots-error="">
-					<div className="mx-auto flex max-w-[820px] items-center justify-between gap-2">
-						<span>{error}</span>
-						{onDismissError && (
-							<button type="button" onClick={onDismissError} className="text-[12px] underline">
-								Dismiss
-							</button>
-						)}
-					</div>
-				</div>
-			)}
+			{errorBar}
 
 			{activeTab === "chat" && (
 				<BotChatTab
@@ -546,6 +528,7 @@ export function BotsCanvas({
 					onPrewarm={hostNode && onPrewarmAgent ? (agentId) => onPrewarmAgent(hostNode.info.id, agentId) : undefined}
 					onRespond={(agentId, reqId, resp) => (hostNode ? onRespondAgent(hostNode.info.id, agentId, reqId, resp) : Promise.resolve())}
 					onStop={(agentId, signal) => (hostNode ? onStopAgent(hostNode.info.id, agentId, signal) : Promise.resolve())}
+					onDismissInterruption={hostNode ? dismissInterruptionOn?.(hostNode.info.id) : undefined}
 					onStopTask={
 						hostNode && onStopAgentTask ? (agentId, target) => onStopAgentTask(hostNode.info.id, agentId, target) : undefined
 					}
@@ -572,7 +555,9 @@ export function BotsCanvas({
 					nodes={nodes}
 					runs={detail?.runs ?? []}
 					needs={detail?.needs ?? []}
+					automations={detail?.automations ?? []}
 					hostCanRpc={hostCanRpc}
+					onTriggerRun={(input) => onTriggerRun(bot.id, input)}
 					onResolveNeed={(needId, status, resolution) => onResolveNeed(bot.id, needId, status, resolution)}
 					onStopRun={onStopRun ? (runId) => onStopRun(bot.id, runId) : undefined}
 				/>
@@ -601,6 +586,7 @@ export function BotsCanvas({
 
 			{activeTab === "identity" && (
 				<BotIdentityTab
+					key={bot.id}
 					bot={bot}
 					onUpdateBot={(input) => onUpdateBot(bot.id, input)}
 					onUndoMemory={() => onUndoMemory(bot.id)}

@@ -1,6 +1,6 @@
 import { ChevronRight } from "lucide-react";
 import { type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { UI_ICON_STROKE } from "../../../components/icons";
+import { uiIcon } from "../../../components/icons";
 import { cx } from "../../../components/ui";
 import { Popover, PopoverContent } from "../../../components/ui-shadcn/popover";
 import { useOptionalTargetAgentStream, type AgentStreamTarget } from "../AgentStreamContext";
@@ -39,7 +39,7 @@ export interface ContextTelemetryTriggerProps {
 }
 
 const HUD_TRIGGER_BASE =
-	"inline-flex h-[22px] shrink-0 items-center rounded-[5px] px-1.5 transition-colors duration-[120ms] outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent";
+	"inline-flex h-6 shrink-0 items-center rounded-xs px-1.5 transition-colors duration-[120ms] outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph";
 
 const severityTextTone = (pct: number) => (pct >= 90 ? "text-red" : pct >= 75 ? "text-yellow" : "text-muted");
 const severityBadgeTone = (pct: number) => (pct >= 90 ? "bg-red-soft text-red" : pct >= 75 ? "bg-yellow-soft text-yellow" : "bg-soft text-muted");
@@ -100,7 +100,7 @@ function HudPopoverCard(props: {
 				onMouseEnter={props.onMouseEnter}
 				onMouseLeave={props.onMouseLeave}
 				className={cx(
-					"surface-popover max-w-[calc(100vw-24px)] rounded-[10px] border border-menu-line bg-float font-sans text-[12px] leading-[1.45] text-ink shadow-[var(--shadow-popover,var(--shadow-float))]",
+					"surface-popover max-w-[calc(100vw-24px)] rounded-md border border-menu-line bg-float font-sans text-meta text-ink shadow-[var(--shadow-popover,var(--shadow-float))]",
 					props.paddingClass ?? "p-3.5",
 					props.widthClass,
 					!props.open && "pointer-events-none",
@@ -127,7 +127,7 @@ function HudBreakdownRow(props: {
 				onClick={props.onClick}
 				aria-label={`Inspect ${props.label} details`}
 				{...(props.rowKey ? { "data-hud-ctx-row": props.rowKey } : {})}
-				className="group/row -mx-1.5 flex w-[calc(100%+12px)] cursor-pointer items-center justify-between rounded-[5px] px-1.5 py-1 text-left transition-colors duration-[120ms] outline-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent"
+				className="group/row -mx-1.5 flex w-[calc(100%+12px)] cursor-pointer items-center justify-between rounded-xs px-1.5 py-1 text-left transition-colors duration-[120ms] outline-none hover:bg-hover focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph"
 			>
 				<span className="inline-flex min-w-0 items-center gap-2 text-muted transition-colors group-hover/row:text-ink">
 					<span className="inline-block h-2.5 w-[2.5px] shrink-0 rounded-full" style={{ background: props.color, ...(props.opacity !== undefined ? { opacity: props.opacity } : {}) }} />
@@ -136,10 +136,7 @@ function HudBreakdownRow(props: {
 				<span className="inline-flex shrink-0 items-center gap-1">
 					{props.right}
 					<ChevronRight
-						size={12}
-						strokeWidth={UI_ICON_STROKE}
-						absoluteStrokeWidth
-						aria-hidden="true"
+						{...uiIcon(14)}
 						className="text-subtle opacity-0 transition-opacity duration-[120ms] group-hover/row:opacity-100 group-focus-visible/row:opacity-100"
 					/>
 				</span>
@@ -159,7 +156,7 @@ function HudBreakdownRow(props: {
 
 function HudProportionalBar({ items, total, className }: { items: readonly { key: string; val: number; color: string }[]; total: number; className?: string }) {
 	return (
-		<div className={cx("mt-2.5 flex h-[6px] w-full gap-px overflow-hidden rounded-[2px] bg-soft", className)}>
+		<div className={cx("mt-2.5 flex h-[6px] w-full gap-px overflow-hidden rounded-full bg-soft", className)}>
 			{items.map((row) =>
 				row.val > 0 && total > 0 ? (
 					<div key={row.key} className="h-full min-w-[2px]" style={{ width: `${((row.val / total) * 100).toFixed(2)}%`, background: row.color }} />
@@ -170,7 +167,7 @@ function HudProportionalBar({ items, total, className }: { items: readonly { key
 }
 
 function HudEmptyNotice({ text, centered = true }: { text: string; centered?: boolean }) {
-	return <div className={cx("mt-2.5 rounded-[6px] bg-soft px-2.5 py-2 text-[11px] text-subtle", centered && "text-center")}>{text}</div>;
+	return <div className={cx("mt-2.5 rounded-sm bg-soft px-2.5 py-2 text-meta text-subtle", centered && "text-center")}>{text}</div>;
 }
 
 /** Integrated top telemetry status strip inside `.surface-composer` with five mutually-exclusive popovers. */
@@ -435,18 +432,14 @@ export function ContextTelemetryTrigger({
 		};
 	};
 
-	const rightBtnClass = "gap-1 font-mono text-[11px] text-muted tnum";
-	const hudActive = running || compacting || activePanel !== null || toolErrors > 0 || contextMap.pct >= 75;
+	const rightBtnClass = "gap-1 font-mono text-meta text-muted tnum";
 
 	return (
 		<div
 			ref={wrapRef}
 			data-hud-bezel=""
 			data-hud-telemetry-wrap=""
-			className={cx(
-				"group/hud relative flex h-[28px] items-center justify-between gap-2 rounded-t-[9px] border-b border-line/80 bg-hud-bezel px-3 font-sans text-[11px] text-muted transition-opacity duration-[150ms] select-none hover:opacity-100 focus-within:opacity-100",
-				hudActive ? "opacity-100" : "opacity-75",
-			)}
+			className="group/hud relative flex h-7 items-center justify-between gap-2 rounded-t-md border-b border-line/80 bg-hud-bezel px-3 font-sans text-meta text-muted select-none"
 		>
 			<button ref={wfTriggerRef} {...triggerProps("waterfall", "Inspect live turn waterfall", "min-w-0 gap-2")} data-hud-wf-trigger="" data-hud-speed-meter="">
 				<span className="inline-flex items-center gap-1.5">
@@ -461,16 +454,16 @@ export function ContextTelemetryTrigger({
 							strokeLinejoin="round"
 							points={spark.points}
 						/>
-						<circle cx={spark.lastX} cy={spark.lastY} r={1.85} fill={running ? "var(--color-signal)" : "var(--color-subtle)"} opacity={spark.hasData || running ? 0.92 : 0.4} />
+						<circle cx={spark.lastX} cy={spark.lastY} r={1.85} fill={running ? "var(--color-blue-glyph)" : "var(--color-subtle)"} opacity={spark.hasData || running ? 0.92 : 0.4} />
 					</svg>
-					<span className="font-mono text-[11px] tnum">
+					<span className="font-mono text-meta tnum">
 						<span className="font-medium text-muted transition-colors group-hover/hud:text-ink" data-hud-tps="">
 							{liveTps ?? "—"}
 						</span>{" "}
 						<span className="text-subtle">tok/s</span>
 					</span>
 				</span>
-				<span className="hidden font-mono text-[11px] text-subtle tnum sm:inline" data-hud-ttft="">
+				<span className="hidden font-mono text-meta text-subtle tnum sm:inline" data-hud-ttft="">
 					TTFT <span className="text-muted">{liveTtft ?? "—"}</span>
 				</span>
 			</button>
@@ -491,22 +484,22 @@ export function ContextTelemetryTrigger({
 			>
 				{compacting ? (
 					<>
-						<WorkingRing size={11} />
-						<span className="text-[11px] text-muted">Compacting…</span>
+						<WorkingRing size={14} />
+						<span className="text-meta text-muted">Compacting…</span>
 					</>
 				) : (
 					<>
-						<span className="relative flex h-[4px] w-full max-w-[112px] min-w-[44px] gap-px overflow-hidden rounded-[1.5px] bg-line/70 xl:max-w-[144px] 2xl:max-w-[172px]">
+						<span className="relative flex h-[4px] w-full max-w-[112px] min-w-[44px] gap-px overflow-hidden rounded-full bg-line/70 xl:max-w-[144px] 2xl:max-w-[172px]">
 							{contextMap.segments.map((seg) => (
 								<span
 									key={seg.key}
-									className="h-full min-w-[1.5px] first:rounded-l-[1.5px] last:rounded-r-[1.5px] transition-[width] duration-(--dur-meter) ease-(--ease-out-quint) motion-reduce:transition-none"
+									className="h-full min-w-[1.5px] first:rounded-l-full last:rounded-r-full transition-[width] duration-(--dur-meter) ease-(--ease-out-quint) motion-reduce:transition-none"
 									style={{ width: `${seg.width.toFixed(1)}%`, background: seg.color, opacity: seg.opacity }}
 								/>
 							))}
 						</span>
 						{contextMap.hasData && (
-							<span className={cx("shrink-0 font-mono text-[11px] tnum", contextMap.pct >= 75 && "font-medium")} data-hud-ctx-pct="">
+							<span className={cx("shrink-0 font-mono text-meta tnum", contextMap.pct >= 75 && "font-medium")} data-hud-ctx-pct="">
 								{contextMap.pct}%
 							</span>
 						)}
@@ -518,7 +511,7 @@ export function ContextTelemetryTrigger({
 
 			<div className="flex shrink-0 items-center gap-0.5">
 				<button ref={toolsTriggerRef} {...triggerProps("tools", "Inspect tool call count and execution latency", rightBtnClass)} data-hud-tools-trigger="">
-					<WrenchToolIcon size={11} />
+					<WrenchToolIcon size={14} />
 					<span className="font-medium text-muted transition-colors group-hover/hud:text-ink" data-hud-tool-count="">
 						{toolCalls}
 					</span>
@@ -535,14 +528,14 @@ export function ContextTelemetryTrigger({
 				</button>
 
 				<button ref={tokensTriggerRef} {...triggerProps("tokens", "Inspect session token breakdown", rightBtnClass)} data-hud-tokens-trigger="">
-					<CubeTokensIcon size={11} />
+					<CubeTokensIcon size={14} />
 					<span className="font-medium text-muted transition-colors group-hover/hud:text-ink" data-hud-total-tokens="">
 						{usageStats ? fmtTok(usageStats.totalTok) : "—"}
 					</span>
 				</button>
 
 				<button ref={costTriggerRef} {...triggerProps("cost", "Inspect session cost breakdown", rightBtnClass)} data-hud-cost-trigger="">
-					<ReceiptCostIcon size={11} />
+					<ReceiptCostIcon size={14} />
 					<span className="font-medium text-muted transition-colors group-hover/hud:text-ink" data-hud-cost="">
 						{usageStats?.totalCost !== undefined ? fmtCost(usageStats.totalCost) : "—"}
 					</span>
@@ -579,9 +572,9 @@ export function ContextTelemetryTrigger({
 				<div data-hud-context-breakdown="" data-hud-context-mode={contextMap.mode}>
 					<div className="flex items-center justify-between gap-2">
 						<div className="flex min-w-0 items-center gap-1.5">
-							<span className="text-[13px] font-semibold text-ink">Context</span>
+							<span className="text-ui font-semibold text-ink">Context</span>
 							{contextMap.hasData && (
-								<span className={cx("rounded-[4px] px-1.5 py-0.5 font-mono text-[11px] font-medium tnum", severityBadgeTone(contextMap.pct))}>
+								<span className={cx("rounded-xs px-1.5 py-0.5 font-mono text-meta font-medium tnum", severityBadgeTone(contextMap.pct))}>
 									{contextMap.pct}%
 								</span>
 							)}
@@ -601,11 +594,11 @@ export function ContextTelemetryTrigger({
 								data-hud-compacting={compacting ? "true" : undefined}
 								data-context-usage-meter=""
 								className={cx(
-									"group/compact relative inline-flex h-[24px] shrink-0 items-center gap-1.5 overflow-hidden rounded-[6px] px-2 text-[11px] font-medium transition-[background-color,color,scale] duration-(--dur-micro) ease-(--ease-standard) outline-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent active:scale-[var(--scale-press)] disabled:cursor-not-allowed disabled:opacity-60 motion-reduce:transition-none",
+									"group/compact relative inline-flex h-6 shrink-0 items-center gap-1.5 overflow-hidden rounded-sm px-2 text-meta font-medium transition-[background-color,color,scale] duration-(--dur-micro) ease-(--ease-standard) outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph active:scale-[var(--scale-press)] disabled:cursor-not-allowed disabled:opacity-60 motion-reduce:transition-none",
 									compacting ? "bg-soft text-muted" : contextMap.pct >= 75 ? "bg-yellow-soft text-yellow hover:bg-yellow hover:text-page" : "bg-soft text-ink hover:bg-ink hover:text-page",
 								)}
 							>
-								{compacting ? <WorkingRing size={10} /> : <CompactCompressIcon size={11} />}
+								{compacting ? <WorkingRing size={14} /> : <CompactCompressIcon size={14} />}
 								<span>{compacting ? "Compacting…" : "Compact"}</span>
 								{!compacting && <span className="sr-only"> ({contextMap.pct}%)</span>}
 							</button>
@@ -614,18 +607,18 @@ export function ContextTelemetryTrigger({
 
 					{contextMap.hasData ? (
 						<>
-							<div className="relative mt-2.5 flex h-[6px] w-full gap-px overflow-hidden rounded-[2px] bg-soft">
+							<div className="relative mt-2.5 flex h-[6px] w-full gap-px overflow-hidden rounded-full bg-soft">
 								{contextMap.segments.map((seg) => (
 									<div
 										key={seg.key}
-										className="h-full min-w-[2px] first:rounded-l-[2px] last:rounded-r-[2px] transition-[width] duration-(--dur-meter) ease-(--ease-out-quint) motion-reduce:transition-none"
+										className="h-full min-w-[2px] first:rounded-l-full last:rounded-r-full transition-[width] duration-(--dur-meter) ease-(--ease-out-quint) motion-reduce:transition-none"
 										style={{ width: `${seg.width.toFixed(1)}%`, background: seg.color, opacity: seg.opacity }}
 									/>
 								))}
 								{compacting && <span aria-hidden="true" data-hud-context-compacting="" className="pika-hairline-sweep pointer-events-none absolute inset-0" />}
 							</div>
 
-							<div className="mt-2 space-y-0.5 text-[12px] tnum">
+							<div className="mt-2 space-y-0.5 text-meta tnum">
 								{contextMap.rows.map((row) => {
 									const sharePct = contextMap.window > 0 ? Math.round((row.val / contextMap.window) * 100) : 0;
 									const targetCategory: AgentContextCategory =
@@ -647,8 +640,8 @@ export function ContextTelemetryTrigger({
 											}
 											right={
 												<span className="inline-flex items-baseline gap-2.5">
-													<span className="font-mono text-[11px] font-medium text-ink">{fmtTok(row.val)}</span>
-													<span className="w-8 text-right font-mono text-[11px] text-subtle">{row.val > 0 && sharePct === 0 ? "<1%" : `${sharePct}%`}</span>
+													<span className="font-mono text-meta font-medium text-ink">{fmtTok(row.val)}</span>
+													<span className="w-8 text-right font-mono text-meta text-subtle">{row.val > 0 && sharePct === 0 ? "<1%" : `${sharePct}%`}</span>
 												</span>
 											}
 										/>
@@ -656,7 +649,7 @@ export function ContextTelemetryTrigger({
 								})}
 							</div>
 
-							<div className="mt-2.5 flex items-center justify-between border-t border-line pt-2 text-[11px] tnum">
+							<div className="mt-2.5 flex items-center justify-between border-t border-line pt-2 text-meta tnum">
 								<span className="font-mono text-subtle">
 									{fmtTok(contextMap.used)} / {formatContextWindow(contextMap.window) ?? fmtTok(contextMap.window)}
 								</span>
@@ -697,20 +690,20 @@ export function ContextTelemetryTrigger({
 				onMouseLeave={handlePopoverLeave}
 			>
 				<div className="flex items-center justify-between gap-2">
-					<span className="text-[13px] font-semibold text-ink">Token Breakdown</span>
-					{usageStats && <span className="font-mono text-[11px] font-medium text-green tnum">{usageStats.cacheHitPct}% cached</span>}
+					<span className="text-ui font-semibold text-ink">Token Breakdown</span>
+					{usageStats && <span className="font-mono text-meta font-medium text-green tnum">{usageStats.cacheHitPct}% cached</span>}
 				</div>
 				{usageStats ? (
 					<>
 						<HudProportionalBar items={usageStats.tokenRows.map((r) => ({ key: r.label, val: r.val, color: r.color }))} total={usageStats.totalTok} />
-						<div className="mt-2 space-y-0.5 text-[12px] tnum">
+						<div className="mt-2 space-y-0.5 text-meta tnum">
 							{usageStats.tokenRows.map((row) => (
 								<HudBreakdownRow
 									key={row.label}
 									color={row.color}
 									label={row.label}
 									right={
-										<span className="inline-flex items-baseline gap-2.5 font-mono text-[11px]">
+										<span className="inline-flex items-baseline gap-2.5 font-mono text-meta">
 											<span className="font-medium text-ink">{fmtTok(row.val)}</span>
 											<span className="w-7 text-right text-subtle">{usageStats.totalTok > 0 ? Math.round((row.val / usageStats.totalTok) * 100) : 0}%</span>
 										</span>
@@ -718,7 +711,7 @@ export function ContextTelemetryTrigger({
 								/>
 							))}
 						</div>
-						<div className="mt-2.5 flex items-center justify-between border-t border-line pt-2 text-[11px] tnum">
+						<div className="mt-2.5 flex items-center justify-between border-t border-line pt-2 text-meta tnum">
 							<span className="text-subtle">Session Total</span>
 							<span className="font-mono font-semibold text-ink">{fmtTok(usageStats.totalTok)} tokens</span>
 						</div>
@@ -741,10 +734,10 @@ export function ContextTelemetryTrigger({
 				onMouseLeave={handlePopoverLeave}
 			>
 				<div className="flex items-center justify-between gap-2">
-					<span className="text-[13px] font-semibold text-ink">Cost Breakdown</span>
+					<span className="text-ui font-semibold text-ink">Cost Breakdown</span>
 					{usageStats && (
-						<span className="inline-flex items-center gap-1 text-[11px] text-muted">
-							<ServiceTierIcon tier={usageStats.resolvedTier} size={11} />
+						<span className="inline-flex items-center gap-1 text-meta text-muted">
+							<ServiceTierIcon tier={usageStats.resolvedTier} size={14} />
 							<span>{TIER_META[usageStats.resolvedTier].name}</span>
 						</span>
 					)}
@@ -752,14 +745,14 @@ export function ContextTelemetryTrigger({
 				{usageStats?.totalCost !== undefined ? (
 					<>
 						<HudProportionalBar items={usageStats.costRows.map((r) => ({ key: r.label, val: r.cost, color: r.color }))} total={usageStats.totalCost} />
-						<div className="mt-2 space-y-0.5 text-[12px] tnum">
+						<div className="mt-2 space-y-0.5 text-meta tnum">
 							{usageStats.costRows.map((row) => (
 								<HudBreakdownRow
 									key={row.label}
 									color={row.color}
 									label={row.label}
 									right={
-										<span className="inline-flex items-baseline gap-2.5 font-mono text-[11px]">
+										<span className="inline-flex items-baseline gap-2.5 font-mono text-meta">
 											<span className="text-subtle">{usageStats.totalCost && usageStats.totalCost > 0 ? Math.round((row.cost / usageStats.totalCost) * 100) : 0}%</span>
 											<span className="w-12 text-right font-medium text-ink">{fmtCost(row.cost)}</span>
 										</span>
@@ -767,7 +760,7 @@ export function ContextTelemetryTrigger({
 								/>
 							))}
 						</div>
-						<div className="mt-2.5 space-y-1 border-t border-line pt-2 text-[11px] tnum">
+						<div className="mt-2.5 space-y-1 border-t border-line pt-2 text-meta tnum">
 							<div className="flex items-center justify-between">
 								<span className="text-subtle">Cache Savings</span>
 								<span className="font-mono font-medium text-green">-{fmtCost(usageStats.cacheSaved)}</span>

@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { Icon } from "../../components/icons";
+import { Icon, type UiIconSize, uiIcon } from "../../components/icons";
 import { Callout, cx } from "../../components/ui";
 
 export { errorMessage } from "./threadCanvasHooks";
@@ -28,8 +28,8 @@ export function SettingRow({
 	const content = (
 		<>
 			<div className="min-w-0 flex-1">
-				<div className="text-[13px] font-medium text-ink">{title}</div>
-				{description && <div className="text-[12px] text-muted">{description}</div>}
+				<div className="text-ui font-medium text-ink">{title}</div>
+				{description && <div className="text-meta text-muted">{description}</div>}
 			</div>
 			{right}
 		</>
@@ -52,8 +52,8 @@ export function SettingsDisclosure({
 	title,
 	subtitle,
 	badge,
-	iconSize = 13,
-	titleClassName = "text-[13px] font-medium text-ink",
+	iconSize = 14,
+	titleClassName = "text-ui font-medium text-ink",
 	buttonClassName,
 	buttonAttrs,
 	panelAttrs,
@@ -65,7 +65,7 @@ export function SettingsDisclosure({
 	title: ReactNode;
 	subtitle?: ReactNode;
 	badge?: ReactNode;
-	iconSize?: number;
+	iconSize?: UiIconSize;
 	titleClassName?: string;
 	buttonClassName?: string;
 	buttonAttrs?: Record<string, string>;
@@ -81,17 +81,17 @@ export function SettingsDisclosure({
 				aria-expanded={open}
 				{...buttonAttrs}
 				className={cx(
-					"-mx-1 flex w-[calc(100%+8px)] items-center justify-between gap-2 rounded-[4px] px-1 text-left transition-colors duration-[120ms] hover:bg-hover",
+					"-mx-1 flex w-[calc(100%+8px)] items-center justify-between gap-2 rounded-xs px-1 text-left transition-colors duration-[120ms] hover:bg-hover",
 					subtitle ? "py-1" : "h-7",
 					buttonClassName,
 				)}
 			>
 				<span className={cx("flex min-w-0 items-center", subtitle ? "gap-2" : "gap-1.5")}>
-					<Icon name={open ? "chevronDown" : "chevronRight"} size={iconSize} className="shrink-0 text-muted" />
+					<Icon name={open ? "chevronDown" : "chevronRight"} {...uiIcon(iconSize)} className="shrink-0 text-muted" />
 					{subtitle ? (
 						<span className="min-w-0">
 							<span className={cx("block", titleClassName)}>{title}</span>
-							<span className="block text-[12px] text-muted">{subtitle}</span>
+							<span className="block text-meta text-muted">{subtitle}</span>
 						</span>
 					) : (
 						<span className={titleClassName}>{title}</span>
@@ -123,15 +123,15 @@ export function DismissibleNotice({
 	return (
 		<div className={className}>
 			<Callout tone={tone}>
-				<div className="flex items-center justify-between gap-2 text-[12px]">
+				<div className="flex items-center justify-between gap-2 text-meta">
 					<span>{text}</span>
 					<button
 						type="button"
 						onClick={onDismiss}
 						aria-label="Dismiss notice"
-						className="inline-flex size-5 items-center justify-center rounded-[3px] text-muted hover:bg-hover hover:text-ink"
+						className="inline-flex size-5 items-center justify-center rounded-xs text-muted hover:bg-hover hover:text-ink"
 					>
-						<Icon name="close" size={12} />
+						<Icon name="close" {...uiIcon(14)} />
 					</button>
 				</div>
 			</Callout>

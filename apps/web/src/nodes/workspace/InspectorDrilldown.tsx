@@ -1,22 +1,25 @@
 import { QueryClientContext } from "@tanstack/react-query";
 import { ArrowLeft, ArrowUp, Check, Copy, ExternalLink, X } from "lucide-react";
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { UI_ICON_STROKE } from "../../components/icons";
+import { uiIcon } from "../../components/icons";
 import { Markdown } from "../../components/Markdown";
-import { formatError, names, senderName } from "../../components/messenger/helpers";
+import { formatError, names, senderName, threadSelectionKey } from "../../components/messenger/helpers";
 import { RepBadge } from "../../components/messenger/primitives";
+import { useThreadDraft } from "../../components/messenger/useThreadDraft";
+import { PlainInput, PlainTextarea } from "../../components/PlainField";
 import { cx } from "../../components/ui";
 import { ApiContext } from "../../lib/api";
+import { isComposing } from "../../lib/composition";
 import { useCopyFeedback } from "../../lib/clipboard";
 import { formatDateTime } from "../../lib/format";
 import { plainLine, RELAY_POLL_MS, RELAY_ROOMS_KEY, relayName, relayRoomKey } from "../../lib/relay";
+import { sendRelayIdempotent } from "../../lib/relaySend";
 import type { MemoryScopeSummary, RelayRoom, RelayRoomMessage } from "../../lib/types";
 import { tip } from "../chrome/Tooltips";
 import { sanitize } from "../contract";
 import { shortAgo } from "./inbox";
 import type { InspectorMemoryData, InspectorMemoryItem } from "./inspectorMemory";
 
-const ICON = { strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true, "aria-hidden": true as const };
 const MINI_ROOM_LIMIT = 30;
 const DEFAULT_LIMIT_LINES = 200;
 
@@ -39,7 +42,8 @@ export function InspectorRoomDrilldown({
 	const [messages, setMessages] = useState<readonly RelayRoomMessage[]>([]);
 	const [loading, setLoading] = useState(true);
 	const [loadError, setLoadError] = useState<string | null>(null);
-	const [text, setText] = useState("");
+	const inputRef = useRef<HTMLTextAreaElement>(null);
+	const { text, setText, composingRef, send, fieldProps } = useThreadDraft(threadSelectionKey({ kind: "room", room: cleanRoom }), inputRef);
 	const [selectedMentions, setSelectedMentions] = useState<ReadonlySet<string>>(() => new Set());
 	const [sending, setSending] = useState(false);
 	const [sendError, setSendError] = useState<string | null>(null);
@@ -96,24 +100,30 @@ export function InspectorRoomDrilldown({
 
 	const handleSend = async () => {
 		const body = text.trim();
-		if (!api || !body || sending) return;
+		if (!api || !body || sending || composingRef.current) return;
 		setSending(true);
 		setSendError(null);
+		const mentions = selectedMentions.size > 0 ? [...selectedMentions] : undefined;
+		const message = send(mentions ? { mentions } : undefined);
 		try {
-			const mentions = selectedMentions.size > 0 ? [...selectedMentions] : undefined;
-			await api.sendRelayMessage({
-				room: cleanRoom,
-				text: body,
-				...(mentions ? { mentions } : {}),
-				urgent: false,
-			});
-			setText("");
+			await sendRelayIdempotent(
+				api,
+				{
+					room: cleanRoom,
+					text: body,
+					...(mentions ? { mentions } : {}),
+					urgent: false,
+				},
+				{ ...(message ? { id: message.id, sentAt: message.sentAt } : {}) },
+			);
+			message?.taken();
 			if (queryClient) {
 				void queryClient.invalidateQueries({ queryKey: RELAY_ROOMS_KEY });
 				void queryClient.invalidateQueries({ queryKey: relayRoomKey(cleanRoom) });
 			}
 			await fetchRoom(true);
 		} catch (cause) {
+			message?.failed();
 			setSendError(formatError(cause));
 		} finally {
 			setSending(false);
@@ -125,7 +135,7 @@ export function InspectorRoomDrilldown({
 
 	return (
 		<div className="flex min-h-0 flex-1 flex-col" data-inspector-room-view={cleanRoom}>
-			<div className="flex h-9 shrink-0 items-center justify-between gap-1.5 border-b border-line px-2.5">
+			<div className="flex h-11 shrink-0 items-center justify-between gap-1.5 border-b border-line px-2.5">
 				<div className="flex min-w-0 items-center gap-1.5">
 					<button
 						type="button"
@@ -133,13 +143,13 @@ export function InspectorRoomDrilldown({
 						aria-label="Back to Inspector"
 						data-inspector-back=""
 						{...tip("Back to Inspector")}
-						className="flex size-6 shrink-0 items-center justify-center rounded-[6px] text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
+						className="flex size-6 shrink-0 items-center justify-center rounded-sm text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink max-sm:size-11"
 					>
-						<ArrowLeft size={13} {...ICON} />
+						<ArrowLeft {...uiIcon(14)} />
 					</button>
-					<span className="truncate font-sans text-[12px] font-semibold text-ink">#{sanitize(cleanRoom)}</span>
+					<span className="truncate font-sans text-ui font-semibold text-ink">#{sanitize(cleanRoom)}</span>
 					{room && (
-						<span className="shrink-0 font-sans text-[11px] text-subtle tnum">
+						<span className="shrink-0 font-sans text-meta text-subtle tnum">
 							{onlineCount}/{room.members.length}
 						</span>
 					)}
@@ -152,10 +162,10 @@ export function InspectorRoomDrilldown({
 							aria-label={`Open #${cleanRoom} full view`}
 							data-inspector-open-full-room={cleanRoom}
 							{...tip("Open full Chatrooms view")}
-							className="inline-flex h-6 items-center gap-1 rounded-[6px] px-1.5 font-sans text-[11px] font-medium text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
+							className="inline-flex h-6 items-center gap-1 rounded-sm px-1.5 font-sans text-meta font-medium text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink max-sm:h-11"
 						>
 							<span>Full</span>
-							<ExternalLink size={11} {...ICON} />
+							<ExternalLink {...uiIcon(14)} />
 						</button>
 					)}
 					<button
@@ -164,44 +174,44 @@ export function InspectorRoomDrilldown({
 						aria-label="Close inspector"
 						data-highlights-close=""
 						{...tip("Hide inspector")}
-						className="flex size-6 items-center justify-center rounded-[6px] text-subtle transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
+						className="flex size-6 items-center justify-center rounded-sm text-subtle transition-colors duration-[120ms] hover:bg-hover hover:text-ink max-sm:size-11"
 					>
-						<X size={13} {...ICON} />
+						<X {...uiIcon(14)} />
 					</button>
 				</div>
 			</div>
 
 			<div ref={feedRef} className="min-h-0 flex-1 space-y-3 overflow-y-auto px-3 py-2.5 select-text" data-inspector-room-feed="">
 				{loading && messages.length === 0 ? (
-					<p className="py-6 text-center text-[12px] text-subtle">Loading messages…</p>
+					<p className="py-6 text-center text-meta text-subtle">Loading messages…</p>
 				) : loadError && messages.length === 0 ? (
-					<div role="alert" className="rounded-[6px] bg-red-soft px-2.5 py-2 text-[12px] text-red">
+					<div role="alert" className="rounded-sm bg-red-soft px-2.5 py-2 text-meta text-red">
 						{loadError}
 					</div>
 				) : messages.length === 0 ? (
-					<p className="py-6 text-center text-[12px] text-subtle">No messages in #{sanitize(cleanRoom)} yet.</p>
+					<p className="py-6 text-center text-meta text-subtle">No messages in #{sanitize(cleanRoom)} yet.</p>
 				) : (
 					messages.map((msg) => {
 						const parent = msg.replyTo ? messageById.get(msg.replyTo) : undefined;
 						const atMs = Date.parse(msg.at) || now;
 						return (
 							<div key={msg.id} className="space-y-1" data-inspector-room-msg={msg.id}>
-								<div className="flex items-baseline justify-between gap-2 text-[12px]">
+								<div className="flex items-baseline justify-between gap-2 text-meta">
 									<span className="truncate font-semibold text-ink">{senderName(msg.from)}</span>
-									<time className="shrink-0 text-[11px] text-subtle tnum" title={formatDateTime(msg.at)}>
+									<time className="shrink-0 text-meta text-subtle tnum" title={formatDateTime(msg.at)}>
 										{shortAgo(atMs, now)}
 									</time>
 								</div>
 								{parent && (
-									<div className="truncate rounded-[4px] border-l-2 border-l-ink/30 bg-soft px-2 py-0.5 text-[11px] text-muted">
+									<div className="truncate rounded-xs border-l-2 border-l-ink/30 bg-soft px-2 py-0.5 text-meta text-muted">
 										{senderName(parent.from)}: {plainLine(parent.text)}
 									</div>
 								)}
-								<div className="font-reading text-[13px] leading-[1.5] text-ink">
+								<div className="font-reading text-ui leading-[1.5] text-ink">
 									<Markdown text={msg.text} highlightMentions />
 								</div>
 								{msg.notified && msg.notified.length > 0 && (
-									<div className="text-[11px] text-subtle">Notified {names(msg.notified)}</div>
+									<div className="text-meta text-subtle">Notified {names(msg.notified)}</div>
 								)}
 							</div>
 						);
@@ -218,14 +228,14 @@ export function InspectorRoomDrilldown({
 					}}
 				>
 					{room && room.members.length > 0 && (
-						<div className="flex flex-wrap items-center gap-1 text-[11px]">
-							<span className="text-subtle">Notify</span>
+						<div data-inspector-notify-bar="" className="flex flex-wrap items-center gap-1 text-meta max-sm:flex-nowrap max-sm:overflow-x-auto">
+							<span className="text-subtle max-sm:shrink-0">Notify</span>
 							<button
 								type="button"
 								onClick={() => toggleMention("all")}
 								aria-pressed={selectedMentions.has("all")}
 								className={cx(
-									"inline-flex h-5 items-center rounded-[4px] px-1.5 font-medium transition-colors duration-[120ms]",
+									"inline-flex h-6 items-center rounded-xs px-1.5 font-medium transition-colors duration-[120ms] max-sm:h-11 max-sm:shrink-0 max-sm:whitespace-nowrap",
 									selectedMentions.has("all") ? "bg-accent text-on-accent" : "bg-soft text-muted hover:bg-hover hover:text-ink",
 								)}
 							>
@@ -241,7 +251,7 @@ export function InspectorRoomDrilldown({
 										onClick={() => toggleMention(m.sessionId)}
 										aria-pressed={active}
 										className={cx(
-											"inline-flex h-5 max-w-[160px] items-center gap-1 rounded-[4px] px-1.5 font-medium transition-colors duration-[120ms]",
+											"inline-flex h-6 max-w-[160px] items-center gap-1 rounded-xs px-1.5 font-medium transition-colors duration-[120ms] max-sm:h-11 max-sm:shrink-0 max-sm:whitespace-nowrap",
 											active ? "bg-accent text-on-accent" : "bg-soft text-muted hover:bg-hover hover:text-ink",
 										)}
 									>
@@ -252,31 +262,41 @@ export function InspectorRoomDrilldown({
 							})}
 						</div>
 					)}
-					<div className="flex items-center gap-1.5 rounded-[8px] border border-line bg-raised px-2 py-1 focus-within:border-accent">
-						<input
-							type="text"
+					<div className="flex items-center gap-1.5 rounded-sm border border-line bg-raised px-2 py-1 focus-within:border-blue-glyph">
+						{/* One line to look at. A draft from the full view can have more, which an <input> would join. */}
+						<PlainTextarea
+							{...fieldProps}
+							ref={inputRef}
+							rows={1}
+							wrap="off"
+							enterKeyHint="send"
 							value={text}
 							onChange={(e) => {
 								setText(e.target.value);
 								setSendError(null);
 							}}
+							onKeyDown={(event) => {
+								if (event.key !== "Enter" || composingRef.current || isComposing(event)) return;
+								event.preventDefault();
+								void handleSend();
+							}}
 							placeholder={`Reply in #${cleanRoom}…`}
 							aria-label={`Reply in #${cleanRoom}`}
 							data-inspector-room-input=""
-							className="min-w-0 flex-1 bg-transparent font-reading text-[13px] text-ink outline-none placeholder:text-subtle"
+							className="block min-w-0 flex-1 resize-none overflow-hidden bg-transparent font-reading text-ui text-ink outline-none placeholder:text-subtle"
 						/>
 						<button
 							type="submit"
 							disabled={sending || !text.trim()}
 							data-inspector-room-send=""
 							aria-label="Send message"
-							className="inline-flex size-6 shrink-0 items-center justify-center rounded-[6px] bg-accent text-on-accent transition-opacity duration-[120ms] hover:opacity-90 disabled:opacity-35"
+							className="inline-flex size-6 shrink-0 items-center justify-center rounded-full bg-accent text-on-accent transition-opacity duration-[120ms] hover:opacity-90 disabled:opacity-35 max-sm:size-11"
 						>
-							<ArrowUp size={13} {...ICON} />
+							<ArrowUp {...uiIcon(14)} />
 						</button>
 					</div>
 					{sendError && (
-						<p role="alert" className="text-[11px] text-red">
+						<p role="alert" className="text-meta text-red">
 							{sendError}
 						</p>
 					)}
@@ -302,35 +322,35 @@ function MemoryNoteDrillCard({
 	const scopeTag = note.scopeKind === "room" ? `#${note.scopeLabel}` : note.scopeLabel;
 	return (
 		<div
-			className="rounded-[8px] bg-soft/75 transition-colors duration-[120ms] hover:bg-soft"
+			className="rounded-sm bg-soft/75 transition-colors duration-[120ms] hover:bg-soft"
 			data-inspector-memory-card={note.id}
 		>
 			<button
 				type="button"
 				onClick={onToggle}
 				aria-expanded={expanded}
-				className="flex w-full flex-col gap-1 px-2.5 py-2 text-left outline-none focus-visible:outline-2 focus-visible:outline-accent"
+				className="flex w-full flex-col gap-1 rounded-sm px-2.5 py-2 text-left outline-none focus-visible:outline-2 focus-visible:outline-blue-glyph max-sm:min-h-11"
 			>
 				<div className="flex items-start justify-between gap-2">
-					<span className="font-reading text-[13px] leading-[1.35] font-medium text-ink">{note.title}</span>
+					<span className="font-reading text-ui leading-[1.35] font-medium text-ink">{note.title}</span>
 					{note.sessionAction === "saved" ? (
-						<span className="shrink-0 rounded-[4px] bg-green-soft px-1.5 py-px font-sans text-[11px] font-medium text-green">
+						<span className="shrink-0 rounded-xs bg-green-soft px-1.5 py-px font-sans text-meta font-medium text-green">
 							saved
 						</span>
 					) : note.sessionAction === "read" ? (
-						<span className="shrink-0 rounded-[4px] bg-blue-soft px-1.5 py-px font-sans text-[11px] font-medium text-blue">
+						<span className="shrink-0 rounded-xs bg-blue-soft px-1.5 py-px font-sans text-meta font-medium text-blue">
 							read
 						</span>
 					) : note.tier === "archival" ? (
-						<span className="shrink-0 rounded-[4px] bg-yellow-soft px-1.5 py-px font-sans text-[11px] font-medium text-yellow">
+						<span className="shrink-0 rounded-xs bg-yellow-soft px-1.5 py-px font-sans text-meta font-medium text-yellow">
 							archival
 						</span>
 					) : null}
 				</div>
 				{note.hook && (
-					<p className={cx("text-[12px] leading-[1.4] text-muted", !expanded && "truncate")}>{note.hook}</p>
+					<p className={cx("text-meta leading-[1.4] text-muted", !expanded && "truncate")}>{note.hook}</p>
 				)}
-				<div className="flex items-center justify-between gap-2 font-sans text-[11px] text-subtle tnum">
+				<div className="flex items-center justify-between gap-2 font-sans text-meta text-subtle tnum">
 					<span className="inline-flex min-w-0 items-center gap-1.5">
 						<span className="truncate">{scopeTag}</span>
 						{note.provenance && <span className="shrink-0 opacity-75">{note.provenance}</span>}
@@ -342,20 +362,20 @@ function MemoryNoteDrillCard({
 			{expanded && (
 				<div className="border-t border-line/70 px-2.5 pt-2 pb-2.5 select-text">
 					{note.body ? (
-						<div className="max-h-48 overflow-y-auto font-reading text-[12px] leading-[1.55] text-ink">
+						<div className="max-h-48 overflow-y-auto font-reading text-meta leading-[1.55] text-ink">
 							<Markdown text={note.body} />
 						</div>
 					) : (
-						<p className="text-[12px] text-subtle">No additional note body.</p>
+						<p className="text-meta text-subtle">No additional note body.</p>
 					)}
-					<div className="mt-2 flex items-center justify-between gap-2 font-sans text-[11px] text-subtle">
+					<div className="mt-2 flex items-center justify-between gap-2 font-sans text-meta text-subtle">
 						<span className="mono truncate">{note.id}</span>
 						<button
 							type="button"
 							onClick={() => void copy([note.title, note.hook, note.body].filter(Boolean).join("\n\n"))}
-							className="inline-flex h-5 shrink-0 items-center gap-1 rounded-[4px] px-1.5 font-medium text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
+							className="inline-flex h-6 shrink-0 items-center gap-1 rounded-xs px-1.5 font-medium text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink max-sm:h-11"
 						>
-							{copied ? <Check size={11} {...ICON} /> : <Copy size={11} {...ICON} />}
+							{copied ? <Check {...uiIcon(14)} /> : <Copy {...uiIcon(14)} />}
 							<span>{copied ? "Copied" : "Copy"}</span>
 						</button>
 					</div>
@@ -431,7 +451,7 @@ export function InspectorMemoryDrilldown({
 
 	return (
 		<div className="flex min-h-0 flex-1 flex-col" data-inspector-memory-view="">
-			<div className="flex h-9 shrink-0 items-center justify-between gap-1.5 border-b border-line px-2.5">
+			<div className="flex h-11 shrink-0 items-center justify-between gap-1.5 border-b border-line px-2.5">
 				<div className="flex min-w-0 items-center gap-1.5">
 					<button
 						type="button"
@@ -439,11 +459,11 @@ export function InspectorMemoryDrilldown({
 						aria-label="Back to Inspector"
 						data-inspector-back=""
 						{...tip("Back to Inspector")}
-						className="flex size-6 shrink-0 items-center justify-center rounded-[6px] text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
+						className="flex size-6 shrink-0 items-center justify-center rounded-sm text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink max-sm:size-11"
 					>
-						<ArrowLeft size={13} {...ICON} />
+						<ArrowLeft {...uiIcon(14)} />
 					</button>
-					<span className="truncate font-sans text-[12px] font-semibold text-ink">Memory</span>
+					<span className="truncate font-sans text-ui font-semibold text-ink">Memory</span>
 				</div>
 				<div className="flex shrink-0 items-center gap-0.5">
 					{onOpenFullMemory && (
@@ -453,10 +473,10 @@ export function InspectorMemoryDrilldown({
 							aria-label="Open Memory in Archive"
 							data-inspector-open-full-memory=""
 							{...tip("Open Memory & Dream history")}
-							className="inline-flex h-6 items-center gap-1 rounded-[6px] px-1.5 font-sans text-[11px] font-medium text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
+							className="inline-flex h-6 items-center gap-1 rounded-sm px-1.5 font-sans text-meta font-medium text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink max-sm:h-11"
 						>
 							<span>Manage</span>
-							<ExternalLink size={11} {...ICON} />
+							<ExternalLink {...uiIcon(14)} />
 						</button>
 					)}
 					<button
@@ -465,9 +485,9 @@ export function InspectorMemoryDrilldown({
 						aria-label="Close inspector"
 						data-highlights-close=""
 						{...tip("Hide inspector")}
-						className="flex size-6 items-center justify-center rounded-[6px] text-subtle transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
+						className="flex size-6 items-center justify-center rounded-sm text-subtle transition-colors duration-[120ms] hover:bg-hover hover:text-ink max-sm:size-11"
 					>
-						<X size={13} {...ICON} />
+						<X {...uiIcon(14)} />
 					</button>
 				</div>
 			</div>
@@ -478,12 +498,12 @@ export function InspectorMemoryDrilldown({
 					onClick={() => setActiveTab("__recent__")}
 					data-memory-scope-tab="recent"
 					className={cx(
-						"inline-flex h-6 shrink-0 items-center gap-1 rounded-[6px] px-2 font-sans text-[12px] font-medium transition-colors duration-[120ms]",
+						"inline-flex h-6 shrink-0 items-center gap-1 rounded-sm px-2 font-sans text-meta font-medium transition-colors duration-[120ms] max-sm:h-11",
 						activeTab === "__recent__" ? "bg-accent-soft text-ink" : "text-muted hover:bg-hover hover:text-ink",
 					)}
 				>
 					<span>Recent</span>
-					<span className="text-[11px] text-subtle tnum">{memory.recentlyReferred.length}</span>
+					<span className="text-meta text-subtle tnum">{memory.recentlyReferred.length}</span>
 				</button>
 				{visibleScopes.map((scope) => {
 					const active = activeTab === scope.key;
@@ -498,12 +518,12 @@ export function InspectorMemoryDrilldown({
 							}}
 							data-memory-scope-tab={scope.key}
 							className={cx(
-								"inline-flex h-6 max-w-[140px] shrink-0 items-center gap-1 rounded-[6px] px-2 font-sans text-[12px] font-medium transition-colors duration-[120ms]",
+								"inline-flex h-6 max-w-[140px] shrink-0 items-center gap-1 rounded-sm px-2 font-sans text-meta font-medium transition-colors duration-[120ms] max-sm:h-11",
 								active ? "bg-accent-soft text-ink" : "text-muted hover:bg-hover hover:text-ink",
 							)}
 						>
 							<span className="truncate">{scopeTabLabel(scope)}</span>
-							<span className="text-[11px] text-subtle tnum">{count}</span>
+							<span className="text-meta text-subtle tnum">{count}</span>
 						</button>
 					);
 				})}
@@ -511,19 +531,19 @@ export function InspectorMemoryDrilldown({
 
 			<div className="min-h-0 flex-1 space-y-2 overflow-y-auto px-3 py-2.5">
 				{rawList.length > 4 && (
-					<input
+					<PlainInput
 						type="search"
 						value={query}
 						onChange={(e) => setQuery(e.target.value)}
 						placeholder="Filter notes…"
 						aria-label="Filter memory notes"
-						className="h-7 w-full rounded-[6px] border border-line bg-raised px-2.5 font-sans text-[12px] text-ink outline-none placeholder:text-subtle focus-visible:border-accent"
+						className="h-7 w-full rounded-sm border border-line bg-raised px-2.5 font-sans text-meta text-ink outline-none placeholder:text-subtle focus-visible:border-blue-glyph max-sm:h-11"
 					/>
 				)}
 
 				{budgetLine && (
 					<div className="space-y-1">
-						<div className="flex items-center justify-between font-sans text-[11px] text-subtle tnum">
+						<div className="flex items-center justify-between font-sans text-meta text-subtle tnum">
 							<span>Pinned index budget</span>
 							<span className={budgetLine.over ? "text-red" : undefined}>{budgetLine.label}</span>
 						</div>
@@ -537,9 +557,9 @@ export function InspectorMemoryDrilldown({
 				)}
 
 				{memory.loading && filtered.length === 0 ? (
-					<p className="py-6 text-center text-[12px] text-subtle">Loading memory…</p>
+					<p className="py-6 text-center text-meta text-subtle">Loading memory…</p>
 				) : filtered.length === 0 ? (
-					<p className="py-6 text-center text-[12px] text-subtle">
+					<p className="py-6 text-center text-meta text-subtle">
 						{needle
 							? `No notes match “${query.trim()}”.`
 							: activeTab === "__recent__"

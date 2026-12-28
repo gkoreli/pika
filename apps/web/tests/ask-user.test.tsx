@@ -159,4 +159,20 @@ describe("ask_user interactive UI card, normalization, and Worklog renderer", ()
 		expect(node.querySelector("[data-ask-tool-card]")).not.toBeNull();
 		expect(within(node).getByText("SQLite")).toBeTruthy();
 	});
+
+	it("brings the selected words of an answer back when a composition over them is cancelled", () => {
+		const req = { ...MULTI_REQ, id: "ui-ask-ime", payload: { ...MULTI_REQ.payload, questions: [MULTI_REQ.payload.questions[2]!] } };
+		const { container } = render(<ApprovalCard agentId="ag-1" request={req} onRespond={vi.fn()} />);
+		const field = container.querySelector<HTMLTextAreaElement>("[data-ask-user-text-input]")!;
+		fireEvent.change(field, { target: { value: "走东门进去" } });
+		field.focus();
+		field.setSelectionRange(1, 3);
+		fireEvent.compositionStart(field, { data: "东门" });
+		for (const letters of ["bei", ""]) {
+			field.setRangeText(letters, 1, field.value.length - 2, "end");
+			fireEvent.input(field, { inputType: "insertCompositionText", isComposing: true });
+		}
+		fireEvent.compositionEnd(field, { data: "" });
+		expect([field.value, field.value.slice(field.selectionStart, field.selectionEnd)]).toEqual(["走东门进去", "东门"]);
+	});
 });

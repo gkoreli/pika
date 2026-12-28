@@ -1,6 +1,7 @@
 import { useForm, useSelector } from "@tanstack/react-form";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import * as v from "valibot";
+import { PlainTextarea } from "../../../components/PlainField";
 import { cx } from "../../../components/ui";
 import { Button } from "../../../components/ui-shadcn/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from "../../../components/ui-shadcn/dialog";
@@ -133,7 +134,7 @@ export function NewBotDialog({ open, nodes, onOpenChange, onCreate }: NewBotDial
 
 	return (
 		<Dialog open={open} onOpenChange={onOpenChange}>
-			<DialogContent className="max-w-[460px] rounded-[14px]" data-new-bot-dialog="">
+			<DialogContent className="max-w-[460px] rounded-md" data-new-bot-dialog="">
 				<DialogTitle>New bot</DialogTitle>
 				<DialogDescription>Create a named autonomous assistant backed by server state and assigned to one host machine.</DialogDescription>
 
@@ -163,7 +164,7 @@ export function NewBotDialog({ open, nodes, onOpenChange, onCreate }: NewBotDial
 										placeholder="Release Shepherd"
 										autoFocus
 										aria-invalid={Boolean(firstFieldError(field.state.meta.errors)) || undefined}
-										className="rounded-[6px] font-sans text-[13px]"
+										className="rounded-sm font-sans text-ui"
 										data-new-bot-name=""
 									/>
 								</FormField>
@@ -182,7 +183,7 @@ export function NewBotDialog({ open, nodes, onOpenChange, onCreate }: NewBotDial
 										}}
 										placeholder="release-shepherd"
 										aria-invalid={Boolean(firstFieldError(field.state.meta.errors)) || undefined}
-										className="rounded-[6px]"
+										className="rounded-sm"
 										data-new-bot-slug=""
 									/>
 								</FormField>
@@ -201,14 +202,14 @@ export function NewBotDialog({ open, nodes, onOpenChange, onCreate }: NewBotDial
 								htmlFor={purposeId}
 								labelClassName="font-medium"
 							>
-								<textarea
+								<PlainTextarea
 									id={purposeId}
 									rows={3}
 									value={field.state.value}
 									onBlur={field.handleBlur}
 									onChange={(event) => field.handleChange(event.target.value)}
 									placeholder="Watch CI failures, summarize regressions, and propose bounded fixes on feature branches."
-									className="w-full resize-y rounded-[6px] border border-line-strong bg-raised px-2.5 py-2 text-[13px] leading-[1.5] text-ink outline-none placeholder:text-subtle focus:border-accent"
+									className="w-full resize-y rounded-sm border border-line-strong bg-raised px-2.5 py-2 text-ui text-ink outline-none placeholder:text-subtle focus:border-blue-glyph"
 									data-new-bot-purpose=""
 								/>
 							</FormField>
@@ -220,7 +221,7 @@ export function NewBotDialog({ open, nodes, onOpenChange, onCreate }: NewBotDial
 							{(field) => (
 								<FormField label="Host machine" htmlFor={hostId} labelClassName="font-medium">
 									<Select items={hostItems} value={field.state.value} onValueChange={(next) => field.handleChange(next ?? "")}>
-										<SelectTrigger id={hostId} size="sm" className="text-[13px]" data-new-bot-host="">
+										<SelectTrigger id={hostId} size="sm" className="text-ui" data-new-bot-host="">
 											<SelectValue className="data-placeholder:text-ink" />
 										</SelectTrigger>
 										<SelectContent>
@@ -245,7 +246,7 @@ export function NewBotDialog({ open, nodes, onOpenChange, onCreate }: NewBotDial
 											if (next) field.handleChange(next);
 										}}
 									>
-										<SelectTrigger id={modeId} size="sm" className="text-[13px]" data-new-bot-permission="">
+										<SelectTrigger id={modeId} size="sm" className="text-ui" data-new-bot-permission="">
 											<SelectValue />
 										</SelectTrigger>
 										<SelectContent>
@@ -261,10 +262,10 @@ export function NewBotDialog({ open, nodes, onOpenChange, onCreate }: NewBotDial
 						</form.Field>
 					</div>
 
-					<p className="text-[12px] leading-[1.45] text-subtle">{selectedModeMeta.description}</p>
+					<p className="text-talk text-subtle">{selectedModeMeta.description}</p>
 
 					{error && (
-						<p role="alert" className={cx("text-[12px] text-red")} data-new-bot-error="">
+						<p role="alert" className={cx("text-talk text-red")} data-new-bot-error="">
 							{error}
 						</p>
 					)}

@@ -42,7 +42,7 @@ function isLongEventText(text: string): boolean {
 function H2({ children, aside }: { children: ReactNode; aside?: ReactNode }) {
 	return (
 		<div className="mt-9 mb-2 flex items-center gap-2">
-			<h2 className="text-[16px] font-semibold">{children}</h2>
+			<h2 className="text-heading font-semibold">{children}</h2>
 			{aside}
 		</div>
 	);
@@ -57,7 +57,7 @@ function StateIndicator({ state, since }: { state: RelaySessionState; since: str
 	const busy = state === "busy";
 	return (
 		<span
-			className="flex h-5 w-[52px] shrink-0 items-center gap-1.5 text-[12px]"
+			className="flex h-5 w-[52px] shrink-0 items-center gap-1.5 text-meta"
 			data-session-state={state}
 			title={`${busy ? "Busy" : "Idle"} since ${formatDateTime(since)}`}
 		>
@@ -94,7 +94,7 @@ function SessionRow({
 		>
 			<StateIndicator state={session.state} since={session.stateSince} />
 			<div className="min-w-0 flex-1">
-				<div className="flex min-w-0 items-center gap-2 text-[13.5px] leading-5">
+				<div className="flex min-w-0 items-center gap-2 text-ui">
 					{session.recorded ? (
 						<Link
 							to={`/s/${encodeURIComponent(session.id)}`}
@@ -108,19 +108,19 @@ function SessionRow({
 							{label}
 						</span>
 					)}
-					{named && <span className="mono shrink-0 text-[11.5px] text-muted">{session.id.slice(0, 8)}</span>}
+					{named && <span className="mono shrink-0 text-meta text-muted">{session.id.slice(0, 8)}</span>}
 				</div>
-				<div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 text-[12px] text-muted">
+				<div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 text-meta text-muted">
 					<span className="flex min-w-0 items-center gap-1 text-ink/80" data-project="">
 						<span className="truncate">{session.project || "—"}</span>
 					</span>
-					<span className="mono min-w-0 truncate !text-[11.5px]" title={session.cwd} data-cwd="">
+					<span className="mono min-w-0 truncate !text-meta" title={session.cwd} data-cwd="">
 						{session.cwd}
 					</span>
 					{model && (
 						<span className="inline-flex min-w-0 items-center gap-1" data-model="">
-							<span className="mono truncate text-[11.5px]">{model}</span>
-							<ModelMark model={model} size={12} className="shrink-0" />
+							<span className="mono truncate text-meta">{model}</span>
+							<ModelMark model={model} size={14} className="shrink-0" />
 						</span>
 					)}
 					<span className="tnum whitespace-nowrap" title={`Connected ${formatDateTime(session.connectedAt)}`} data-online-for="">
@@ -149,13 +149,13 @@ function DeviceGroup({ device, name, sessions, children }: { device: string; nam
 	const hosts = [...new Set(sessions.map((session) => session.host).filter((host) => host && host !== name && host !== device))];
 	return (
 		<section aria-label={`Sessions on ${name}`} data-relay-device={device} data-device-name={name} className="mt-5 first:mt-2">
-			<h3 className="flex min-h-7 min-w-0 items-center gap-2 border-b border-line-strong px-1.5 pb-1 text-[13px] font-semibold">
+			<h3 className="flex min-h-7 min-w-0 items-center gap-2 border-b border-line-strong px-1.5 pb-1 text-ui font-semibold">
 				<Icon name="device" className="shrink-0 text-muted" />
 				<span className="break-words" title={device}>
 					{name}
 				</span>
 				{hosts.length > 0 && <span className="min-w-0 truncate font-normal text-muted">{hosts.join(", ")}</span>}
-				<span className="tnum ml-auto shrink-0 text-[12px] font-normal text-subtle">{plural(sessions.length, "session")}</span>
+				<span className="tnum ml-auto shrink-0 text-meta font-normal text-subtle">{plural(sessions.length, "session")}</span>
 			</h3>
 			<ul className="border-b border-line">{children}</ul>
 		</section>
@@ -232,7 +232,7 @@ const EventItem = memo(function EventItem({
 			data-relay-event={event.id}
 			data-status={event.status}
 		>
-			<div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px]">
+			<div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-ui">
 				<span
 					className="flex max-w-full min-w-0 items-center gap-1.5 font-medium"
 					data-sender=""
@@ -265,20 +265,20 @@ const EventItem = memo(function EventItem({
 				)}
 				{event.urgent && <Pill tone="red">urgent</Pill>}
 				{event.replyTo && (
-					<span className="text-[13px] text-muted" title={`Replying to ${event.replyTo}`}>
+					<span className="text-ui text-muted" title={`Replying to ${event.replyTo}`}>
 						reply
 					</span>
 				)}
 				<span className="ml-auto flex shrink-0 items-center gap-2">
 					<StatusBadge event={event} />
-					<span className="tnum text-[12px] whitespace-nowrap text-muted" title={formatDateTime(event.at)} data-at="">
+					<span className="tnum text-meta whitespace-nowrap text-muted" title={formatDateTime(event.at)} data-at="">
 						{formatRelative(event.at, now)}
 					</span>
 				</span>
 			</div>
 			<div
 				id={textId}
-				className={cx("mt-0.5 text-[13.5px] break-words whitespace-pre-wrap", !expanded && "line-clamp-3")}
+				className={cx("mt-0.5 text-talk break-words whitespace-pre-wrap", !expanded && "line-clamp-3")}
 				data-event-text=""
 				data-expanded={expanded ? "" : undefined}
 			>
@@ -291,7 +291,7 @@ const EventItem = memo(function EventItem({
 					disabled={settling}
 					aria-expanded={expanded}
 					aria-controls={textId}
-					className="-mx-1 mt-1 rounded-sm px-1 text-[13px] text-muted hover:bg-hover hover:text-ink disabled:cursor-default"
+					className="-mx-1 mt-1 rounded-sm px-1 text-ui text-muted hover:bg-hover hover:text-ink disabled:cursor-default"
 				>
 					{expanded ? "Show less" : "Show more"}
 				</button>
@@ -364,7 +364,7 @@ export function RelayOff({ availability }: { availability: Exclude<RelayAvailabi
 	return (
 		<div className="mt-8" data-relay-off={availability}>
 			<Callout tone="yellow" icon="alert" title="Relay is turned off on this server">
-				<div className="text-[14px]">
+				<div className="text-ui">
 					pika runs with <Code>PIKA_RELAY=off</Code>, so pi sessions don't connect to it and can't message each other.
 					Relay is on by default: remove the setting and restart pika to see the sessions running right now.
 				</div>
@@ -429,7 +429,7 @@ export function ActiveSessionsPage({ chatroomsPath = "/chatrooms", embedded = fa
 				) : events.isError && !events.data ? (
 					<ErrorState error={events.error} onRetry={() => void events.refetch()} />
 				) : eventItems.length === 0 ? (
-					<p className="text-[13px] text-muted">
+					<p className="text-talk text-muted">
 						No messages yet. Messages between sessions, and the ones you send from here, show up here; pika keeps the last 500.
 					</p>
 				) : eventItems.length > EVENT_VIRTUALIZE_THRESHOLD ? (
@@ -463,7 +463,7 @@ export function ActiveSessionsPage({ chatroomsPath = "/chatrooms", embedded = fa
 	const content = (
 		<>
 			<div className="flex flex-wrap items-center justify-between gap-3">
-				{embedded ? <h2 className="text-[16px] font-semibold tracking-[-0.015em] text-ink">Active sessions</h2> : <PageTitle>Active sessions</PageTitle>}
+				{embedded ? <h2 className="text-heading font-semibold text-ink">Active sessions</h2> : <PageTitle>Active sessions</PageTitle>}
 				{availability === "on" && (
 					<Link to={chatroomsPath} className={BUTTON.secondary}>
 						<Icon name="message" size={14} />
@@ -471,7 +471,7 @@ export function ActiveSessionsPage({ chatroomsPath = "/chatrooms", embedded = fa
 					</Link>
 				)}
 			</div>
-			<p className="mt-2 max-w-[72ch] text-[14px] text-pretty text-muted">
+			<p className="mt-2 max-w-[72ch] text-talk text-pretty text-muted">
 				pi sessions running right now on machines logged into pika. Send one a message, or follow what sessions send each other.
 			</p>
 			{body}

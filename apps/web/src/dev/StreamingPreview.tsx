@@ -123,18 +123,18 @@ export function StreamingPreview() {
 			<div className="flex min-h-0 flex-1 flex-col bg-page text-ink" data-streaming-preview="">
 				<div className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-line px-5">
 					<div className="flex min-w-0 items-center gap-3">
-						<h1 className="truncate text-[14px] font-semibold tracking-[-0.01em] text-ink">
+						<h1 className="truncate text-ui font-semibold text-ink">
 							Streaming Playback
 						</h1>
-						<span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-[11px] text-subtle tnum" data-stream-status="">
-							{streaming ? <StatusGlyph mark="working" size={10} /> : <span className="size-1.5 rounded-full bg-green" />}
+						<span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-meta text-subtle tnum" data-stream-status="">
+							{streaming ? <StatusGlyph mark="working" size={14} /> : <span className="size-1.5 rounded-full bg-green" />}
 							<span>{paused ? "Paused" : streaming ? "Streaming" : "Settled"}</span>
-							<span className="text-subtle/60">·</span>
+							<span className="text-subtle">·</span>
 							<span>{progressPct}%</span>
 						</span>
 						{lastOpened && (
 							<span
-								className="inline-flex min-w-0 shrink-0 items-center rounded-[4px] bg-soft px-2 py-0.5 font-mono text-[11px] text-blue"
+								className="inline-flex min-w-0 shrink-0 items-center rounded-xs bg-soft px-2 py-0.5 font-mono text-meta text-blue"
 								data-stream-opened=""
 							>
 								<span className="truncate">
@@ -145,7 +145,7 @@ export function StreamingPreview() {
 						)}
 					</div>
 					<div className="flex shrink-0 items-center gap-2">
-						<div className="inline-flex items-center gap-0.5 rounded-[6px] bg-sidebar p-0.5" role="group" aria-label="Layout">
+						<div className="inline-flex items-center gap-0.5 rounded-sm bg-sidebar p-0.5" role="group" aria-label="Layout">
 							{(
 								[
 									{ id: "compare", label: "Compare" },
@@ -158,7 +158,7 @@ export function StreamingPreview() {
 									onClick={() => setViewMode(item.id)}
 									aria-pressed={viewMode === item.id}
 									className={cx(
-										"inline-flex h-6 cursor-pointer items-center rounded-[4px] px-2 text-[11px] font-medium transition-colors",
+										"inline-flex h-6 cursor-pointer items-center rounded-xs px-2 text-meta font-medium transition-colors",
 										viewMode === item.id ? "bg-page text-ink" : "text-subtle hover:text-ink",
 									)}
 								>
@@ -171,7 +171,7 @@ export function StreamingPreview() {
 							onClick={() => setPaused((p) => !p)}
 							disabled={!streaming}
 							data-stream-pause=""
-							className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-[6px] bg-soft px-2.5 text-[12px] font-medium text-ink transition-colors hover:bg-hover disabled:opacity-45"
+							className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-sm bg-soft px-2.5 text-meta font-medium text-ink transition-colors hover:bg-hover disabled:opacity-45"
 						>
 							{paused ? "Resume" : "Pause"}
 						</button>
@@ -179,9 +179,9 @@ export function StreamingPreview() {
 							type="button"
 							onClick={restart}
 							data-stream-replay=""
-							className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-[6px] bg-ink px-2.5 text-[12px] font-medium text-page transition-opacity hover:opacity-90"
+							className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-sm bg-ink px-2.5 text-meta font-medium text-page transition-opacity hover:opacity-90"
 						>
-							<Icon name="refresh" size={12} />
+							<Icon name="refresh" size={14} />
 							<span>Replay</span>
 						</button>
 					</div>
@@ -189,8 +189,8 @@ export function StreamingPreview() {
 
 				<div className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1.5 border-b border-line bg-sidebar/40 px-5 py-1.5">
 					<div className="flex items-center gap-2">
-						<span className="text-[11px] font-medium text-subtle">Cadence</span>
-						<div className="inline-flex items-center gap-0.5 rounded-[6px] bg-sidebar p-0.5" role="group" aria-label="Network cadence">
+						<span className="text-meta font-medium text-subtle">Cadence</span>
+						<div className="inline-flex items-center gap-0.5 rounded-sm bg-sidebar p-0.5" role="group" aria-label="Network cadence">
 							{CADENCES.map((item) => (
 								<button
 									key={item.id}
@@ -199,7 +199,7 @@ export function StreamingPreview() {
 									aria-pressed={cadenceId === item.id}
 									data-stream-cadence={item.id}
 									className={cx(
-										"inline-flex h-6 cursor-pointer items-center rounded-[4px] px-2 text-[11px] font-medium transition-colors",
+										"inline-flex h-6 cursor-pointer items-center rounded-xs px-2 text-meta font-medium transition-colors",
 										cadenceId === item.id ? "bg-page text-ink" : "text-subtle hover:text-ink",
 									)}
 								>
@@ -209,8 +209,8 @@ export function StreamingPreview() {
 						</div>
 					</div>
 					<div className="flex items-center gap-2">
-						<span className="text-[11px] font-medium text-subtle">Fixture</span>
-						<div className="inline-flex items-center gap-0.5 rounded-[6px] bg-sidebar p-0.5" role="group" aria-label="Scenario">
+						<span className="text-meta font-medium text-subtle">Fixture</span>
+						<div className="inline-flex items-center gap-0.5 rounded-sm bg-sidebar p-0.5" role="group" aria-label="Scenario">
 							{SCENARIOS.map((item) => (
 								<button
 									key={item.id}
@@ -219,7 +219,7 @@ export function StreamingPreview() {
 									aria-pressed={scenarioId === item.id}
 									data-stream-scenario={item.id}
 									className={cx(
-										"inline-flex h-6 cursor-pointer items-center rounded-[4px] px-2 text-[11px] font-medium transition-colors",
+										"inline-flex h-6 cursor-pointer items-center rounded-xs px-2 text-meta font-medium transition-colors",
 										scenarioId === item.id ? "bg-page text-ink" : "text-subtle hover:text-ink",
 									)}
 								>
@@ -233,14 +233,14 @@ export function StreamingPreview() {
 				<div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
 					<div className={cx("mx-auto grid gap-5", viewMode === "compare" ? "max-w-[1280px] lg:grid-cols-2" : "max-w-[720px]")}>
 						{viewMode === "compare" && (
-							<section className="flex min-w-0 flex-col overflow-hidden rounded-[6px] border border-line bg-page" data-stream-pane="before">
-								<header className="flex min-h-[34px] items-center justify-between border-b border-line bg-sidebar/70 px-3.5 py-1.5">
+							<section className="flex min-w-0 flex-col overflow-hidden rounded-sm border border-line bg-page" data-stream-pane="before">
+								<header className="flex min-h-7 items-center justify-between border-b border-line bg-sidebar/70 px-3.5 py-1.5">
 									<div className="flex items-center gap-2">
-										<span className="rounded-[4px] bg-code px-1.5 py-0.5 font-mono text-[11px] text-subtle">Before</span>
-										<span className="text-[12px] font-medium text-muted">Raw bursty chunks · 无语法自愈 · 独立底行光标</span>
+										<span className="rounded-xs bg-code px-1.5 py-0.5 font-mono text-meta text-subtle">Before</span>
+										<span className="text-meta font-medium text-muted">Raw bursty chunks · 无语法自愈 · 独立底行光标</span>
 									</div>
 								</header>
-								<div className="p-5 font-reading text-[14px] leading-[1.65] text-ink">
+								<div className="p-5 font-reading text-ui text-ink">
 									{fedText ? (
 										<>
 											<Markdown text={fedText} />
@@ -249,21 +249,21 @@ export function StreamingPreview() {
 											)}
 										</>
 									) : (
-										<span className="font-sans text-[12px] text-subtle">Waiting for first chunk…</span>
+										<span className="font-sans text-meta text-subtle">Waiting for first chunk…</span>
 									)}
 								</div>
 							</section>
 						)}
 
-						<section className="flex min-w-0 flex-col overflow-hidden rounded-[6px] border border-line bg-page" data-stream-pane="after">
-							<header className="flex min-h-[34px] items-center justify-between border-b border-line bg-sidebar/70 px-3.5 py-1.5">
+						<section className="flex min-w-0 flex-col overflow-hidden rounded-sm border border-line bg-page" data-stream-pane="after">
+							<header className="flex min-h-7 items-center justify-between border-b border-line bg-sidebar/70 px-3.5 py-1.5">
 								<div className="flex items-center gap-2">
-									<span className="rounded-[4px] bg-green-soft px-1.5 py-0.5 font-mono text-[11px] font-medium text-green">After</span>
-									<span className="text-[12px] font-medium text-ink">Velocity EMA + 语法自愈 + 零跳行内联光标</span>
+									<span className="rounded-xs bg-green-soft px-1.5 py-0.5 font-mono text-meta font-medium text-green">After</span>
+									<span className="text-meta font-medium text-ink">Velocity EMA + 语法自愈 + 零跳行内联光标</span>
 								</div>
 							</header>
-							<div className="p-5 font-reading text-[14px] leading-[1.65] text-ink">
-								{!fedText && <span className="font-sans text-[12px] text-subtle">Waiting for first chunk…</span>}
+							<div className="p-5 font-reading text-ui text-ink">
+								{!fedText && <span className="font-sans text-meta text-subtle">Waiting for first chunk…</span>}
 								<StreamingMarkdown key={runId} text={fedText} streaming={streaming} showCursor={streaming && fedText.length > 0} />
 							</div>
 						</section>

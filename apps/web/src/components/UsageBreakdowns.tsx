@@ -24,6 +24,7 @@ import { formatCost, formatCount, totalTokens } from "../lib/format";
 import type { Tokens, UsageBreakdown, UsageRequestMetrics } from "../lib/types";
 import { formatFineCost, formatSpan } from "../trace/format";
 import { formatTokenRate } from "../trace/performance";
+import { PlainInput } from "./PlainField";
 import { Icon, UI_ICON_STROKE } from "./icons";
 import { ModelName } from "./ModelName";
 import { BUTTON, cx } from "./ui";
@@ -52,7 +53,7 @@ const PAGE_SIZE = 10;
 function SortArrow({ ascending }: { ascending: boolean }) {
 	return (
 		<ArrowDown
-			size={11}
+			size={14}
 			strokeWidth={UI_ICON_STROKE}
 			absoluteStrokeWidth
 			aria-hidden="true"
@@ -64,7 +65,7 @@ function SortArrow({ ascending }: { ascending: boolean }) {
 function Chevron({ open }: { open: boolean }) {
 	return (
 		<ChevronRight
-			size={11}
+			size={14}
 			strokeWidth={UI_ICON_STROKE}
 			absoluteStrokeWidth
 			aria-hidden="true"
@@ -76,10 +77,10 @@ function Chevron({ open }: { open: boolean }) {
 function DetailGroup({ title, items }: { title: string; items: [string, string][] }) {
 	return (
 		<div className="min-w-0">
-			<h3 className="text-[11px] font-semibold tracking-[0.03em] text-muted uppercase">{title}</h3>
+			<h3 className="text-meta font-medium text-muted">{title}</h3>
 			<dl className="mt-1.5">
 				{items.map(([label, value]) => (
-					<div key={label} className="flex h-7 items-center justify-between gap-4 border-b border-line/70 text-[12px] last:border-b-0">
+					<div key={label} className="flex h-7 items-center justify-between gap-4 border-b border-line/70 text-meta last:border-b-0">
 						<dt className="text-muted">{label}</dt>
 						<dd className="tnum text-ink">{value}</dd>
 					</div>
@@ -129,7 +130,7 @@ function GroupDetails({ row }: { row: UsageBreakdown }) {
 				/>
 			</div>
 			{row.kind === "other-usage" && (
-				<p className="mt-3 text-[12px] text-muted">
+				<p className="mt-3 text-meta text-muted">
 					Compaction, summaries, and standalone usage have no recorded model attribution. They contribute tokens and cost, without adding
 					model requests.
 				</p>
@@ -208,7 +209,7 @@ const USAGE_COLUMNS = columnHelper.columns([
 					onClick={row.getToggleExpandedHandler()}
 					aria-expanded={open}
 					aria-controls={open ? detailId : undefined}
-					className="flex h-9 w-full min-w-0 items-center gap-2 rounded-sm text-left"
+					className="my-1 flex h-7 w-full min-w-0 items-center gap-2 rounded-sm text-left"
 					title={item.kind === "unpublished" ? "Activity outside published projects, in one row so its project names stay private" : name}
 				>
 					<Chevron open={open} />
@@ -221,7 +222,7 @@ const USAGE_COLUMNS = columnHelper.columns([
 						/>
 					)}
 					{item.kind === "model" && !sentinel ? (
-						<ModelName model={name} keepName className="mono text-[12px] font-medium" />
+						<ModelName model={name} keepName className="mono text-meta font-medium" />
 					) : (
 						<span className={cx("min-w-0 truncate", sentinel ? "text-muted" : "font-medium text-ink")}>{name}</span>
 					)}
@@ -308,7 +309,7 @@ const USAGE_COLUMNS = columnHelper.columns([
 		meta: {
 			width: "w-[128px]",
 			hide: "max-md:hidden",
-			cellClassName: (row) => (row.metrics.failed === 0 && row.metrics.aborted === 0 ? "text-subtle/60" : undefined),
+			cellClassName: (row) => (row.metrics.failed === 0 && row.metrics.aborted === 0 ? "text-subtle" : undefined),
 			cellTitle: (row) => `${exact(row.metrics.failed)} failed, ${exact(row.metrics.aborted)} aborted`,
 		},
 		cell: ({ row }) => {
@@ -450,39 +451,39 @@ export function UsageBreakdowns({
 	return (
 		<section className="mt-14" aria-labelledby="usage-breakdown-title" data-usage-breakdowns="">
 			<div className="flex flex-wrap items-center gap-x-4 gap-y-3">
-				<h2 id="usage-breakdown-title" className="text-[16px] font-semibold">
+				<h2 id="usage-breakdown-title" className="text-heading font-semibold">
 					Breakdown by {noun.toLowerCase()}
 				</h2>
 				<div className="flex items-center gap-3 max-sm:w-full sm:ml-auto">
-					<span className="tnum shrink-0 text-[12px] text-muted max-sm:order-last">
+					<span className="tnum shrink-0 text-meta text-muted max-sm:order-last">
 						{filteredCount === source.length ? `${source.length} ${dimension}` : `${filteredCount} of ${source.length}`}
 					</span>
-					<label className="flex h-8 min-w-0 items-center gap-1.5 rounded-[5px] border border-line bg-raised px-2.5 text-muted transition-colors duration-150 hover:border-line-strong focus-within:border-accent max-sm:flex-1 sm:w-[220px]">
-						<Icon name="search" size={13} />
-						<input
+					<label className="flex h-7 min-w-0 items-center gap-1.5 rounded-sm border border-line bg-raised px-2.5 text-muted transition-colors duration-150 hover:border-line-strong focus-within:border-blue-glyph max-sm:flex-1 sm:w-[220px]">
+						<Icon name="search" size={14} />
+						<PlainInput
 							type="search"
 							aria-label={`Search ${dimension}`}
 							placeholder={`Find a ${noun.toLowerCase()}`}
 							value={search}
 							onChange={(event) => table.setGlobalFilter(event.target.value)}
-							className="min-w-0 flex-1 bg-transparent text-[13px] text-ink outline-none placeholder:text-subtle"
+							className="min-w-0 flex-1 bg-transparent text-ui text-ink outline-none placeholder:text-subtle"
 						/>
 					</label>
 				</div>
 			</div>
 			<div className="mt-3 overflow-x-auto">
-				<table className="tnum w-full text-right text-[13px]">
+				<table className="tnum w-full text-right text-ui">
 					<caption className="sr-only">
 						Usage by {dimension.slice(0, -1)} in this period; shares are of all tokens in the period. Select a name for its exact values.
 					</caption>
-					<thead className="text-[12px] text-subtle">
+					<thead className="text-meta text-subtle">
 						{table.getHeaderGroups().map((headerGroup) => (
 							<tr key={headerGroup.id} className="border-b border-line-strong">
 								{headerGroup.headers.map((header) => {
 									const meta = header.column.columnDef.meta;
 									if (meta?.isRowHeader) {
 										return (
-											<th key={header.id} scope="col" className="h-8 w-full pr-4 text-left font-medium">
+											<th key={header.id} scope="col" className="h-7 w-full pr-4 text-left font-medium">
 												<table.FlexRender header={header} />
 											</th>
 										);
@@ -573,7 +574,7 @@ export function UsageBreakdowns({
 				</table>
 			</div>
 			{pages > 1 && (
-				<div className="mt-2 flex items-center justify-end gap-1 text-[12px] text-muted">
+				<div className="mt-2 flex items-center justify-end gap-1 text-meta text-muted">
 					<span className="tnum mr-2">
 						{currentPage * PAGE_SIZE + 1}–{Math.min(filteredCount, (currentPage + 1) * PAGE_SIZE)} of {filteredCount}
 					</span>

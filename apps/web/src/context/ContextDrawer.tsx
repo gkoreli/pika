@@ -56,12 +56,12 @@ export function ContextButton({ sessionId, entry }: { sessionId: string; entry: 
 		<button
 			type="button"
 			onClick={() => open({ sessionId, seq: entry.seq })}
-			className="flex shrink-0 items-center gap-1 rounded-sm px-1 text-[12px] text-muted hover:bg-hover hover:text-ink"
+			className="flex shrink-0 items-center gap-1 rounded-sm px-1 text-meta text-muted hover:bg-hover hover:text-ink"
 			aria-label="Show what the model saw"
 			title="What the model saw"
 			data-context-button={String(entry.seq)}
 		>
-			<Icon name="eye" size={13} />
+			<Icon name="eye" size={14} />
 			Context
 		</button>
 	);
@@ -291,10 +291,9 @@ export async function loadContextAncestry(
 	return { request, previousReconstructed: null };
 }
 
-/** Roles are not states: the model's turns are the inverted sign, instructions are outlined, the rest neutral. */
-function roleTone(role: string): "neutral" | "accent" | "yellow" | "red" {
+/** Roles are not states: the model's turns are the inverted sign, what is missing is red, the rest neutral. */
+function roleTone(role: string): "neutral" | "accent" | "red" {
 	if (role === "assistant" || role === "model") return "accent";
-	if (role === "system" || role === "developer") return "yellow";
 	if (role === "missing") return "red";
 	return "neutral";
 }
@@ -317,13 +316,13 @@ function LongText({ text, mono = false }: { text: string; mono?: boolean }) {
 			<div
 				className={cx(
 					"whitespace-pre-wrap [overflow-wrap:anywhere]",
-					mono ? "mono max-h-[32rem] overflow-auto rounded-sm border border-line bg-soft px-3 py-2" : "text-[14px]",
+					mono ? "mono max-h-[32rem] overflow-auto rounded-sm border border-line bg-soft px-3 py-2" : "text-ui",
 				)}
 			>
 				{shown || <span className="text-muted italic">(empty)</span>}
 			</div>
 			{long && (
-				<button type="button" onClick={() => setFull(!full)} className="mt-0.5 rounded-sm px-1 text-[12px] text-ink underline decoration-ink/30 underline-offset-[3px] hover:decoration-ink">
+				<button type="button" onClick={() => setFull(!full)} className="mt-0.5 rounded-sm px-1 text-meta text-ink underline decoration-ink/30 underline-offset-[3px] hover:decoration-ink">
 					{full ? "Show less" : `Show all ${text.length.toLocaleString("en-US")} characters`}
 				</button>
 			)}
@@ -337,17 +336,17 @@ function BlockView({ block }: { block: Block }) {
 			return <LongText text={block.text} />;
 		case "thinking":
 			return (
-				<Toggle className="text-[13px] text-muted" label={<span className="italic">{block.redacted ? "Thinking (redacted)" : "Thinking"}</span>}>
+				<Toggle className="text-ui text-muted" label={<span className="italic">{block.redacted ? "Thinking (redacted)" : "Thinking"}</span>}>
 					{block.text ? <LongText text={block.text} /> : <span className="italic">No visible text</span>}
 				</Toggle>
 			);
 		case "tool-call":
 			return (
 				<div data-block="tool-call">
-					<div className="flex items-center gap-1.5 text-[13px]">
-						<Icon name="tool" size={13} className="text-muted" />
+					<div className="flex items-center gap-1.5 text-ui">
+						<Icon name="tool" size={14} className="text-muted" />
 						<span className="mono font-medium">{block.name}</span>
-						{block.id && <span className="mono truncate text-[12px] text-muted">{block.id}</span>}
+						{block.id && <span className="mono truncate text-meta text-muted">{block.id}</span>}
 					</div>
 					<div className="mt-1">
 						<LongText text={json(block.args)} mono />
@@ -357,10 +356,10 @@ function BlockView({ block }: { block: Block }) {
 		case "tool-result":
 			return (
 				<div data-block="tool-result">
-					<div className="flex items-center gap-1.5 text-[13px] text-muted">
-						<Icon name="terminal" size={13} />
+					<div className="flex items-center gap-1.5 text-ui text-muted">
+						<Icon name="terminal" size={14} />
 						<span>Result{block.name ? ` of ${block.name}` : ""}</span>
-						{block.id && <span className="mono truncate text-[12px]">{block.id}</span>}
+						{block.id && <span className="mono truncate text-meta">{block.id}</span>}
 						{block.isError && <Pill tone="red">error</Pill>}
 					</div>
 					<div className="mt-1">
@@ -370,20 +369,20 @@ function BlockView({ block }: { block: Block }) {
 			);
 		case "image":
 			return (
-				<div className="inline-flex items-center gap-1.5 rounded-sm border border-line px-2 py-0.5 text-[13px] text-muted">
-					<Icon name="file" size={13} />
+				<div className="inline-flex items-center gap-1.5 rounded-sm border border-line px-2 py-0.5 text-ui text-muted">
+					<Icon name="file" size={14} />
 					{block.label}
 				</div>
 			);
 		case "missing":
 			return (
-				<div className="text-[13px] text-muted italic" data-block="missing">
+				<div className="text-ui text-muted italic" data-block="missing">
 					Block not uploaded yet · <span className="mono">{block.hash.slice(0, 12)}</span>
 				</div>
 			);
 		case "json":
 			return (
-				<Toggle className="text-[13px]" label={<span className="text-muted">{block.label}</span>}>
+				<Toggle className="text-ui" label={<span className="text-muted">{block.label}</span>}>
 					<JsonTree value={block.value} />
 				</Toggle>
 			);
@@ -397,14 +396,14 @@ const MessageRow = memo(function MessageRow({ message, index, isNew }: { message
 			data-context-message={index}
 			data-new={isNew || undefined}
 		>
-			<div className="mb-1 flex items-center gap-2 text-[12px] text-muted">
+			<div className="mb-1 flex items-center gap-2 text-meta text-muted">
 				<Pill tone={roleTone(message.role)}>{message.role}</Pill>
 				<span className="tnum">#{index + 1}</span>
 				{isNew && <span className="ml-auto font-medium text-accent">new</span>}
 			</div>
 			<div className="space-y-2">
 				{message.blocks.length === 0 ? (
-					<div className="text-[13px] text-muted italic">(no content)</div>
+					<div className="text-ui text-muted italic">(no content)</div>
 				) : (
 					message.blocks.map((block, i) => <BlockView key={i} block={block} />)
 				)}
@@ -458,10 +457,10 @@ function SystemPrompt({ text }: { text: string }) {
 				section.title ? (
 					<Toggle
 						key={index}
-						className="text-[14px]"
+						className="text-ui"
 						label={
 							<span>
-								{section.title} <span className="text-[12px] text-muted">· {formatCount(section.text.length)} chars</span>
+								{section.title} <span className="text-meta text-muted">· {formatCount(section.text.length)} chars</span>
 							</span>
 						}
 					>
@@ -484,11 +483,11 @@ function ToolList({ tools }: { tools: ToolDeclaration[] }) {
 				) : (
 					<div key={`${tool.name}:${index}`} data-tool-decl={tool.name}>
 						<Toggle
-							className="text-[14px]"
+							className="text-ui"
 							label={
 								<span className="flex min-w-0 items-center gap-2">
 									<span className="mono shrink-0">{tool.name}</span>
-									{tool.description && <span className="truncate text-[13px] text-muted">{tool.description.split("\n")[0]}</span>}
+									{tool.description && <span className="truncate text-ui text-muted">{tool.description.split("\n")[0]}</span>}
 								</span>
 							}
 						>
@@ -509,7 +508,7 @@ function RawJson({ payload }: { payload: unknown }) {
 	const shown = text.length > RAW_LIMIT && !all ? text.slice(0, RAW_LIMIT) : text;
 	return (
 		<div data-raw-json="">
-			<div className="mb-1 flex items-center gap-2 text-[12px] text-muted">
+			<div className="mb-1 flex items-center gap-2 text-meta text-muted">
 				<span>{formatCount(text.length)} characters</span>
 				<button type="button" onClick={() => void copy(text)} className={cx(BUTTON.secondary, "ml-auto h-7")}>
 					{copied ? "Copied" : "Copy JSON"}
@@ -519,7 +518,7 @@ function RawJson({ payload }: { payload: unknown }) {
 				<code>{shown}</code>
 			</pre>
 			{shown.length < text.length && (
-				<button type="button" onClick={() => setAll(true)} className="mt-1 rounded-sm px-1 text-[12px] text-ink underline decoration-ink/30 underline-offset-[3px] hover:decoration-ink">
+				<button type="button" onClick={() => setAll(true)} className="mt-1 rounded-sm px-1 text-meta text-ink underline decoration-ink/30 underline-offset-[3px] hover:decoration-ink">
 					Show all {text.length.toLocaleString("en-US")} characters
 				</button>
 			)}
@@ -530,7 +529,7 @@ function RawJson({ payload }: { payload: unknown }) {
 function Section({ title, children, meta }: { title: string; children: ReactNode; meta?: ReactNode }) {
 	return (
 		<section className="mt-6">
-			<h3 className="mb-2 flex items-center gap-2 border-b border-line pb-1.5 text-[14px] font-semibold text-ink">
+			<h3 className="mb-2 flex items-center gap-2 border-b border-line pb-1.5 text-ui font-semibold text-ink">
 				{title}
 				{meta}
 			</h3>
@@ -562,7 +561,7 @@ function RequestBody({
 				<Pill>{SHAPE_LABELS[normal.shape]}</Pill>
 				{!request.complete && <Pill tone="red">incomplete</Pill>}
 			</div>
-			<dl className="mt-3 grid grid-cols-[96px_1fr] gap-y-1 text-[13.5px]">
+			<dl className="mt-3 grid grid-cols-[96px_1fr] gap-y-1 text-ui">
 				{(
 					[
 						["API", request.api],
@@ -579,14 +578,14 @@ function RequestBody({
 			{!request.complete && (
 				<div className="mt-4">
 					<Callout tone="yellow" title="Incomplete request">
-						<div className="text-[14px]">Some blocks of this request have not been uploaded yet, so parts are missing below.</div>
+						<div className="text-ui">Some blocks of this request have not been uploaded yet, so parts are missing below.</div>
 					</Callout>
 				</div>
 			)}
 			{request.fidelity === "context" && (
 				<div className="mt-4">
 					<Callout title="pi context, not the provider payload">
-						<div className="text-[14px]">The provider payload was not exposed for this call; this is the context pi built for it.</div>
+						<div className="text-ui">The provider payload was not exposed for this call; this is the context pi built for it.</div>
 					</Callout>
 				</div>
 			)}
@@ -603,16 +602,16 @@ function RequestBody({
 						{normal.system ? (
 							<SystemPrompt text={normal.system} />
 						) : (
-							normal.systemMissing.length === 0 && <div className="text-[14px] text-muted italic">None</div>
+							normal.systemMissing.length === 0 && <div className="text-ui text-muted italic">None</div>
 						)}
 					</Section>
 					<Section title="Tools">
 						{normal.tools.length ? (
-							<Toggle label={<span className="text-[14px]">{plural(normal.tools.length, "tool declaration")}</span>}>
+							<Toggle label={<span className="text-ui">{plural(normal.tools.length, "tool declaration")}</span>}>
 								<ToolList tools={normal.tools} />
 							</Toggle>
 						) : (
-							<div className="text-[14px] text-muted italic">None</div>
+							<div className="text-ui text-muted italic">None</div>
 						)}
 					</Section>
 					{Object.keys(normal.settings).length > 0 && (
@@ -633,7 +632,7 @@ function RequestBody({
 				</>
 			)}
 			<Section title="Raw JSON">
-				<Toggle label={<span className="text-[14px] text-muted">Show the reconstructed request</span>}>
+				<Toggle label={<span className="text-ui text-muted">Show the reconstructed request</span>}>
 					<RawJson payload={request.payload} />
 				</Toggle>
 			</Section>
@@ -670,7 +669,7 @@ export function ContextView({ target, scrollPane }: { target: ContextTarget; scr
 	if (reconstructed.isPending) return <SkeletonLines lines={6} />;
 	if (reconstructed.isError) return <ErrorState error={reconstructed.error} onRetry={() => void reconstructed.refetch()} />;
 	if (reconstructed.isSuccess && reconstructed.data.request === null) {
-		return <p className="text-[14px] text-muted">No request or context snapshot was captured for this call.</p>;
+		return <p className="text-talk text-muted">No request or context snapshot was captured for this call.</p>;
 	}
 	if (!normal || !activeRequest) return null;
 	const previousKnown = reconstructed.isSuccess && reconstructed.data.previousReconstructed === null;
@@ -717,7 +716,7 @@ export function ContextDrawer({ target, onClose }: { target: ContextTarget; onCl
 			>
 				<div className="flex h-12 shrink-0 items-center gap-2 border-b border-line px-5">
 					<Icon name="eye" className="text-muted" />
-					<DrawerTitle className="text-[16px] font-semibold">What the model saw</DrawerTitle>
+					<DrawerTitle className="text-heading font-semibold">What the model saw</DrawerTitle>
 					<button type="button" onClick={onClose} className={cx(BUTTON.quiet, "ml-auto")} aria-label="Close">
 						Close
 					</button>

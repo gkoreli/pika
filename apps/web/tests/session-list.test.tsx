@@ -1,4 +1,4 @@
-import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SessionLink, SessionTree } from "../src/lib/types";
 import { iso, summary } from "./support/fixtures";
@@ -234,6 +234,17 @@ describe("session list", () => {
 			expect(within(empty).getByText("No sessions")).toBeTruthy();
 			expect(empty.querySelector("svg")).toBeNull();
 		}
+	});
+	it("draws the index of projects and devices only when it has an entry", async () => {
+		const server = renderList([], "/", { facets: { projects: [], devices: [], models: [] } });
+		await screen.findByText("No sessions yet", {}, firstRender);
+		expect(server.calls).toContain("/api/v1/facets");
+		await waitFor(() => expect(document.querySelector("[class*='grid-cols-[196px']")).toBeNull());
+		expect(document.querySelector("[data-browse]")).toBeNull();
+		cleanup();
+		renderList([], "/", { facets: { projects: ["api"], devices: [], models: [] } });
+		const browse = await screen.findByRole("navigation", { name: "Browse" }, firstRender);
+		expect([...browse.querySelectorAll("h2")].map((title) => title.textContent)).toEqual(["Projects"]);
 	});
 	it("loads further pages as the list scrolls", async () => {
 		const server = renderList(Array.from({ length: 120 }, (_, i) => session(`s${i}`, { title: `Session number ${i}` })));

@@ -1,7 +1,8 @@
 import { Check, ChevronDown, ChevronRight, Copy, RefreshCw, Search, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { PlainInput } from "../../../components/PlainField";
 import { CodeBlock } from "../../../components/code";
-import { UI_ICON_STROKE } from "../../../components/icons";
+import { uiIcon } from "../../../components/icons";
 import { Markdown } from "../../../components/Markdown";
 import { cx } from "../../../components/ui";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from "../../../components/ui-shadcn/dialog";
@@ -22,7 +23,6 @@ import { formatContextWindow } from "../modelPreferences";
 import { WorkingRing } from "../status";
 import { fmtTok, type AgentTelemetrySnapshot } from "./types";
 
-const ICON = { strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true } as const;
 const ITEM_PREVIEW_CHARS = 4000;
 const ITEM_PREVIEW_LINES = 80;
 
@@ -488,11 +488,11 @@ function CopyIconButton({ text, label = "Copy", compact = false }: { text: strin
 			aria-label={copied ? "Copied" : label}
 			title={copied ? "Copied" : label}
 			className={cx(
-				"inline-flex shrink-0 items-center gap-1 rounded-[5px] text-[11px] font-medium transition-colors duration-[120ms] outline-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent",
-				compact ? "h-[22px] px-1.5 text-subtle hover:bg-hover hover:text-ink" : "h-[26px] px-2 text-muted hover:bg-hover hover:text-ink",
+				"inline-flex shrink-0 items-center gap-1 rounded-xs text-meta font-medium transition-colors duration-[120ms] outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph",
+				compact ? "h-6 px-1.5 text-subtle hover:bg-hover hover:text-ink" : "h-7 px-2 text-muted hover:bg-hover hover:text-ink",
 			)}
 		>
-			{copied ? <Check size={12} {...ICON} className="text-green" /> : <Copy size={12} {...ICON} />}
+			{copied ? <Check {...uiIcon(14)} className="text-green" /> : <Copy {...uiIcon(14)} />}
 			{!compact && <span>{copied ? "Copied" : label}</span>}
 		</button>
 	);
@@ -676,7 +676,7 @@ function ExpandableContent({
 	}, [expanded, isLong, lines, mode, prepared]);
 
 	if (!text) {
-		return <span className="text-[12px] text-subtle italic">(empty)</span>;
+		return <span className="text-meta text-subtle italic">(empty)</span>;
 	}
 
 	return (
@@ -684,12 +684,12 @@ function ExpandableContent({
 			{mode === "markdown" ? (
 				<Markdown
 					text={display}
-					className={cx("select-text [overflow-wrap:anywhere] text-ink", compact ? "text-[12px] leading-[1.55]" : "text-[13px] leading-[1.6]")}
+					className={cx("select-text [overflow-wrap:anywhere] text-ink", compact ? "text-meta" : "text-ui")}
 				/>
 			) : mode === "json" ? (
 				<CodeBlock code={display} language="json" maxHeight="22rem" wrap />
 			) : (
-				<pre className="whitespace-pre-wrap [overflow-wrap:anywhere] font-mono text-[12px] leading-[1.55] text-ink/90 select-text">
+				<pre className="whitespace-pre-wrap [overflow-wrap:anywhere] font-mono text-meta text-ink select-text">
 					{display}
 				</pre>
 			)}
@@ -697,7 +697,7 @@ function ExpandableContent({
 				<button
 					type="button"
 					onClick={() => setExpanded((v) => !v)}
-					className="mt-2 inline-flex items-center rounded-[4px] bg-soft px-2 py-0.5 text-[11px] font-medium text-muted transition-colors hover:bg-hover hover:text-ink"
+					className="mt-2 inline-flex items-center rounded-xs bg-soft px-2 py-0.5 text-meta font-medium text-muted transition-colors hover:bg-hover hover:text-ink"
 				>
 					{expanded ? "Show less" : `Show all ${prepared.length.toLocaleString("en-US")} chars`}
 				</button>
@@ -732,7 +732,7 @@ function ToolDefinitionCard({
 	);
 
 	return (
-		<div className="overflow-hidden rounded-[8px] border border-line bg-float" data-ctx-tool-card={tool.name}>
+		<div className="overflow-hidden rounded-sm border border-line bg-float" data-ctx-tool-card={tool.name}>
 			<div
 				role="button"
 				tabIndex={0}
@@ -746,15 +746,15 @@ function ToolDefinitionCard({
 				}}
 				className="flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left transition-colors hover:bg-hover/60 outline-none focus-visible:bg-hover"
 			>
-				{open ? <ChevronDown size={13} {...ICON} className="shrink-0 text-subtle" /> : <ChevronRight size={13} {...ICON} className="shrink-0 text-subtle" />}
-				<span className="shrink-0 font-mono text-[12px] font-semibold text-ink">{tool.name}</span>
-				{!open && tool.description && <span className="min-w-0 flex-1 truncate text-[12px] text-subtle">{tool.description.replace(/\s+/g, " ")}</span>}
+				{open ? <ChevronDown {...uiIcon(14)} className="shrink-0 text-subtle" /> : <ChevronRight {...uiIcon(14)} className="shrink-0 text-subtle" />}
+				<span className="shrink-0 font-mono text-meta font-semibold text-ink">{tool.name}</span>
+				{!open && tool.description && <span className="min-w-0 flex-1 truncate text-meta text-subtle">{tool.description.replace(/\s+/g, " ")}</span>}
 				{open && <span className="min-w-0 flex-1" />}
-				<span className="hidden h-[4px] w-14 shrink-0 overflow-hidden rounded-[2px] bg-soft sm:inline-flex" aria-hidden="true">
-					<span className="h-full rounded-[2px] bg-yellow/80" style={{ width: `${Math.max(4, Math.min(100, sharePct))}%` }} />
+				<span className="hidden h-[4px] w-14 shrink-0 overflow-hidden rounded-full bg-soft sm:inline-flex" aria-hidden="true">
+					<span className="h-full rounded-full bg-subtle" style={{ width: `${Math.max(4, Math.min(100, sharePct))}%` }} />
 				</span>
-				<span className="shrink-0 font-mono text-[11px] font-medium text-ink tnum">{fmtTok(tool.tokens)}</span>
-				<span className="w-8 shrink-0 text-right font-mono text-[11px] text-subtle tnum">{tool.tokens > 0 && sharePct === 0 ? "<1%" : `${sharePct}%`}</span>
+				<span className="shrink-0 font-mono text-meta font-medium text-ink tnum">{fmtTok(tool.tokens)}</span>
+				<span className="w-8 shrink-0 text-right font-mono text-meta text-subtle tnum">{tool.tokens > 0 && sharePct === 0 ? "<1%" : `${sharePct}%`}</span>
 				<CopyIconButton text={fullCopyPayload} label={`Copy ${tool.name} definition`} compact />
 			</div>
 
@@ -763,20 +763,20 @@ function ToolDefinitionCard({
 					{tool.description ? (
 						<ExpandableContent text={tool.description} mode="markdown" compact />
 					) : (
-						<div className="text-[12px] text-subtle italic">No description provided.</div>
+						<div className="text-meta text-subtle italic">No description provided.</div>
 					)}
 
 					{tool.parameters !== undefined ? (
 						<div className="space-y-2">
 							<div className="flex items-center justify-between gap-2">
-								<span className="text-[11px] font-medium tracking-[0.02em] text-subtle uppercase">
+								<span className="text-meta font-medium text-subtle">
 									Parameters{parsedProps ? ` (${parsedProps.length})` : ""}
 								</span>
 								{parsedProps && parsedProps.length > 0 && (
 									<button
 										type="button"
 										onClick={() => setShowRawSchema((v) => !v)}
-										className="rounded-[4px] bg-soft px-2 py-0.5 text-[11px] font-medium text-muted transition-colors hover:bg-hover hover:text-ink"
+										className="rounded-xs bg-soft px-2 py-0.5 text-meta font-medium text-muted transition-colors hover:bg-hover hover:text-ink"
 									>
 										{showRawSchema ? "Structured" : "Raw JSON"}
 									</button>
@@ -784,22 +784,22 @@ function ToolDefinitionCard({
 							</div>
 
 							{!showRawSchema && parsedProps && parsedProps.length > 0 ? (
-								<div className="divide-y divide-line rounded-[6px] border border-line bg-float">
+								<div className="divide-y divide-line rounded-sm border border-line bg-float">
 									{parsedProps.map((prop) => (
-										<div key={prop.name} className="flex flex-col gap-0.5 px-2.5 py-2 text-[12px]">
+										<div key={prop.name} className="flex flex-col gap-0.5 px-2.5 py-2 text-meta">
 											<div className="flex flex-wrap items-center gap-1.5">
 												<span className="font-mono font-medium text-ink">{prop.name}</span>
-												<span className="rounded-[4px] bg-soft px-1.5 py-0.5 font-mono text-[11px] text-muted">{prop.typeLabel}</span>
+												<span className="rounded-xs bg-soft px-1.5 py-0.5 font-mono text-meta text-muted">{prop.typeLabel}</span>
 												{prop.required && (
-													<span className="rounded-[4px] bg-yellow-soft px-1.5 py-0.5 text-[11px] font-medium text-yellow">required</span>
+													<span className="rounded-xs bg-soft px-1.5 py-0.5 text-meta font-medium text-ink">required</span>
 												)}
 											</div>
-											{prop.description && <Markdown text={prop.description} className="text-[12px] leading-[1.45] text-muted select-text" />}
+											{prop.description && <Markdown text={prop.description} className="text-meta text-muted select-text" />}
 											{prop.enumValues && prop.enumValues.length > 0 && (
-												<div className="mt-0.5 flex flex-wrap items-center gap-1 font-mono text-[11px] text-subtle">
+												<div className="mt-0.5 flex flex-wrap items-center gap-1 font-mono text-meta text-subtle">
 													<span>enum:</span>
 													{prop.enumValues.slice(0, 12).map((val, idx) => (
-														<span key={idx} className="rounded-[4px] bg-soft px-1.5 py-0.5 text-ink/85">
+														<span key={idx} className="rounded-xs bg-soft px-1.5 py-0.5 text-ink">
 															{JSON.stringify(val)}
 														</span>
 													))}
@@ -814,7 +814,7 @@ function ToolDefinitionCard({
 							)}
 						</div>
 					) : tool.truncated ? (
-						<div className="rounded-[6px] bg-soft px-2.5 py-1.5 text-[11px] text-subtle">Parameter schema omitted to stay within wire frame budget.</div>
+						<div className="rounded-sm bg-soft px-2.5 py-1.5 text-meta text-subtle">Parameter schema omitted to stay within wire frame budget.</div>
 					) : null}
 				</div>
 			)}
@@ -1054,20 +1054,20 @@ export function ContextDetailsDialog({
 		<Dialog open={open} onOpenChange={onOpenChange}>
 			<DialogContent
 				data-context-details-dialog=""
-				className="flex h-[min(78vh,700px)] w-[min(920px,calc(100vw-32px))] max-w-none flex-col overflow-hidden rounded-[12px] border border-menu-line bg-float p-0 shadow-float"
+				className="flex h-[min(78vh,700px)] w-[min(920px,calc(100vw-32px))] max-w-none flex-col overflow-hidden rounded-md border border-menu-line bg-float p-0 shadow-float"
 			>
 				{/* Calm 44px Graphite header */}
-				<div className="flex h-[44px] shrink-0 items-center justify-between gap-3 border-b border-line px-4">
+				<div className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-line px-4">
 					<div className="flex min-w-0 items-center gap-2">
-						<DialogTitle className="shrink-0 text-[14px] font-semibold tracking-[-0.01em] text-ink">Context Inspector</DialogTitle>
+						<DialogTitle className="shrink-0 text-ui font-semibold text-ink">Context Inspector</DialogTitle>
 						<DialogDescription className="sr-only">Inspect the system prompt, active tool definitions, and messages in the current context window.</DialogDescription>
 						{sourceBadge && (
-							<span title={sourceBadge.title} className={cx("shrink-0 rounded-[4px] px-1.5 py-0.5 text-[11px] font-medium", sourceBadge.cls)}>
+							<span title={sourceBadge.title} className={cx("shrink-0 rounded-xs px-1.5 py-0.5 text-meta font-medium", sourceBadge.cls)}>
 								{sourceBadge.label}
 							</span>
 						)}
 						{contextWindow > 0 && (
-							<span className="hidden truncate font-mono text-[12px] text-subtle tnum sm:inline">
+							<span className="hidden truncate font-mono text-meta text-subtle tnum sm:inline">
 								{fmtTok(totalUsed)} / {formatContextWindow(contextWindow) ?? fmtTok(contextWindow)} · {pct}%
 							</span>
 						)}
@@ -1078,17 +1078,18 @@ export function ContextDetailsDialog({
 							type="button"
 							onClick={handleRefresh}
 							disabled={loading}
+							aria-busy={loading}
 							aria-label="Refresh context details"
 							title="Refresh"
-							className="inline-flex h-[26px] w-[26px] items-center justify-center rounded-[6px] text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-50"
+							className="inline-flex size-7 items-center justify-center rounded-sm text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-50"
 						>
-							<RefreshCw size={13} {...ICON} className={cx(loading && "animate-spin")} />
+							<RefreshCw {...uiIcon(14)} />
 						</button>
 						<DialogClose
 							aria-label="Close context inspector"
-							className="inline-flex h-[26px] w-[26px] items-center justify-center rounded-[6px] text-muted transition-colors hover:bg-hover hover:text-ink"
+							className="inline-flex size-7 items-center justify-center rounded-sm text-muted transition-colors hover:bg-hover hover:text-ink"
 						>
-							<X size={14} {...ICON} />
+							<X {...uiIcon(14)} />
 						</DialogClose>
 					</div>
 				</div>
@@ -1130,7 +1131,7 @@ export function ContextDetailsDialog({
 										data-ctx-tab={cat.key}
 										aria-current={active ? "page" : undefined}
 										className={cx(
-											"flex h-[30px] w-full items-center justify-between gap-2 rounded-[6px] px-2 text-left text-[12px] transition-colors outline-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent",
+											"flex h-7 w-full items-center justify-between gap-2 rounded-sm px-2 text-left text-ui transition-colors outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph",
 											active ? "bg-selected font-medium text-ink" : "text-muted hover:bg-hover hover:text-ink",
 										)}
 									>
@@ -1141,7 +1142,7 @@ export function ContextDetailsDialog({
 											/>
 											<span className="truncate">{cat.label}</span>
 										</span>
-										<span className="inline-flex shrink-0 items-baseline gap-1 font-mono text-[11px] tnum">
+										<span className="inline-flex shrink-0 items-baseline gap-1 font-mono text-meta tnum">
 											<span className={active ? "text-ink" : "text-muted"}>{fmtTok(val)}</span>
 											{contextWindow > 0 && val > 0 && (
 												<span className="text-subtle">{share === 0 ? "<1%" : `${share}%`}</span>
@@ -1153,7 +1154,7 @@ export function ContextDetailsDialog({
 						</div>
 
 						{/* Footer metadata */}
-						<div className="mt-3 space-y-1 border-t border-line pt-2.5 px-1.5 text-[11px] text-subtle">
+						<div className="mt-3 space-y-1 border-t border-line pt-2.5 px-1.5 text-meta text-subtle">
 							{(activeData?.model ?? agent?.model) && (
 								<div className="truncate font-mono text-muted" title={activeData?.model ?? agent?.model}>
 									{activeData?.model ?? agent?.model}
@@ -1171,10 +1172,10 @@ export function ContextDetailsDialog({
 					{/* Right detail panel */}
 					<div className="flex min-h-0 min-w-0 flex-1 flex-col bg-page">
 						{/* Sub-toolbar: search + view controls */}
-						<div className="flex h-[40px] shrink-0 items-center justify-between gap-2 border-b border-line px-3.5">
+						<div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-line px-3.5">
 							<div className="relative flex min-w-0 flex-1 max-w-[300px] items-center">
-								<Search size={12} {...ICON} className="pointer-events-none absolute left-2.5 text-subtle" />
-								<input
+								<Search {...uiIcon(14)} className="pointer-events-none absolute left-2.5 text-subtle" />
+								<PlainInput
 									type="text"
 									value={search}
 									onChange={(e) => setSearch(e.target.value)}
@@ -1187,27 +1188,27 @@ export function ContextDetailsDialog({
 									}
 									aria-label={`Search ${currentMeta.label}`}
 									data-ctx-search=""
-									className="h-[26px] w-full rounded-[6px] bg-soft pr-7 pl-7 text-[12px] text-ink placeholder:text-subtle outline-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent"
+									className="h-7 w-full rounded-sm bg-soft pr-7 pl-7 text-ui text-ink placeholder:text-subtle outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph"
 								/>
 								{search && (
 									<button
 										type="button"
 										onClick={() => setSearch("")}
 										aria-label="Clear search"
-										className="absolute right-1.5 inline-flex size-4 items-center justify-center rounded-[4px] text-subtle hover:bg-hover hover:text-ink"
+										className="absolute right-1.5 inline-flex size-4 items-center justify-center rounded-xs text-subtle hover:bg-hover hover:text-ink"
 									>
-										<X size={11} {...ICON} />
+										<X {...uiIcon(14)} />
 									</button>
 								)}
 							</div>
 
-							<div className="flex shrink-0 items-center gap-2 text-[11px] text-muted">
+							<div className="flex shrink-0 items-center gap-2 text-meta text-muted">
 								{category === "systemPrompt" && activeData?.systemPrompt && (
 									<>
 										<span className="hidden font-mono text-subtle tnum md:inline">
 											{activeData.systemPrompt.chars.toLocaleString("en-US")} chars · {fmtTok(activeData.systemPrompt.tokens)} tok
 										</span>
-										<div className="inline-flex rounded-[6px] bg-soft p-0.5">
+										<div className="inline-flex rounded-sm bg-soft p-0.5">
 											{(
 												[
 													{ id: "sections", label: "Sections" },
@@ -1221,7 +1222,7 @@ export function ContextDetailsDialog({
 													onClick={() => setSystemView(mode.id)}
 													data-ctx-sys-view={mode.id}
 													className={cx(
-														"rounded-[4px] px-2 py-0.5 text-[11px] font-medium transition-colors",
+														"rounded-xs px-2 py-0.5 text-meta font-medium transition-colors",
 														systemView === mode.id ? "bg-float text-ink" : "text-muted hover:text-ink",
 													)}
 												>
@@ -1239,7 +1240,7 @@ export function ContextDetailsDialog({
 												? `${activeData.toolDefinitions.count} tools`
 												: `${sortedFilteredTools.length} / ${activeData.toolDefinitions.count} tools`}
 										</span>
-										<div className="inline-flex rounded-[6px] bg-soft p-0.5">
+										<div className="inline-flex rounded-sm bg-soft p-0.5">
 											{(
 												[
 													{ id: "tokens", label: "Largest" },
@@ -1252,7 +1253,7 @@ export function ContextDetailsDialog({
 													type="button"
 													onClick={() => setToolSort(opt.id)}
 													className={cx(
-														"rounded-[4px] px-2 py-0.5 text-[11px] font-medium transition-colors",
+														"rounded-xs px-2 py-0.5 text-meta font-medium transition-colors",
 														toolSort === opt.id ? "bg-float text-ink" : "text-muted hover:text-ink",
 													)}
 												>
@@ -1270,7 +1271,7 @@ export function ContextDetailsDialog({
 												? `${activeData.items.totalCount} ${activeData.items.totalCount === 1 ? "item" : "items"}`
 												: `${filteredMessageItems.length} / ${activeData.items.totalCount}`}
 										</span>
-										<div className="inline-flex rounded-[6px] bg-soft p-0.5">
+										<div className="inline-flex rounded-sm bg-soft p-0.5">
 											{(
 												category === "toolCalls" || category === "toolResults"
 													? ([
@@ -1291,7 +1292,7 @@ export function ContextDetailsDialog({
 														onClick={() => setItemRenderModes((prev) => ({ ...prev, [category]: opt.id }))}
 														data-ctx-item-view={opt.id}
 														className={cx(
-															"rounded-[4px] px-2 py-0.5 text-[11px] font-medium transition-colors",
+															"rounded-xs px-2 py-0.5 text-meta font-medium transition-colors",
 															activeMode === opt.id ? "bg-float text-ink" : "text-muted hover:text-ink",
 														)}
 													>
@@ -1308,7 +1309,7 @@ export function ContextDetailsDialog({
 													const anyCollapsed = keys.some((k, idx) => !(openKeys[k] ?? idx < 5));
 													setAllExpanded(keys, anyCollapsed);
 												}}
-												className="rounded-[5px] bg-soft px-2 py-0.5 text-[11px] font-medium text-muted transition-colors hover:bg-hover hover:text-ink"
+												className="rounded-xs bg-soft px-2 py-0.5 text-meta font-medium text-muted transition-colors hover:bg-hover hover:text-ink"
 											>
 												{filteredMessageItems.some((it, idx) => !(openKeys[`msg:${category}:${it.index}`] ?? idx < 5)) ? "Expand all" : "Collapse all"}
 											</button>
@@ -1321,12 +1322,12 @@ export function ContextDetailsDialog({
 						{/* Scrollable detail content */}
 						<div className="min-h-0 flex-1 overflow-y-auto p-3.5" data-ctx-body={category}>
 							{loading && !activeData ? (
-								<div className="flex h-full items-center justify-center gap-2 text-[12px] text-muted">
-									<WorkingRing size={13} />
+								<div className="flex h-full items-center justify-center gap-2 text-meta text-muted">
+									<WorkingRing size={14} />
 									<span>Loading {currentMeta.label.toLowerCase()}…</span>
 								</div>
 							) : error ? (
-								<div className="rounded-[8px] border border-red/30 bg-red-soft px-3.5 py-3 text-[12px] text-red">
+								<div className="rounded-sm border border-red/30 bg-red-soft px-3.5 py-3 text-meta text-red">
 									<div className="font-medium">Failed to load context details</div>
 									<div className="mt-1 text-red/90">{error}</div>
 								</div>
@@ -1334,7 +1335,7 @@ export function ContextDetailsDialog({
 								activeData?.systemPrompt?.text ? (
 									<div className="space-y-2.5">
 										{activeData.systemPrompt.truncated && (
-											<div className="rounded-[6px] bg-soft px-3 py-1.5 text-[11px] text-muted">
+											<div className="rounded-sm bg-soft px-3 py-1.5 text-meta text-muted">
 												System prompt truncated to fit wire frame budget ({activeData.systemPrompt.chars.toLocaleString("en-US")} chars total).
 											</div>
 										)}
@@ -1347,7 +1348,7 @@ export function ContextDetailsDialog({
 													const totalSysTok = activeData.systemPrompt?.tokens || 1;
 													const share = Math.round((sec.tokens / totalSysTok) * 100);
 													return (
-														<div key={key} className="overflow-hidden rounded-[8px] border border-line bg-float" data-ctx-sys-section={sec.title}>
+														<div key={key} className="overflow-hidden rounded-sm border border-line bg-float" data-ctx-sys-section={sec.title}>
 															<div
 																role="button"
 																tabIndex={0}
@@ -1363,13 +1364,13 @@ export function ContextDetailsDialog({
 															>
 																<span className="inline-flex min-w-0 items-center gap-1.5">
 																	{isOpen ? (
-																		<ChevronDown size={13} {...ICON} className="shrink-0 text-subtle" />
+																		<ChevronDown {...uiIcon(14)} className="shrink-0 text-subtle" />
 																	) : (
-																		<ChevronRight size={13} {...ICON} className="shrink-0 text-subtle" />
+																		<ChevronRight {...uiIcon(14)} className="shrink-0 text-subtle" />
 																	)}
-																	<span className="truncate font-mono text-[12px] font-medium text-ink">{sec.title}</span>
+																	<span className="truncate font-mono text-meta font-medium text-ink">{sec.title}</span>
 																</span>
-																<span className="inline-flex shrink-0 items-center gap-2 font-mono text-[11px] text-subtle tnum">
+																<span className="inline-flex shrink-0 items-center gap-2 font-mono text-meta text-subtle tnum">
 																	<span className="text-muted">{fmtTok(sec.tokens)}</span>
 																	<span>{sec.tokens > 0 && share === 0 ? "<1%" : `${share}%`}</span>
 																	<CopyIconButton text={sec.text} label={`Copy ${sec.title}`} compact />
@@ -1384,18 +1385,18 @@ export function ContextDetailsDialog({
 													);
 												})
 											) : (
-												<div className="py-10 text-center text-[12px] text-subtle">No sections matching “{search}”.</div>
+												<div className="py-10 text-center text-meta text-subtle">No sections matching “{search}”.</div>
 											)
 										) : systemView === "markdown" ? (
-											<div className="rounded-[8px] border border-line bg-float p-4">
+											<div className="rounded-sm border border-line bg-float p-4">
 												<Markdown
 													text={preparePromptMarkdown(activeData.systemPrompt.text, { unwrapOuterTag: false, headingLevel: "##" })}
-													className="text-[13px] leading-[1.6] [overflow-wrap:anywhere] text-ink select-text"
+													className="text-ui [overflow-wrap:anywhere] text-ink select-text"
 												/>
 											</div>
 										) : (
-											<div className="rounded-[8px] border border-line bg-float p-3.5">
-												<pre className="font-mono text-[12px] leading-[1.55] whitespace-pre-wrap [overflow-wrap:anywhere] text-ink/90 select-text">
+											<div className="rounded-sm border border-line bg-float p-3.5">
+												<pre className="font-mono text-meta whitespace-pre-wrap [overflow-wrap:anywhere] text-ink select-text">
 													{activeData.systemPrompt.text}
 												</pre>
 											</div>
@@ -1403,8 +1404,8 @@ export function ContextDetailsDialog({
 									</div>
 								) : (
 									<div className="flex h-full flex-col items-center justify-center gap-1.5 px-6 text-center">
-										<div className="text-[13px] font-medium text-ink">No system prompt captured</div>
-										<div className="max-w-[380px] text-[12px] text-subtle">
+										<div className="text-ui font-medium text-ink">No system prompt captured</div>
+										<div className="max-w-[380px] text-meta text-subtle">
 											{usedLocalFallback
 												? "The connected node daemon does not expose live context details yet, and no context snapshot entry was found in loaded history."
 												: activeData?.source === "snapshot"
@@ -1417,7 +1418,7 @@ export function ContextDetailsDialog({
 								activeData?.toolDefinitions && activeData.toolDefinitions.tools.length > 0 ? (
 									<div className="space-y-2">
 										{activeData.toolDefinitions.truncated && (
-											<div className="rounded-[6px] bg-soft px-3 py-1.5 text-[11px] text-muted">
+											<div className="rounded-sm bg-soft px-3 py-1.5 text-meta text-muted">
 												Showing {activeData.toolDefinitions.tools.length} of {activeData.toolDefinitions.count} tools within wire frame budget.
 											</div>
 										)}
@@ -1436,13 +1437,13 @@ export function ContextDetailsDialog({
 												);
 											})
 										) : (
-											<div className="py-10 text-center text-[12px] text-subtle">No tools matching “{search}”.</div>
+											<div className="py-10 text-center text-meta text-subtle">No tools matching “{search}”.</div>
 										)}
 									</div>
 								) : (
 									<div className="flex h-full flex-col items-center justify-center gap-1.5 px-6 text-center">
-										<div className="text-[13px] font-medium text-ink">No tool definitions</div>
-										<div className="max-w-[380px] text-[12px] text-subtle">
+										<div className="text-ui font-medium text-ink">No tool definitions</div>
+										<div className="max-w-[380px] text-meta text-subtle">
 											{usedLocalFallback
 												? "No tool definitions were found in loaded thread entries."
 												: activeData?.source === "snapshot"
@@ -1454,7 +1455,7 @@ export function ContextDetailsDialog({
 							) : activeData?.items && activeData.items.entries.length > 0 ? (
 								<div className="space-y-2">
 									{activeData.items.truncated && (
-										<div className="rounded-[6px] bg-soft px-3 py-1.5 text-[11px] text-muted">
+										<div className="rounded-sm bg-soft px-3 py-1.5 text-meta text-muted">
 											Showing {activeData.items.entries.length} of {activeData.items.totalCount} items (large entries truncated to fit frame budget).
 										</div>
 									)}
@@ -1483,7 +1484,7 @@ export function ContextDetailsDialog({
 													? `Call (${title}):\n${callText}\n\nResponse:\n${respText}`
 													: item.text;
 											return (
-												<div key={key} className="overflow-hidden rounded-[8px] border border-line bg-float" data-ctx-item={String(item.index)}>
+												<div key={key} className="overflow-hidden rounded-sm border border-line bg-float" data-ctx-item={String(item.index)}>
 													<div
 														role="button"
 														tabIndex={0}
@@ -1498,22 +1499,22 @@ export function ContextDetailsDialog({
 														className="flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left transition-colors hover:bg-hover/60"
 													>
 														{isOpen ? (
-															<ChevronDown size={13} {...ICON} className="shrink-0 text-subtle" />
+															<ChevronDown {...uiIcon(14)} className="shrink-0 text-subtle" />
 														) : (
-															<ChevronRight size={13} {...ICON} className="shrink-0 text-subtle" />
+															<ChevronRight {...uiIcon(14)} className="shrink-0 text-subtle" />
 														)}
-														<span className="shrink-0 font-mono text-[11px] text-subtle tnum">#{item.index}</span>
-														<span className={cx("shrink-0 text-[12px] font-medium text-ink", isToolTab && "font-mono")}>{title}</span>
+														<span className="shrink-0 font-mono text-meta text-subtle tnum">#{item.index}</span>
+														<span className={cx("shrink-0 text-meta font-medium text-ink", isToolTab && "font-mono")}>{title}</span>
 														{hasError && (
-															<span className="shrink-0 rounded-[4px] bg-red-soft px-1.5 py-0.5 text-[11px] font-medium text-red">error</span>
+															<span className="shrink-0 rounded-xs bg-red-soft px-1.5 py-0.5 text-meta font-medium text-red">error</span>
 														)}
 														{item.toolCallId && (
-															<span className="hidden max-w-[140px] shrink-0 truncate font-mono text-[11px] text-subtle sm:inline">{item.toolCallId}</span>
+															<span className="hidden max-w-[140px] shrink-0 truncate font-mono text-meta text-subtle sm:inline">{item.toolCallId}</span>
 														)}
-														{!isOpen && previewLine && <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-subtle">{previewLine}</span>}
+														{!isOpen && previewLine && <span className="min-w-0 flex-1 truncate font-mono text-meta text-subtle">{previewLine}</span>}
 														{isOpen && <span className="min-w-0 flex-1" />}
 														{isToolTab ? (
-															<span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-[11px] tnum">
+															<span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-meta tnum">
 																{callTokens !== undefined && (
 																	<span className={category === "toolCalls" ? "font-medium text-ink" : "text-subtle"}>
 																		in {fmtTok(callTokens)}
@@ -1529,7 +1530,7 @@ export function ContextDetailsDialog({
 																)}
 															</span>
 														) : (
-															<span className="shrink-0 font-mono text-[11px] text-muted tnum">{fmtTok(item.tokens)}</span>
+															<span className="shrink-0 font-mono text-meta text-muted tnum">{fmtTok(item.tokens)}</span>
 														)}
 														<CopyIconButton text={copyPayload} label={`Copy item ${item.index}`} compact />
 													</div>
@@ -1539,11 +1540,11 @@ export function ContextDetailsDialog({
 																{/* Call / Arguments section */}
 																<div className="px-3.5 py-2.5" data-ctx-tool-call-part="">
 																	<div className="mb-1.5 flex items-center justify-between gap-2">
-																		<span className="inline-flex items-center gap-1.5 text-[11px] font-medium tracking-[0.02em] text-subtle uppercase">
+																		<span className="inline-flex items-center gap-1.5 text-meta font-medium text-subtle">
 																			<span className="inline-block h-2 w-[2.5px] rounded-full" style={{ background: "var(--color-hud-agent)" }} />
 																			<span>Call arguments</span>
 																			{callTokens !== undefined && (
-																				<span className="font-mono font-normal normal-case text-muted tnum">{fmtTok(callTokens)}</span>
+																				<span className="font-mono font-normal text-muted tnum">{fmtTok(callTokens)}</span>
 																			)}
 																		</span>
 																		{callText && <CopyIconButton text={callText} label="Copy call arguments" compact />}
@@ -1552,27 +1553,27 @@ export function ContextDetailsDialog({
 																		<>
 																			<ExpandableContent text={callText} mode="json" />
 																			{callTruncated && callChars !== undefined && (
-																				<div className="mt-1.5 text-[11px] text-subtle">
+																				<div className="mt-1.5 text-meta text-subtle">
 																					Truncated ({callChars.toLocaleString("en-US")} chars total).
 																				</div>
 																			)}
 																		</>
 																	) : (
-																		<div className="text-[12px] text-subtle italic">Matching tool call not in active context window.</div>
+																		<div className="text-meta text-subtle italic">Matching tool call not in active context window.</div>
 																	)}
 																</div>
 
 																{/* Response / Output section */}
 																<div className="px-3.5 py-2.5" data-ctx-tool-result-part="">
 																	<div className="mb-1.5 flex items-center justify-between gap-2">
-																		<span className="inline-flex items-center gap-1.5 text-[11px] font-medium tracking-[0.02em] text-subtle uppercase">
+																		<span className="inline-flex items-center gap-1.5 text-meta font-medium text-subtle">
 																			<span className="inline-block h-2 w-[2.5px] rounded-full" style={{ background: "var(--color-green)" }} />
 																			<span>Tool response</span>
 																			{hasError && (
-																				<span className="rounded-[4px] bg-red-soft px-1.5 py-0.5 font-sans text-[11px] font-medium normal-case text-red">error</span>
+																				<span className="rounded-xs bg-red-soft px-1.5 py-0.5 font-sans text-meta font-medium text-red">error</span>
 																			)}
 																			{respTokens !== undefined && (
-																				<span className="font-mono font-normal normal-case text-muted tnum">{fmtTok(respTokens)}</span>
+																				<span className="font-mono font-normal text-muted tnum">{fmtTok(respTokens)}</span>
 																			)}
 																		</span>
 																		{respText && <CopyIconButton text={respText} label="Copy tool response" compact />}
@@ -1581,13 +1582,13 @@ export function ContextDetailsDialog({
 																		<>
 																			<ExpandableContent text={respText} mode={activeRenderMode === "rendered" ? "markdown" : "raw"} />
 																			{respTruncated && respChars !== undefined && (
-																				<div className="mt-1.5 text-[11px] text-subtle">
+																				<div className="mt-1.5 text-meta text-subtle">
 																					Truncated ({respChars.toLocaleString("en-US")} chars total).
 																				</div>
 																			)}
 																		</>
 																	) : (
-																		<div className="text-[12px] text-subtle italic">No tool response recorded in context yet.</div>
+																		<div className="text-meta text-subtle italic">No tool response recorded in context yet.</div>
 																	)}
 																</div>
 															</div>
@@ -1595,7 +1596,7 @@ export function ContextDetailsDialog({
 															<div className="border-t border-line bg-page/60 px-3.5 py-2.5">
 																<ExpandableContent text={item.text} mode={activeRenderMode === "raw" ? "raw" : "markdown"} />
 																{item.truncated && (
-																	<div className="mt-1.5 text-[11px] text-subtle">
+																	<div className="mt-1.5 text-meta text-subtle">
 																		Truncated ({item.chars.toLocaleString("en-US")} chars total).
 																	</div>
 																)}
@@ -1606,13 +1607,13 @@ export function ContextDetailsDialog({
 											);
 										})
 									) : (
-										<div className="py-10 text-center text-[12px] text-subtle">No items matching “{search}”.</div>
+										<div className="py-10 text-center text-meta text-subtle">No items matching “{search}”.</div>
 									)}
 								</div>
 							) : (
 								<div className="flex h-full flex-col items-center justify-center gap-1.5 px-6 text-center">
-									<div className="text-[13px] font-medium text-ink">No {currentMeta.label.toLowerCase()} in active context</div>
-									<div className="max-w-[360px] text-[12px] text-subtle">
+									<div className="text-ui font-medium text-ink">No {currentMeta.label.toLowerCase()} in active context</div>
+									<div className="max-w-[360px] text-meta text-subtle">
 										There are currently no {currentMeta.label.toLowerCase()} blocks in the active context window.
 									</div>
 								</div>

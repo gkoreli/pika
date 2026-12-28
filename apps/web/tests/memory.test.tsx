@@ -226,6 +226,7 @@ describe("Memory page", () => {
 		expectTier(await articleOf("Default pinned note", region), "pinned");
 		const archival = await articleOf("Long-tail archival note", region);
 		expectTier(archival, "archival");
+		expect(archival.querySelector("[class*='yellow']")).toBeNull();
 		const [r1, r2] = await openRevisions(archival, 2);
 		expectTier(r1, "pinned");
 		expectTier(r2, "archival");

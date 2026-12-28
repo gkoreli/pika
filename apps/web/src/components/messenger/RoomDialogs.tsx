@@ -5,7 +5,7 @@ import { useApi } from "../../lib/api";
 import { deviceLabel } from "../../lib/devices";
 import { RELAY_ROOMS_KEY, relayName, relayRoomKey, relayTitle, sessionLabel } from "../../lib/relay";
 import type { OnlineSession, RelayRoom } from "../../lib/types";
-import { UI_ICON_STROKE } from "../icons";
+import { uiIcon } from "../icons";
 import { useSigningOut } from "../Layout";
 import { cx } from "../ui";
 import { AlertDialog, AlertDialogClose, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogTitle } from "../ui-shadcn/alert-dialog";
@@ -15,8 +15,6 @@ import { Input } from "../ui-shadcn/input";
 import { formatError, ROOM_NAME_RE, STATE_WORD } from "./helpers";
 import { SessionName, StateDot } from "./primitives";
 import type { PeerState } from "./types";
-
-const ICON = { strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true, "aria-hidden": true as const };
 
 export function NewRoomDialog({
 	initialName,
@@ -126,7 +124,7 @@ export function NewRoomDialog({
 					}}
 				>
 					<div>
-						<label htmlFor={roomNameId} className="mb-1 block text-[12px] font-medium text-ink">
+						<label htmlFor={roomNameId} className="mb-1 block text-meta font-medium text-ink">
 							Room name
 						</label>
 						<Input
@@ -144,7 +142,7 @@ export function NewRoomDialog({
 					</div>
 
 					<div>
-						<label htmlFor={roomTopicId} className="mb-1 block text-[12px] font-medium text-ink">
+						<label htmlFor={roomTopicId} className="mb-1 block text-meta font-medium text-ink">
 							Topic (optional)
 						</label>
 						<Input
@@ -157,24 +155,24 @@ export function NewRoomDialog({
 					</div>
 
 					<fieldset className="min-w-0">
-						<legend className="mb-1 text-[12px] font-medium text-ink">Initial members (optional)</legend>
+						<legend className="mb-1 text-meta font-medium text-ink">Initial members (optional)</legend>
 						{(sessions.length > 0 || (recentQuery.data?.items.length ?? 0) > 0) && (
 							<div className="relative flex items-center">
-								<Search size={13} {...ICON} className="pointer-events-none absolute left-2.5 text-subtle" />
+								<Search {...uiIcon(14)} className="pointer-events-none absolute left-2.5 text-subtle" />
 								<Input
 									type="search"
 									value={filter}
 									onChange={(e) => setFilter(e.target.value)}
 									placeholder="Filter sessions"
 									aria-label="Filter sessions for room"
-									className="pl-7 text-[12px]"
+									className="pl-7 text-meta"
 								/>
 							</div>
 						)}
 						{recentQuery.isError && (
 							<div
 								role="alert"
-								className="mt-1.5 flex items-center justify-between gap-2 rounded-[6px] bg-red-soft px-2.5 py-1.5 text-[12px] text-red"
+								className="mt-1.5 flex items-center justify-between gap-2 rounded-sm bg-red-soft px-2.5 py-1.5 text-meta text-red"
 							>
 								<span className="min-w-0 flex-1">Couldn’t load recent sessions: {formatError(recentQuery.error)}</span>
 								<button
@@ -187,14 +185,14 @@ export function NewRoomDialog({
 							</div>
 						)}
 						{candidates.length === 0 ? (
-							<p className="mt-2 text-[12px] text-subtle">
+							<p className="mt-2 text-meta text-subtle">
 								{filter.trim() ? `No sessions matching “${filter.trim()}”.` : "No online or recent sessions available yet."}
 							</p>
 						) : (
-							<ul className="mt-2 max-h-44 space-y-0.5 overflow-y-auto rounded-[6px] border border-line bg-soft/45 p-1">
+							<ul className="mt-2 max-h-44 space-y-0.5 overflow-y-auto rounded-sm border border-line bg-soft/45 p-1">
 								{candidates.map((s) => (
 									<li key={s.id}>
-										<label className="flex cursor-pointer items-center gap-2 rounded-[6px] px-2 py-1.5 text-[13px] transition-colors duration-[100ms] hover:bg-hover">
+										<label className="flex cursor-pointer items-center gap-2 rounded-sm px-2 py-1.5 text-ui transition-colors duration-[100ms] hover:bg-hover max-sm:min-h-11">
 											<input
 												type="checkbox"
 												checked={members.has(s.id)}
@@ -211,7 +209,7 @@ export function NewRoomDialog({
 											<span className={cx("min-w-0 truncate font-medium text-ink", !s.named && "mono")}>
 												<SessionName label={s.label} title={s.title} />
 											</span>
-											<span className="ml-auto shrink-0 text-[11px] text-subtle">{s.project}</span>
+											<span className="ml-auto shrink-0 text-meta text-subtle">{s.project}</span>
 										</label>
 									</li>
 								))}
@@ -220,7 +218,7 @@ export function NewRoomDialog({
 					</fieldset>
 
 					{formError && (
-						<p role="alert" className="text-[12px] text-red">
+						<p role="alert" className="text-meta text-red">
 							{formError}
 						</p>
 					)}
@@ -310,21 +308,21 @@ export function MessageSessionDialog({
 					type="button"
 					onClick={() => onSelectSession(c.id)}
 					data-imessage-pick-session={c.id}
-					className="flex w-full items-center gap-2 rounded-[6px] px-2 py-1.5 text-left transition-colors duration-[100ms] hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent"
+					className="flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left transition-colors duration-[100ms] hover:bg-hover focus-visible:outline-2 focus-visible:outline-blue-glyph max-sm:min-h-11"
 				>
 					<StateDot state={c.state} />
 					<span className="min-w-0 flex-1">
-						<span className={cx("block truncate text-[13px] font-medium text-ink", !c.named && "mono")}>
+						<span className={cx("block truncate text-ui font-medium text-ink", !c.named && "mono")}>
 							<SessionName label={c.label} title={c.title} />
 						</span>
 						{meta && (
-							<span className="block truncate text-[11px] text-subtle">
+							<span className="block truncate text-meta text-subtle">
 								<span className="sr-only">{STATE_WORD[c.state]} · </span>
 								{meta}
 							</span>
 						)}
 					</span>
-					<span className="shrink-0 text-[11px] text-subtle">{STATE_WORD[c.state]}</span>
+					<span className="shrink-0 text-meta text-subtle">{STATE_WORD[c.state]}</span>
 				</button>
 			</li>
 		);
@@ -340,7 +338,7 @@ export function MessageSessionDialog({
 
 				<div className="mt-4 space-y-3">
 					<div className="relative flex items-center">
-						<Search size={13} {...ICON} className="pointer-events-none absolute left-2.5 text-subtle" />
+						<Search {...uiIcon(14)} className="pointer-events-none absolute left-2.5 text-subtle" />
 						<Input
 							ref={filterRef}
 							type="search"
@@ -352,22 +350,22 @@ export function MessageSessionDialog({
 						/>
 					</div>
 
-					<div className="max-h-60 space-y-2 overflow-y-auto rounded-[6px] border border-line bg-soft/45 p-1.5">
+					<div className="max-h-60 space-y-2 overflow-y-auto rounded-sm border border-line bg-soft/45 p-1.5">
 						{candidates.length === 0 ? (
-							<p className="px-2 py-4 text-center text-[12px] text-subtle">
+							<p className="px-2 py-4 text-center text-meta text-subtle">
 								{filter.trim() ? `No sessions matching “${filter.trim()}”.` : "No online or recent sessions yet."}
 							</p>
 						) : (
 							<>
 								{onlineCandidates.length > 0 && (
 									<div>
-										<div className="px-2 py-1 text-[11px] font-medium text-subtle">Online</div>
+										<div className="px-2 py-1 text-meta font-medium text-subtle">Online</div>
 										<ul className="space-y-0.5">{onlineCandidates.map(renderRow)}</ul>
 									</div>
 								)}
 								{offlineCandidates.length > 0 && (
 									<div>
-										<div className="px-2 py-1 text-[11px] font-medium text-subtle">Recent</div>
+										<div className="px-2 py-1 text-meta font-medium text-subtle">Recent</div>
 										<ul className="space-y-0.5">{offlineCandidates.map(renderRow)}</ul>
 									</div>
 								)}
@@ -389,7 +387,7 @@ export function MessageSessionDialog({
 							onChange={(e) => setCustomSessionId(e.target.value)}
 							placeholder="Or paste a session ID…"
 							aria-label="Session ID to message"
-							className="mono flex-1 text-[12px] placeholder:font-sans"
+							className="mono flex-1 text-meta placeholder:font-sans"
 						/>
 						<Button type="submit" variant="outline" disabled={!customSessionId.trim()}>
 							Open
@@ -440,7 +438,7 @@ export function DeleteRoomDialog({
 					are not stopped.
 				</AlertDialogDescription>
 				{error && (
-					<p role="alert" data-imessage-delete-error="" className="mt-3 text-[12px] text-red">
+					<p role="alert" data-imessage-delete-error="" className="mt-3 text-meta text-red">
 						{error}
 					</p>
 				)}

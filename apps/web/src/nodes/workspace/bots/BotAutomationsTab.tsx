@@ -2,7 +2,8 @@ import { useForm, useSelector } from "@tanstack/react-form";
 import { Check, ChevronDown, ChevronRight, Copy, Pencil, Play, Plus, RefreshCw, RotateCcw, Trash2, Undo2, Webhook, X } from "lucide-react";
 import { useEffect, useId, useMemo, useState } from "react";
 import * as v from "valibot";
-import { UI_ICON_STROKE } from "../../../components/icons";
+import { PlainTextarea } from "../../../components/PlainField";
+import { uiIcon } from "../../../components/icons";
 import { cx } from "../../../components/ui";
 import { Button } from "../../../components/ui-shadcn/button";
 import { FormField, firstFieldError } from "../../../components/ui-shadcn/form-field";
@@ -43,7 +44,6 @@ import {
 	type WebhookDeliveriesMap,
 } from "./types";
 
-const ICON = { strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true, "aria-hidden": true as const };
 
 type ScheduleTriggerKind = Extract<BotTriggerKind, "cron" | "interval" | "once">;
 
@@ -578,9 +578,9 @@ export function BotAutomationsTab({
 		<div className="min-h-0 flex-1 overflow-y-auto px-6 py-5" data-bot-automations-tab="">
 			<div className="mx-auto max-w-[820px] space-y-7">
 				{actionError && (
-					<div role="alert" className="flex items-center justify-between gap-2 rounded-[6px] bg-red-soft px-3 py-2 text-[12px] text-red">
+					<div role="alert" className="flex items-center justify-between gap-2 rounded-sm bg-red-soft px-3 py-2 text-meta text-red">
 						<span>{actionError}</span>
-						<button type="button" onClick={() => setActionError(null)} className="text-[12px] underline">
+						<button type="button" onClick={() => setActionError(null)} className="text-ui underline">
 							Dismiss
 						</button>
 					</div>
@@ -590,11 +590,11 @@ export function BotAutomationsTab({
 				<section aria-label="Schedules" data-bot-schedules-section="">
 					<div className="flex items-center justify-between gap-2 pb-2.5">
 						<div className="flex items-center gap-2">
-							<h2 className="text-[14px] font-semibold tracking-[-0.01em] text-ink">Schedules</h2>
-							<span className="text-[12px] text-subtle tnum">{automations.length}</span>
+							<h2 className="text-ui font-semibold text-ink">Schedules</h2>
+							<span className="text-meta text-subtle tnum">{automations.length}</span>
 						</div>
 						<Button type="button" variant="outline" size="sm" onClick={openCreateAuto} data-add-automation="">
-							<Plus size={12} {...ICON} />
+							<Plus {...uiIcon(14)} />
 							<span>Add schedule</span>
 						</Button>
 					</div>
@@ -606,18 +606,18 @@ export function BotAutomationsTab({
 								event.preventDefault();
 								void scheduleForm.handleSubmit();
 							}}
-							className="mb-3 space-y-3 rounded-[6px] border border-line-strong bg-soft p-3.5"
+							className="mb-3 space-y-3 rounded-sm border border-line-strong bg-soft p-3.5"
 							data-automation-form=""
 						>
 							<div className="flex items-center justify-between">
-								<h3 className="text-[13px] font-semibold text-ink">{editingAutoId ? "Edit schedule" : "New schedule"}</h3>
+								<h3 className="text-ui font-semibold text-ink">{editingAutoId ? "Edit schedule" : "New schedule"}</h3>
 								<button
 									type="button"
 									aria-label="Close schedule form"
 									onClick={closeAutoForm}
-									className="flex size-6 items-center justify-center rounded-[4px] text-muted hover:bg-hover hover:text-ink"
+									className="flex size-6 items-center justify-center rounded-xs text-muted hover:bg-hover hover:text-ink"
 								>
-									<X size={13} {...ICON} />
+									<X {...uiIcon(14)} />
 								</button>
 							</div>
 
@@ -634,7 +634,7 @@ export function BotAutomationsTab({
 													onChange={(event) => field.handleChange(event.target.value)}
 													placeholder="Morning CI triage"
 													aria-invalid={Boolean(err) || undefined}
-													className="rounded-[6px] font-sans text-[13px]"
+													className="rounded-sm font-sans text-ui"
 													data-automation-name=""
 												/>
 											</FormField>
@@ -674,7 +674,7 @@ export function BotAutomationsTab({
 													onBlur={field.handleBlur}
 													onChange={(event) => field.handleChange(event.target.value)}
 													placeholder={activeTriggerMeta.placeholder}
-													className="rounded-[6px]"
+													className="rounded-sm"
 													data-automation-spec=""
 												/>
 											</FormField>
@@ -688,7 +688,7 @@ export function BotAutomationsTab({
 									const err = firstFieldError(field.state.meta.errors);
 									return (
 										<FormField label="Prompt" htmlFor={autoPromptId} error={err}>
-											<textarea
+											<PlainTextarea
 												id={autoPromptId}
 												rows={3}
 												value={field.state.value}
@@ -696,7 +696,7 @@ export function BotAutomationsTab({
 												onChange={(event) => field.handleChange(event.target.value)}
 												placeholder="Check overnight test failures and open a Needs you proposal if any regression is reproducible."
 												aria-invalid={Boolean(err) || undefined}
-												className="w-full resize-y rounded-[6px] border border-line-strong bg-raised px-2.5 py-2 text-[13px] leading-[1.5] text-ink outline-none placeholder:text-subtle focus:border-accent aria-invalid:border-red-glyph"
+												className="w-full resize-y rounded-sm border border-line-strong bg-raised px-2.5 py-2 text-ui text-ink outline-none placeholder:text-subtle focus:border-blue-glyph aria-invalid:border-red-glyph"
 												data-automation-prompt=""
 											/>
 										</FormField>
@@ -713,7 +713,7 @@ export function BotAutomationsTab({
 												onBlur={field.handleBlur}
 												onChange={(event) => field.handleChange(event.target.value)}
 												placeholder="UTC"
-												className="rounded-[6px]"
+												className="rounded-sm"
 												data-automation-timezone=""
 											/>
 										</FormField>
@@ -755,7 +755,7 @@ export function BotAutomationsTab({
 													onBlur={field.handleBlur}
 													onChange={(event) => field.handleChange(event.target.value)}
 													aria-invalid={Boolean(err) || undefined}
-													className="rounded-[6px] tnum"
+													className="rounded-sm tnum"
 													data-automation-max-turns=""
 												/>
 											</FormField>
@@ -776,7 +776,7 @@ export function BotAutomationsTab({
 					)}
 
 					{automations.length === 0 ? (
-						<p className="border-t border-line py-4 text-[13px] text-subtle" data-bot-automations-empty="">
+						<p className="border-t border-line py-4 text-talk text-subtle" data-bot-automations-empty="">
 							No scheduled automations yet.
 						</p>
 					) : (
@@ -786,27 +786,27 @@ export function BotAutomationsTab({
 									<div className="flex items-start justify-between gap-3">
 										<div className="min-w-0 flex-1 space-y-1">
 											<div className="flex flex-wrap items-center gap-2">
-												<span className={cx("text-[13px] font-medium", auto.enabled ? "text-ink" : "text-muted")}>
+												<span className={cx("text-ui font-medium", auto.enabled ? "text-ink" : "text-muted")}>
 													{sanitize(auto.name)}
 												</span>
-												<span className="rounded-[4px] bg-soft px-1.5 py-0.5 text-[11px] text-muted">
+												<span className="rounded-xs bg-soft px-1.5 py-0.5 text-meta text-muted">
 													{BOT_TRIGGER_LABELS[auto.triggerKind]}
 												</span>
 												{auto.scheduleSpec && (
-													<code className="rounded-[4px] bg-code px-1.5 py-0.5 font-mono text-[11px] text-ink">
+													<code className="rounded-xs bg-code px-1.5 py-0.5 font-mono text-meta text-ink">
 														{sanitize(auto.scheduleSpec)}
 													</code>
 												)}
-												{auto.timezone && <span className="text-[11px] text-subtle">{sanitize(auto.timezone)}</span>}
+												{auto.timezone && <span className="text-meta text-subtle">{sanitize(auto.timezone)}</span>}
 												{auto.permissionMode && (
-													<span className="rounded-[4px] bg-soft px-1.5 py-0.5 text-[11px] text-muted">
+													<span className="rounded-xs bg-soft px-1.5 py-0.5 text-meta text-muted">
 														{BOT_PERMISSION_LABEL[auto.permissionMode]}
 													</span>
 												)}
-												{!auto.enabled && <span className="text-[11px] text-subtle">Paused</span>}
+												{!auto.enabled && <span className="text-meta text-subtle">Paused</span>}
 											</div>
-											<p className="line-clamp-2 text-[12px] leading-[1.45] text-muted">{sanitize(auto.prompt)}</p>
-											<div className="flex flex-wrap items-center gap-2 text-[11px] text-subtle tnum">
+											<p className="line-clamp-2 text-talk text-muted">{sanitize(auto.prompt)}</p>
+											<div className="flex flex-wrap items-center gap-2 text-meta text-subtle tnum">
 												{auto.lastStatus && (
 													<span className="inline-flex items-center gap-1">
 														<span className={cx("size-1.5 rounded-full", runStatusDotClass(auto.lastStatus))} aria-hidden="true" />
@@ -828,7 +828,7 @@ export function BotAutomationsTab({
 												data-automation-run={auto.id}
 												title={hostCanRpc ? "Run now on host machine" : "Host machine offline or lacks bot capability"}
 											>
-												<Play size={11} {...ICON} />
+												<Play {...uiIcon(14)} />
 												<span>{runningAutoId === auto.id ? "Running…" : "Run now"}</span>
 											</Button>
 											<Switch
@@ -841,19 +841,19 @@ export function BotAutomationsTab({
 												type="button"
 												aria-label={`Edit ${auto.name}`}
 												onClick={() => openEditAuto(auto)}
-												className="flex size-7 items-center justify-center rounded-[6px] text-muted transition-colors hover:bg-hover hover:text-ink"
+												className="flex size-7 items-center justify-center rounded-sm text-muted transition-colors hover:bg-hover hover:text-ink"
 												data-automation-edit={auto.id}
 											>
-												<Pencil size={13} {...ICON} />
+												<Pencil {...uiIcon(14)} />
 											</button>
 											<button
 												type="button"
 												aria-label={`Delete ${auto.name}`}
 												onClick={() => void onDeleteAutomation(auto.id).catch((failure) => setActionError(errorText(failure)))}
-												className="flex size-7 items-center justify-center rounded-[6px] text-muted transition-colors hover:bg-red-soft hover:text-red"
+												className="flex size-7 items-center justify-center rounded-sm text-muted transition-colors hover:bg-red-soft hover:text-red"
 												data-automation-delete={auto.id}
 											>
-												<Trash2 size={13} {...ICON} />
+												<Trash2 {...uiIcon(14)} />
 											</button>
 										</div>
 									</div>
@@ -867,8 +867,8 @@ export function BotAutomationsTab({
 				<section aria-label="Signed webhooks" data-bot-webhooks-section="">
 					<div className="flex items-center justify-between gap-2 pb-2.5">
 						<div className="flex items-center gap-2">
-							<h2 className="text-[14px] font-semibold tracking-[-0.01em] text-ink">Signed webhooks</h2>
-							<span className="text-[12px] text-subtle tnum">{webhooks.length}</span>
+							<h2 className="text-ui font-semibold text-ink">Signed webhooks</h2>
+							<span className="text-meta text-subtle tnum">{webhooks.length}</span>
 						</div>
 						<Button
 							type="button"
@@ -884,7 +884,7 @@ export function BotAutomationsTab({
 							}}
 							data-add-webhook=""
 						>
-							<Plus size={12} {...ICON} />
+							<Plus {...uiIcon(14)} />
 							<span>Add webhook</span>
 						</Button>
 					</div>
@@ -892,17 +892,17 @@ export function BotAutomationsTab({
 					{revealedSecret && (
 						<div
 							role="status"
-							className="mb-3 space-y-2 rounded-[6px] border border-line-strong bg-soft p-3.5"
+							className="mb-3 space-y-2 rounded-sm border border-line-strong bg-soft p-3.5"
 							data-webhook-secret-reveal=""
 						>
 							<div className="flex items-start justify-between gap-2">
 								<div className="space-y-0.5">
-									<div className="text-[13px] font-semibold text-ink">
+									<div className="text-ui font-semibold text-ink">
 										{revealedSecret.rotated
 											? `New secret for ${revealedSecret.webhookName}`
 											: `Signing secret for ${revealedSecret.webhookName}`}
 									</div>
-									<p className="text-[12px] text-yellow">
+									<p className="text-talk text-yellow">
 										Shown once — copy and save this HMAC-SHA256 signing secret now. It cannot be viewed again.
 									</p>
 								</div>
@@ -910,14 +910,14 @@ export function BotAutomationsTab({
 									type="button"
 									aria-label="Dismiss signing secret"
 									onClick={() => setRevealedSecret(null)}
-									className="flex size-6 items-center justify-center rounded-[4px] text-muted hover:bg-hover hover:text-ink"
+									className="flex size-6 items-center justify-center rounded-xs text-muted hover:bg-hover hover:text-ink"
 								>
-									<X size={13} {...ICON} />
+									<X {...uiIcon(14)} />
 								</button>
 							</div>
 							<div className="flex items-center gap-2">
 								<code
-									className="min-w-0 flex-1 overflow-x-auto rounded-[6px] border border-line-strong bg-raised px-2.5 py-1.5 font-mono text-[12px] text-ink select-all"
+									className="min-w-0 flex-1 overflow-x-auto rounded-sm border border-line-strong bg-raised px-2.5 py-1.5 font-mono text-meta text-ink select-all"
 									data-webhook-secret-value=""
 								>
 									{revealedSecret.secret}
@@ -929,7 +929,7 @@ export function BotAutomationsTab({
 									onClick={() => void secretCopy.copy(revealedSecret.secret)}
 									data-webhook-secret-copy=""
 								>
-									{secretCopy.copied ? <Check size={12} {...ICON} /> : <Copy size={12} {...ICON} />}
+									{secretCopy.copied ? <Check {...uiIcon(14)} /> : <Copy {...uiIcon(14)} />}
 									<span>{secretCopy.copied ? "Copied" : "Copy secret"}</span>
 								</Button>
 							</div>
@@ -943,18 +943,18 @@ export function BotAutomationsTab({
 								event.preventDefault();
 								void webhookForm.handleSubmit();
 							}}
-							className="mb-3 space-y-3 rounded-[6px] border border-line-strong bg-soft p-3.5"
+							className="mb-3 space-y-3 rounded-sm border border-line-strong bg-soft p-3.5"
 							data-webhook-form=""
 						>
 							<div className="flex items-center justify-between">
-								<h3 className="text-[13px] font-semibold text-ink">New signed webhook</h3>
+								<h3 className="text-ui font-semibold text-ink">New signed webhook</h3>
 								<button
 									type="button"
 									aria-label="Close webhook form"
 									onClick={closeHookForm}
-									className="flex size-6 items-center justify-center rounded-[4px] text-muted hover:bg-hover hover:text-ink"
+									className="flex size-6 items-center justify-center rounded-xs text-muted hover:bg-hover hover:text-ink"
 								>
-									<X size={13} {...ICON} />
+									<X {...uiIcon(14)} />
 								</button>
 							</div>
 
@@ -971,7 +971,7 @@ export function BotAutomationsTab({
 													onChange={(event) => field.handleChange(event.target.value)}
 													placeholder="GitHub CI"
 													aria-invalid={Boolean(err) || undefined}
-													className="rounded-[6px] font-sans text-[13px]"
+													className="rounded-sm font-sans text-ui"
 													data-webhook-name=""
 												/>
 											</FormField>
@@ -1036,7 +1036,7 @@ export function BotAutomationsTab({
 												onBlur={field.handleBlur}
 												onChange={(event) => field.handleChange(event.target.value)}
 												placeholder="workflow_run, pull_request"
-												className="rounded-[6px]"
+												className="rounded-sm"
 												data-webhook-filter-events=""
 											/>
 										</FormField>
@@ -1050,7 +1050,7 @@ export function BotAutomationsTab({
 												onBlur={field.handleBlur}
 												onChange={(event) => field.handleChange(event.target.value)}
 												placeholder="completed, opened"
-												className="rounded-[6px]"
+												className="rounded-sm"
 												data-webhook-filter-actions=""
 											/>
 										</FormField>
@@ -1064,7 +1064,7 @@ export function BotAutomationsTab({
 												onBlur={field.handleBlur}
 												onChange={(event) => field.handleChange(event.target.value)}
 												placeholder="org/repo"
-												className="rounded-[6px]"
+												className="rounded-sm"
 												data-webhook-filter-repos=""
 											/>
 										</FormField>
@@ -1084,7 +1084,7 @@ export function BotAutomationsTab({
 					)}
 
 					{webhooks.length === 0 ? (
-						<p className="border-t border-line py-4 text-[13px] text-subtle" data-bot-webhooks-empty="">
+						<p className="border-t border-line py-4 text-talk text-subtle" data-bot-webhooks-empty="">
 							No signed webhooks configured. Accepted deliveries buffer up to 7 days when the host machine is offline.
 						</p>
 					) : (
@@ -1098,33 +1098,33 @@ export function BotAutomationsTab({
 										<div className="flex items-start justify-between gap-3">
 											<div className="min-w-0 flex-1 space-y-1.5">
 												<div className="flex flex-wrap items-center gap-2">
-													<Webhook size={13} {...ICON} className="shrink-0 text-muted" />
-													<span className="text-[13px] font-medium text-ink">{sanitize(hook.name)}</span>
-													<span className="rounded-[4px] bg-soft px-1.5 py-0.5 text-[11px] text-muted">
+													<Webhook {...uiIcon(14)} className="shrink-0 text-muted" />
+													<span className="text-ui font-medium text-ink">{sanitize(hook.name)}</span>
+													<span className="rounded-xs bg-soft px-1.5 py-0.5 text-meta text-muted">
 														{hook.provider === "github" ? "GitHub" : "Generic"}
 													</span>
 													{hook.secretPreview && (
-														<span className="font-mono text-[11px] text-subtle" data-webhook-secret-preview={hook.id}>
+														<span className="font-mono text-meta text-subtle" data-webhook-secret-preview={hook.id}>
 															{sanitize(hook.secretPreview)}
 														</span>
 													)}
 													{hook.lastDeliveryAt && (
-														<span className="text-[11px] text-subtle tnum">Last delivery {formatTimeAgo(hook.lastDeliveryAt, now)}</span>
+														<span className="text-meta text-subtle tnum">Last delivery {formatTimeAgo(hook.lastDeliveryAt, now)}</span>
 													)}
 												</div>
 
 												{hook.ingestUrl && (
-													<div className="flex items-center gap-1.5">
-														<code className="max-w-[440px] truncate rounded-[4px] bg-code px-1.5 py-0.5 font-mono text-[11px] text-ink">
+													<div className="flex flex-wrap items-center gap-x-0.5">
+														<code className="max-w-full truncate rounded-xs bg-code px-1.5 py-0.5 font-mono text-meta text-ink">
 															{sanitize(hook.ingestUrl)}
 														</code>
 														<button
 															type="button"
 															onClick={() => void handleCopyIngestUrl(hook)}
-															className="inline-flex h-6 items-center gap-1 rounded-[4px] px-1.5 text-[11px] text-muted hover:bg-hover hover:text-ink"
+															className="inline-flex h-6 shrink-0 items-center gap-1 rounded-xs px-1.5 text-meta whitespace-nowrap text-muted hover:bg-hover hover:text-ink"
 															data-webhook-copy-url={hook.id}
 														>
-															{copiedUrlId === hook.id ? <Check size={11} {...ICON} /> : <Copy size={11} {...ICON} />}
+															{copiedUrlId === hook.id ? <Check {...uiIcon(14)} /> : <Copy {...uiIcon(14)} />}
 															<span>{copiedUrlId === hook.id ? "Copied" : "Copy URL"}</span>
 														</button>
 													</div>
@@ -1135,10 +1135,10 @@ export function BotAutomationsTab({
 												<button
 													type="button"
 													onClick={() => void handleToggleDeliveries(hook.id)}
-													className="inline-flex h-6 items-center gap-1 rounded-[6px] px-2 text-[12px] text-muted hover:bg-hover hover:text-ink"
+													className="inline-flex h-6 items-center gap-1 rounded-sm px-2 text-ui text-muted hover:bg-hover hover:text-ink"
 													data-webhook-deliveries-toggle={hook.id}
 												>
-													{expanded ? <ChevronDown size={12} {...ICON} /> : <ChevronRight size={12} {...ICON} />}
+													{expanded ? <ChevronDown {...uiIcon(14)} /> : <ChevronRight {...uiIcon(14)} />}
 													<span>Deliveries</span>
 												</button>
 												<Button
@@ -1148,7 +1148,7 @@ export function BotAutomationsTab({
 													onClick={() => void handleRotateSecret(hook)}
 													data-webhook-rotate={hook.id}
 												>
-													<RotateCcw size={11} {...ICON} />
+													<RotateCcw {...uiIcon(14)} />
 													<span>Rotate secret</span>
 												</Button>
 												<Switch
@@ -1161,10 +1161,10 @@ export function BotAutomationsTab({
 													type="button"
 													aria-label={`Delete ${hook.name}`}
 													onClick={() => void onDeleteWebhook(hook.id).catch((failure) => setActionError(errorText(failure)))}
-													className="flex size-7 items-center justify-center rounded-[6px] text-muted transition-colors hover:bg-red-soft hover:text-red"
+													className="flex size-7 items-center justify-center rounded-sm text-muted transition-colors hover:bg-red-soft hover:text-red"
 													data-webhook-delete={hook.id}
 												>
-													<Trash2 size={13} {...ICON} />
+													<Trash2 {...uiIcon(14)} />
 												</button>
 											</div>
 										</div>
@@ -1172,41 +1172,41 @@ export function BotAutomationsTab({
 										{expanded && (
 											<div className="mt-2.5 ml-5 border-l border-line pl-3" data-webhook-deliveries={hook.id}>
 												<div className="flex items-center justify-between pb-1.5">
-													<span className="text-[11px] font-medium text-subtle">Recent deliveries</span>
+													<span className="text-meta font-medium text-subtle">Recent deliveries</span>
 													<button
 														type="button"
 														disabled={loadingLog}
 														onClick={() => void refreshDeliveries(hook.id)}
-														className="inline-flex items-center gap-1 rounded-[4px] px-1.5 py-0.5 text-[11px] text-muted hover:bg-hover hover:text-ink disabled:opacity-50"
+														className="inline-flex items-center gap-1 rounded-xs px-1.5 py-0.5 text-meta text-muted hover:bg-hover hover:text-ink disabled:opacity-50"
 													>
-														<RefreshCw size={11} {...ICON} />
+														<RefreshCw {...uiIcon(14)} />
 														<span>{loadingLog ? "Refreshing…" : "Refresh"}</span>
 													</button>
 												</div>
 												{deliveries.length === 0 ? (
-													<p className="py-2 text-[12px] text-subtle">
+													<p className="py-2 text-talk text-subtle">
 														{loadingLog ? "Loading deliveries…" : "No deliveries recorded yet."}
 													</p>
 												) : (
 													<ul className="divide-y divide-line">
 														{deliveries.map((del) => (
-															<li key={del.id} className="flex flex-wrap items-center gap-2 py-1.5 text-[12px]" data-delivery-row={del.id}>
+															<li key={del.id} className="flex flex-wrap items-center gap-2 py-1.5 text-talk" data-delivery-row={del.id}>
 																<span
 																	className={cx(
-																		"inline-flex h-5 items-center rounded-[4px] px-1.5 text-[11px] font-medium",
+																		"inline-flex h-5 items-center rounded-xs px-1.5 text-meta font-medium",
 																		deliveryStatusBadgeClass(del.status),
 																	)}
 																>
 																	{BOT_DELIVERY_STATUS_LABELS[del.status]}
 																</span>
-																<span className="font-mono text-[11px] text-ink">{sanitize(del.eventName || "event")}</span>
+																<span className="font-mono text-meta text-ink">{sanitize(del.eventName || "event")}</span>
 																{del.deliveryId && (
-																	<span className="max-w-[140px] truncate font-mono text-[11px] text-subtle">
+																	<span className="max-w-[140px] truncate font-mono text-meta text-subtle">
 																		{sanitize(del.deliveryId)}
 																	</span>
 																)}
-																<span className="ml-auto text-[11px] text-subtle tnum">{formatTimeAgo(del.receivedAt, now)}</span>
-																{del.error && <span className="w-full text-[11px] text-red">{sanitize(del.error)}</span>}
+																<span className="ml-auto text-meta text-subtle tnum">{formatTimeAgo(del.receivedAt, now)}</span>
+																{del.error && <span className="w-full text-meta text-red">{sanitize(del.error)}</span>}
 															</li>
 														))}
 													</ul>
@@ -1222,7 +1222,7 @@ export function BotAutomationsTab({
 
 				{/* Section 3: Built-in proactive jobs */}
 				<section aria-label="Built-in proactive jobs" data-bot-proactive-section="">
-					<h2 className="pb-2.5 text-[14px] font-semibold tracking-[-0.01em] text-ink">Built-in proactive jobs</h2>
+					<h2 className="pb-2.5 text-ui font-semibold text-ink">Built-in proactive jobs</h2>
 					<div className="divide-y divide-line border-t border-line">
 						{/* Look around */}
 						<form
@@ -1237,10 +1237,10 @@ export function BotAutomationsTab({
 							<div className="flex items-start justify-between gap-3">
 								<div className="space-y-0.5">
 									<div className="flex items-center gap-2">
-										<span className="text-[13px] font-medium text-ink">Look around</span>
-										<span className="rounded-[4px] bg-soft px-1.5 py-0.5 text-[11px] text-muted">Strictly read-only</span>
+										<span className="text-ui font-medium text-ink">Look around</span>
+										<span className="rounded-xs bg-soft px-1.5 py-0.5 text-meta text-muted">Strictly read-only</span>
 									</div>
-									<p className="text-[12px] text-muted">
+									<p className="text-talk text-muted">
 										Periodically inspects configured targets and surfaces bounded suggestions in Needs you.
 									</p>
 								</div>
@@ -1253,7 +1253,7 @@ export function BotAutomationsTab({
 										onClick={() => void onTriggerRun({ triggerKind: "look_around" }).catch((f) => setActionError(errorText(f)))}
 										data-run-look-around=""
 									>
-										<Play size={11} {...ICON} />
+										<Play {...uiIcon(14)} />
 										<span>Run now</span>
 									</Button>
 									<lookAroundForm.Field name="enabled">
@@ -1284,7 +1284,7 @@ export function BotAutomationsTab({
 													onChange={(event) => field.handleChange(event.target.value)}
 													placeholder="every 4h, 240m, 1d, or 0 */4 * * *"
 													aria-invalid={Boolean(err) || undefined}
-													className="rounded-[6px]"
+													className="rounded-sm"
 													data-look-around-schedule=""
 												/>
 											</FormField>
@@ -1299,7 +1299,7 @@ export function BotAutomationsTab({
 												onBlur={field.handleBlur}
 												onChange={(event) => field.handleChange(event.target.value)}
 												placeholder="repo:pika, ~/work/api"
-												className="rounded-[6px]"
+												className="rounded-sm"
 												data-look-around-targets=""
 											/>
 										</FormField>
@@ -1319,7 +1319,7 @@ export function BotAutomationsTab({
 														onBlur={field.handleBlur}
 														onChange={(event) => field.handleChange(event.target.value)}
 														aria-invalid={Boolean(err) || undefined}
-														className="rounded-[6px] tnum"
+														className="rounded-sm tnum"
 														data-look-around-cap=""
 													/>
 												</FormField>
@@ -1346,10 +1346,10 @@ export function BotAutomationsTab({
 							<div className="flex items-start justify-between gap-3">
 								<div className="space-y-0.5">
 									<div className="flex items-center gap-2">
-										<span className="text-[13px] font-medium text-ink">Memory upkeep</span>
-										<span className="rounded-[4px] bg-soft px-1.5 py-0.5 text-[11px] text-muted">Memory tool only</span>
+										<span className="text-ui font-medium text-ink">Memory upkeep</span>
+										<span className="rounded-xs bg-soft px-1.5 py-0.5 text-meta text-muted">Memory tool only</span>
 									</div>
-									<p className="text-[12px] text-muted">
+									<p className="text-talk text-muted">
 										Nightly <code className="code-chip">MEMORY.md</code> consolidation with all other tools hard-blocked.
 									</p>
 								</div>
@@ -1363,7 +1363,7 @@ export function BotAutomationsTab({
 											onClick={() => void handleUndoMemory()}
 											data-bot-memory-undo=""
 										>
-											<Undo2 size={11} {...ICON} />
+											<Undo2 {...uiIcon(14)} />
 											<span>{undoingMemory ? "Undoing…" : "Undo last memory change"}</span>
 										</Button>
 									)}
@@ -1375,7 +1375,7 @@ export function BotAutomationsTab({
 										onClick={() => void onTriggerRun({ triggerKind: "memory_upkeep" }).catch((f) => setActionError(errorText(f)))}
 										data-run-memory-upkeep=""
 									>
-										<Play size={11} {...ICON} />
+										<Play {...uiIcon(14)} />
 										<span>Run now</span>
 									</Button>
 									<upkeepForm.Field name="enabled">
@@ -1403,7 +1403,7 @@ export function BotAutomationsTab({
 												onBlur={field.handleBlur}
 												onChange={(event) => field.handleChange(event.target.value)}
 												placeholder="0 3 * * *"
-												className="rounded-[6px]"
+												className="rounded-sm"
 												data-memory-upkeep-schedule=""
 											/>
 										</FormField>
@@ -1417,7 +1417,7 @@ export function BotAutomationsTab({
 												onBlur={field.handleBlur}
 												onChange={(event) => field.handleChange(event.target.value)}
 												placeholder="UTC"
-												className="rounded-[6px]"
+												className="rounded-sm"
 												data-memory-upkeep-timezone=""
 											/>
 										</FormField>

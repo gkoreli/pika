@@ -283,7 +283,7 @@ function Pane({ terminalId, context, style }: { terminalId: string; context: Vie
             data-focused={focused ? "" : undefined}
         >
             {multi && (
-                <div className={cx("flex h-6 shrink-0 items-center gap-1 border-b border-line pl-1 text-[11px]", focused ? "bg-hover text-ink" : "bg-soft text-muted")}>
+                <div className={cx("flex h-6 shrink-0 items-center gap-1 border-b border-line pl-1 text-meta", focused ? "bg-hover text-ink" : "bg-soft text-muted")}>
                     <span
                         className="flex h-5 w-4 shrink-0 cursor-grab touch-none items-center justify-center rounded-sm hover:bg-page"
                         onPointerDown={(event) => context.startMove(terminalId, event)}
@@ -298,7 +298,7 @@ function Pane({ terminalId, context, style }: { terminalId: string; context: Vie
                             <InlineRename
                                 initial={name}
                                 label={`Rename ${name}`}
-                                className="h-5 text-[11px]"
+                                className="h-5 text-meta"
                                 onCommit={(next) => {
                                     context.setRenamingTerminalId(null);
                                     context.props().onRename?.(terminalId, next);
@@ -539,7 +539,7 @@ function Divider({ direction, ratio, path, context }: { direction: PaneDirection
             onDoubleClick={() => commitRatio(0.5)}
             className={cx(
                 // A real gap, so the terminal layer drawn over the slots never covers the hit area; a 1px rule in it.
-                "relative shrink-0 touch-none outline-none before:absolute before:bg-line hover:before:bg-line-strong focus-visible:before:bg-accent",
+                "relative shrink-0 touch-none outline-none before:absolute before:bg-line hover:before:bg-line-strong focus-visible:before:bg-blue-glyph",
                 row ? "w-[5px] cursor-col-resize before:inset-y-0 before:left-[2px] before:w-px" : "h-[5px] cursor-row-resize before:inset-x-0 before:top-[2px] before:h-px",
             )}
             data-pane-divider={path.join("/")}

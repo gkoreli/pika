@@ -23,7 +23,7 @@ export function KindIcon({ kind }: { kind: Kind }) {
 	if (kind === "subagent") return <KindBullet family="agent" />;
 	return (
 		<span className="flex size-4 shrink-0 items-center justify-center text-ink" aria-hidden="true">
-			<Icon name={kind === "herder" ? "herder" : "message"} size={13} />
+			<Icon name={kind === "herder" ? "herder" : "message"} size={14} />
 		</span>
 	);
 }
@@ -79,7 +79,7 @@ export function lineTones(family: FamilyTree, node: FamilyNode): { trunks: LineT
 }
 
 /**
- * The lines left of a row, drawn like `tree` with rounded corners: one column per level below the root, each with its
+ * The lines left of a row, drawn like `tree` with rounded-xs corners: one column per level below the root, each with its
  * line under the caret of the ancestor at that level. `continues` comes from `continuesAt`: a level whose later sibling
  * follows keeps its trunk; the last column holds the row's own branch, which leaves its trunk `elbow` px below the top
  * of the row and ends `reach` px into the row's own caret column (past it, for a leaf's empty one). `tones` comes from
@@ -121,7 +121,7 @@ export function TreeStub({ from, tone }: { from: number; tone: LineTone }) {
 export function KindPill({ kind, children }: { kind: Kind; children: string }) {
 	return (
 		<Badge className="max-w-[240px] shrink-0">
-			{kind === "herder" && <Icon name="herder" size={11} className="shrink-0 opacity-75" />}
+			{kind === "herder" && <Icon name="herder" size={14} className="shrink-0 opacity-75" />}
 			<span className="truncate">{children}</span>
 		</Badge>
 	);

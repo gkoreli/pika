@@ -105,7 +105,8 @@ describe("Serene Single-Layer ComposerDock, on-demand Telemetry popover, and ada
 		const { container, rerender } = render(dockEl(baseProps));
 
 		const frame = q(container, "[data-composer-frame]");
-		expect(frame.className).toContain("surface-composer");
+		// The class alone draws the frame: a utility for its edge would win over the edge on focus.
+		expect(frame.className.trim()).toBe("surface-composer");
 		expect(frame.className).not.toContain("overflow-hidden");
 		const bezel = q(container, "[data-hud-bezel]");
 		expect(bezel).not.toBeNull();
@@ -755,6 +756,7 @@ describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pa
 		click(document, "[data-ctx-tool-card='read_file'] [role='button']");
 		expect(txt(document, "[data-ctx-tool-card='read_file']")).toContain("Absolute file path");
 		expect(txt(document, "[data-ctx-tool-card='read_file']")).toContain("required");
+		expect(document.querySelector("[data-ctx-tool-card='read_file'] [class*='yellow']")).toBeNull();
 
 		// Switching back to cached System prompt does not trigger a duplicate RPC fetch.
 		click(document, "[data-ctx-tab='systemPrompt']");

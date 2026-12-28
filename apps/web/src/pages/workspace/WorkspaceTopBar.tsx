@@ -4,6 +4,7 @@ import { cx } from "../../components/ui";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "../../components/ui-shadcn/dropdown-menu";
 import { ActivityRail } from "../../nodes/chrome/ActivityRail";
 import { BAR_BUTTON, WorkspaceTopStrip } from "../../nodes/chrome/Chrome";
+import type { SwitcherEntry } from "../../nodes/chrome/ModeArcSwitcher";
 import { getPikaArchiveSectionLabel } from "../../nodes/chrome/PikaArchiveView";
 import { tip } from "../../nodes/chrome/Tooltips";
 import {
@@ -18,11 +19,9 @@ import {
 } from "../../nodes/client";
 import { type AgentInfo, sanitize, type TerminalInfo } from "../../nodes/contract";
 import type { EditorSnapshot } from "../../nodes/editor";
-import { InboxBadge } from "../../nodes/workspace/AgentRail";
 import { AgentOverflowMenu } from "../../nodes/workspace/AgentThreadView";
 import type { FloatingHighlightsTerminalItem } from "../../nodes/workspace/FloatingHighlightsCard";
-import type { inboxBadge } from "../../nodes/workspace/inbox";
-import type { MajorMode, ShellDomain } from "../../nodes/workspace/majorMode";
+import type { ShellDomain } from "../../nodes/workspace/majorMode";
 import type { WorkspaceTab } from "../../nodes/workspace/model";
 import { parseOrchestrationView } from "../../nodes/workspace/orchestration";
 import { BrowserTopActions, BrowserTopLeft, CodeTopTabs, DesktopTopActions, DesktopTopLeft } from "../../nodes/workspace/StudioBars";
@@ -31,15 +30,17 @@ import type { useAgentWorkspaceActions } from "./useAgentWorkspaceActions";
 import type { useSurfaceModes } from "./useSurfaceModes";
 import type { useTerminalPaneActions } from "./useTerminalPaneActions";
 import { selectWorkspaceActivityRail, selectWorkspaceTopBar } from "./shellSelectors";
-import { useWorkspaceShell, useWorkspaceShellSelector } from "./WorkspaceContext";
+import { useCompanionOpen, useWorkspaceShell, useWorkspaceShellSelector } from "./WorkspaceContext";
 import { useShallow } from "zustand/react/shallow";
 
 export interface WorkspaceActivityRailProps {
 	snapshot: NodesSnapshot;
-	darwinDesktop: boolean;
 	cloudEnabled?: boolean;
+	documentsEnabled?: boolean;
 	onlineSessions: number;
 	botNeeds?: number;
+	botFailed?: number;
+	botUnread?: number;
 	needs: number;
 	failed: number;
 	working: number;
@@ -48,10 +49,12 @@ export interface WorkspaceActivityRailProps {
 
 export function WorkspaceActivityRail({
 	snapshot,
-	darwinDesktop,
 	cloudEnabled = true,
+	documentsEnabled = false,
 	onlineSessions,
 	botNeeds = 0,
+	botFailed = 0,
+	botUnread = 0,
 	needs,
 	failed,
 	working,
@@ -62,11 +65,16 @@ export function WorkspaceActivityRail({
 	return (
 		<ActivityRail
 			domain={domain}
-			onSelectDomain={onSelectDomain}
-			darwinDesktop={darwinDesktop}
+			onSelectDomain={(next) => {
+				shell.setPhoneSheet(null);
+				onSelectDomain(next);
+			}}
 			showConversations={cloudEnabled}
+			showDocuments={documentsEnabled}
 			onlineSessions={onlineSessions}
 			botNeeds={botNeeds}
+			botFailed={botFailed}
+			botUnread={botUnread}
 			socket={snapshot.status}
 			online={snapshot.nodes.filter((view) => view.info.online).length}
 			nodes={snapshot.nodes.length}
@@ -81,10 +89,8 @@ export function WorkspaceActivityRail({
 
 export interface WorkspaceTopBarProps {
 	client: NodesClient | null;
-	darwinDesktop: boolean;
-	sidebarShown: boolean;
-	badge: ReturnType<typeof inboxBadge>;
-	onSelectMajorMode: (next: MajorMode) => void;
+	onSelectMajorMode: (next: SwitcherEntry) => void;
+	documentsEnabled: boolean;
 	ready: NodeView | undefined;
 	place: string | undefined;
 	home: string;
@@ -117,15 +123,14 @@ export interface WorkspaceTopBarProps {
 
 export function WorkspaceTopBar(props: WorkspaceTopBarProps) {
 	const shell = useWorkspaceShell();
+	const companion = useCompanionOpen();
 	const { domain, layout, pikaSection, machineOverviewNodeId, modeSwitcherOpen, codeTermOpen, busy } = useWorkspaceShellSelector(
 		useShallow(selectWorkspaceTopBar),
 	);
 	const {
 		client,
-		darwinDesktop,
-		sidebarShown,
-		badge,
 		onSelectMajorMode,
+		documentsEnabled,
 		ready,
 		place,
 		home,
@@ -246,7 +251,7 @@ export function WorkspaceTopBar(props: WorkspaceTopBarProps) {
 							aria-haspopup="menu"
 							aria-expanded={placeMenuOpen}
 							onClick={(event) => openPlaceMenu(event.currentTarget)}
-							className="inline-flex h-7 max-w-[260px] min-w-0 shrink items-center gap-1.5 rounded-[6px] px-2 text-[12px] ws-ghost"
+							className="inline-flex h-7 max-w-[260px] min-w-0 shrink items-center gap-1.5 rounded-sm px-2 text-ui ws-ghost"
 							{...tip(currentPlacePath ? `${homePath(sanitize(currentPlacePath), home)}: switch worktree` : "Switch worktree")}
 							data-workspace-place=""
 						>
@@ -299,17 +304,10 @@ export function WorkspaceTopBar(props: WorkspaceTopBarProps) {
 			domain={domain}
 			majorMode={layout.majorMode}
 			onSelectMajorMode={onSelectMajorMode}
+			documentsEnabled={documentsEnabled}
 			modeActivity={surfaces.modeActivity}
 			modeSwitcherOpen={modeSwitcherOpen}
 			onModeSwitcherOpenChange={(next) => shell.setModeSwitcherOpen(next)}
-			sidebarOpen={sidebarShown}
-			{...(domain !== "chatrooms"
-				? {
-						onToggleSidebar: () => shell.setLayout({ railOpen: !layout.railOpen }),
-						sidebarBadge: domain === "agents" ? <InboxBadge badge={badge} /> : undefined,
-					}
-				: {})}
-			darwinDesktop={darwinDesktop}
 			title={stripTitle}
 			statusBadge={stripStatusBadge}
 			{...(domain === "agents" && !isMachineOverview && ready && place
@@ -337,8 +335,8 @@ export function WorkspaceTopBar(props: WorkspaceTopBarProps) {
 			{...(domain === "agents" && layout.majorMode !== "agent" && ready
 				? {
 						companion: {
-							open: layout.companionOpen,
-							onToggle: () => shell.setLayout({ companionOpen: !layout.companionOpen }),
+							open: companion.open,
+							onToggle: companion.toggle,
 						},
 					}
 				: {})}
@@ -425,10 +423,10 @@ export function PaneBadge({ terminal }: { terminal: TerminalInfo }) {
 	const ink: Partial<Record<PaneMark, string>> = { waiting: "text-yellow", error: "text-red", done: "text-green", working: "text-blue" };
 	return (
 		<span
-			className={cx("inline-flex items-center gap-1 text-[12px] font-medium", ink[mark] ?? "text-muted")}
+			className={cx("inline-flex items-center gap-1 text-meta font-medium", ink[mark] ?? "text-muted")}
 			data-pane-badge={mark}
 		>
-			<StatusGlyph mark={mark} size={11} />
+			<StatusGlyph mark={mark} size={14} />
 			{label}
 		</span>
 	);
@@ -444,7 +442,7 @@ const Dot = () => (
 export function PaneHeading({ node, terminal, home }: { node: string; terminal?: TerminalInfo; home?: string }) {
 	const session = terminal && paneSession(terminal);
 	return (
-		<span className="flex min-w-0 items-center gap-1.5 text-[13.5px]">
+		<span className="flex min-w-0 items-center gap-1.5 text-ui">
 			<span className="shrink-0 font-medium">{node}</span>
 			{session && (
 				<>
@@ -462,7 +460,7 @@ export function PaneHeading({ node, terminal, home }: { node: string; terminal?:
 export function PaneDetail({ terminal }: { terminal: TerminalInfo }) {
 	if (paneMark(terminal) === "idle") return null;
 	return (
-		<span className="flex min-w-0 items-center gap-2 text-[12.5px] text-muted">
+		<span className="flex min-w-0 items-center gap-2 text-ui text-muted">
 			<span className="shrink-0">
 				<PaneBadge terminal={terminal} />
 			</span>

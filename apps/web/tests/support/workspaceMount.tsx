@@ -6,6 +6,7 @@ import { NodesClient, type NodeView } from "../../src/nodes/client";
 import type { Checkout } from "../../src/nodes/contract";
 import type { PageCommands } from "../../src/nodes/keys";
 import { AgentRail, type RailOps, railAgents, useInbox } from "../../src/nodes/workspace/AgentRail";
+import type { UnreadTurn } from "../../src/nodes/workspace/inbox";
 import { placeOfTerminal, placeWords, type RailNode } from "../../src/nodes/workspace/places";
 import { NodesClientFactory, WorkspacePage } from "../../src/pages/Workspace";
 import { gitCheckout } from "./checkouts";
@@ -58,6 +59,8 @@ export interface MountWorkspacePageOptions extends FakeNodeRpcOptions {
 	repoOptions?: Partial<Checkout>;
 	initialPath?: string;
 	routePattern?: string;
+	/** Further addresses that show the page, as the app has them for Documents. */
+	moreRoutes?: readonly string[];
 	waitForCatalog?: boolean;
 	fetch?: typeof fetch;
 	fetchOverride?: (url: string, init?: RequestInit) => Response | Promise<Response> | undefined;
@@ -86,6 +89,7 @@ export async function mountWorkspacePage(options: MountWorkspacePageOptions = {}
 			<LocationProbe />
 			<Routes>
 				<Route path={options.routePattern ?? "/workspace/:node?/:terminal?"} element={<WorkspacePage />} />
+				{options.moreRoutes?.map((path) => <Route key={path} path={path} element={<WorkspacePage />} />)}
 			</Routes>
 		</NodesClientFactory.Provider>,
 		options.fetch ?? defaultWorkspaceFetch(options.fetchOverride),
@@ -145,7 +149,8 @@ export interface RailHarnessProps {
 	railNodeOf: (nodeId: string) => RailNode | undefined;
 	home?: string;
 	selected?: string;
-	unreadKeys?: ReadonlySet<string>;
+	/** Keys of unread rows; a map also says how the turn ended. */
+	unreadKeys?: ReadonlySet<string> | ReadonlyMap<string, UnreadTurn>;
 	currentNode?: string;
 	currentPlace?: string;
 	darwinDesktop?: boolean;
@@ -209,7 +214,7 @@ export function RailHarness({
 				nodes,
 				(nodeId, item) => placeOfTerminal(railNodeOf(nodeId)?.places ?? new Map(), item),
 				(nodeId, place) => placeWords(railNodeOf(nodeId)?.places.get(place)),
-			).map((item) => (unreadKeys?.has(item.key) ? { ...item, unread: true } : item)),
+			).map((item) => (unreadKeys?.has(item.key) ? { ...item, unread: "get" in unreadKeys ? unreadKeys.get(item.key)! : ("finished" as const) } : item)),
 		[nodes, railNodeOf, unreadKeys],
 	);
 	const map = useMemo(() => new Map(agents.map((item) => [item.key, item])), [agents]);

@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { lazy, Suspense, useCallback, useMemo, useState } from "react";
+import { Suspense, useCallback, useMemo, useState } from "react";
 import { useParams, useSearchParams } from "react-router";
 import { PikaLink as Link } from "../components/PikaLink";
 import { ErrorBoundary } from "../components/ErrorBoundary";
@@ -9,6 +9,7 @@ import { BUTTON, Callout, cx, ErrorState, Pill, Skeleton, SkeletonLines } from "
 import { ContextButton, ContextDrawerProvider } from "../context/ContextDrawer";
 import { ApiError, useApi } from "../lib/api";
 import { isCloudDevice } from "../lib/devices";
+import { latePart } from "../lib/onDemand";
 import { readLocal, writeLocal } from "../lib/storage";
 import { useOnlineSessions } from "../lib/relay";
 import type { OnlineSession, SessionTrace } from "../lib/types";
@@ -40,7 +41,7 @@ function HeaderSkeleton() {
 		<div aria-busy="true" aria-label="Loading session">
 			<Skeleton className="h-6 w-2/3" />
 			<Skeleton className="mt-2.5 h-4 w-1/2" />
-			<Skeleton className="mt-3 h-[44px] w-full" />
+			<Skeleton className="mt-3 h-11 w-full" />
 			<div className="mt-6">
 				<SkeletonLines lines={4} />
 			</div>
@@ -52,8 +53,8 @@ const slots: SessionSlots = { ModelCallExtra: ContextButton, AgentChild: InlineA
 const publicSlots: SessionSlots = { AgentChild: InlineAgentChild };
 
 // The trajectory view and its canvas overview load on demand, in their own chunk.
-const Trajectory = lazy(() => import("../trace/Trajectory").then((module) => ({ default: module.Trajectory })));
-const Overview = lazy(() => import("../trace/Overview").then((module) => ({ default: module.Overview })));
+const Trajectory = latePart(() => import("../trace/Trajectory").then((module) => module.Trajectory), { name: "The trajectory view" });
+const Overview = latePart(() => import("../trace/Overview").then((module) => module.Overview), { name: "The timeline" });
 
 /** The session's timeline above the transcript (aligned to its reading frame) and the agent tree. */
 function SessionTimeline({
@@ -72,7 +73,7 @@ function SessionTimeline({
 					label="the transcript's timeline"
 					resetKey={trace}
 					fallback={() => (
-						<div className="flex h-[64px] items-center justify-center text-[12.5px] text-muted" data-overview-error="">
+						<div className="flex h-[64px] items-center justify-center text-meta text-muted" data-overview-error="">
 							The timeline could not be drawn.
 						</div>
 					)}
@@ -85,14 +86,14 @@ function SessionTimeline({
 		</div>
 	);
 }
-const AgentTree = lazy(() => import("../tree/AgentTree").then((module) => ({ default: module.AgentTree })));
+const AgentTree = latePart(() => import("../tree/AgentTree").then((module) => module.AgentTree), { name: "The agent tree" });
 
 /** What a crashed trajectory shows: the transcript reads the same session without it. */
 function TrajectoryError({ id, reset }: { id: string; reset: () => void }) {
 	return (
 		<div className="px-6 pt-6" data-trajectory-error="">
 			<Callout title="The trajectory view could not be shown">
-				<div className="text-[13px]">
+				<div className="text-ui">
 					Something in this session’s records could not be drawn. The transcript shows the same session.
 					<div className="mt-2 flex items-center gap-3">
 						<Link to={`/s/${encodeURIComponent(id)}?view=transcript`} className="text-accent hover:underline" data-open-transcript="">
@@ -113,7 +114,7 @@ function AgentTreeError({ reset }: { reset: () => void }) {
 	return (
 		<div className="px-6 pt-6" data-agent-tree-error="">
 			<Callout title="The agent tree could not be shown">
-				<div className="text-[13px]">
+				<div className="text-ui">
 					Something in this family’s records could not be drawn. The Subagents tile still lists the direct children.
 					<div className="mt-2">
 						<button type="button" onClick={reset} className="text-muted hover:text-ink">
@@ -226,13 +227,13 @@ function SessionPage({ id }: { id: string }) {
 				<div className="min-w-0 flex-1">
 					<div className="flex min-w-0 items-start gap-2.5">
 						<h1
-							className="line-clamp-2 text-[22px] leading-[1.2] font-semibold tracking-[-0.02em] text-balance break-words max-sm:text-[19px]"
+							className="line-clamp-2 text-title font-semibold text-balance break-words max-xl:text-heading"
 							title={session.data.title || "Untitled session"}
 						>
 							{session.data.title || "Untitled session"}
 						</h1>
 						{(live || online || session.data.hidden || isCloudDevice(session.data.device)) && (
-							<span className="mt-[3px] inline-flex shrink-0 gap-1.5 text-[12px] leading-5" data-title-badges="">
+							<span className="mt-[3px] inline-flex shrink-0 gap-1.5 text-meta" data-title-badges="">
 								<CloudRuntimeBadge session={session.data} />
 								{live && (
 									<span data-live="">
@@ -254,15 +255,15 @@ function SessionPage({ id }: { id: string }) {
 				</div>
 				<div className="flex shrink-0 flex-wrap items-center gap-1.5">
 					{shown === "transcript" && (
-						<label className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-sm px-2 text-[13px] text-muted hover:bg-hover hover:text-ink">
+						<label className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-sm px-2 text-ui text-muted hover:bg-hover hover:text-ink">
 							<input type="checkbox" checked={showHidden} onChange={(event) => setShowHidden(event.target.checked)} className="accent-accent" />
-							<Icon name="eye" size={13} />
+							<Icon name="eye" size={14} />
 							Show hidden entries
 						</label>
 					)}
 					{online && (
 						<button type="button" onClick={() => setMessaging(online)} aria-label="Message this session" className={BUTTON.primary}>
-							<Icon name="message" size={13} />
+							<Icon name="message" size={14} />
 							Message
 						</button>
 					)}

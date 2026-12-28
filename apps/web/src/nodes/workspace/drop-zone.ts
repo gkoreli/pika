@@ -9,7 +9,7 @@
 
 import type { Side } from "./layout-tree";
 
-/** The tab strip's height, `h-9`. */
+/** The tab strip's height: a place to drop on, not a control. */
 export const TAB_STRIP_HEIGHT = 36;
 
 /** The share of the body's width (and height) at each edge that splits. */

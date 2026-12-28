@@ -92,7 +92,7 @@ export function SessionManageActions({ session, exportUrl }: { session: SessionS
 	return (
 		<>
 			{ancestorHidden && (
-				<span className="inline-flex h-8 items-center px-1 text-[12.5px] text-muted" data-hidden-by={session.hiddenBy}>
+				<span className="inline-flex h-7 items-center px-1 text-meta text-muted" data-hidden-by={session.hiddenBy}>
 					Hidden with&nbsp;
 					<Link to={`/s/${encodeURIComponent(session.hiddenBy!)}`} className="text-ink underline decoration-ink/30 underline-offset-[3px] hover:decoration-ink">
 						the session that started it
@@ -146,7 +146,7 @@ export function SessionManageActions({ session, exportUrl }: { session: SessionS
 									title={resumeTarget.title}
 								>
 									<DropdownMenuIcon>
-										<Icon name="sparkle" size={13} />
+										<Icon name="sparkle" size={14} />
 									</DropdownMenuIcon>
 									Resume in Workspace
 								</DropdownMenuItem>
@@ -163,7 +163,7 @@ export function SessionManageActions({ session, exportUrl }: { session: SessionS
 									onClick={() => setMenuOpen(false)}
 								>
 									<DropdownMenuIcon>
-										<Icon name="download" size={13} />
+										<Icon name="download" size={14} />
 									</DropdownMenuIcon>
 									Export JSONL
 								</DropdownMenuItem>
@@ -184,7 +184,7 @@ export function SessionManageActions({ session, exportUrl }: { session: SessionS
 									}
 								>
 									<DropdownMenuIcon>
-										<Icon name="eye" size={13} />
+										<Icon name="eye" size={14} />
 									</DropdownMenuIcon>
 									{session.hidden ? "Show in public" : "Hide from public"}
 								</DropdownMenuItem>
@@ -199,7 +199,7 @@ export function SessionManageActions({ session, exportUrl }: { session: SessionS
 								data-action="delete-session"
 							>
 								<DropdownMenuIcon>
-									<Icon name="trash" size={13} />
+									<Icon name="trash" size={14} />
 								</DropdownMenuIcon>
 								Delete…
 							</DropdownMenuItem>
@@ -208,7 +208,7 @@ export function SessionManageActions({ session, exportUrl }: { session: SessionS
 				)}
 			</div>
 			{error && (
-				<span role="alert" className="text-[13px] text-red">
+				<span role="alert" className="text-ui text-red">
 					{error}
 				</span>
 			)}
@@ -289,7 +289,7 @@ function DeleteSessionDialog({ session, onCancel }: { session: SessionSummary; o
 				)}{" "}
 				<strong className="font-medium text-ink">It cannot be undone.</strong> A pi that is still running this session keeps working, but pika discards what it uploads, and deletes the sessions it starts later as they arrive.
 				{cloudConflict && (
-					<div role="alert" className="mt-2 rounded-[6px] border border-red/25 bg-red-soft px-3 py-2 text-[12px] text-red" data-cloud-session-active-error="">
+					<div role="alert" className="mt-2 rounded-sm border border-red/25 bg-red-soft px-3 py-2 text-meta text-red" data-cloud-session-active-error="">
 						<p>{cloudConflict.message}</p>
 						<Link
 							to={cloudConflict.conversationId ? `/workspace/cloud/${encodeURIComponent(cloudConflict.conversationId)}` : "/workspace/cloud"}

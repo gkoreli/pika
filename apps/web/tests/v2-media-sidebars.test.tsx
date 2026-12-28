@@ -13,11 +13,11 @@ const ptr = (el: Element, type: "pointerDown" | "pointerMove" | "pointerUp", poi
 const mockRect = (el: Element, rect: typeof BOUNDS) =>
 	vi.spyOn(el, "getBoundingClientRect").mockReturnValue({ x: rect.left, y: rect.top, ...rect, right: rect.left + rect.width, bottom: rect.top + rect.height, toJSON: () => rect } as DOMRect);
 
-function assertHeader(root: ParentNode, heading: string, darwin: boolean, onCollapse?: ReturnType<typeof vi.fn>) {
+/** The frame draws the drag region and the button that hides the sidebar, so a view's list only names itself. */
+function assertHeader(root: ParentNode, heading: string) {
 	const header = q(root, "[data-rail-header]");
-	has(header.className, "h-10", darwin ? "pl-7" : "pl-3");
-	expect([header.hasAttribute("data-electron-drag"), header.querySelector("[data-sidebar-heading]")?.textContent]).toEqual([darwin, heading]);
-	if (onCollapse) { const btn = q<HTMLButtonElement>(root, "[data-toggle-rail]"); expect(btn).not.toBeNull(); fireEvent.click(btn); expect(onCollapse).toHaveBeenCalledTimes(1); }
+	has(header.className, "h-7");
+	expect([header.querySelector("[data-sidebar-heading]")?.textContent, root.querySelector("[data-toggle-rail]"), root.querySelector("[data-electron-drag]")]).toEqual([heading, null, null]);
 }
 
 function assertCleanHeadings(root: ParentNode, expected: string[]) {
@@ -47,17 +47,14 @@ function mountRegion(rect: typeof BOUNDS) {
 afterEach(() => cleanup());
 
 describe("BrowserModeSidebar", () => {
-	it("matches AgentRail/CodeSidebar 40px macOS drag header craft and collapses cleanly", () => {
-		const onCollapse = vi.fn();
-		const { container, rerender } = render(<BrowserModeSidebar darwinDesktop onCollapse={onCollapse} />);
+	it("names itself and leaves the drag region and the hide button to the frame", () => {
+		const { container } = render(<BrowserModeSidebar />);
 		const sidebar = q(container, "[data-browser-sidebar]");
 		expect(sidebar).not.toBeNull();
-		assertHeader(sidebar, "Browser", true, onCollapse);
+		assertHeader(sidebar, "Browser");
 		expect([sidebar.querySelector("[data-browser-pages-empty]"), sidebar.querySelector("[data-browser-pins-empty]")]).not.toContain(null);
 		expect(sidebar.querySelector("[data-browser-console-section]")).toBeNull();
 		expect(sidebar.textContent ?? "").not.toMatch(FORBIDDEN_GLYPHS);
-		rerender(<BrowserModeSidebar darwinDesktop={false} onCollapse={onCollapse} />);
-		assertHeader(container, "Browser", false);
 	});
 
 	it("renders Pages, Pinned elements, and Console errors with flat .ws-nav-row styling and full interactions", () => {
@@ -105,12 +102,12 @@ describe("DesktopModeSidebar", () => {
 	const displays: DesktopSidebarDisplay[] = [{ id: "disp-1", label: "Display 1", resolution: "2560x1440", active: true }, { id: "disp-2", label: "Display 2", resolution: "1920x1080", active: false }];
 	const snapshots: DesktopSidebarSnapshot[] = [{ id: "snap-1", label: "Desktop crop (0.42, 0.18)", timestamp: baseNow - 20_000 }, { id: "snap-2", label: "Full frame", timestamp: baseNow - 5 * 60_000 }];
 
-	it("renders 40px macOS drag header, Nodes, Displays + Lease indicator, and Snapshots with Anti-Slop craft", () => {
-		const [onCollapse, onSelectNode, onSelectDisplay, onSelectSnapshot, onRemoveSnapshot] = [vi.fn(), vi.fn(), vi.fn(), vi.fn(), vi.fn()];
-		const { container, rerender } = render(<DesktopModeSidebar darwinDesktop activeNodeId="n-mini" leaseMode="view_only" now={baseNow} {...{ nodes, displays, snapshots, onCollapse, onSelectNode, onSelectDisplay, onSelectSnapshot, onRemoveSnapshot }} />);
+	it("renders its heading, Nodes, Displays + Lease indicator, and Snapshots with Anti-Slop craft", () => {
+		const [onSelectNode, onSelectDisplay, onSelectSnapshot, onRemoveSnapshot] = [vi.fn(), vi.fn(), vi.fn(), vi.fn()];
+		const { container, rerender } = render(<DesktopModeSidebar activeNodeId="n-mini" leaseMode="view_only" now={baseNow} {...{ nodes, displays, snapshots, onSelectNode, onSelectDisplay, onSelectSnapshot, onRemoveSnapshot }} />);
 		const sidebar = q(container, "[data-desktop-sidebar]");
 		expect(sidebar).not.toBeNull();
-		assertHeader(sidebar, "Displays", true, onCollapse);
+		assertHeader(sidebar, "Displays");
 		assertCleanHeadings(sidebar, ["Nodes", "Displays", "Snapshots"]);
 
 		const miniRow = q<HTMLButtonElement>(sidebar, '[data-desktop-node-row="n-mini"]');
@@ -138,8 +135,8 @@ describe("DesktopModeSidebar", () => {
 		expect([snap1.querySelector("[data-snapshot-age]")?.textContent, q(sidebar, '[data-desktop-snapshot-row="snap-2"] [data-snapshot-age]').textContent]).toEqual(["now", "5m"]);
 		assertSelectAndRemove(snap1, q(sidebar, '[data-desktop-snapshot-remove="snap-1"]'), onSelectSnapshot, snapshots[0], onRemoveSnapshot, "snap-1");
 
-		rerender(<DesktopModeSidebar darwinDesktop={false} nodes={nodes} activeNodeId="n-mini" displays={displays} activeDisplayId="disp-2" leaseMode="interactive" leaseHolder="you" snapshots={[]} />);
-		expect([q(container, "[data-rail-header]").hasAttribute("data-electron-drag"), q<HTMLButtonElement>(container, '[data-desktop-display-row="disp-1"]').dataset.active, q<HTMLButtonElement>(container, '[data-desktop-display-row="disp-2"]').dataset.active, Boolean(container.querySelector("[data-desktop-snapshots-empty]"))]).toEqual([false, undefined, "true", true]);
+		rerender(<DesktopModeSidebar nodes={nodes} activeNodeId="n-mini" displays={displays} activeDisplayId="disp-2" leaseMode="interactive" leaseHolder="you" snapshots={[]} />);
+		expect([q<HTMLButtonElement>(container, '[data-desktop-display-row="disp-1"]').dataset.active, q<HTMLButtonElement>(container, '[data-desktop-display-row="disp-2"]').dataset.active, Boolean(container.querySelector("[data-desktop-snapshots-empty]"))]).toEqual([undefined, "true", true]);
 		has(q(container, '[data-desktop-lease-indicator="interactive"]').textContent, "Interactive");
 	});
 

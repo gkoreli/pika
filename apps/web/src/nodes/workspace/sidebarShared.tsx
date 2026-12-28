@@ -1,13 +1,27 @@
 import { X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type MutableRefObject, type ReactNode } from "react";
-import { UI_ICON_STROKE } from "../../components/icons";
+import { uiIcon } from "../../components/icons";
 import { cx } from "../../components/ui";
-import { SidebarGlyph } from "../chrome/Chrome";
 import { tip } from "../chrome/Tooltips";
 import type { PageCommands } from "../keys";
+import { threadPlace, useHasDraft } from "../message-drafts";
 
 export const HOVER_ACTIONS_CLASS =
 	"pointer-events-none flex items-center gap-0.5 opacity-0 transition-opacity duration-[120ms] group-has-[:focus-visible]:pointer-events-auto group-has-[:focus-visible]:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100";
+
+/** What stands at the end of a row. The actions cover it on hover, and nothing moves. */
+export const ROW_END = "shrink-0 text-right text-meta text-subtle tnum group-has-[:focus-visible]:opacity-0 group-hover:opacity-0";
+
+/** Said in the row of a conversation for which something is written and not sent. */
+export function RowDraft({ node, conversation, className = ROW_END }: { node: string; conversation: string; className?: string }) {
+	const hasDraft = useHasDraft(node, conversation);
+	return hasDraft ? <span className={className} data-agent-draft="">Draft</span> : null;
+}
+
+/** For rows without actions, where nothing covers the word. */
+export function ThreadDraft({ threadKey }: { threadKey: string }) {
+	return <RowDraft {...threadPlace(threadKey)} className="shrink-0 font-sans text-meta text-subtle" />;
+}
 
 /** Shared expand-on-demand sidebar filter state + `rail.filter`/`rail.find` shortcut wiring (`AgentRail`, `ConversationsSidebar`). */
 export function useSidebarSearch(commands?: MutableRefObject<PageCommands>) {
@@ -76,45 +90,17 @@ export function useDebouncedAgentPrefetch(onPrefetchAgent?: (nodeId: string, age
 	return { schedule, cancel };
 }
 
-/** Shared 40px macOS `hiddenInset` drag header with optional trailing actions and Hide Sidebar button. */
-export function SidebarHeader({
-	darwinDesktop = false,
-	headerAttr = "data-rail-header",
-	left,
-	right,
-	onCollapse,
-}: {
-	darwinDesktop?: boolean;
-	headerAttr?: string;
-	left: ReactNode;
-	right?: ReactNode;
-	onCollapse?: () => void;
-}) {
+/**
+ * What the list below shows, with the actions on the whole list. A list that carries the name of its place does not
+ * repeat it for the eye (`quiet`); without actions the row then takes no height.
+ */
+export function SidebarHeader({ heading, quiet = false, headerAttr = "data-rail-header", right }: { heading: string; quiet?: boolean; headerAttr?: string; right?: ReactNode }) {
 	return (
-		<div
-			className={cx("flex h-10 shrink-0 items-center gap-1 pr-2.5", darwinDesktop ? "pl-7" : "pl-3")}
-			{...{ [headerAttr]: "" }}
-			{...(darwinDesktop ? { "data-electron-drag": "" } : {})}
-		>
-			{left}
-			{(right || onCollapse) && (
-				<div className="ml-auto flex shrink-0 items-center gap-0.5">
-					{right}
-					{onCollapse && (
-						<button
-							type="button"
-							className="flex size-7 shrink-0 items-center justify-center rounded-[6px] ws-ghost"
-							aria-label="Hide sidebar"
-							aria-pressed={true}
-							onClick={onCollapse}
-							{...tip("Hide sidebar", "sidebar.left")}
-							data-toggle-rail=""
-						>
-							<SidebarGlyph open />
-						</button>
-					)}
-				</div>
-			)}
+		<div className={cx("shrink-0", quiet && !right ? "sr-only" : "flex h-7 items-center gap-1 pr-2 pl-4")} {...{ [headerAttr]: "" }}>
+			<h2 className={quiet ? "sr-only" : "min-w-0 flex-1 truncate text-meta font-medium text-subtle"} data-sidebar-heading="">
+				{heading}
+			</h2>
+			{right && <div className="ml-auto flex shrink-0 items-center gap-0.5">{right}</div>}
 		</div>
 	);
 }
@@ -136,8 +122,8 @@ export function ModeSidebarSectionCard({
 	return (
 		<section aria-label={title} {...{ [sectionAttr]: "" }} className="overflow-hidden ws-card">
 			<div className="flex h-7 items-center justify-between gap-2 px-2">
-				<h3 className="text-[12px] font-medium text-subtle">{title}</h3>
-				{right ?? (typeof count === "number" && count > 0 ? <span className="text-[11px] font-normal text-subtle tnum">{count}</span> : null)}
+				<h3 className="text-meta font-medium text-subtle">{title}</h3>
+				{right ?? (typeof count === "number" && count > 0 ? <span className="text-meta font-normal text-subtle tnum">{count}</span> : null)}
 			</div>
 			{children}
 		</section>
@@ -168,9 +154,9 @@ export function SidebarRowRemoveButton({
 				onRemove();
 			}}
 			{...tip(tipLabel)}
-			className="absolute top-1/2 right-1.5 flex size-[22px] -translate-y-1/2 items-center justify-center rounded-[4px] opacity-0 transition-opacity duration-[120ms] ws-ghost group-focus-within:opacity-100 group-hover:opacity-100 focus-visible:opacity-100"
+			className="absolute top-1/2 right-1.5 flex size-6 -translate-y-1/2 items-center justify-center rounded-xs opacity-0 transition-opacity duration-[120ms] ws-ghost group-focus-within:opacity-100 group-hover:opacity-100 focus-visible:opacity-100"
 		>
-			<X size={12} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth className="shrink-0" aria-hidden="true" />
+			<X {...uiIcon(14)} className="shrink-0" />
 		</button>
 	);
 }

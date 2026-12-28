@@ -61,8 +61,8 @@ export function ArenaRankings({ rankings }: { rankings: ArenaRanking[] }) {
 		<section aria-labelledby={heading} className="mt-5 rounded-md border border-line bg-raised" data-arena-rankings="">
 			<div className="flex items-center justify-between gap-2 px-3 py-2 sm:px-4">
 				<div className="flex flex-wrap items-baseline gap-x-2">
-					<h2 id={heading} className="text-[14px] font-semibold text-ink">Overall rankings</h2>
-					<span className="tnum text-[12px] text-muted">{plural(games, "rated match", "rated matches")}</span>
+					<h2 id={heading} className="text-ui font-semibold text-ink">Overall rankings</h2>
+					<span className="tnum text-meta text-muted">{plural(games, "rated match", "rated matches")}</span>
 				</div>
 				<button
 					type="button"
@@ -70,21 +70,21 @@ export function ArenaRankings({ rankings }: { rankings: ArenaRanking[] }) {
 					aria-expanded={explain}
 					aria-controls={infoId}
 					onClick={() => setExplain(!explain)}
-					className="-my-1 -mr-1 inline-flex h-6 shrink-0 items-center gap-1 rounded-sm px-1.5 text-[12px] text-muted transition-colors duration-150 hover:bg-hover hover:text-ink"
+					className="-my-1 -mr-1 inline-flex h-6 shrink-0 items-center gap-1 rounded-sm px-1.5 text-meta text-muted transition-colors duration-150 hover:bg-hover hover:text-ink"
 				>
 					<Icon name="info" size={14} />
 					<span className="hidden sm:inline">How Elo works</span>
 				</button>
 			</div>
-			<p hidden={!explain} id={infoId} className="max-w-[90ch] px-3 pb-3 text-[12px] leading-5 text-muted sm:px-4">
+			<p hidden={!explain} id={infoId} className="max-w-[90ch] px-3 pb-3 text-meta text-muted sm:px-4">
 				Each model starts at 1500 Elo per provider (K = 32). Beating a stronger opponent earns more points.
 				A draw scores half a point. Ratings use blind wins, draws and losses across all projects, regardless of adoption or list filters.
 			</p>
 			{rankings.length === 0 ? (
-				<p className="px-3 pb-3 text-[13px] text-muted sm:px-4">Rankings appear after the first blind win or draw.</p>
+				<p className="px-3 pb-3 text-talk text-muted sm:px-4">Rankings appear after the first blind win or draw.</p>
 			) : (
-				<table aria-labelledby={heading} className="tnum w-full table-fixed text-right text-[12px] sm:text-[13px]">
-					<thead className="border-y border-line bg-soft/60 text-[12px] text-muted [&_th]:py-1.5 [&_th]:font-medium">
+				<table aria-labelledby={heading} className="tnum w-full table-fixed text-right text-meta sm:text-ui">
+					<thead className="border-y border-line bg-soft/60 text-meta text-muted [&_th]:py-1.5 [&_th]:font-medium">
 						<tr>
 							<th scope="col" className="w-8 text-center sm:w-12" aria-label="Rank">#</th>
 							<th scope="col" className="text-left">Model</th>
@@ -128,7 +128,7 @@ export function ArenaRankings({ rankings }: { rankings: ArenaRanking[] }) {
 					type="button"
 					aria-expanded={expanded}
 					onClick={() => setExpanded(!expanded)}
-					className="w-full rounded-b-md border-t border-line py-1.5 text-[12px] font-medium text-accent transition-colors duration-150 hover:bg-hover"
+					className="w-full rounded-b-md border-t border-line py-1.5 text-meta font-medium text-accent transition-colors duration-150 hover:bg-hover"
 				>
 					{expanded ? "Show top 5" : `Show all ${rankings.length} models`}
 				</button>

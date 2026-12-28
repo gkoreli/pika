@@ -1,5 +1,5 @@
 /**
- * Compact Left ↔ Right Magnetic Arc Fan Mode Switcher for Workspace v2 (`docs/specs/DESIGN.workspace.v2.md` §2.3).
+ * Compact Left ↔ Right Magnetic Arc Fan Mode Switcher for Workspace v2 (`docs/specs/DESIGN_SYSTEM.md`, "Bar").
  *
  * Renders a single compact resting trigger pill in the top strip (`Agent` / `Code` / `Write` / `Browser` /
  * `Desktop`). Opens as a compact centered floating arc fan (no full-screen blur backdrop) ordered
@@ -11,7 +11,7 @@
  * - Press-holding (`> 180 ms`) the trigger pill, sweeping left/right, and releasing to commit.
  */
 
-import { Code, Globe, Monitor, PencilLine, Sparkles } from "lucide-react";
+import { Code, FileText, Globe, Monitor, PencilLine, Sparkles } from "lucide-react";
 import { type PointerEvent as ReactPointerEvent, useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { UI_ICON_STROKE } from "../../components/icons";
@@ -28,11 +28,16 @@ export interface ModeActivity {
 	tone?: ModeActivityTone;
 }
 
+/** What the switcher lists: the session's Major Modes, and the one entry that opens Documents (its modes follow from the open document). */
+export type SwitcherEntry = MajorMode | "documents";
+
 export type ModeActivityMap = Partial<Record<MajorMode, ModeActivity>>;
 
 export interface ModeArcSwitcherProps {
-	mode: MajorMode;
-	onSelectMode: (mode: MajorMode) => void;
+	mode: SwitcherEntry;
+	onSelectMode: (mode: SwitcherEntry) => void;
+	/** Lists the `Documents` entry; off on a server without the document backend. */
+	documents?: boolean;
 	activity?: ModeActivityMap;
 	/** Controlled open state so external keyboard shortcuts can summon the switcher. */
 	open?: boolean;
@@ -44,6 +49,9 @@ export interface ModeArcSwitcherProps {
 
 /** Balanced left-to-right mode order with `agent` centered (`1`–`5` hotkeys match this order). */
 export const ARC_MODE_ORDER: readonly MajorMode[] = ["browser", "code", "agent", "writing", "desktop"] as const;
+
+/** The same order with `Documents` appended, so the hotkeys `1`–`5` keep their modes. */
+export const ARC_ORDER_WITH_DOCUMENTS: readonly SwitcherEntry[] = [...ARC_MODE_ORDER, "documents"];
 
 /** Hold duration threshold (ms) separating quick-click toggle from press-hold-drag-release commit. */
 export const ARC_HOLD_THRESHOLD_MS = 180;
@@ -64,12 +72,12 @@ function prefersReducedMotion(): boolean {
 }
 
 function digitSlotOfEvent(event: KeyboardEvent): number | undefined {
-	if (/^[1-5]$/.test(event.key)) return Number(event.key) - 1;
-	const match = /^Digit([1-5])$/.exec(event.code ?? "");
+	if (/^[1-6]$/.test(event.key)) return Number(event.key) - 1;
+	const match = /^Digit([1-6])$/.exec(event.code ?? "");
 	return match ? Number(match[1]) - 1 : undefined;
 }
 
-function ModeGlyph({ mode, size }: { mode: MajorMode; size: number }) {
+function ModeGlyph({ mode, size }: { mode: SwitcherEntry; size: number }) {
 	const common = { size, strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true, className: "shrink-0", "aria-hidden": true as const };
 	switch (mode) {
 		case "agent":
@@ -82,8 +90,12 @@ function ModeGlyph({ mode, size }: { mode: MajorMode; size: number }) {
 			return <Globe {...common} />;
 		case "desktop":
 			return <Monitor {...common} />;
+		case "documents":
+			return <FileText {...common} />;
 	}
 }
+
+const entryLabel = (entry: SwitcherEntry): string => (entry === "documents" ? "Documents" : getMajorModeMeta(entry).shortLabel);
 
 function toneDotClass(tone: ModeActivityTone | undefined): string {
 	switch (tone) {
@@ -96,7 +108,7 @@ function toneDotClass(tone: ModeActivityTone | undefined): string {
 	}
 }
 
-function resolveOtherModeActivity(currentMode: MajorMode, activity: ModeActivityMap | undefined): ModeActivityTone | undefined {
+function resolveOtherModeActivity(currentMode: SwitcherEntry, activity: ModeActivityMap | undefined): ModeActivityTone | undefined {
 	if (!activity) return undefined;
 	let best: ModeActivityTone | undefined;
 	for (const id of ARC_MODE_ORDER) {
@@ -113,18 +125,20 @@ function resolveOtherModeActivity(currentMode: MajorMode, activity: ModeActivity
 export function ModeArcSwitcher({
 	mode,
 	onSelectMode,
+	documents = false,
 	activity,
 	open: controlledOpen,
 	onOpenChange,
 	portalContainer,
 	className,
 }: ModeArcSwitcherProps) {
+	const order = documents ? ARC_ORDER_WITH_DOCUMENTS : ARC_MODE_ORDER;
 	const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
 	const isControlled = controlledOpen !== undefined;
 	const isOpen = isControlled ? controlledOpen : uncontrolledOpen;
 
-	const [focusedMode, setFocusedMode] = useState<MajorMode>(mode);
-	const focusedModeRef = useRef<MajorMode>(mode);
+	const [focusedMode, setFocusedMode] = useState<SwitcherEntry>(mode);
+	const focusedModeRef = useRef<SwitcherEntry>(mode);
 	const isOpenRef = useRef(isOpen);
 	isOpenRef.current = isOpen;
 	const modeRef = useRef(mode);
@@ -156,7 +170,7 @@ export function ModeArcSwitcher({
 		[isControlled, onOpenChange],
 	);
 
-	const updateFocused = useCallback((next: MajorMode) => {
+	const updateFocused = useCallback((next: SwitcherEntry) => {
 		focusedModeRef.current = next;
 		setFocusedMode(next);
 	}, []);
@@ -176,7 +190,7 @@ export function ModeArcSwitcher({
 	}, [isOpen, mode, updateFocused]);
 
 	const commitMode = useCallback(
-		(nextMode: MajorMode) => {
+		(nextMode: SwitcherEntry) => {
 			draggingRef.current = false;
 			dragMovedRef.current = false;
 			ctrlHeldOpenRef.current = false;
@@ -311,14 +325,14 @@ export function ModeArcSwitcher({
 			dragMovedRef.current = true;
 			if (event.clientX >= rect.left && event.clientX <= rect.right) {
 				const ratio = Math.max(0, Math.min(0.9999, (event.clientX - rect.left) / rect.width));
-				const idx = Math.floor(ratio * ARC_MODE_ORDER.length);
-				const next = ARC_MODE_ORDER[idx];
+				const idx = Math.floor(ratio * order.length);
+				const next = order[idx];
 				if (next && next !== focusedModeRef.current) updateFocused(next);
 			} else {
 				// Sweeping left/right directly from the top-right trigger pill moves smoothly from the starting mode.
 				const deltaSteps = Math.round(dx / 64);
-				const idx = Math.max(0, Math.min(ARC_MODE_ORDER.length - 1, dragStartIdxRef.current + deltaSteps));
-				const next = ARC_MODE_ORDER[idx];
+				const idx = Math.max(0, Math.min(order.length - 1, dragStartIdxRef.current + deltaSteps));
+				const next = order[idx];
 				if (next && next !== focusedModeRef.current) updateFocused(next);
 			}
 		};
@@ -366,11 +380,11 @@ export function ModeArcSwitcher({
 			if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
 				event.preventDefault();
 				event.stopPropagation();
-				const currentIdx = ARC_MODE_ORDER.indexOf(focusedModeRef.current);
+				const currentIdx = order.indexOf(focusedModeRef.current);
 				const baseIdx = currentIdx >= 0 ? currentIdx : 2;
 				const delta = event.key === "ArrowRight" ? 1 : -1;
-				const nextIdx = (baseIdx + delta + ARC_MODE_ORDER.length) % ARC_MODE_ORDER.length;
-				const next = ARC_MODE_ORDER[nextIdx];
+				const nextIdx = (baseIdx + delta + order.length) % order.length;
+				const next = order[nextIdx];
 				if (next) {
 					if (ctrlHeld) ctrlNavigatedRef.current = true;
 					updateFocused(next);
@@ -382,7 +396,7 @@ export function ModeArcSwitcher({
 				event.preventDefault();
 				event.stopPropagation();
 				if (ctrlHeld) ctrlNavigatedRef.current = true;
-				updateFocused(ARC_MODE_ORDER[0]!);
+				updateFocused(order[0]!);
 				return;
 			}
 
@@ -390,7 +404,7 @@ export function ModeArcSwitcher({
 				event.preventDefault();
 				event.stopPropagation();
 				if (ctrlHeld) ctrlNavigatedRef.current = true;
-				updateFocused(ARC_MODE_ORDER[ARC_MODE_ORDER.length - 1]!);
+				updateFocused(order[order.length - 1]!);
 				return;
 			}
 
@@ -403,7 +417,7 @@ export function ModeArcSwitcher({
 
 			const slot = digitSlotOfEvent(event);
 			if (slot !== undefined) {
-				const target = ARC_MODE_ORDER[slot];
+				const target = order[slot];
 				if (target) {
 					event.preventDefault();
 					event.stopPropagation();
@@ -432,7 +446,7 @@ export function ModeArcSwitcher({
 			window.removeEventListener("pointercancel", handlePointerCancel);
 			window.removeEventListener("keydown", handleKeyDown, true);
 		};
-	}, [cancelAndClose, commitMode, isOpen, updateFocused]);
+	}, [cancelAndClose, commitMode, isOpen, order, updateFocused]);
 
 	const handleTriggerPointerDown = (event: ReactPointerEvent<HTMLButtonElement>) => {
 		if (event.button !== undefined && event.button !== 0) return;
@@ -440,7 +454,7 @@ export function ModeArcSwitcher({
 		downTimeRef.current = Date.now();
 		downXRef.current = event.clientX;
 		dragMovedRef.current = false;
-		const startIdx = ARC_MODE_ORDER.indexOf(mode);
+		const startIdx = order.indexOf(mode);
 		dragStartIdxRef.current = startIdx >= 0 ? startIdx : 2;
 		suppressClickRef.current = true;
 		if (!isOpen) {
@@ -469,10 +483,9 @@ export function ModeArcSwitcher({
 		}
 	};
 
-	const currentMeta = getMajorModeMeta(mode);
 	const otherActivityTone = resolveOtherModeActivity(mode, activity);
 	const reducedMotion = prefersReducedMotion();
-	const focusIdx = Math.max(0, ARC_MODE_ORDER.indexOf(focusedMode));
+	const focusIdx = Math.max(0, order.indexOf(focusedMode));
 
 	const overlay =
 		isOpen && mountTarget
@@ -490,16 +503,15 @@ export function ModeArcSwitcher({
 							onClick={(event) => event.stopPropagation()}
 							className="relative flex h-[96px] items-end justify-center gap-2"
 						>
-							{ARC_MODE_ORDER.map((id, idx) => {
-								const meta = getMajorModeMeta(id);
+							{order.map((id, idx) => {
 								const dist = Math.abs(idx - focusIdx);
 								const isFocus = idx === focusIdx;
 								const isCurrent = id === mode;
-								const cardActivity = activity?.[id];
+								const cardActivity = id === "documents" ? undefined : activity?.[id];
 								const hotkey = String(idx + 1);
 								const scale = isFocus ? 1.08 : dist === 1 ? 0.97 : 0.9;
 								const lift = isFocus ? -10 : dist === 1 ? -2 : 5;
-								const rot = isFocus ? 0 : (idx - 2) * 3;
+								const rot = isFocus ? 0 : (idx - (order.length - 1) / 2) * 3;
 								const opacity = isFocus ? 1 : dist === 1 ? 0.92 : 0.78;
 								const dotRingColor = isFocus ? "var(--color-ink)" : "var(--color-float)";
 
@@ -518,8 +530,8 @@ export function ModeArcSwitcher({
 											commitMode(id);
 										}}
 										className={cx(
-											"pointer-events-auto relative flex h-[68px] w-[70px] shrink-0 flex-col items-center justify-center gap-1 rounded-[12px] border pt-2.5 pb-1.5 outline-none motion-reduce:transition-none",
-											"focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent",
+											"pointer-events-auto relative flex h-[68px] w-[70px] shrink-0 flex-col items-center justify-center gap-1 rounded-md border pt-2.5 pb-1.5 outline-none motion-reduce:transition-none",
+											"focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-glyph",
 										)}
 										style={{
 											transform: `translateY(${lift}px) scale(${scale}) rotate(${rot}deg)`,
@@ -543,7 +555,7 @@ export function ModeArcSwitcher({
 											className="absolute top-1 left-1"
 										/>
 										<span className="relative inline-flex items-center justify-center">
-											<ModeGlyph mode={id} size={17} />
+											<ModeGlyph mode={id} size={16} />
 											{cardActivity?.active && (
 												<span
 													data-mode-activity-dot={id}
@@ -553,7 +565,7 @@ export function ModeArcSwitcher({
 												/>
 											)}
 										</span>
-										<span className="text-[12px] leading-none font-medium tracking-[-0.01em]">{meta.shortLabel}</span>
+										<span className="text-meta leading-none font-medium">{entryLabel(id)}</span>
 									</button>
 								);
 							})}
@@ -578,13 +590,13 @@ export function ModeArcSwitcher({
 				onClick={handleTriggerClick}
 				{...tip("Switch mode (hold Ctrl)")}
 				className={cx(
-					"relative inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-[12px] font-medium text-ink ws-ghost",
-					"focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent",
+					"relative inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-ui font-medium text-ink ws-ghost",
+					"focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-glyph",
 					className,
 				)}
 			>
-				<ModeGlyph mode={mode} size={13.5} />
-				<span className="leading-none">{currentMeta.shortLabel}</span>
+				<ModeGlyph mode={mode} size={14} />
+				<span className="leading-none">{entryLabel(mode)}</span>
 				{otherActivityTone && (
 					<span
 						data-mode-activity-dot="other"

@@ -5,12 +5,13 @@
 
 import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useMe } from "../../components/AuthGate";
-import { Icon, type IconName } from "../../components/icons";
+import { Icon, type IconName, uiIcon } from "../../components/icons";
 import { Keycap } from "../../components/Keycap";
 import { ScrollRootContext } from "../../components/Layout";
 import { MagpieSettingsSection } from "../../components/MagpieSettingsSection";
 import { AccountSessionsSection } from "../../components/settings/AccountSessionsSection";
 import { CloudMcpSettingsSection, CloudProvidersSettingsSection } from "../../components/settings/CloudSettingsSections";
+import { LicensesSection } from "../../components/settings/LicensesSection";
 import { NodesSettingsSection } from "../../components/settings/NodesSettingsSection";
 import { ResponseLanguageSection } from "../../components/settings/ResponseLanguageSection";
 import { SessionDefaultsSection } from "../../components/settings/SessionDefaultsSection";
@@ -28,6 +29,7 @@ import type { NodesSnapshot } from "../client";
 import { formatQuotaPercent, formatQuotaReset, quotaSeverityTone } from "../client/magpie-quota";
 import type { MagpieQuotaReport } from "../contract";
 import { KeysHelpContent } from "../KeysHelp";
+import { useCoversThreads } from "../onScreen";
 import type { Renderer } from "../renderer";
 import { useOptionalWorkspaceRuntime } from "../runtime";
 import { errorMessage, SettingRow, SettingsDisclosure } from "../workspace/settingsPrimitives";
@@ -88,6 +90,7 @@ const SETTINGS_SEARCH_INDEX: readonly SearchEntry[] = [
 	{ id: "theme", section: "appearance", title: "Color theme", description: "Light, Dark, or System appearance", keywords: "appearance dark light system color theme" },
 	{ id: "response-language", section: "general", title: "Response language", description: "Default reply language for new Agent, Conversation, and Bot threads", keywords: "language locale response reply chinese english japanese korean 简体中文 繁體中文 中文 语言" },
 	{ id: "notifications", section: "general", title: "Attention alerts", description: "Desktop notifications when agents wait for approval", keywords: "notifications alerts bell desktop" },
+	{ id: "licenses", section: "general", title: "Third-party licenses", description: "Licenses of the fonts and components included in pika", keywords: "licenses open source fonts typst notice copyright legal" },
 	{ id: "default-model", section: "models", title: "Default model & favorites", description: "Preselected model and starred quick-picks for new threads", keywords: "model default favorites star claude gemini gpt" },
 	{ id: "thinking", section: "models", title: "Thinking effort", description: "Default reasoning effort (Off through Max)", keywords: "reasoning thinking effort xhigh max" },
 	{ id: "tier", section: "models", title: "Service tier", description: "Speed vs. cost tier for providers", keywords: "service tier fast standard flex priority" },
@@ -138,7 +141,7 @@ const SECTION_HEADINGS: Readonly<Record<ClientSettingsSection, { title: string; 
 };
 
 const NAV_ROW_CLS =
-	"flex h-[28px] w-full items-center gap-2 rounded-[4px] px-2 text-left text-[12px] outline-none ws-nav-row focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent";
+	"flex h-7 w-full items-center gap-2 rounded-xs px-2 text-left text-meta outline-none ws-nav-row focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph";
 
 const EMPTY_RUNTIME_SNAPSHOT: NodesSnapshot = { status: "loading", nodes: [] };
 const noopSubscribe = () => () => {};
@@ -250,11 +253,11 @@ function MagpieQuotaSection({
 		<section className="border-t border-line pt-6" aria-labelledby="magpie-quota-title" data-magpie-quota-section="">
 			<div className="flex flex-wrap items-center justify-between gap-2">
 				<div className="flex flex-wrap items-center gap-2">
-					<h2 id="magpie-quota-title" className="text-[14px] font-semibold text-ink">
+					<h2 id="magpie-quota-title" className="text-ui font-semibold text-ink">
 						Magpie Subscription Quota
 					</h2>
 					{updatedAtLabel && (
-						<span className="text-[11px] text-subtle tnum" data-magpie-quota-updated="">
+						<span className="text-meta text-subtle tnum" data-magpie-quota-updated="">
 							Updated {updatedAtLabel}
 						</span>
 					)}
@@ -293,14 +296,14 @@ function MagpieQuotaSection({
 						title={loading ? "Refreshing quota…" : "Refresh Magpie quota"}
 						aria-label="Refresh Magpie quota"
 						data-magpie-quota-refresh=""
-						className="inline-flex size-6 items-center justify-center rounded-[4px] text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink disabled:opacity-50"
+						className="inline-flex size-6 items-center justify-center rounded-xs text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink disabled:opacity-50"
 					>
-						<Icon name="refresh" size={13} />
+						<Icon name="refresh" {...uiIcon(14)} />
 					</button>
 				</div>
 			</div>
 
-			<p className="mt-1 text-[12px] text-muted">
+			<p className="mt-1 text-talk text-muted">
 				Live provider and subscription quota windows reported by {activeNode.info.name}. Account identifiers and API keys are never shown.
 			</p>
 
@@ -309,13 +312,13 @@ function MagpieQuotaSection({
 					<SkeletonLines lines={2} />
 				</div>
 			) : errorCode === "magpie_unconfigured" ? (
-				<div className="mt-3 border-y border-line py-3 text-[12px] text-muted" data-magpie-quota-unconfigured="">
+				<div className="mt-3 border-y border-line py-3 text-meta text-muted" data-magpie-quota-unconfigured="">
 					Magpie is not configured on {activeNode.info.name}. Save your Magpie Gateway settings above to view subscription quota.
 				</div>
 			) : errorText ? (
 				<div className="mt-3" data-magpie-quota-error="">
 					<Callout tone="neutral" title="Quota unavailable">
-						<div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
+						<div className="flex flex-wrap items-center justify-between gap-2 text-meta">
 							<span className="text-muted">{errorText}</span>
 							<Button type="button" variant="outline" size="sm" disabled={loading} onClick={() => void loadQuota(true)} data-magpie-quota-retry="">
 								Retry
@@ -324,7 +327,7 @@ function MagpieQuotaSection({
 					</Callout>
 				</div>
 			) : report && report.groups.length === 0 ? (
-				<div className="mt-3 border-y border-line py-3 text-[12px] text-muted" data-magpie-quota-empty="">
+				<div className="mt-3 border-y border-line py-3 text-meta text-muted" data-magpie-quota-empty="">
 					No subscription quota data reported by Magpie.
 				</div>
 			) : report ? (
@@ -336,7 +339,7 @@ function MagpieQuotaSection({
 							className="border-b border-line py-3"
 						>
 							<div className="flex flex-wrap items-center gap-2">
-								<span className="text-[13px] font-medium text-ink">{group.provider}</span>
+								<span className="text-ui font-medium text-ink">{group.provider}</span>
 								{group.shared && (
 									<Pill tone="neutral">
 										<span data-magpie-quota-shared="">Shared limit</span>
@@ -349,15 +352,15 @@ function MagpieQuotaSection({
 								)}
 							</div>
 
-							{group.note && <p className="mt-0.5 text-[12px] text-muted">{group.note}</p>}
+							{group.note && <p className="mt-0.5 text-talk text-muted">{group.note}</p>}
 
 							{group.cards.length > 0 && (
 								<div className="mt-2 space-y-2.5">
 									{group.cards.map((card, cardIndex) => (
 										<div key={`${card.label}-${cardIndex}`} className="space-y-1">
-											<div className="text-[11px] font-medium text-subtle">{card.label}</div>
+											<div className="text-meta font-medium text-subtle">{card.label}</div>
 											{card.windows.length === 0 ? (
-												<div className="text-[12px] text-subtle">No current window reading.</div>
+												<div className="text-meta text-subtle">No current window reading.</div>
 											) : (
 												<div className="space-y-1">
 													{card.windows.map((win, winIndex) => {
@@ -373,11 +376,11 @@ function MagpieQuotaSection({
 															<div
 																key={`${win.label}-${winIndex}`}
 																data-magpie-quota-window={win.label}
-																className="flex flex-wrap items-center justify-between gap-2 py-0.5 text-[12px]"
+																className="flex flex-wrap items-center justify-between gap-2 py-0.5 text-meta"
 															>
 																<div className="flex min-w-0 items-center gap-2">
 																	<span className="truncate text-ink">{win.label}</span>
-																	{win.credits && <span className="text-[11px] text-subtle">Credits may apply</span>}
+																	{win.credits && <span className="text-meta text-subtle">Credits may apply</span>}
 																</div>
 																<div className="flex shrink-0 items-center gap-2.5">
 																	{barPct !== undefined && (
@@ -400,7 +403,7 @@ function MagpieQuotaSection({
 																	<span
 																		data-magpie-quota-remaining=""
 																		className={cx(
-																			"min-w-[44px] text-right font-mono text-[12px] font-medium tnum",
+																			"min-w-[44px] text-right font-mono text-meta font-medium tnum",
 																			tone === "red"
 																				? "text-red"
 																				: tone === "yellow"
@@ -414,7 +417,7 @@ function MagpieQuotaSection({
 																	</span>
 																	<span
 																		data-magpie-quota-reset=""
-																		className="min-w-[84px] text-right text-[11px] text-subtle tnum"
+																		className="min-w-[84px] text-right text-meta text-subtle tnum"
 																	>
 																		{resetText ? `Resets ${resetText}` : "Reset unknown"}
 																	</span>
@@ -430,7 +433,7 @@ function MagpieQuotaSection({
 							)}
 
 							{group.models.length > 0 && (
-								<div className="mt-2 truncate font-mono text-[11px] text-subtle" title={group.models.join(", ")}>
+								<div className="mt-2 truncate font-mono text-meta text-subtle" title={group.models.join(", ")}>
 									Models: {group.models.slice(0, 8).join(", ")}
 									{group.models.length > 8 ? ` +${group.models.length - 8} more` : ""}
 								</div>
@@ -461,7 +464,7 @@ function ClientGeneralSection({
 			<ResponseLanguageSection onFeedback={onFeedback} />
 
 			<section aria-labelledby="client-notifications-title" data-client-notifications-section="">
-				<h2 id="client-notifications-title" className="text-[14px] font-semibold text-ink">
+				<h2 id="client-notifications-title" className="text-ui font-semibold text-ink">
 					Notifications
 				</h2>
 				<div className="mt-3 border-t border-line">
@@ -473,7 +476,7 @@ function ClientGeneralSection({
 								<Pill tone={meta.pill.tone}>{meta.pill.label}</Pill>
 							) : onEnableNotifications ? (
 								<Button type="button" variant="outline" onClick={onEnableNotifications} data-settings-enable-notify="">
-									<Icon name="bell" size={13} />
+									<Icon name="bell" {...uiIcon(14)} />
 									<span>Enable</span>
 								</Button>
 							) : (
@@ -483,6 +486,8 @@ function ClientGeneralSection({
 					/>
 				</div>
 			</section>
+
+			<LicensesSection />
 		</div>
 	);
 }
@@ -580,7 +585,7 @@ function DesktopLocalNodeSection({ bridge, onFeedback }: { bridge: PikaDesktopBr
 	if (!localNode) {
 		return (
 			<div data-client-settings-panel="desktop">
-				<p className="text-[13px] text-muted">
+				<p className="text-talk text-muted">
 					Local node management is not available in this desktop build. Pairing details live in Account &amp; Sessions.
 				</p>
 			</div>
@@ -604,10 +609,10 @@ function DesktopLocalNodeSection({ bridge, onFeedback }: { bridge: PikaDesktopBr
 			<section aria-labelledby="desktop-local-node-title" data-desktop-local-node-section="">
 				<div className="flex items-center justify-between gap-2">
 					<div>
-						<h2 id="desktop-local-node-title" className="text-[14px] font-semibold text-ink">
+						<h2 id="desktop-local-node-title" className="text-ui font-semibold text-ink">
 							Local node service
 						</h2>
-						<p className="mt-0.5 text-[12px] text-muted">
+						<p className="mt-0.5 text-talk text-muted">
 							Managed <code className="code-chip">pika-node</code> daemon powering local workspaces, terminals, and coding agents.
 						</p>
 					</div>
@@ -617,9 +622,9 @@ function DesktopLocalNodeSection({ bridge, onFeedback }: { bridge: PikaDesktopBr
 						disabled={busyAction !== null}
 						title="Refresh status"
 						aria-label="Refresh status"
-						className="inline-flex size-6 items-center justify-center rounded-[4px] text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink disabled:opacity-50"
+						className="inline-flex size-6 items-center justify-center rounded-xs text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink disabled:opacity-50"
 					>
-						<Icon name="refresh" size={13} />
+						<Icon name="refresh" {...uiIcon(14)} />
 					</button>
 				</div>
 
@@ -643,18 +648,18 @@ function DesktopLocalNodeSection({ bridge, onFeedback }: { bridge: PikaDesktopBr
 						<div className="flex flex-wrap items-center justify-between gap-3 border-b border-line py-3">
 							<div className="min-w-0 flex-1">
 								<div className="flex items-center gap-2">
-									<span className="text-[13px] font-medium text-ink">Daemon status</span>
+									<span className="text-ui font-medium text-ink">Daemon status</span>
 									<span data-local-node-pill="">
 										<Pill tone={status.running ? "green" : "neutral"}>
 											{status.running ? "Running" : status.installed ? "Stopped" : "Not installed"}
 										</Pill>
 									</span>
 									{status.running && status.daemonVersion && (
-										<span className="font-mono text-[11px] text-subtle tnum">v{status.daemonVersion}</span>
+										<span className="font-mono text-meta text-subtle tnum">v{status.daemonVersion}</span>
 									)}
-									{status.running && status.pid && <span className="font-mono text-[11px] text-subtle tnum">PID {status.pid}</span>}
+									{status.running && status.pid && <span className="font-mono text-meta text-subtle tnum">PID {status.pid}</span>}
 								</div>
-								{status.startError && <div className="mt-1 text-[12px] text-red">{status.startError}</div>}
+								{status.startError && <div className="mt-1 text-meta text-red">{status.startError}</div>}
 								{!status.startError && linkIssue && (
 									<div className="mt-2" data-local-node-link-issue="">
 										<Callout tone={linkIssue.tone} title={linkIssue.title}>
@@ -667,13 +672,13 @@ function DesktopLocalNodeSection({ bridge, onFeedback }: { bridge: PikaDesktopBr
 								{status.running
 									? localNode.stop && (
 											<Button type="button" variant="outline" disabled={busyAction !== null} onClick={() => void runServiceAction("stop")} data-local-node-stop="">
-												<Icon name="square" size={11} />
+												<Icon name="square" {...uiIcon(14)} />
 												<span>{busyAction === "stop" ? "Stopping…" : "Stop"}</span>
 											</Button>
 										)
 									: localNode.start && (
 											<Button type="button" disabled={busyAction !== null} onClick={() => void runServiceAction("start")} data-local-node-start="">
-												<Icon name="play" size={11} />
+												<Icon name="play" {...uiIcon(14)} />
 												<span>{busyAction === "start" ? "Starting…" : "Start"}</span>
 											</Button>
 										)}
@@ -706,7 +711,7 @@ function DesktopLocalNodeSection({ bridge, onFeedback }: { bridge: PikaDesktopBr
 
 			{status && (localNode.setDesktopPolicy || rtcHelper?.supported) && (
 				<section aria-labelledby="desktop-remote-title">
-					<h2 id="desktop-remote-title" className="text-[14px] font-semibold text-ink">
+					<h2 id="desktop-remote-title" className="text-ui font-semibold text-ink">
 						Remote desktop access
 					</h2>
 					<div className="mt-3 border-t border-line">
@@ -745,7 +750,7 @@ function DesktopLocalNodeSection({ bridge, onFeedback }: { bridge: PikaDesktopBr
 								{pendingControlConfirm && (
 									<div className="mt-3" data-desktop-policy-confirm="">
 										<Callout tone="yellow" title="Confirm full remote control">
-											<p className="text-[12px] text-muted">
+											<p className="text-talk text-muted">
 												Enabling <strong className="text-ink">Full control</strong> allows authorized clients to move the pointer and type on this machine during a human control lease.
 											</p>
 											<div className="mt-2.5 flex items-center gap-1.5">
@@ -765,7 +770,7 @@ function DesktopLocalNodeSection({ bridge, onFeedback }: { bridge: PikaDesktopBr
 						{rtcHelper?.supported && (
 							<SettingRow
 								title="Screen capture helper"
-								description={<span className="block truncate font-mono text-[11px] text-subtle">{rtcHelper.bundleId}</span>}
+								description={<span className="block truncate font-mono text-meta text-subtle">{rtcHelper.bundleId}</span>}
 								right={
 									rtcHelper.installed && rtcHelper.plistValid ? (
 										<Pill tone="green">Installed</Pill>
@@ -789,10 +794,10 @@ function DesktopLocalNodeSection({ bridge, onFeedback }: { bridge: PikaDesktopBr
 						open={advancedOpen}
 						onToggle={() => setAdvancedOpen((v) => !v)}
 						title="Local node paths & key fingerprint"
-						titleClassName="text-[12px] font-medium text-ink"
-						badge={<span className="text-[11px] text-subtle">Advanced</span>}
+						titleClassName="text-meta font-medium text-ink"
+						badge={<span className="text-meta text-subtle">Advanced</span>}
 						buttonAttrs={{ "data-desktop-advanced-toggle": "" }}
-						panelClassName="mt-2 border-t border-line pl-5 text-[12px]"
+						panelClassName="mt-2 border-t border-line pl-5 text-meta"
 					>
 						{advancedRows.map((row) => (
 							<div key={row.label} className="flex items-center justify-between gap-3 border-b border-line py-2">
@@ -851,17 +856,17 @@ function ClientAboutSection({
 	return (
 		<div className="space-y-6" data-client-settings-panel="about">
 			<section aria-labelledby="client-about-title">
-				<h2 id="client-about-title" className="text-[14px] font-semibold text-ink">
+				<h2 id="client-about-title" className="text-ui font-semibold text-ink">
 					Runtime &amp; diagnostics
 				</h2>
 				<div className="mt-3 border-t border-line">
 					{aboutRows.map((row) => (
 						<div key={row.label} className="flex items-center justify-between gap-4 border-b border-line py-2.5">
-							<span className="inline-flex items-center gap-2 text-[13px] font-medium text-ink">
-								<Icon name={row.icon} size={14} className="text-subtle" />
+							<span className="inline-flex items-center gap-2 text-ui font-medium text-ink">
+								<Icon name={row.icon} {...uiIcon(14)} className="text-subtle" />
 								<span>{row.label}</span>
 							</span>
-							<span className={cx("text-[12px] text-muted", row.mono ? "font-mono" : "tnum")}>{row.value}</span>
+							<span className={cx("text-meta text-muted", row.mono ? "font-mono" : "tnum")}>{row.value}</span>
 						</div>
 					))}
 				</div>
@@ -880,13 +885,13 @@ function ClientAboutSection({
 							onFeedback?.("Copied runtime diagnostics");
 						}}
 					>
-						<Icon name={copied ? "check" : "copy"} size={13} />
+						<Icon name={copied ? "check" : "copy"} {...uiIcon(14)} />
 						<span>{copied ? "Copied" : "Copy diagnostics"}</span>
 					</Button>
 					{onDocs && (
 						<Button type="button" variant="outline" onClick={onDocs}>
 							<span>Documentation</span>
-							<Icon name="external" size={12} />
+							<Icon name="external" {...uiIcon(14)} />
 						</Button>
 					)}
 				</div>
@@ -940,6 +945,7 @@ export function ClientSettingsView({
 	onOpenStatisticsVisitors,
 	onSignOut,
 }: ClientSettingsViewProps) {
+	useCoversThreads();
 	const desktop = useDesktop();
 	const me = useMe();
 	const hasDesktopBridge = Boolean(desktop.bridge);
@@ -1069,16 +1075,16 @@ export function ClientSettingsView({
 				data-client-settings-sidebar=""
 				className="hidden w-[244px] shrink-0 flex-col border-r border-[var(--ws-line,var(--color-line))] bg-[var(--ws-shell,var(--color-sidebar))] select-none md:flex"
 			>
-				{darwinDesktop && <div className="h-10 shrink-0" data-electron-drag="" aria-hidden="true" />}
+				{darwinDesktop && <div className="h-11 shrink-0" data-electron-drag="" aria-hidden="true" />}
 
-				<div className={cx("flex shrink-0 items-center justify-between gap-2 px-2.5", darwinDesktop ? "h-9" : "h-10")}>
+				<div className="flex h-11 shrink-0 items-center justify-between gap-2 px-2.5">
 					<button
 						type="button"
 						onClick={onClose}
 						data-settings-close=""
-						className="inline-flex h-7 items-center gap-1.5 rounded-[4px] px-1.5 text-[12px] font-medium text-muted transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent"
+						className="inline-flex h-7 items-center gap-1.5 rounded-xs px-1.5 text-ui font-medium text-muted transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph"
 					>
-						<Icon name="arrowLeft" size={13} />
+						<Icon name="arrowLeft" {...uiIcon(14)} />
 						<span>{backLabel}</span>
 					</button>
 					<Keycap token="Esc" tone="ghost" />
@@ -1086,7 +1092,7 @@ export function ClientSettingsView({
 
 				<div className="px-2.5 pb-2.5">
 					<div className="relative flex items-center">
-						<Icon name="search" size={13} className="pointer-events-none absolute left-2.5 text-subtle" />
+						<Icon name="search" {...uiIcon(14)} className="pointer-events-none absolute left-2.5 text-subtle" />
 						<Input
 							ref={searchInputRef}
 							type="search"
@@ -1095,7 +1101,7 @@ export function ClientSettingsView({
 							placeholder="Search settings…"
 							aria-label="Search settings"
 							data-settings-search=""
-							className="h-8 pl-7 pr-7 font-sans text-[12px]"
+							className="h-7 pl-7 pr-7 font-sans text-ui"
 						/>
 						{!searchQuery && (
 							<Keycap
@@ -1111,20 +1117,20 @@ export function ClientSettingsView({
 					{searchQuery.trim() ? (
 						<div className="space-y-0.5" data-settings-search-results="">
 							{searchResults.length === 0 ? (
-								<div className="px-2 py-3 text-[12px] text-muted">No settings match “{searchQuery}”.</div>
+								<div className="px-2 py-3 text-meta text-muted">No settings match “{searchQuery}”.</div>
 							) : (
 								<>
-									<div className="px-2 pb-1 text-[11px] font-medium text-subtle tnum">{searchResults.length} matching</div>
+									<div className="px-2 pb-1 text-meta font-medium text-subtle tnum">{searchResults.length} matching</div>
 									{searchResults.map((entry) => (
 										<button
 											key={entry.id}
 											type="button"
 											onClick={() => jumpToSearchResult(entry)}
 											data-settings-search-hit={entry.id}
-											className="flex w-full flex-col items-start rounded-[4px] px-2 py-1.5 text-left transition-colors duration-[120ms] hover:bg-[var(--ws-hover,var(--color-hover))]"
+											className="flex w-full flex-col items-start rounded-xs px-2 py-1.5 text-left transition-colors duration-[120ms] hover:bg-[var(--ws-hover,var(--color-hover))]"
 										>
-											<span className="text-[12px] font-medium text-ink">{entry.title}</span>
-											<span className="w-full truncate text-[11px] text-muted">{entry.description}</span>
+											<span className="text-meta font-medium text-ink">{entry.title}</span>
+											<span className="w-full truncate text-meta text-muted">{entry.description}</span>
 										</button>
 									))}
 								</>
@@ -1133,7 +1139,7 @@ export function ClientSettingsView({
 					) : (
 						navGroups.map((group, idx) => (
 							<div key={group.id} className={idx > 0 ? "border-t border-line pt-3" : undefined}>
-								<div className="px-2 pb-1 text-[11px] font-medium text-subtle">{group.label}</div>
+								<div className="px-2 pb-1 text-meta font-medium text-subtle">{group.label}</div>
 								<div className="space-y-0.5">
 									{group.items.map((item) => {
 										const active = activeSection === item.id;
@@ -1147,7 +1153,7 @@ export function ClientSettingsView({
 												onClick={() => selectSection(item.id)}
 												className={cx(NAV_ROW_CLS, active && "font-medium text-ink")}
 											>
-												<Icon name={item.icon} size={14} className={cx("shrink-0", active ? "text-ink" : "opacity-65")} />
+												<Icon name={item.icon} {...uiIcon(14)} className={cx("shrink-0", active ? "text-ink" : "opacity-65")} />
 												<span className="min-w-0 flex-1 truncate">{item.label}</span>
 											</button>
 										);
@@ -1162,14 +1168,14 @@ export function ClientSettingsView({
 					<div className="shrink-0 space-y-0.5 border-t border-line px-2.5 py-2" data-settings-footer="">
 						{onDocs && (
 							<button type="button" onClick={onDocs} data-settings-docs="" className={NAV_ROW_CLS}>
-								<Icon name="file" size={14} className="shrink-0 opacity-65" />
+								<Icon name="file" {...uiIcon(14)} className="shrink-0 opacity-65" />
 								<span className="min-w-0 flex-1 truncate">Documentation</span>
-								<Icon name="external" size={12} className="shrink-0 opacity-55" />
+								<Icon name="external" {...uiIcon(14)} className="shrink-0 opacity-55" />
 							</button>
 						)}
 						{onSignOut && (
 							<button type="button" onClick={onSignOut} data-sign-out="" className={NAV_ROW_CLS}>
-								<Icon name="signOut" size={14} className="shrink-0 opacity-65" />
+								<Icon name="signOut" {...uiIcon(14)} className="shrink-0 opacity-65" />
 								<span className="min-w-0 flex-1 truncate">Sign out</span>
 							</button>
 						)}
@@ -1180,6 +1186,7 @@ export function ClientSettingsView({
 			<div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-page text-ink">
 				<div
 					className={cx("flex shrink-0 flex-col gap-2 border-b border-line bg-[var(--ws-shell,var(--color-sidebar))] px-3 py-2 md:hidden", darwinDesktop && "pt-10")}
+					data-settings-mobile-bar=""
 					{...(darwinDesktop ? { "data-electron-drag": "" } : {})}
 				>
 					<div className="flex items-center justify-between gap-2">
@@ -1187,22 +1194,22 @@ export function ClientSettingsView({
 							type="button"
 							onClick={onClose}
 							aria-label={backLabel}
-							className="inline-flex h-7 shrink-0 items-center gap-1 rounded-[4px] px-1.5 text-[12px] font-medium text-muted hover:bg-hover hover:text-ink"
+							className="inline-flex h-7 shrink-0 items-center gap-1 rounded-xs px-1.5 text-ui font-medium text-muted hover:bg-hover hover:text-ink max-sm:h-11 max-sm:px-2"
 						>
-							<Icon name="arrowLeft" size={13} />
+							<Icon name="arrowLeft" {...uiIcon(14)} />
 							<span>Back</span>
 						</button>
 						<button
 							type="button"
 							onClick={() => setMobileSearchOpen((v) => !v)}
 							aria-label="Search settings"
-							className="inline-flex size-7 items-center justify-center rounded-[4px] text-muted hover:bg-hover hover:text-ink"
+							className="inline-flex size-7 items-center justify-center rounded-xs text-muted hover:bg-hover hover:text-ink max-sm:size-11"
 						>
-							<Icon name="search" size={14} />
+							<Icon name="search" {...uiIcon(14)} />
 						</button>
 					</div>
 					{mobileSearchOpen && (
-						<Input type="search" value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} placeholder="Search settings…" aria-label="Search settings" className="h-8 font-sans text-[12px]" />
+						<Input type="search" value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} placeholder="Search settings…" aria-label="Search settings" className="h-7 font-sans text-ui max-sm:h-11" />
 					)}
 					<div className="flex min-w-0 items-center gap-1 overflow-x-auto">
 						{visibleSections.map((item) => (
@@ -1211,26 +1218,26 @@ export function ClientSettingsView({
 								type="button"
 								onClick={() => selectSection(item.id)}
 								className={cx(
-									"inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[4px] px-2 text-[12px] font-medium transition-colors",
+									"inline-flex h-7 shrink-0 items-center gap-1.5 rounded-xs px-2 text-ui font-medium transition-colors max-sm:h-11 max-sm:px-3",
 									activeSection === item.id ? "bg-page text-ink" : "text-muted hover:text-ink",
 								)}
 							>
-								<Icon name={item.icon} size={13} />
+								<Icon name={item.icon} {...uiIcon(14)} />
 								<span>{item.label}</span>
 							</button>
 						))}
 					</div>
 				</div>
 
-				{darwinDesktop && <div className="hidden h-10 shrink-0 md:block" data-electron-drag="" aria-hidden="true" />}
+				{darwinDesktop && <div className="hidden h-11 shrink-0 md:block" data-electron-drag="" aria-hidden="true" />}
 
 				<div ref={setScrollRoot} data-scroll-root="" data-client-settings-canvas={activeSection} className="min-h-0 flex-1 overflow-y-auto">
 					<ScrollRootContext.Provider value={scrollRoot}>
 						<div className="mx-auto w-full max-w-[680px] px-5 pt-6 pb-24 sm:px-8">
 							{!hideSectionHeader && (
 								<header className="border-b border-line pb-4">
-									<h1 className="text-[16px] font-semibold tracking-[-0.015em] text-ink">{heading.title}</h1>
-									<p className="mt-1 text-[13px] text-muted">{heading.subtitle}</p>
+									<h1 className="text-heading font-semibold text-ink">{heading.title}</h1>
+									<p className="mt-1 text-talk text-muted">{heading.subtitle}</p>
 								</header>
 							)}
 
@@ -1314,7 +1321,7 @@ export function ClientSettingsView({
 					<div
 						role="status"
 						data-settings-toast=""
-						className="pointer-events-none fixed right-4 bottom-4 z-50 rounded-[6px] border border-line-strong bg-float px-3 py-1.5 text-[12px] font-medium text-ink shadow-float"
+						className="pointer-events-none fixed right-4 bottom-4 z-50 rounded-sm border border-line-strong bg-float px-3 py-1.5 text-meta font-medium text-ink shadow-float"
 					>
 						{toast}
 					</div>

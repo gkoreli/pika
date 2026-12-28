@@ -7,7 +7,7 @@
  */
 
 import { useState } from "react";
-import { Icon } from "../../components/icons";
+import { Icon, uiIcon } from "../../components/icons";
 import { ScrollRootContext } from "../../components/Layout";
 import { Callout, cx } from "../../components/ui";
 import { Button } from "../../components/ui-shadcn/button";
@@ -143,16 +143,16 @@ export function FleetCanvas({
 					<section aria-labelledby="fleet-heading" data-fleet-health="" data-socket-status={socket} data-health-tone={healthTone}>
 						<div className="flex flex-wrap items-center justify-between gap-3">
 							<div className="flex min-w-0 flex-wrap items-center gap-3">
-								<h1 id="fleet-heading" className="text-[18px] font-semibold tracking-[-0.015em] text-ink">
+								<h1 id="fleet-heading" className="text-heading font-semibold text-ink">
 									Active fleet
 								</h1>
-								<span className="inline-flex items-center gap-2 text-[12px] font-medium text-muted" role="status">
+								<span className="inline-flex items-center gap-2 text-meta font-medium text-muted" role="status">
 									<StatusDot tone={healthTone} allNodesOffline={allNodesOffline} />
 									<span className="text-ink">{statusText}</span>
 								</span>
 								{version && (
 									<span
-										className="font-mono text-[11px] text-subtle"
+										className="font-mono text-meta text-subtle"
 										data-selectable=""
 										data-server-version=""
 										{...tip(revision ? `Built from commit ${revision}` : `pika ${version}`)}
@@ -166,13 +166,13 @@ export function FleetCanvas({
 								<div className="flex shrink-0 items-center gap-2">
 									{onNotify && (
 										<Button type="button" variant="outline" size="sm" onClick={onNotify} data-notify-enable="">
-											<Icon name="bell" size={13} />
+											<Icon name="bell" {...uiIcon(14)} />
 											<span>Turn on notifications</span>
 										</Button>
 									)}
 									{onManageNodes && (
 										<Button type="button" variant="outline" size="sm" onClick={onManageNodes} data-fleet-manage-nodes="">
-											<Icon name="server" size={13} />
+											<Icon name="server" {...uiIcon(14)} />
 											<span>Manage nodes</span>
 										</Button>
 									)}
@@ -180,7 +180,7 @@ export function FleetCanvas({
 							)}
 						</div>
 
-						<div className="mt-3 flex flex-wrap items-center gap-x-5 gap-y-1.5 border-b border-line pb-4 text-[12px] tnum">
+						<div className="mt-3 flex flex-wrap items-center gap-x-5 gap-y-1.5 border-b border-line pb-4 text-meta tnum">
 							<span className="inline-flex items-center gap-1.5">
 								<span className="text-muted">Nodes</span>
 								<span className="font-medium text-ink" data-status-nodes="">
@@ -232,7 +232,7 @@ export function FleetCanvas({
 											<button
 												type="button"
 												onClick={() => onSelectNode(node.id)}
-												className="flex w-full items-center justify-between gap-3 rounded-[4px] px-1 py-2 text-left text-[13px] transition-colors hover:bg-hover/60"
+												className="flex w-full items-center justify-between gap-3 rounded-xs px-1 py-2 text-left text-ui transition-colors hover:bg-hover/60"
 											>
 												<span className="inline-flex min-w-0 items-center gap-2.5 text-ink">
 													<span
@@ -243,14 +243,14 @@ export function FleetCanvas({
 														aria-hidden="true"
 													/>
 													<span className="truncate font-medium">{node.name}</span>
-													{node.detail && <span className="truncate font-mono text-[12px] text-subtle">{node.detail}</span>}
+													{node.detail && <span className="truncate font-mono text-meta text-subtle">{node.detail}</span>}
 												</span>
-												<span className={cx("shrink-0 text-[12px] font-medium", node.online === false ? "text-subtle" : "text-green")}>
+												<span className={cx("shrink-0 text-meta font-medium", node.online === false ? "text-subtle" : "text-green")}>
 													{node.online === false ? "Offline" : "Online"}
 												</span>
 											</button>
 										) : (
-											<div className="flex items-center justify-between gap-3 py-2 text-[13px]">
+											<div className="flex items-center justify-between gap-3 py-2 text-ui">
 												<span className="inline-flex min-w-0 items-center gap-2.5 text-ink">
 													<span
 														className={cx(
@@ -260,9 +260,9 @@ export function FleetCanvas({
 														aria-hidden="true"
 													/>
 													<span className="truncate font-medium">{node.name}</span>
-													{node.detail && <span className="truncate font-mono text-[12px] text-subtle">{node.detail}</span>}
+													{node.detail && <span className="truncate font-mono text-meta text-subtle">{node.detail}</span>}
 												</span>
-												<span className={cx("shrink-0 text-[12px] font-medium", node.online === false ? "text-subtle" : "text-green")}>
+												<span className={cx("shrink-0 text-meta font-medium", node.online === false ? "text-subtle" : "text-green")}>
 													{node.online === false ? "Offline" : "Online"}
 												</span>
 											</div>
@@ -271,7 +271,7 @@ export function FleetCanvas({
 								))}
 							</ul>
 						) : (
-							<p className="mt-3 text-[13px] text-muted">
+							<p className="mt-3 text-talk text-muted">
 								No machines paired yet. Add a machine in Settings to run live agents and terminals.
 							</p>
 						)}

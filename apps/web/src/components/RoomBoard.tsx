@@ -22,10 +22,10 @@ function BoardCard({ card, now }: { card: SwarmCard; now: number }) {
 		<li
 			data-board-card={card.id}
 			data-board-status={card.status}
-			className="rounded-[6px] border border-line bg-raised px-2.5 py-2"
+			className="rounded-sm border border-line bg-raised px-2.5 py-2"
 		>
 			<div className="flex items-start gap-1.5">
-				<p className="min-w-0 flex-1 text-[13px] leading-5 font-medium break-words text-ink">{card.title}</p>
+				<p className="min-w-0 flex-1 text-ui font-medium break-words text-ink">{card.title}</p>
 				{card.status === "failed" && (
 					<Badge variant="red" className="shrink-0">
 						Failed
@@ -33,10 +33,10 @@ function BoardCard({ card, now }: { card: SwarmCard; now: number }) {
 				)}
 				{card.status === "dropped" && <Badge className="shrink-0">Dropped</Badge>}
 			</div>
-			{card.note && <p className="mt-1 line-clamp-3 text-[12px] leading-[1.45] break-words text-muted">{card.note}</p>}
-			<div className="mt-1.5 flex min-w-0 items-center gap-2 text-[11px] text-subtle">
+			{card.note && <p className="mt-1 line-clamp-3 text-meta break-words text-muted">{card.note}</p>}
+			<div className="mt-1.5 flex min-w-0 items-center gap-2 text-meta text-subtle">
 				{(card.agent || card.workerId) && (
-					<span className="mono min-w-0 truncate !text-[11px]" title={card.workerId}>
+					<span className="mono min-w-0 truncate !text-meta" title={card.workerId}>
 						{card.agent ?? card.workerId}
 					</span>
 				)}
@@ -53,11 +53,11 @@ function Board({ board, now }: { board: SwarmBoard; now: number }) {
 	return (
 		<section aria-label={`Board of ${relayName(board)}`} data-board={board.sessionId} className="border-b border-line last:border-b-0">
 			<div className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-0.5 px-5 pt-4 pb-2 max-sm:px-4">
-				<h3 className="min-w-0 truncate text-[14px] font-semibold text-ink">
+				<h3 className="min-w-0 truncate text-ui font-semibold text-ink">
 					<SessionName label={relayName(board)} title={relayTitle(board)} />
 				</h3>
-				{meta && <span className="min-w-0 truncate text-[12px] text-subtle">{meta}</span>}
-				<span className="ml-auto shrink-0 text-[11px] text-subtle tnum" title={formatDateTime(board.updatedAt)}>
+				{meta && <span className="min-w-0 truncate text-meta text-subtle">{meta}</span>}
+				<span className="ml-auto shrink-0 text-meta text-subtle tnum" title={formatDateTime(board.updatedAt)}>
 					Updated {formatRelative(board.updatedAt, now)}
 				</span>
 			</div>
@@ -65,10 +65,10 @@ function Board({ board, now }: { board: SwarmBoard; now: number }) {
 				{COLUMNS.map((column) => {
 					const cards = board.cards.filter((card) => column.statuses.includes(card.status));
 					return (
-						<div key={column.key} data-board-column={column.key} className="min-w-0 rounded-[8px] bg-soft p-2.5">
-							<div className="mb-2 flex items-baseline justify-between px-1 text-[12px] font-medium text-subtle">
+						<div key={column.key} data-board-column={column.key} className="min-w-0 rounded-sm bg-soft p-2.5">
+							<div className="mb-2 flex items-baseline justify-between px-1 text-meta font-medium text-subtle">
 								<span>{column.title}</span>
-								<span className="tnum text-[11px]">{cards.length}</span>
+								<span className="tnum">{cards.length}</span>
 							</div>
 							{cards.length > 0 ? (
 								<ul className="space-y-1.5">
@@ -77,7 +77,7 @@ function Board({ board, now }: { board: SwarmBoard; now: number }) {
 									))}
 								</ul>
 							) : (
-								<p className="px-1 py-2 text-[12px] text-subtle">None</p>
+								<p className="px-1 py-2 text-meta text-subtle">None</p>
 							)}
 						</div>
 					);
@@ -116,7 +116,7 @@ export function RoomBoard({ room, now }: { room: string; now: number }) {
 			</div>
 		);
 	} else if (boards.data.items.length === 0) {
-		body = <p className="px-6 py-16 text-center text-[13px] text-muted">No member of this room has a swarm board.</p>;
+		body = <p className="px-6 py-16 text-center text-talk text-muted">No member of this room has a swarm board.</p>;
 	} else {
 		body = boards.data.items.map((board) => <Board key={board.sessionId} board={board} now={now} />);
 	}

@@ -3,6 +3,7 @@ import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ApiError, useApi } from "../../lib/api";
 import { isRelayDisabled, RELAY_POLL_MS, RELAY_ROOMS_KEY, relayRoomKey } from "../../lib/relay";
 import type { OnlineSession, RelayEvent, RelayRoom } from "../../lib/types";
+import { threadPlace, useMessageDrafts } from "../../nodes/message-drafts";
 import { useSigningOut } from "../Layout";
 import {
 	buildChatMessages,
@@ -37,6 +38,7 @@ export function useMessengerData({
 	const api = useApi();
 	const queryClient = useQueryClient();
 	const { signingOut } = useSigningOut();
+	const drafts = useMessageDrafts();
 	const [memberBusyId, setMemberBusyId] = useState<string | null>(null);
 
 	const roomsQuery = useQuery({
@@ -195,6 +197,8 @@ export function useMessengerData({
 	const handleDeleteRoom = async (roomName: string) => {
 		const targetKey = `room:${roomName}`;
 		await api.deleteRelayRoom(roomName);
+		// Another room can get the name later, with other members.
+		drafts?.forget(threadPlace(targetKey));
 		if (resolvedKeyRef.current === targetKey) {
 			onCloseDeleteDialog();
 		}

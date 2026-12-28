@@ -45,9 +45,9 @@ export function WaterfallPopover({ turns, className }: WaterfallPopoverProps) {
 	return (
 		<div className={className}>
 			<div className="flex items-baseline justify-between gap-2">
-				<span className="text-[13px] font-semibold text-ink">Turns</span>
+				<span className="text-ui font-semibold text-ink">Turns</span>
 				{(stats.avgTps !== undefined || stats.p50TtftMs !== undefined) && (
-					<span className="inline-flex items-baseline gap-2.5 font-mono text-[11px] text-subtle tnum">
+					<span className="inline-flex items-baseline gap-2.5 font-mono text-meta text-subtle tnum">
 						{stats.avgTps !== undefined && (
 							<span>
 								avg <span className="font-medium text-ink">{stats.avgTps}</span> tok/s
@@ -63,15 +63,15 @@ export function WaterfallPopover({ turns, className }: WaterfallPopoverProps) {
 			</div>
 
 			{list.length === 0 ? (
-				<div className="mt-2.5 rounded-[6px] bg-soft px-2.5 py-2 text-center text-[11px] text-subtle" data-waterfall-empty="">
+				<div className="mt-2.5 rounded-sm bg-soft px-2.5 py-2 text-center text-meta text-subtle" data-waterfall-empty="">
 					No turns recorded yet.
 				</div>
 			) : (
 				<>
-					<div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted">
+					<div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-meta text-muted">
 						{TURN_WALL_PHASES.map((phase) => (
 							<span key={phase.key} className="inline-flex items-center gap-1.5">
-								<span className="inline-block size-[6px] shrink-0 rounded-[1.5px]" style={{ background: phase.color, opacity: phase.opacity }} />
+								<span className="inline-block size-[6px] shrink-0 rounded-full" style={{ background: phase.color, opacity: phase.opacity }} />
 								<span>{phase.label}</span>
 							</span>
 						))}
@@ -90,17 +90,17 @@ export function WaterfallPopover({ turns, className }: WaterfallPopoverProps) {
 									onMouseEnter={() => setHoveredId(turn.id)}
 									onFocus={() => setHoveredId(turn.id)}
 									className={cx(
-										"flex w-full cursor-default items-center gap-2 rounded-[6px] px-1.5 py-1 text-left transition-colors outline-none hover:bg-hover focus-visible:bg-hover",
+										"flex w-full cursor-default items-center gap-2 rounded-sm px-1.5 py-1 text-left transition-colors outline-none hover:bg-hover focus-visible:bg-hover",
 										isSelected && "bg-hover",
 									)}
 								>
-									<span className="w-8 shrink-0 font-mono text-[11px] text-muted tnum">#{turn.turnIndex}</span>
-									<div className="flex h-[6px] flex-1 items-center gap-px overflow-hidden rounded-[2px] bg-soft">
+									<span className="w-8 shrink-0 font-mono text-meta text-muted tnum">#{turn.turnIndex}</span>
+									<div className="flex h-[6px] flex-1 items-center gap-px overflow-hidden rounded-full bg-soft">
 										{TURN_WALL_PHASES.map((phase) =>
 											turn[phase.key] > 0 ? (
 												<div
 													key={phase.key}
-													className="h-full min-w-[2px] first:rounded-l-[2px] last:rounded-r-[2px]"
+													className="h-full min-w-[2px] first:rounded-l-full last:rounded-r-full"
 													style={{
 														width: `${((turn[phase.key] / stats.maxMs) * 100).toFixed(2)}%`,
 														background: phase.color,
@@ -110,8 +110,8 @@ export function WaterfallPopover({ turns, className }: WaterfallPopoverProps) {
 											) : null,
 										)}
 									</div>
-									<span className="w-11 shrink-0 text-right font-mono text-[11px] text-subtle tnum">{fmtDurationMs(totMs)}</span>
-									<span className="w-14 shrink-0 text-right font-mono text-[11px] font-medium text-ink tnum">
+									<span className="w-11 shrink-0 text-right font-mono text-meta text-subtle tnum">{fmtDurationMs(totMs)}</span>
+									<span className="w-14 shrink-0 text-right font-mono text-meta font-medium text-ink tnum">
 										{turn.tokensPerSec ? `${Math.round(turn.tokensPerSec)} t/s` : "—"}
 									</span>
 								</button>
@@ -120,7 +120,7 @@ export function WaterfallPopover({ turns, className }: WaterfallPopoverProps) {
 					</div>
 
 					{activeTurn && (
-						<div className="mt-2.5 border-t border-line pt-2 font-mono text-[11px] text-muted tnum" data-waterfall-detail="">
+						<div className="mt-2.5 border-t border-line pt-2 font-mono text-meta text-muted tnum" data-waterfall-detail="">
 							{activeTurn.detail?.trim() ? (
 								activeTurn.detail
 							) : (

@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CloudConversationCanvas } from "../cloud/CloudConversationCanvas";
 import { cx } from "../components/ui";
-import { PortalContainer } from "../components/ui-shadcn/portal";
 import type {
 	BotWebhookSecretResponse,
 	CreateBotAutomationRequest,
@@ -12,12 +11,10 @@ import type {
 	UpdateBotWebhookRequest,
 } from "../lib/api";
 import { applyThemePreference, type Theme } from "../lib/theme";
-import { ActivityRail } from "../nodes/chrome/ActivityRail";
+import { ActivityRail, needYou } from "../nodes/chrome/ActivityRail";
 import { WorkspaceTopStrip } from "../nodes/chrome/Chrome";
 import { type ClientSettingsSection, ClientSettingsView } from "../nodes/chrome/ClientSettingsView";
 import { FleetCanvas } from "../nodes/chrome/FleetView";
-import { WorkspaceTooltips } from "../nodes/chrome/Tooltips";
-import { WORKSPACE_ROOT } from "../nodes/chrome/tokens";
 import type { AgentThreadState, NodeView } from "../nodes/client";
 import type {
 	AgentCommand,
@@ -50,14 +47,17 @@ import type { HarnessModelProvider } from "../nodes/workspace/modelPreferences";
 import { parseOrchestrationView } from "../nodes/workspace/orchestration";
 import { placeKey, railNode } from "../nodes/workspace/places";
 import { AgentStatusBadge } from "../nodes/workspace/status";
+import { WorkspaceFrame } from "../pages/workspace/WorkspaceCanvas";
 import { AskUserPreview } from "./AskUserPreview";
 import { buildDesignBotsFixture } from "./designBotsFixtures";
+import { buildManyAgents } from "./designSidebarFixtures";
 import { createDesignCloudController, DESIGN_CLOUD_CONVERSATIONS } from "./designCloudFixtures";
+import { DockedThreadPreview } from "./DockedThreadPreview";
 import { RunTimelinePreview } from "./RunTimelinePreview";
 import { StreamingPreview } from "./StreamingPreview";
 import { WorklogVariantsPreview } from "./WorklogVariantsPreview";
 
-type StudioPreset = "messy" | "empty" | "dense" | "worklog" | "streaming" | "ask" | "timeline";
+type StudioPreset = "messy" | "empty" | "dense" | "worklog" | "streaming" | "ask" | "timeline" | "docked";
 type StudioState = "idle" | "model-unmatched" | "model-benchmark" | "telemetry" | "inspector";
 
 const PRESETS: readonly { id: StudioPreset; label: string }[] = [
@@ -68,6 +68,7 @@ const PRESETS: readonly { id: StudioPreset; label: string }[] = [
 	{ id: "streaming", label: "Streaming" },
 	{ id: "ask", label: "Ask UI" },
 	{ id: "timeline", label: "Run Timeline" },
+	{ id: "docked", label: "Docked" },
 ];
 
 const STATES: readonly { id: StudioState; label: string }[] = [
@@ -727,7 +728,7 @@ function ControlGroup<T extends string>({
 					aria-pressed={value === item.id}
 					{...{ [attr]: item.id }}
 					className={cx(
-						"inline-flex h-6 items-center rounded-[6px] px-2 text-[11px] transition-colors",
+						"inline-flex h-6 items-center rounded-sm px-2 text-meta transition-colors",
 						value === item.id ? "bg-hover font-medium text-ink" : "text-subtle hover:bg-hover hover:text-ink",
 					)}
 				>
@@ -755,6 +756,8 @@ export function DesignPlayground() {
 			botTab: parseOption(params.get("botTab"), BOT_TABS, "overview"),
 			botId: params.get("bot") ?? undefined,
 			showControls: params.get("controls") !== "0",
+			manyAgents: params.get("rail") === "many",
+			darwinDesktop: params.get("darwin") === "1",
 		};
 	}, []);
 
@@ -774,6 +777,7 @@ export function DesignPlayground() {
 	const [settingsSection, setSettingsSection] = useState<ClientSettingsSection | null>(null);
 	const [majorMode, setMajorMode] = useState<MajorMode>("agent");
 	const [sidebarOpen, setSidebarOpen] = useState(true);
+	const [sidebarWidth, setSidebarWidth] = useState<number | null>(null);
 	const [highlightsOpen, setHighlightsOpen] = useState(initialParams.state === "inspector");
 	const [hoveringRail, setHoveringRail] = useState(false);
 	const [modelOverride, setModelOverride] = useState<{
@@ -783,7 +787,6 @@ export function DesignPlayground() {
 		serviceTier?: ServiceTier;
 	}>({});
 	const [readyState, setReadyState] = useState<string | null>(null);
-	const [rootEl, setRootEl] = useState<HTMLDivElement | null>(null);
 	const stageRef = useRef<HTMLDivElement>(null);
 
 	// Sync `<html data-theme>` cleanly on mount and whenever toggled.
@@ -930,7 +933,7 @@ export function DesignPlayground() {
 						role: "admin",
 						buildNumber: 2,
 						activeRuns: 0,
-						capabilities: ["terminal", "files", "agent", "bots", "browser", "desktop", "rtc"],
+						capabilities: ["terminal", "files", "agent", "bots", "browser", "desktop", "rtc", "webhook-run-again"],
 					},
 				} as unknown as NodeView["link"],
 				terminals: [],
@@ -1278,7 +1281,12 @@ export function DesignPlayground() {
 		[],
 	);
 
-	const railAgentsList = useMemo<RailAgent[]>(() => {
+	const many = useMemo(
+		() => (initialParams.manyAgents ? buildManyAgents(nodeViews[0]!, agentWithRequests) : undefined),
+		[agentWithRequests, initialParams.manyAgents, nodeViews],
+	);
+	const railAgentsList = useMemo<readonly RailAgent[]>(() => {
+		if (many) return many.agents;
 		const node = nodeViews[0]!;
 		return [agentWithRequests, ...scenario.siblingAgents].map((item) => ({
 			key: `${scenario.nodeId}\nagent:${item.agentId}`,
@@ -1287,10 +1295,11 @@ export function DesignPlayground() {
 			place,
 			where: `${scenario.placeLabel} · ${scenario.checkout.name}`,
 		}));
-	}, [agentWithRequests, nodeViews, place, scenario.checkout.name, scenario.nodeId, scenario.placeLabel, scenario.siblingAgents]);
+	}, [agentWithRequests, many, nodeViews, place, scenario.checkout.name, scenario.nodeId, scenario.placeLabel, scenario.siblingAgents]);
 
 	const railAgentsMap = useMemo(() => new Map(railAgentsList.map((item) => [item.key, item])), [railAgentsList]);
-	const selectedKey = railAgentsList[0]?.key;
+	const [pickedKey, setPickedKey] = useState<string>();
+	const selectedKey = pickedKey !== undefined && railAgentsMap.has(pickedKey) ? pickedKey : railAgentsList[0]?.key;
 	const inbox = useInbox(railAgentsList, selectedKey, hoveringRail);
 
 	const updateOrch = useCallback(
@@ -1441,11 +1450,11 @@ export function DesignPlayground() {
 		>
 			{initialParams.showControls && (
 				<div
-					className="flex h-8 shrink-0 items-center justify-between gap-3 border-b border-line bg-sidebar px-3 font-sans text-[11px] select-none"
+					className="flex h-7 shrink-0 items-center justify-between gap-3 border-b border-line bg-sidebar px-3 font-sans text-meta select-none"
 					data-design-controls=""
 				>
 					<div className="flex min-w-0 items-center gap-2">
-						<span className="font-mono font-medium tracking-[-0.01em] text-muted">/__design</span>
+						<span className="font-mono font-medium text-muted">/__design</span>
 						<span className="h-3 w-px bg-line-strong" aria-hidden="true" />
 						<ControlGroup label="Preset" items={PRESETS} value={preset} attr="data-studio-preset" onChange={handleSelectPreset} />
 						<span className="h-3 w-px bg-line-strong" aria-hidden="true" />
@@ -1457,7 +1466,7 @@ export function DesignPlayground() {
 							type="button"
 							onClick={toggleTheme}
 							data-studio-theme-toggle=""
-							className="inline-flex h-6 items-center rounded-[6px] px-2 font-medium text-muted transition-colors hover:bg-hover hover:text-ink"
+							className="inline-flex h-6 items-center rounded-sm px-2 font-medium text-muted transition-colors hover:bg-hover hover:text-ink"
 						>
 							{theme === "dark" ? "Dark" : "Light"}
 						</button>
@@ -1465,9 +1474,17 @@ export function DesignPlayground() {
 				</div>
 			)}
 
-			<div ref={setRootEl} className="ws-shell relative flex min-h-0 flex-1 overflow-hidden" data-nodes-page="" {...WORKSPACE_ROOT}>
-				<PortalContainer.Provider value={rootEl}>
-					<ActivityRail
+			<div className="min-h-0 flex-1">
+				<WorkspaceFrame
+					darwinDesktop={initialParams.darwinDesktop}
+					column={{
+						open: sidebarOpen,
+						onOpenChange: setSidebarOpen,
+						width: sidebarWidth,
+						onWidthChange: setSidebarWidth,
+						...(inbox.layout.needs.length > 0 ? { waiting: needYou(inbox.layout.needs.length) } : {}),
+					}}
+					activityRail={<ActivityRail
 						domain={domain}
 						onSelectDomain={(next) => setDomain((cur) => (next === "fleet" && cur === "fleet" ? "agents" : next))}
 						socket="open"
@@ -1479,14 +1496,10 @@ export function DesignPlayground() {
 						onlineSessions={2}
 						settingsOpen={Boolean(settingsSection)}
 						onSettings={() => setSettingsSection((cur) => (cur ? null : "appearance"))}
-					/>
-
-					{sidebarOpen && domain !== "fleet" && (
-						<aside
-							className="flex w-[264px] min-w-[200px] shrink-0 flex-col bg-[var(--ws-shell,var(--color-sidebar))]"
-							aria-label={domain === "bots" ? "Bots" : domain === "conversations" ? "Conversations" : "Agents"}
-						>
-							{domain === "conversations" ? (
+					/>}
+					sidebar={
+						domain === "fleet" ? undefined : (
+							domain === "conversations" ? (
 								<ConversationsSidebar
 									cloudEnabled
 									conversations={designCloudCtrl.conversations}
@@ -1497,7 +1510,6 @@ export function DesignPlayground() {
 									onTogglePin={(conv) => void designCloudCtrl.patchConversation(conv.id, { pinned: !conv.pinned })}
 									onRepairArchive={(conv) => void designCloudCtrl.repairArchive(conv.id)}
 									onExport={(conv) => void designCloudCtrl.exportConversation(conv.id)}
-									onCollapse={() => setSidebarOpen(false)}
 								/>
 							) : domain === "bots" ? (
 								<BotsSidebar
@@ -1506,20 +1518,19 @@ export function DesignPlayground() {
 									{...(selectedBotId ? { selectedBotId } : {})}
 									onSelectBot={setSelectedBotId}
 									onCreateBot={handleDemoCreateBot}
-									onCollapse={() => setSidebarOpen(false)}
 								/>
 							) : (
 								<AgentRail
-									nodes={[nodeViews[0]!]}
+									nodes={many?.nodes ?? [nodeViews[0]!]}
 									agents={railAgentsMap}
 									inbox={inbox}
 									{...(selectedKey ? { selected: selectedKey } : {})}
 									currentNode={scenario.nodeId}
 									currentPlace={place}
-									railNodeOf={() => builtRailNode}
+									railNodeOf={(id) => (many ? many.railNodes.get(id) : builtRailNode)}
 									homeOf={() => scenario.home}
 									onHover={setHoveringRail}
-									onAgent={noop}
+									onAgent={setPickedKey}
 									onNode={noop}
 									onPlace={noop}
 									canClosePane={() => false}
@@ -1527,20 +1538,26 @@ export function DesignPlayground() {
 									onKill={noop}
 									onNewThread={noop}
 									canNewThread
-									onCollapse={() => setSidebarOpen(false)}
 								/>
-							)}
-						</aside>
-					)}
-
-					<div className={cx("flex min-h-0 min-w-0 flex-1 flex-col", sidebarOpen && domain !== "fleet" ? "md:py-2 md:pr-2 md:pl-0" : "md:p-2")}>
-						<div
-							ref={stageRef}
-							className={cx(
-								"ws-inset-sheet flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden md:rounded-[10px] md:border md:border-[var(--ws-line,var(--color-line))]",
-								sidebarOpen && domain !== "fleet" && "max-md:border-l max-md:border-[var(--ws-line,var(--color-line))]",
-							)}
-						>
+							)
+						)
+					}
+					overlays={
+						settingsSection && (
+							<ClientSettingsView
+								section={settingsSection}
+								onSelectSection={setSettingsSection}
+								onClose={() => setSettingsSection(null)}
+								darwinDesktop={initialParams.darwinDesktop}
+								socket="open"
+								onlineNodes={1}
+								totalNodes={2}
+								version="0.2.0"
+							/>
+						)
+					}
+				>
+					<div ref={stageRef} className="flex min-h-0 min-w-0 flex-1 flex-col">
 						{domain === "conversations" ? (
 							<CloudConversationCanvas
 								ctrl={designCloudCtrl}
@@ -1554,8 +1571,6 @@ export function DesignPlayground() {
 								nodes={nodeViews}
 								activeTab={botTab}
 								onSelectTab={setBotTab}
-								sidebarOpen={sidebarOpen}
-								onToggleSidebar={() => setSidebarOpen((open) => !open)}
 								deliveriesByWebhook={botDeliveries}
 								providersByNode={botProvidersByNode}
 								clientRoleOf={() => "admin"}
@@ -1585,7 +1600,7 @@ export function DesignPlayground() {
 							/>
 						) : domain === "fleet" ? (
 							<>
-								<WorkspaceTopStrip domain="fleet" majorMode={majorMode} sidebarOpen={false} title="Active fleet" />
+								<WorkspaceTopStrip domain="fleet" majorMode={majorMode} title="Active fleet" />
 								<div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
 									<FleetCanvas
 										socket="open"
@@ -1612,14 +1627,14 @@ export function DesignPlayground() {
 							<AskUserPreview />
 						) : preset === "timeline" ? (
 							<RunTimelinePreview />
+						) : preset === "docked" ? (
+							<DockedThreadPreview />
 						) : (
 							<>
 								<WorkspaceTopStrip
 									domain="agents"
 									majorMode={majorMode}
-									onSelectMajorMode={setMajorMode}
-									sidebarOpen={sidebarOpen}
-									onToggleSidebar={() => setSidebarOpen((open) => !open)}
+									onSelectMajorMode={(entry) => entry !== "documents" && setMajorMode(entry)}
 									title={scenario.title}
 									statusBadge={<AgentStatusBadge agent={agentWithRequests} runState={agentWithRequests.runState} />}
 									place={{
@@ -1680,21 +1695,8 @@ export function DesignPlayground() {
 								</div>
 							</>
 						)}
-						</div>
 					</div>
-					{settingsSection && (
-						<ClientSettingsView
-							section={settingsSection}
-							onSelectSection={setSettingsSection}
-							onClose={() => setSettingsSection(null)}
-							socket="open"
-							onlineNodes={1}
-							totalNodes={2}
-							version="0.2.0"
-						/>
-					)}
-					<WorkspaceTooltips root={rootEl} />
-				</PortalContainer.Provider>
+				</WorkspaceFrame>
 			</div>
 		</div>
 	);

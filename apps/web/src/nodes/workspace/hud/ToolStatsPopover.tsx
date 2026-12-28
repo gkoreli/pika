@@ -59,9 +59,9 @@ export function ToolStatsPopover({ toolStats, turns, onSelectHotspot, className 
 	return (
 		<div className={className}>
 			<div className="flex items-baseline justify-between gap-2">
-				<span className="text-[13px] font-semibold text-ink">Tools</span>
+				<span className="text-ui font-semibold text-ink">Tools</span>
 				{totalCalls > 0 && (
-					<span className="inline-flex items-baseline gap-2 font-mono text-[11px] tnum">
+					<span className="inline-flex items-baseline gap-2 font-mono text-meta tnum">
 						<span className="text-subtle">
 							{totalCalls} {totalCalls === 1 ? "call" : "calls"}
 						</span>
@@ -72,18 +72,18 @@ export function ToolStatsPopover({ toolStats, turns, onSelectHotspot, className 
 			</div>
 
 			{totalCalls === 0 && !wallSplit ? (
-				<div className="mt-2.5 rounded-[6px] bg-soft px-2.5 py-2 text-center text-[11px] text-subtle" data-tool-stats-empty="">
+				<div className="mt-2.5 rounded-sm bg-soft px-2.5 py-2 text-center text-meta text-subtle" data-tool-stats-empty="">
 					No tool executions recorded yet.
 				</div>
 			) : (
 				<>
 					{wallSplit && (
 						<div className="mt-2.5" data-tool-wall-split="">
-							<div className="flex items-baseline justify-between gap-2 text-[11px]">
+							<div className="flex items-baseline justify-between gap-2 text-meta">
 								<span className="text-subtle">Wall time</span>
 								<span className="font-mono font-medium text-ink tnum">{fmtDurationMs(wallSplit.totalMs)}</span>
 							</div>
-							<div className="mt-1.5 flex h-[6px] w-full gap-px overflow-hidden rounded-[2px] bg-soft">
+							<div className="mt-1.5 flex h-[6px] w-full gap-px overflow-hidden rounded-full bg-soft">
 								{wallSplit.phases.map((phase) =>
 									phase.ms > 0 ? (
 										<div
@@ -94,10 +94,10 @@ export function ToolStatsPopover({ toolStats, turns, onSelectHotspot, className 
 									) : null,
 								)}
 							</div>
-							<div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px]">
+							<div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-meta">
 								{wallSplit.visiblePhases.map((phase) => (
 									<span key={phase.key} className="inline-flex items-center gap-1.5">
-										<span className="inline-block size-[6px] shrink-0 rounded-[1.5px]" style={{ background: phase.color, opacity: phase.opacity }} />
+										<span className="inline-block size-[6px] shrink-0 rounded-full" style={{ background: phase.color, opacity: phase.opacity }} />
 										<span className="text-muted">{phase.label}</span>
 										<span className="font-mono font-medium text-ink tnum">{phase.ms > 0 && phase.pct === 0 ? "<1%" : `${phase.pct}%`}</span>
 									</span>
@@ -108,7 +108,7 @@ export function ToolStatsPopover({ toolStats, turns, onSelectHotspot, className 
 
 					{sortedTools.length > 0 && (
 						<div className={cx("mt-2.5", wallSplit && "border-t border-line pt-2.5")} data-tool-breakdown-list="">
-							<div className="mb-1 flex items-center gap-2 text-[11px] text-subtle">
+							<div className="mb-1 flex items-center gap-2 text-meta text-subtle">
 								<span className="min-w-0 flex-1">Tool</span>
 								{showShareBar && <span className="w-11 shrink-0" aria-hidden="true" />}
 								<span className="w-9 shrink-0 text-right">Calls</span>
@@ -122,24 +122,24 @@ export function ToolStatsPopover({ toolStats, turns, onSelectHotspot, className 
 										<div
 											key={entry.name}
 											data-tool-stat-row={entry.name}
-											className="-mx-1.5 flex items-center gap-2 rounded-[6px] px-1.5 py-1 transition-colors hover:bg-hover"
+											className="-mx-1.5 flex items-center gap-2 rounded-sm px-1.5 py-1 transition-colors hover:bg-hover"
 										>
 											<span className="flex min-w-0 flex-1 items-center gap-1.5">
-												<span className="truncate text-[12px] font-medium text-ink">{sanitize(entry.name)}</span>
+												<span className="truncate text-meta font-medium text-ink">{sanitize(entry.name)}</span>
 												{entry.errors > 0 && (
-													<span className="shrink-0 rounded-[4px] bg-red-soft px-1 py-px font-mono text-[11px] font-medium text-red tnum">
+													<span className="shrink-0 rounded-xs bg-red-soft px-1 py-px font-mono text-meta font-medium text-red tnum">
 														{entry.errors} err
 													</span>
 												)}
 											</span>
 											{showShareBar && (
-												<div className="h-[4px] w-11 shrink-0 overflow-hidden rounded-[1.5px] bg-soft" aria-hidden="true">
-													<div className="h-full rounded-[1.5px] bg-ink/30" style={{ width: `${sharePct}%` }} />
+												<div className="h-[4px] w-11 shrink-0 overflow-hidden rounded-full bg-soft" aria-hidden="true">
+													<div className="h-full rounded-full bg-ink/30" style={{ width: `${sharePct}%` }} />
 												</div>
 											)}
-											<span className="w-9 shrink-0 text-right font-mono text-[11px] text-muted tnum">{entry.calls}</span>
-											<span className="w-12 shrink-0 text-right font-mono text-[11px] font-medium text-ink tnum">{fmtDurationMs(entry.totalMs)}</span>
-											<span className="w-12 shrink-0 text-right font-mono text-[11px] text-subtle tnum">
+											<span className="w-9 shrink-0 text-right font-mono text-meta text-muted tnum">{entry.calls}</span>
+											<span className="w-12 shrink-0 text-right font-mono text-meta font-medium text-ink tnum">{fmtDurationMs(entry.totalMs)}</span>
+											<span className="w-12 shrink-0 text-right font-mono text-meta text-subtle tnum">
 												{fmtDurationMs(entry.calls > 0 ? entry.totalMs / entry.calls : 0)}
 											</span>
 										</div>
@@ -151,7 +151,7 @@ export function ToolStatsPopover({ toolStats, turns, onSelectHotspot, className 
 
 					{hotspots.length > 0 && (
 						<div className="mt-2.5 border-t border-line pt-2.5" data-tool-hotspots="">
-							<div className="mb-1 text-[11px] font-medium text-subtle">Slowest</div>
+							<div className="mb-1 text-meta font-medium text-subtle">Slowest</div>
 							<div className="space-y-0.5">
 								{hotspots.map((spot) => {
 									const rawSummary = sanitize(spot.summary);
@@ -163,23 +163,23 @@ export function ToolStatsPopover({ toolStats, turns, onSelectHotspot, className 
 											onClick={() => onSelectHotspot?.(spot.callId)}
 											data-tool-hotspot={spot.callId}
 											title={rawSummary || undefined}
-											className="group -mx-1.5 flex w-[calc(100%+12px)] items-center gap-2 rounded-[6px] px-1.5 py-1 text-left transition-colors outline-none hover:bg-hover focus-visible:bg-hover"
+											className="group -mx-1.5 flex w-[calc(100%+12px)] items-center gap-2 rounded-sm px-1.5 py-1 text-left transition-colors outline-none hover:bg-hover focus-visible:bg-hover"
 										>
 											<span
 												className={cx(
-													"shrink-0 rounded-[4px] px-1.5 py-px font-mono text-[11px]",
+													"shrink-0 rounded-xs px-1.5 py-px font-mono text-meta",
 													spot.isError ? "bg-red-soft font-medium text-red" : "bg-soft text-muted",
 												)}
 											>
 												{sanitize(spot.name)}
 												{spot.isError ? " err" : ""}
 											</span>
-											<span className="min-w-0 flex-1 truncate font-mono text-[11px] text-muted transition-colors group-hover:text-ink">
+											<span className="min-w-0 flex-1 truncate font-mono text-meta text-muted transition-colors group-hover:text-ink">
 												{displaySummary}
 											</span>
 											<span
 												className={cx(
-													"shrink-0 font-mono text-[11px] font-medium tnum",
+													"shrink-0 font-mono text-meta font-medium tnum",
 													spot.isError ? "text-red" : "text-ink",
 												)}
 											>

@@ -3,13 +3,13 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useCopyFeedback } from "../../lib/clipboard";
 import { formatDateTime, plural } from "../../lib/format";
 import { formatBytes, messageShape, reasonMessage, relayName, senderLabel } from "../../lib/relay";
-import { UI_ICON_STROKE } from "../icons";
+import { uiIcon } from "../icons";
 import { Markdown } from "../Markdown";
 import { cx } from "../ui";
 import { names, senderName } from "./helpers";
 import type { ChatMessage } from "./types";
 
-const ICON = { strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true, "aria-hidden": true as const };
+const ICON = uiIcon(14);
 
 export function MessageReader({
 	message,
@@ -52,11 +52,11 @@ export function MessageReader({
 			onKeyDown={(event) => {
 				if (event.key === "Escape") onClose();
 			}}
-			className="flex h-full min-h-0 flex-col bg-sidebar max-xl:fixed max-xl:inset-y-11 max-xl:right-0 max-xl:z-30 max-xl:w-full max-xl:max-w-[400px] max-xl:border-l max-xl:border-line-strong max-xl:shadow-[var(--shadow-float)] xl:w-[400px] xl:shrink-0 xl:border-l xl:border-line"
+			className="flex h-full min-h-0 flex-col bg-sidebar max-xl:fixed max-xl:inset-y-11 max-xl:right-0 max-xl:z-30 max-xl:w-full max-xl:max-w-[400px] max-xl:border-l max-xl:border-line-strong max-xl:shadow-float xl:w-[400px] xl:shrink-0 xl:border-l xl:border-line"
 		>
 			<div className="flex h-11 shrink-0 items-center gap-2 border-b border-line px-4">
 				<div className="min-w-0 flex-1">
-					<div className="truncate text-[13px] leading-4 font-semibold text-ink">
+					<div className="truncate text-ui font-semibold text-ink">
 						{senderName(message.from)}
 						{message.to && (
 							<>
@@ -65,7 +65,7 @@ export function MessageReader({
 							</>
 						)}
 					</div>
-					<div className="tnum truncate text-[11px] text-subtle">
+					<div className="tnum truncate text-meta text-subtle">
 						{formatDateTime(message.at)} · {plural(shape.lines, "line")} · {formatBytes(shape.bytes)}
 					</div>
 				</div>
@@ -73,9 +73,9 @@ export function MessageReader({
 					type="button"
 					onClick={onClose}
 					aria-label="Close reader"
-					className="inline-flex size-7 shrink-0 items-center justify-center rounded-[6px] text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
+					className="inline-flex size-7 shrink-0 items-center justify-center rounded-sm text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink max-sm:size-11"
 				>
-					<X size={14} {...ICON} />
+					<X {...ICON} />
 				</button>
 			</div>
 
@@ -83,7 +83,7 @@ export function MessageReader({
 				<div
 					role="group"
 					aria-label="Show the message"
-					className="inline-flex h-7 items-center rounded-[6px] bg-soft p-0.5 text-[12px]"
+					className="inline-flex h-7 items-center rounded-sm bg-soft p-0.5 text-meta"
 				>
 					{(
 						[
@@ -99,8 +99,8 @@ export function MessageReader({
 								aria-pressed={active}
 								onClick={() => setView(val)}
 								className={cx(
-									"inline-flex h-6 items-center rounded-[4px] px-2 font-medium transition-colors duration-[120ms]",
-									active ? "bg-raised text-ink shadow-xs" : "text-muted hover:text-ink",
+									"inline-flex h-6 items-center rounded-xs px-2 font-medium transition-colors duration-[120ms]",
+									active ? "bg-raised text-ink" : "text-muted hover:text-ink",
 								)}
 							>
 								{label}
@@ -112,9 +112,9 @@ export function MessageReader({
 					type="button"
 					onClick={() => void copy(message.text)}
 					data-imessage-copy=""
-					className="ml-auto inline-flex h-7 items-center gap-1.5 rounded-[6px] px-2 text-[12px] font-medium whitespace-nowrap text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
+					className="ml-auto inline-flex h-7 items-center gap-1.5 rounded-sm px-2 text-meta font-medium whitespace-nowrap text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
 				>
-					{copied ? <Check size={13} {...ICON} /> : <Copy size={13} {...ICON} />}
+					{copied ? <Check {...ICON} /> : <Copy {...ICON} />}
 					{copied ? "Copied" : failed ? "Copy failed" : "Copy text"}
 				</button>
 			</div>
@@ -127,7 +127,7 @@ export function MessageReader({
 								<button
 									type="button"
 									onClick={() => jump(index)}
-									className="rounded-[6px] bg-raised px-2 py-0.5 text-[12px] font-medium text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
+									className="rounded-sm bg-raised px-2 py-0.5 text-meta font-medium text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
 								>
 									{heading}
 								</button>
@@ -142,7 +142,7 @@ export function MessageReader({
 				tabIndex={0}
 				aria-label="Message text"
 				data-imessage-reader-body=""
-				className="font-reading min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto bg-page px-4 py-3 text-[14px] leading-[1.6]"
+				className="font-reading min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto bg-page px-4 py-3 text-talk"
 			>
 				{view === "rendered" ? (
 					<Markdown text={message.text} highlightMentions />
@@ -151,7 +151,7 @@ export function MessageReader({
 				)}
 			</div>
 
-			<dl className="divide-y divide-line border-t border-line bg-sidebar text-[12px]">
+			<dl className="divide-y divide-line border-t border-line bg-sidebar text-meta">
 				<div className="flex items-baseline gap-3 px-4 py-2">
 					<dt className="w-24 shrink-0 text-subtle">From</dt>
 					<dd className="min-w-0 flex-1 truncate text-ink">
@@ -188,12 +188,12 @@ export function MessageReader({
 								<button
 									type="button"
 									onClick={() => onJumpToMessage(message.replyTo!)}
-									className="mono !text-[12px] text-ink underline decoration-line underline-offset-[3px] hover:decoration-ink"
+									className="mono !text-meta text-ink underline decoration-line underline-offset-[3px] hover:decoration-ink"
 								>
 									{message.replyTo}
 								</button>
 							) : (
-								<span className="mono !text-[12px]">{message.replyTo}</span>
+								<span className="mono !text-meta">{message.replyTo}</span>
 							)}
 						</dd>
 					</div>
@@ -204,7 +204,7 @@ export function MessageReader({
 				</div>
 				<div className="flex items-baseline gap-3 px-4 py-2">
 					<dt className="w-24 shrink-0 text-subtle">Id</dt>
-					<dd className="mono min-w-0 flex-1 truncate !text-[12px] text-ink">{message.id}</dd>
+					<dd className="mono min-w-0 flex-1 truncate !text-meta text-ink">{message.id}</dd>
 				</div>
 			</dl>
 		</aside>

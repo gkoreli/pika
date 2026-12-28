@@ -1,8 +1,8 @@
 import { Terminal, type SearchResults } from "@gkoreli/ghostty-vt-js";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { createHash } from "node:crypto";
-import { beforeAll, describe, expect, it, vi } from "vitest";
-import { countedTitle, paneCounts, PaneAlerts } from "../src/nodes/alerts";
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { countedTitle, paneCounts, PaneAlerts, type PaneScreen } from "../src/nodes/alerts";
 import { NodeChannel, NodeRequestError } from "../src/nodes/channel";
 import { paneCwd } from "../src/nodes/client";
 import { fromBase64Url, LIMITS, type AgentInfo, type DirEntry, type PendingAgentUIRequest, type Requests, type TerminalInfo } from "../src/nodes/contract";
@@ -288,14 +288,15 @@ describe("PaneAlerts", () => {
 	const feed = (
 		a: PaneAlerts,
 		agents: AgentInfo[],
-		ctx: { node?: string; agentId?: string; visible: boolean },
+		ctx: PaneScreen,
 		list: TerminalInfo[] = [],
 	) => a.update([node("n1", list, agents)], ctx);
+	const on = (...ids: string[]): PaneScreen => ({ shown: new Set(ids.map((id) => `n1\nagent:${id}`)) });
 	const req = (title: string): PendingAgentUIRequest => ({ id: "req-1", method: "confirm", title, message: title, createdAt: 2 });
 
 	it("alerts when an agent starts waiting or finishes, never for the state it first had", () => {
 		const alerts = new PaneAlerts();
-		const away = { node: "n1", agentId: "a9", visible: true };
+		const away = on("a9");
 		const ag1 = makeAgent("a1", { name: "Worker 1", runState: "waiting_approval", pendingRequests: [req("Old")] });
 		const ag2Running = makeAgent("a2", { name: "Worker 2", runState: "running" });
 		const ag2Waiting = makeAgent("a2", { name: "Worker 2", runState: "waiting_approval", pendingRequests: [req("Allow \x1b[31mwrite?")] });
@@ -311,21 +312,48 @@ describe("PaneAlerts", () => {
 		expect(feed(alerts, [ag1, ag2Done], away)).toEqual([]);
 	});
 
-	it("stays quiet for the agent on screen in a visible page, and alerts for it in a hidden one", () => {
+	it("stays quiet for an agent whose thread is on screen, one of several too, and alerts for it otherwise", () => {
 		const alerts = new PaneAlerts();
 		const running = makeAgent("a1", { name: "Worker 1", runState: "running" });
 		const done = makeAgent("a1", { name: "Worker 1", runState: "waiting_input" });
-		feed(alerts, [running], { visible: true });
-		expect(feed(alerts, [done], { node: "n1", agentId: "a1", visible: true })).toEqual([]);
-		feed(alerts, [running], { visible: true });
-		expect(feed(alerts, [done], { node: "n1", agentId: "a1", visible: false })).toEqual([
+		feed(alerts, [running], on());
+		expect(feed(alerts, [done], on("a9", "a1"))).toEqual([]);
+		feed(alerts, [running], on());
+		expect(feed(alerts, [done], on())).toEqual([
 			{ node: "n1", agentId: "a1", kind: "done", title: "Worker 1", body: "Finished on n1" },
 		]);
 	});
 
+	it("counts a turn that ends on screen as told although it is unread, and asks the read position for the others", () => {
+		const alerts = new PaneAlerts();
+		const running = node("n1", [], [makeAgent("a1", { runState: "running" })]);
+		const done = node("n1", [], [makeAgent("a1", { runState: "idle" })]);
+		const focus = on("a1");
+		alerts.update([running], focus);
+		const unread = new Set(["n1\nagent:a1"]);
+		expect(alerts.update([done], focus, unread)).toEqual([]);
+		expect(alerts.update([done], on(), unread)).toEqual([]);
+		alerts.update([running], on());
+		expect(alerts.update([done], on(), unread)).toMatchObject([{ kind: "done" }]);
+		alerts.update([running], focus);
+		expect(alerts.update([done], on(), new Set())).toEqual([]);
+	});
+
+	it("alerts once when a whole turn completed during a disconnect and is still unread", () => {
+		const alerts = new PaneAlerts();
+		const done = (completedTurn: number) => node("n1", [], [makeAgent("a1", { runState: "idle", completedTurn })]);
+		const unread = new Set(["n1\nagent:a1"]);
+		const away = on();
+		expect(alerts.update([done(1)], away, unread)).toEqual([]);
+		alerts.update([], away, unread);
+		expect(alerts.update([done(2)], away, unread)).toMatchObject([{ kind: "done" }]);
+		expect(alerts.update([done(2)], away, unread)).toEqual([]);
+		expect(alerts.update([done(3)], away, new Set())).toEqual([]);
+	});
+
 	it("remembers agents across a reconnect, and ignores archived ones", () => {
 		const alerts = new PaneAlerts();
-		const hidden = { visible: false };
+		const hidden = on();
 		feed(alerts, [makeAgent("a1", { name: "Worker 1", runState: "running" })], hidden);
 		feed(alerts, [], hidden);
 		expect(feed(alerts, [makeAgent("a1", { name: "Worker 1", runState: "idle" })], hidden)).toEqual([
@@ -333,6 +361,41 @@ describe("PaneAlerts", () => {
 		]);
 		feed(alerts, [makeAgent("a2", { name: "Worker 2", runState: "running" })], hidden);
 		expect(feed(alerts, [makeAgent("a2", { name: "Worker 2", runState: "idle", archived: true })], hidden)).toEqual([]);
+	});
+
+	describe("of an agent that a restart cut off", () => {
+		beforeEach(() => localStorage.clear());
+		const cut = (at: number, id = "a1") =>
+			makeAgent(id, { name: "Worker 1", runState: "interrupted", interruptedByRestart: { at, doing: "Running bash" } });
+		const told = { node: "n1", agentId: "a1", kind: "interrupted", title: "Worker 1", body: "Interrupted by a restart on n1: Running bash" };
+		const hidden = on();
+
+		it("comes once: for a page that saw it run, for one that opens later, and not after a reload or in a second window", () => {
+			const open = new PaneAlerts();
+			feed(open, [makeAgent("a1", { runState: "running" })], hidden);
+			feed(open, [], hidden);
+			expect(feed(open, [cut(100)], hidden)).toEqual([told]);
+			expect(feed(open, [cut(100)], hidden)).toEqual([]);
+			expect(feed(new PaneAlerts(), [cut(100)], hidden)).toEqual([]);
+			// Continued, and cut off once more.
+			expect(feed(open, [makeAgent("a1", { runState: "running" })], hidden)).toEqual([]);
+			expect(feed(new PaneAlerts(), [cut(200)], hidden)).toEqual([told]);
+			expect(feed(open, [cut(200)], hidden)).toEqual([]);
+		});
+
+		it("counts as told on screen, and waits while the browser may not show it", () => {
+			expect(feed(new PaneAlerts(), [cut(100)], on("a1"))).toEqual([]);
+			expect(feed(new PaneAlerts(), [cut(100)], hidden)).toEqual([]);
+			const later = new PaneAlerts();
+			expect(later.update([node("n1", [], [cut(200)])], { ...on(), canAlert: false })).toEqual([]);
+			expect(feed(later, [cut(200)], hidden)).toEqual([told]);
+		});
+
+		it("does not come from an older node, which says no more than that it is interrupted or asleep", () => {
+			const alerts = new PaneAlerts();
+			feed(alerts, [makeAgent("a1", { runState: "running" }), makeAgent("a2", { runState: "running" })], hidden);
+			expect(feed(alerts, [makeAgent("a1", { runState: "hibernated" }), makeAgent("a2", { runState: "interrupted" })], hidden)).toEqual([]);
+		});
 	});
 
 	it("counts waiting agents for the tab's title", () => {

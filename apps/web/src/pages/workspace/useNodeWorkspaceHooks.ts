@@ -2,19 +2,23 @@ import { type MutableRefObject, useCallback, useEffect, useMemo, useRef, useStat
 import type { PikaApi } from "../../lib/api";
 import { type PikaDesktopBridge, useDesktop } from "../../lib/desktop";
 import { whenIdle } from "../../lib/onDemand";
-import { countedTitle, PaneAlerts, paneCounts } from "../../nodes/alerts";
+import type { AgentReads } from "../../nodes/agentReads";
+import { agentInboxKey, type UnreadTurn } from "../../nodes/workspace/inbox";
+import { countedTitle, type PaneAlert, PaneAlerts, paneCounts } from "../../nodes/alerts";
 import { type Change, ChangesStore } from "../../nodes/changes";
 import { type ClientSettingsSection, isClientSettingsSection } from "../../nodes/chrome/ClientSettingsView";
 import { extractLocalNodeIdentity, type LocalDesktopNodeIdentity } from "../../nodes/chrome/folderPickerWiring";
 import { preloadOverlays } from "../../nodes/chrome/OnDemand";
 import { agentLabel, isConversationAgent, type NodesClient, type NodesSnapshot, type NodeView } from "../../nodes/client";
 import { type AgentModelProviderCatalog, sanitize, type TerminalInfo } from "../../nodes/contract";
-import { type EditorSnapshot, EditorStore, isDirty } from "../../nodes/editor";
+import { type EditorSnapshot, type EditorStore, isDirty } from "../../nodes/editor";
+import type { EditorStores } from "../../nodes/editor-stores";
 import { sharedFileListCache } from "../../nodes/file-list-cache";
 import { within } from "../../nodes/files";
 import { pruneCodeEditorModels, useChanges, usePageVisible } from "../../nodes/FilePanel";
 import { currentKeymap, focusOf, type PageCommands, resolveKey } from "../../nodes/keys";
 import { loadLayout, type NodesLayout, saveLayout } from "../../nodes/layout";
+import { onScreenChange, SETTLE_MS, threadsOnScreen, windowInFront } from "../../nodes/onScreen";
 import type { CompanionSessionOption } from "../../nodes/workspace/CompanionAgentPane";
 import type { DesktopSidebarNode } from "../../nodes/workspace/DesktopModeSidebar";
 import { activeTab, type Workspace } from "../../nodes/workspace/model";
@@ -23,7 +27,7 @@ import { agentMark } from "../../nodes/workspace/status";
 import { type NodeWorkspaces, OTHER } from "../../nodes/workspace/store";
 import { preloadTerminalView } from "../../nodes/workspace/TerminalLayer";
 import { keyItemOf, ProjectKeys, WorkspaceProjects, type WorkspaceProjectsSnapshot } from "../../nodes/workspace-projects";
-import { agentWorkspaceUrl } from "./store";
+import { agentAlertUrl, machineWorkspaceUrl } from "./store";
 
 export const EMPTY_NODES_SNAPSHOT: NodesSnapshot = { status: "loading", nodes: [] };
 export const EMPTY_EDITORS_SNAPSHOT: EditorSnapshot = { tabs: [] };
@@ -170,48 +174,19 @@ export function useNodeModelCatalog(client: NodesClient | null, snapshot: NodesS
 	return { catalogs, refreshModels };
 }
 
-/** One editor store per node, kept while the page is open: the content of every file and diff tab on that node. */
+/** The editor stores of the app (`EditorStores`), for this page. They stay when it goes; Monaco's models do not. */
 export function useEditors(
+	stores: EditorStores,
 	client: NodesClient | null,
-	snapshot: NodesSnapshot,
-): { editorFor: (node: string) => EditorStore; peekEditor: (node: string) => EditorStore | undefined; hasDirty: boolean } {
-	const editors = useRef(new Map<string, EditorStore>());
-	const latestClient = useRef(client);
-	latestClient.current = client;
-	const [hasDirty, setHasDirty] = useState(false);
-	const syncDirty = useCallback(() => {
-		setHasDirty(hasDirtyEditorTab(editors.current.values()));
-	}, []);
-	const peekEditor = useCallback((node: string) => editors.current.get(node), []);
-	const editorFor = useCallback(
-		(node: string) => {
-			let store = editors.current.get(node);
-			if (!store) {
-				store = new EditorStore();
-				// A store first asked for on a route change, with no new snapshot to run the effect below, has its files now.
-				void store.setFiles(latestClient.current?.files(node));
-				store.subscribe(syncDirty);
-				editors.current.set(node, store);
-			}
-			return store;
+): { editorFor: (node: string) => EditorStore; peekEditor: (node: string) => EditorStore | undefined } {
+	const editorFor = useCallback((node: string) => stores.for(node, client), [stores, client]);
+	useEffect(
+		() => () => {
+			for (const [node] of stores.entries()) pruneCodeEditorModels(node, EMPTY_EDITOR_KEYS);
 		},
-		[syncDirty],
+		[stores],
 	);
-	// Each store follows its node's channel: undefined while disconnected, a new file layer on each new channel.
-	useEffect(() => {
-		for (const [node, store] of editors.current) void store.setFiles(client?.files(node));
-	}, [client, snapshot]);
-	useEffect(() => {
-		const stores = editors.current;
-		return () => {
-			for (const [node, store] of stores) {
-				store.dispose();
-				pruneCodeEditorModels(node, EMPTY_EDITOR_KEYS);
-			}
-			stores.clear();
-		};
-	}, []);
-	return { editorFor, peekEditor, hasDirty };
+	return { editorFor, peekEditor: stores.peek };
 }
 
 /**
@@ -249,8 +224,9 @@ export function useWorkspaceProjects(
  */
 export function useKeyDispatch(commands: MutableRefObject<PageCommands>) {
 	useEffect(() => {
-		const onKeyDown = (event: KeyboardEvent) => {
-			if (event.defaultPrevented || event.isComposing) return;
+		const run = (event: KeyboardEvent) => {
+			// 229: Safari ends a composition before its last keydown, which then reports `isComposing: false`.
+			if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
 			const action = resolveKey(currentKeymap(), event, focusOf(event.target));
 			if (document.querySelector("[aria-modal='true']")) {
 				if (action !== "mode.switcher" || !document.querySelector("[data-mode-arc-overlay]")) return;
@@ -258,18 +234,33 @@ export function useKeyDispatch(commands: MutableRefObject<PageCommands>) {
 			if (document.querySelector("[data-client-settings]")) {
 				if (document.querySelector("[data-keys-recording]") || action !== "settings") return;
 			}
-			const run = action && commands.current[action];
-			if (!run || run() === false) return;
+			const command = action && commands.current[action];
+			if (!command || command() === false) return;
 			event.preventDefault();
 			event.stopPropagation();
 		};
-		window.addEventListener("keydown", onKeyDown, true);
-		return () => window.removeEventListener("keydown", onKeyDown, true);
+		// A document's canvas sees its keys first (Cmd+K makes a link there); the app's shortcuts take what it leaves.
+		const inDocument = (event: KeyboardEvent) => event.target instanceof Element && event.target.closest("[data-document-canvas]") !== null;
+		const onCapture = (event: KeyboardEvent) => {
+			if (!inDocument(event)) run(event);
+		};
+		const onBubble = (event: KeyboardEvent) => {
+			if (inDocument(event)) run(event);
+		};
+		window.addEventListener("keydown", onCapture, true);
+		window.addEventListener("keydown", onBubble);
+		return () => {
+			window.removeEventListener("keydown", onCapture, true);
+			window.removeEventListener("keydown", onBubble);
+		};
 	}, [commands]);
 }
 
 export const shown = (element: Element | null | undefined): element is HTMLElement =>
 	element instanceof HTMLElement && element.getClientRects().length > 0;
+
+/** Where one types in a file: Monaco, or the document editor. */
+export const EDITOR_FIELDS = ".monaco-editor textarea, .doc-prose";
 
 /** Focuses the first element `selectors` names that is on screen; false when none is. */
 export function focusFirst(...selectors: string[]): boolean {
@@ -331,66 +322,94 @@ export function useNotificationPermission(): [NotificationPermissionState, () =>
 	return [permission, request];
 }
 
+const alertKey = (alert: PaneAlert): string =>
+	alert.agentId === undefined ? `restart:${alert.node}:${alert.restart}` : `agent:${alert.node}:${alert.agentId}`;
+
+/** Where a press leads, in the browser and, as the route of the notification, in the desktop app. */
+const alertUrl = (alert: PaneAlert): string =>
+	alert.agentId === undefined ? machineWorkspaceUrl(alert.node) : agentAlertUrl(alert.node, alert.agentId);
+
 /**
- * Browser notifications for managed agents that start waiting or finish while the page is hidden or shows another
- * agent; a click brings the page forward on that agent. The tab's title counts waiting agents on every node.
+ * Browser notifications for managed agents that start waiting, finish, or were cut off by a restart while their thread is
+ * not on screen (`onScreen.ts`); a click brings the page forward on that agent, or on the machine when the alert is for
+ * many. Coming to the thread closes its notification. The tab's title counts waiting agents on every node.
  */
 export function usePaneAlerts(
 	snapshot: NodesSnapshot,
-	nodeId: string | undefined,
-	activeAgentId: string | undefined,
-	showAgent: (node: string, agentId: string) => void,
+	open: (url: string) => void,
 	working: number,
+	reads: AgentReads,
+	unread: ReadonlyMap<string, UnreadTurn>,
 ) {
-	const desktop = useDesktop();
+	const finished = useRef(new Map<string, string>());
+	const { bridge } = useDesktop();
 	const alerts = useRef(new PaneAlerts());
 	const notifications = useRef(new Map<string, Notification>());
+	const held = useRef(new Set<() => void>());
 	const baseTitle = useRef(document.title);
-	const showAgentRef = useRef(showAgent);
-	showAgentRef.current = showAgent;
+	const openRef = useRef(open);
+	openRef.current = open;
 
-	useEffect(() => {
-		const visible = document.visibilityState === "visible";
-		const fired = alerts.current.update(snapshot.nodes, { node: nodeId, agentId: activeAgentId, visible });
-		const onScreen = nodeId && activeAgentId ? `agent:${nodeId}:${activeAgentId}` : undefined;
-		if (visible && onScreen) {
-			if (desktop.bridge) {
-				desktop.bridge.closeNotification(onScreen);
-			} else {
-				notifications.current.get(onScreen)?.close();
-				notifications.current.delete(onScreen);
-			}
-		}
-		if (desktop.bridge) {
-			for (const alert of fired) {
-				const id = `agent:${alert.node}:${alert.agentId}`;
-				const route = agentWorkspaceUrl(alert.node, alert.agentId);
-				desktop.bridge.notify({ id, title: alert.title, body: alert.body, route });
-			}
+	const close = useCallback((id: string) => {
+		bridge?.closeNotification(id);
+		notifications.current.get(id)?.close();
+		notifications.current.delete(id);
+		finished.current.delete(id);
+	}, [bridge]);
+	const closeSeen = useCallback(() => {
+		for (const [key, { node, agentId }] of threadsOnScreen()) if (!reads.getSnapshot().has(key)) close(`agent:${node}:${agentId}`);
+	}, [close, reads]);
+	useEffect(() => onScreenChange(closeSeen), [closeSeen]);
+
+	const show = useCallback((alert: PaneAlert) => {
+		const id = alertKey(alert);
+		if ((alert.kind === "done" || alert.kind === "failed") && alert.agentId !== undefined) finished.current.set(id, agentInboxKey(alert.node, alert.agentId));
+		else finished.current.delete(id);
+		if (bridge) {
+			bridge.notify({ id, title: alert.title, body: alert.body, route: alertUrl(alert) });
 			return;
 		}
 		if (typeof Notification === "undefined" || Notification.permission !== "granted") return;
-		for (const alert of fired) {
-			const key = `agent:${alert.node}:${alert.agentId}`;
-			let notification: Notification;
-			try {
-				notification = new Notification(alert.title, { body: alert.body, tag: `pika-node:${key}` });
-			} catch (error) {
-				console.warn("pika: a notification could not be shown", error);
-				return;
-			}
-			notifications.current.get(key)?.close();
-			notifications.current.set(key, notification);
-			notification.onclick = () => {
-				window.focus();
-				showAgentRef.current(alert.node, alert.agentId);
-				notification.close();
-			};
-			notification.onclose = () => {
-				if (notifications.current.get(key) === notification) notifications.current.delete(key);
-			};
+		let notification: Notification;
+		try {
+			notification = new Notification(alert.title, { body: alert.body, tag: `pika-node:${id}` });
+		} catch (error) {
+			console.warn("pika: a notification could not be shown", error);
+			return;
 		}
-	}, [snapshot, nodeId, activeAgentId, desktop.bridge]);
+		notifications.current.get(id)?.close();
+		notifications.current.set(id, notification);
+		notification.onclick = () => {
+			window.focus();
+			openRef.current(alertUrl(alert));
+			notification.close();
+		};
+		notification.onclose = () => {
+			if (notifications.current.get(id) === notification) notifications.current.delete(id);
+		};
+	}, [bridge]);
+
+	useEffect(() => {
+		const canAlert = Boolean(bridge) || (typeof Notification !== "undefined" && Notification.permission === "granted");
+		// The store has observed this snapshot even when React has not yet
+		// committed the corresponding sidebar update.
+		const current = reads.getSnapshot();
+		const fired = alerts.current.update(snapshot.nodes, { shown: threadsOnScreen(), canAlert }, current, reads.isLoaded());
+		for (const [id, key] of finished.current) if (!current.has(key)) close(id);
+		closeSeen();
+		if (!fired.length) return;
+		if (!windowInFront()) return fired.forEach(show);
+		// In the window in front the thread may be on its way to the screen: then it needs no alert. The next snapshot
+		// does not tell of the event again, so only the end of the page cuts the wait short.
+		const settled = () => {
+			clearTimeout(timer);
+			held.current.delete(settled);
+			const shown = threadsOnScreen();
+			for (const alert of fired) if (alert.agentId === undefined || !shown.has(agentInboxKey(alert.node, alert.agentId))) show(alert);
+		};
+		const timer = setTimeout(settled, SETTLE_MS);
+		held.current.add(settled);
+	}, [snapshot, bridge, reads, unread, close, closeSeen, show]);
 
 	useEffect(() => {
 		document.title = countedTitle(baseTitle.current, paneCounts(snapshot.nodes), working);
@@ -399,7 +418,9 @@ export function usePaneAlerts(
 	useEffect(() => {
 		const open = notifications.current;
 		const base = baseTitle.current;
+		const waiting = held.current;
 		return () => {
+			for (const settled of [...waiting]) settled();
 			document.title = base;
 			for (const notification of open.values()) notification.close();
 			open.clear();
@@ -416,6 +437,17 @@ export function shownPlace(ws: NodeWorkspaces, view: NodeView, rail: RailNode | 
 	const first = view.terminals[0];
 	if (first) return ws.placeOf(first.terminalId) ?? placeOfTerminal(rail?.places ?? NO_PLACES, first);
 	return rail?.places.keys().next().value ?? OTHER;
+}
+
+/** The files whose tabs are in front where a node shows its tabs: they open when it connects. Without a chosen place, those of every one. */
+export function filesInFront(ws: NodeWorkspaces): string[] {
+	const layouts = ws.active ? [ws.layout(ws.active)] : [...ws.getSnapshot().layouts.values()];
+	return layouts.flatMap((layout) =>
+		Object.keys(layout.groups).flatMap((group) => {
+			const tab = activeTab(layout, group);
+			return tab?.kind === "file" ? [tab.path] : [];
+		}),
+	);
 }
 
 /** The pane that has focus in a workspace: the focused group's terminal tab's focused pane. */

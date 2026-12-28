@@ -201,7 +201,6 @@ describe("SearchPanel & Cursor-style CodeSidebar", () => {
 			<CodeSidebar
 				sidebar="files"
 				onSidebar={onSidebar}
-				onCollapse={() => {}}
 				readyFiles={undefined}
 				root="/repo"
 				roots={[{ path: "/repo", label: "repo" }]}

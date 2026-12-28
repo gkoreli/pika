@@ -55,7 +55,7 @@ describe("RFC-004 Agent inbox & status mapping", () => {
 			[{ runState: "idle" }, undefined, "quiet"],
 			[{ runState: "idle" }, true, "done"],
 		];
-		for (const [ov, unread, expected] of sections) expect(agentRawSection(makeAgent(ov), unread)).toBe(expected);
+		for (const [ov, unread, expected] of sections) expect(agentRawSection(makeAgent(ov), unread ? "finished" : undefined)).toBe(expected);
 
 		const marks: Array<[Partial<AgentInfo>, string]> = [
 			[{ runState: "waiting_approval" }, "waiting"],
@@ -140,18 +140,20 @@ describe("RFC-004 AgentThreadView: paged DAG, oversized entry_read, host_exit, n
 		expect(onCommand).toHaveBeenLastCalledWith("ag-1", { type: "prompt", message: "/compact" });
 	});
 
-	it("renders full-width 14px reading prose aligned to 720px while preserving compact 13px sidebar density", () => {
+	it("renders full-width 15px reading prose aligned to 720px while preserving compact 13px sidebar density", () => {
 		const entries = [makeEntry("e-u1", "user", "Compare typography"), makeEntry("e-a1", "assistant", "Pika uses clean reading typography.")];
 		const { rerender } = render(threadView({ runState: "idle" }, { runState: "idle", entries }));
 		expect(document.querySelector<HTMLElement>("[data-agent-stream] > div")!.className).toContain("max-w-[720px]");
 		const fullAssistant = document.querySelector<HTMLElement>("[data-agent-assistant]")!;
-		expect(fullAssistant.className).toContain("text-[14px]");
-		expect(fullAssistant.className).toContain("leading-[1.65]");
+		// 15px on lines of 26px, by the name of the scale.
+		expect(fullAssistant.className).toContain("text-read");
+		expect(fullAssistant.className).not.toMatch(/leading-|text-\[/);
 
 		rerender(threadView({ runState: "idle" }, { runState: "idle", entries }, { compact: true }));
 		const compactAssistant = document.querySelector<HTMLElement>("[data-agent-assistant]")!;
-		expect(compactAssistant.className).toContain("text-[13px]");
-		expect(compactAssistant.className).toContain("leading-[1.52]");
+		// 13px on lines of 22px, by the name of the scale.
+		expect(compactAssistant.className).toContain("text-talk");
+		expect(compactAssistant.className).not.toMatch(/leading-|text-\[/);
 	});
 
 	it("shows host_exit interrupted recovery banner with explicit Continue (never auto-replaying)", async () => {
@@ -163,6 +165,26 @@ describe("RFC-004 AgentThreadView: paged DAG, oversized entry_read, host_exit, n
 
 		fireEvent.click(document.querySelector("[data-agent-continue]")!);
 		await waitFor(() => expect(onCommand).toHaveBeenCalledWith("ag-1", expect.objectContaining({ type: "prompt" })));
+	});
+
+	it("says that a restart cut the agent off, when and at what, and goes on only with Continue", async () => {
+		const onCommand = vi.fn(async () => {});
+		const at = new Date(2026, 11, 1, 14, 32).getTime();
+		const { rerender } = render(threadView(
+			{ runState: "interrupted", interruptedByRestart: { at, doing: "Waiting for your approval: Proceed?" } }, { runState: "interrupted" }, { onCommand },
+		));
+		const banner = document.querySelector("[data-agent-interrupted]")!;
+		expect(banner.textContent).toContain("Interrupted by a restart");
+		expect(banner.textContent).toContain("Stopped Dec 1, 2026, 02:32 PM. Last step: Waiting for your approval: Proceed? A tool call that was open is not run again by itself.");
+		expect(banner.textContent).not.toContain("exited unexpectedly");
+		expect(onCommand).not.toHaveBeenCalled();
+		fireEvent.click(document.querySelector("[data-agent-continue]")!);
+		await waitFor(() => expect(onCommand).toHaveBeenCalledWith("ag-1", { type: "prompt", message: "Continue" }));
+
+		// An older node sends no more than the state.
+		rerender(threadView({ runState: "interrupted" }, { runState: "interrupted" }, { onCommand }));
+		expect(document.querySelector("[data-agent-interrupted]")!.textContent).toContain("Agent worker exited unexpectedly (interrupted)");
+		expect(document.querySelector("[data-agent-continue]")).not.toBeNull();
 	});
 
 	it("renders native React cards for diff_review, findings_picker, and herder_review and sends structured responses via agent.respond", async () => {

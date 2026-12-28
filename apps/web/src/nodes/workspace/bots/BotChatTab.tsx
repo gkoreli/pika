@@ -1,6 +1,6 @@
 import { ArrowRightLeft, Shield } from "lucide-react";
 import { useMemo, useState } from "react";
-import { UI_ICON_STROKE } from "../../../components/icons";
+import { uiIcon } from "../../../components/icons";
 import { KubaiBotsEmptyHero } from "../../../components/KubaiIcons";
 import { cx } from "../../../components/ui";
 import { Button } from "../../../components/ui-shadcn/button";
@@ -35,11 +35,11 @@ import {
 import { useDraftLanguage } from "../threadCanvasHooks";
 import { BOT_PERMISSION_LABEL, errorText } from "./types";
 
-const ICON = { strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true, "aria-hidden": true as const };
 
 export interface BotChatSpawnInput {
 	message: string;
 	images?: AgentImage[];
+	messageId?: string;
 	provider?: string;
 	model?: string;
 	thinking?: AgentThinkingLevel;
@@ -68,6 +68,7 @@ export interface BotChatTabProps {
 	onPrewarm?: (agentId: string) => void;
 	onRespond: (agentId: string, requestId: string, response: AgentUIResponse) => Promise<void>;
 	onStop: (agentId: string, signal?: AgentSignal) => Promise<void>;
+	onDismissInterruption?: (agentId: string) => Promise<void>;
 	onStopTask?: (agentId: string, target: StopTaskTarget) => Promise<AgentStopTaskResult>;
 	onChangeServiceTier?: (tier: ServiceTier) => void | Promise<void>;
 	onRequestMoveMachine: () => void;
@@ -133,6 +134,7 @@ export function BotChatTab({
 	onPrewarm,
 	onRespond,
 	onStop,
+	onDismissInterruption,
 	onStopTask,
 	onChangeServiceTier,
 	onRequestMoveMachine,
@@ -184,11 +186,11 @@ export function BotChatTab({
 					<div className="flex justify-center">
 						<KubaiBotsEmptyHero size={40} />
 					</div>
-					<h2 className="text-[14px] font-semibold text-ink">{headline}</h2>
-					<p className="text-[13px] leading-[1.55] text-muted">{body}</p>
+					<h2 className="text-ui font-semibold text-ink">{headline}</h2>
+					<p className="text-talk text-muted">{body}</p>
 					<div className="pt-1">
 						<Button type="button" variant="default" size="md" onClick={onRequestMoveMachine} data-bot-move-cta="">
-							<ArrowRightLeft size={13} {...ICON} />
+							<ArrowRightLeft {...uiIcon(14)} />
 							<span>{hasOtherOnlineNodes ? "Move to another machine" : "Assign host machine"}</span>
 						</Button>
 					</div>
@@ -222,6 +224,7 @@ export function BotChatTab({
 					onPrewarm={onPrewarm}
 					onRespond={onRespond}
 					onStop={onStop}
+					onDismissInterruption={onDismissInterruption}
 					onStopTask={onStopTask}
 					onChangeServiceTier={onChangeServiceTier}
 					hideHeader
@@ -237,6 +240,7 @@ export function BotChatTab({
 			await onSpawnChat({
 				message: payload.message,
 				...(payload.images.length > 0 ? { images: payload.images } : {}),
+				...(payload.messageId ? { messageId: payload.messageId } : {}),
 				...(effectiveProvider && modelId ? { provider: effectiveProvider, model: modelId } : modelId ? { model: modelId } : {}),
 				...(thinking ? { thinking } : {}),
 				...(serviceTier ? { serviceTier } : {}),
@@ -255,14 +259,14 @@ export function BotChatTab({
 			<div className="mx-auto flex w-full max-w-[720px] flex-col gap-5 xl:max-w-[820px] 2xl:max-w-[900px] min-[1920px]:max-w-[980px]">
 				<div className="flex flex-col items-center space-y-2 text-center">
 					<KubaiBotsEmptyHero size={44} />
-					<h2 className="text-[16px] font-semibold tracking-[-0.015em] text-ink">{bot.name}</h2>
-					{bot.description && <p className="max-w-[520px] text-[13px] leading-[1.5] text-muted">{bot.description}</p>}
-					<div className="flex flex-wrap items-center justify-center gap-2 pt-0.5 text-[12px] text-subtle">
-						<span className="inline-flex items-center gap-1 rounded-[4px] bg-soft px-2 py-0.5 text-[11px] font-medium text-muted">
-							<Shield size={11} {...ICON} />
+					<h2 className="text-heading font-semibold text-ink">{bot.name}</h2>
+					{bot.description && <p className="max-w-[520px] text-talk text-muted">{bot.description}</p>}
+					<div className="flex flex-wrap items-center justify-center gap-2 pt-0.5 text-meta text-subtle">
+						<span className="inline-flex items-center gap-1 rounded-xs bg-soft px-2 py-0.5 text-meta font-medium text-muted">
+							<Shield {...uiIcon(14)} />
 							<span>{BOT_PERMISSION_LABEL[bot.permissionMode]}</span>
 						</span>
-						<span className={cx("inline-flex items-center gap-1.5 text-[12px] text-muted")}>
+						<span className={cx("inline-flex items-center gap-1.5 text-meta text-muted")}>
 							<span className="size-1.5 rounded-full bg-green-glyph" aria-hidden="true" />
 							<span>{hostNode.info.name}</span>
 						</span>
@@ -270,6 +274,7 @@ export function BotChatTab({
 				</div>
 
 				<ComposerDock
+					draftPlace={{ node: hostNode.info.id, conversation: `bot:${bot.id}` }}
 					nodeId={hostNode.info.id}
 					providers={providers}
 					provider={effectiveProvider}

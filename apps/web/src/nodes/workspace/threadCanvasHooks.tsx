@@ -38,7 +38,7 @@ import { loadFilePathsSWR, normalizeFileListRoot, sharedFileListCache } from "..
 import type { NodeFiles } from "../files";
 import { EMPTY_AGENT_MUTATION_META, type AgentMutationMeta } from "../optimistic-ledger";
 import { resolveSlashCommands } from "../slash-commands";
-import type { ComposerDockHandle, ComposerDockProps, ComposerSubmitPayload, HarnessSlashCommand } from "./ComposerDock";
+import type { ComposerDockHandle, ComposerDockProps, ComposerSent, ComposerSubmitPayload, HarnessSlashCommand } from "./ComposerDock";
 import type { FloatingHighlightsCardProps } from "./FloatingHighlightsCard";
 import type { OrchestrationSelection } from "./orchestration";
 import { useHudTelemetry } from "./hud/HudTelemetryContext";
@@ -246,7 +246,7 @@ export function useTranscriptEntryLoaders(opts: {
 	};
 
 	const handleReadEntry = useCallback(
-		async (entryId: string) => {
+		async (entryId: string, readOpts?: { silent?: boolean }) => {
 			if (!onReadEntry) return;
 			let alreadyLoading = false;
 			setLoadingEntries((prev) => {
@@ -260,7 +260,7 @@ export function useTranscriptEntryLoaders(opts: {
 			try {
 				await onReadEntry(entryId);
 			} catch (failure) {
-				onError?.(errorMessage(failure));
+				if (!readOpts?.silent) onError?.(errorMessage(failure));
 			} finally {
 				setLoadingEntries((prev) => {
 					const next = new Set(prev);
@@ -273,7 +273,7 @@ export function useTranscriptEntryLoaders(opts: {
 	);
 
 	const handleReadEntryAction = useMemo(
-		() => (onReadEntry ? (id: string) => void handleReadEntry(id) : undefined),
+		() => (onReadEntry ? (id: string, readOpts?: { silent?: boolean }) => void handleReadEntry(id, readOpts) : undefined),
 		[handleReadEntry, onReadEntry],
 	);
 	return { loadingMore, showLoadingMore, loadingEntries, handleLoadMore, handleReadEntryAction };
@@ -580,12 +580,13 @@ export function useAgentThreadController(opts: AgentThreadControllerOpts) {
 	);
 	const recentFilePaths = useMemo(() => (active ? changedFileItems?.map((i) => i.path) : undefined), [active, changedFileItems]);
 
-	const submitAgentPrompt = (payload: ComposerSubmitPayload) => {
-		if (!agent) return;
+	const submitAgentPrompt = (payload: ComposerSubmitPayload): ComposerSent | undefined => {
+		if (!agent) return undefined;
 		const command: AgentCommand = {
 			type: running ? payload.delivery : "prompt",
 			message: payload.message,
 			...(payload.images.length > 0 ? { images: payload.images } : {}),
+			...(payload.messageId ? { messageId: payload.messageId } : {}),
 		};
 		const isSlash = payload.message.trim().startsWith("/");
 		const localOptId = !usesStoreOptimistic && !isSlash ? `opt-${Date.now()}-${++localOptSeqRef.current}` : undefined;
@@ -606,7 +607,8 @@ export function useAgentThreadController(opts: AgentThreadControllerOpts) {
 		if (!isSlash) setScrollPinTrigger((n) => n + 1);
 		setCommandError(undefined);
 		const targetAgentId = agent.agentId;
-		void onCommand(targetAgentId, command)
+		const taken = onCommand(targetAgentId, command);
+		void taken
 			.then(() => localOptId && setLocalOptimisticPrompts((prev) => prev.map((i) => (i.id === localOptId ? { ...i, settled: true } : i))))
 			.catch((failure) => {
 				if (localOptId) setLocalOptimisticPrompts((prev) => prev.filter((i) => i.id !== localOptId));
@@ -615,6 +617,7 @@ export function useAgentThreadController(opts: AgentThreadControllerOpts) {
 					setCommandError(errorMessage(failure));
 				}
 			});
+		return { taken };
 	};
 
 	return {
@@ -680,10 +683,10 @@ export function LoadEarlierEntriesButton({ disabled, showLoading, onClick, dataA
 				type="button"
 				disabled={disabled}
 				onClick={onClick}
-				className={cx(BUTTON.secondary, "inline-flex h-7 items-center gap-1.5 px-3 text-[12px]")}
+				className={cx(BUTTON.secondary, "inline-flex h-7 items-center gap-1.5 px-3 text-ui")}
 				{...(dataAttr ? { [dataAttr]: "" } : {})}
 			>
-				{showLoading && <WorkingRing size={11} />}
+				{showLoading && <WorkingRing size={14} />}
 				<span>{showLoading ? "Loading earlier entries…" : "Load earlier entries"}</span>
 			</button>
 		</div>
@@ -694,7 +697,7 @@ export function SlashAutocompleteOptions({
 	listId,
 	suggestions,
 	activeIndex,
-	optionRadius = "rounded-[6px]",
+	optionRadius = "rounded-sm",
 	onHover,
 	onPick,
 }: {
@@ -721,11 +724,11 @@ export function SlashAutocompleteOptions({
 						onMouseDown={(e) => e.preventDefault()}
 						onMouseEnter={() => onHover(index)}
 						onClick={() => onPick(index)}
-						className={cx("flex min-h-[28px] cursor-default items-center gap-2 px-2 py-1 text-[12px] text-ink select-none", optionRadius, active && "bg-menu-hi")}
+						className={cx("flex min-h-7 cursor-default items-center gap-2 px-2 py-1 text-meta text-ink select-none", optionRadius, active && "bg-menu-hi")}
 					>
-						<span className="shrink-0 font-mono text-[12px] font-medium text-ink">/{sanitize(cmd.name)}</span>
-						{cmd.description && <span className="min-w-0 flex-1 truncate text-[12px] text-muted">{sanitize(cmd.description)}</span>}
-						{cmd.source && <span className="ml-auto shrink-0 text-[11px] text-subtle">{cmd.source}</span>}
+						<span className="shrink-0 font-mono text-meta font-medium text-ink">/{sanitize(cmd.name)}</span>
+						{cmd.description && <span className="min-w-0 flex-1 truncate text-meta text-muted">{sanitize(cmd.description)}</span>}
+						{cmd.source && <span className="ml-auto shrink-0 text-meta text-subtle">{cmd.source}</span>}
 					</div>
 				);
 			})}

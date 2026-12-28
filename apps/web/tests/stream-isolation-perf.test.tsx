@@ -380,6 +380,26 @@ describe("Phase 1 Stream Isolation & Perf Guarantees", () => {
 		expect(anchorEl!.scrollTop).toBe(360);
 	});
 
+	it.each([["large", false, "agent"], ["docked", true, "agent"], ["cloud", false, "conversation"]] as const)("gives the button to the end room of its own that the end of the %s transcript gives up, so that no text moves", (name, compact, surface) => {
+		const { container } = render(
+			<AgentThreadView node="n1" nodeName="mac" home={HOME} agent={makeAgent({ agentId: `ag-room-${name}`, runState: "idle" })} thread={makeThread({ runState: "idle", entries: [makeEntry("r-1", "user", "Q"), makeEntry("r-2", "assistant", "A")] })} connected compact={compact} surface={surface} {...noopThreadHandlers} />,
+		);
+		const scrollEl = container.querySelector<HTMLDivElement>("[data-agent-stream], [data-conversation-stream]")!;
+		const endOf = () => scrollEl.className.split(" ").filter((cls) => /^(p|pb|py)-/.test(cls));
+		Object.defineProperty(scrollEl, "scrollHeight", { configurable: true, get: () => 1200 });
+		Object.defineProperty(scrollEl, "clientHeight", { configurable: true, get: () => 400 });
+		expect(endOf()).toEqual(["pb-10"]);
+		fireEvent.wheel(scrollEl, { deltaY: -120 });
+		scrollEl.scrollTop = 300;
+		fireEvent.scroll(scrollEl);
+		const room = container.querySelector<HTMLElement>("[data-jump-to-bottom]")!.parentElement!;
+		// 40 - 4 px at the end of the transcript are the 28 + 2 × 4 px of the row under it.
+		expect([endOf(), room.previousElementSibling === scrollEl || room.previousElementSibling?.previousElementSibling === scrollEl]).toEqual([["pb-1"], true]);
+		expect(room.className.split(" ")).toEqual(expect.arrayContaining(["shrink-0", "py-1"]));
+		expect(room.className).not.toContain("absolute");
+		expect(scrollEl.scrollTop).toBe(300);
+	});
+
 	it("useStickyScroll never shows false-positive Jump to bottom on non-scrollable content, settled bottom gestures, or ResizeObserver layout shrink", () => {
 		const observedCallbacks: Array<() => void> = [];
 		const OrigRO = globalThis.ResizeObserver;

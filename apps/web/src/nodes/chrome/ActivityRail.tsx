@@ -1,38 +1,34 @@
 /**
- * Far-left 56 px Activity Rail for Pika Workbench (`RFC-008` §4.5, `docs/specs/DESIGN.workspace.v2.md` §2.1).
- *
- * Holds the four primary work & archive domains at the top (`agents`, `conversations`, `bots`,
- * `pika` Archive) with crisp 20 px Kubai icons and a solid active indicator pill, plus the calm two-icon
- * operational cluster at the bottom (`fleet` live status & overview, and `Settings`).
+ * The fixed parts of the workspace's sidebar: the places at the top, the fleet and Settings at the bottom. Between
+ * them `SidebarContent` shows what the present view lists; only that part scrolls.
  * Chatrooms is reached contextually (Workspaces, Inspector, Bots, Active fleet, and `⌘K` Quick Search).
  */
 
-import {
-	KubaiAgentsIcon,
-	KubaiArchiveIcon,
-	KubaiBotsIcon,
-	KubaiConversationsIcon,
-	KubaiFleetIcon,
-	KubaiSettingsIcon,
-} from "../../components/KubaiIcons";
+import { Activity, Archive, Bot, FileText, type LucideIcon, MessageSquare, Settings, Sparkles } from "lucide-react";
+import type { ComponentProps, ReactNode } from "react";
+import { uiIcon } from "../../components/icons";
 import { cx } from "../../components/ui";
 import { actionShortcut } from "../keys";
 import type { ShellDomain } from "../workspace/majorMode";
-import { connectionLabel, resolveFleetHealthTone } from "./FleetView";
+import { connectionLabel, type FleetHealthTone, resolveFleetHealthTone } from "./FleetView";
+import { SidebarContent } from "./SidebarColumn";
 import { tip } from "./Tooltips";
 
 export interface ActivityRailProps {
 	domain: ShellDomain;
 	onSelectDomain: (domain: ShellDomain) => void;
-	/** Adds macOS `hiddenInset` traffic-light clearance at the top of the rail. */
-	darwinDesktop?: boolean;
-	/** Whether to show the Conversations domain button (defaults to `true`). */
+	/** Whether to list Conversations (defaults to `true`). */
 	showConversations?: boolean;
-	/** Count of currently online relay sessions surfaced in the Fleet tooltip & label. */
+	/** Cloud documents; only where the server has the document backend. */
+	showDocuments?: boolean;
+	/** Count of currently online relay sessions, in the fleet's summary. */
 	onlineSessions?: number;
-	/** Total open Bot `Needs you` count across all bots (lights a subtle 6 px yellow dot when > 0). */
+	/** Open `Needs you` items across all bots. */
 	botNeeds?: number;
-	/** Live WebSocket connection status for the Fleet indicator dot and summary. */
+	/** Unread chats of all bots whose turn failed, and the other unread ones. */
+	botFailed?: number;
+	botUnread?: number;
+	/** Live WebSocket connection status of the fleet. */
 	socket: "loading" | "open" | "closed" | "insecure" | "failed" | string;
 	/** Count of online nodes. */
 	online: number;
@@ -45,33 +41,48 @@ export interface ActivityRailProps {
 	/** Currently working agents or panes. */
 	working?: number;
 	onSettings?: () => void;
-	/** Highlights the bottom-left Settings gear button while Client Settings is open. */
+	/** Marks Settings while Client Settings is open. */
 	settingsOpen?: boolean;
-	className?: string;
 }
 
-const RAIL_DOMAIN_BUTTON =
-	"group/rail relative flex size-9 items-center justify-center rounded-[7px] text-muted transition-[background-color,color,scale] duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink active:scale-[var(--scale-press)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent motion-reduce:transition-none";
+export const needYou = (count: number): string => (count === 1 ? "1 needs you" : `${count} need you`);
 
-const RAIL_DOMAIN_ACTIVE = "text-page hover:bg-transparent hover:text-page";
-
-function ActiveRailPill() {
+function RailRow({ icon: Glyph, label, active, children, ...props }: { icon: LucideIcon; label: string; active: boolean; children?: ReactNode } & ComponentProps<"button">) {
 	return (
-		<span
-			className="pointer-events-none absolute inset-0 rounded-[7px] bg-ink"
-			data-rail-active-pill=""
-			aria-hidden="true"
-		/>
+		<button
+			type="button"
+			aria-label={label}
+			aria-pressed={active}
+			className={cx("flex h-7 w-full shrink-0 items-center gap-2 rounded-sm px-2 text-left text-ui ws-nav-row max-sm:h-11", active && "font-medium")}
+			{...props}
+			data-active={active ? "true" : undefined}
+		>
+			<Glyph {...uiIcon()} className="shrink-0" />
+			<span className="min-w-0 flex-1 truncate">{label}</span>
+			{children}
+		</button>
 	);
 }
+
+const DOT = "size-1.5 shrink-0 rounded-full";
+
+const FLEET_DOT: Record<FleetHealthTone, string> = {
+	reconnecting: "border border-dashed border-subtle",
+	failed: "bg-red-glyph",
+	needs: "bg-yellow-glyph",
+	connected: "bg-green-glyph",
+};
+const FLEET_INK: Record<FleetHealthTone, string> = { reconnecting: "text-subtle", failed: "text-red", needs: "text-yellow", connected: "text-subtle" };
 
 export function ActivityRail({
 	domain,
 	onSelectDomain,
-	darwinDesktop = false,
 	showConversations = true,
+	showDocuments = false,
 	onlineSessions = 0,
 	botNeeds = 0,
+	botFailed = 0,
+	botUnread = 0,
 	socket,
 	online,
 	nodes,
@@ -80,12 +91,10 @@ export function ActivityRail({
 	working = 0,
 	onSettings,
 	settingsOpen = false,
-	className,
 }: ActivityRailProps) {
 	const connected = socket === "open";
 	const healthTone = resolveFleetHealthTone(socket, needs, failed);
 	const statusText = connectionLabel(socket);
-	const allNodesOffline = connected && nodes > 0 && online === 0;
 	const settingsShortcut = actionShortcut("settings");
 
 	const nodesText =
@@ -99,146 +108,78 @@ export function ActivityRail({
 		statusText,
 		connected && nodes > 0 ? nodesText : undefined,
 		onlineSessions > 0 ? `${onlineSessions} active` : working > 0 ? `${working} working` : undefined,
-		needs > 0 ? (needs === 1 ? "1 needs you" : `${needs} need you`) : undefined,
+		needs > 0 ? needYou(needs) : undefined,
 		failed > 0 ? `${failed} failed` : undefined,
 	]
 		.filter(Boolean)
 		.join(" · ");
 
+	// The row has room for one fact, the one that decides the colour; the tooltip has all of them.
+	const fleetState =
+		healthTone === "failed"
+			? `${failed} failed`
+			: healthTone === "needs"
+				? needYou(needs)
+				: connected && nodes > 0
+					? `${online === nodes ? online : `${online} of ${nodes}`} online`
+					: statusText;
+
+	const botCount = botNeeds + botFailed + botUnread;
+	// Amber keeps its place before red; without it, red says its word, as in the row of the fleet.
+	const botsFailed = botNeeds === 0 && botFailed > 0;
+	const botSummary = [botNeeds && needYou(botNeeds), botFailed && `${botFailed} failed`, botUnread && `${botUnread} unread`].filter(Boolean).join(", ");
+	const place = (id: ShellDomain) => ({ active: domain === id, onClick: () => onSelectDomain(id), "data-rail-domain": id });
+
 	return (
-		<aside
-			aria-label="Activity"
-			data-activity-rail=""
-			className={cx(
-				"flex w-[56px] shrink-0 flex-col bg-[var(--ws-rail,var(--color-sidebar))] select-none",
-				!darwinDesktop && "border-r border-[var(--ws-line,var(--color-line))] pt-2.5 pb-2.5",
-				className,
-			)}
-		>
-			{darwinDesktop && <div className="h-10 w-full shrink-0" data-electron-drag="" data-rail-drag="" aria-hidden="true" />}
-
-			<div
-				className={cx(
-					"flex min-h-0 w-full flex-1 flex-col items-center justify-between",
-					darwinDesktop && "border-r border-[var(--ws-line,var(--color-line))] pt-1 pb-2.5",
-				)}
-			>
-				<nav className="flex flex-col items-center gap-1.5" aria-label="Workbench domains">
-					<button
-						type="button"
-						aria-label="Agents"
-						aria-pressed={domain === "agents"}
-						data-rail-domain="agents"
-						data-active={domain === "agents" ? "true" : undefined}
-						onClick={() => onSelectDomain("agents")}
-						{...tip("Agents")}
-						className={cx(RAIL_DOMAIN_BUTTON, domain === "agents" && RAIL_DOMAIN_ACTIVE)}
-					>
-						{domain === "agents" && <ActiveRailPill />}
-						<span className="relative z-10 flex items-center justify-center"><KubaiAgentsIcon active={domain === "agents"} /></span>
-					</button>
-
-					{showConversations && (
-						<button
-							type="button"
-							aria-label="Conversations"
-							aria-pressed={domain === "conversations"}
-							data-rail-domain="conversations"
-							data-active={domain === "conversations" ? "true" : undefined}
-							onClick={() => onSelectDomain("conversations")}
-							{...tip("Conversations")}
-							className={cx(RAIL_DOMAIN_BUTTON, domain === "conversations" && RAIL_DOMAIN_ACTIVE)}
-						>
-							{domain === "conversations" && <ActiveRailPill />}
-							<span className="relative z-10 flex items-center justify-center"><KubaiConversationsIcon active={domain === "conversations"} /></span>
-						</button>
+		<>
+			<nav className="flex shrink-0 flex-col gap-0.5 px-2 py-3" aria-label="Workbench domains">
+				<RailRow icon={Sparkles} label="Agents" {...place("agents")} />
+				{showConversations && <RailRow icon={MessageSquare} label="Conversations" {...place("conversations")} />}
+				<RailRow icon={Bot} label="Bots" {...place("bots")} aria-label={botCount ? `Bots (${botSummary})` : "Bots"} {...tip(botCount ? botSummary : undefined)}>
+					{botCount > 0 && (
+						<span className={cx("flex shrink-0 items-center gap-1.5 text-meta font-medium tnum", botNeeds ? "text-yellow" : botsFailed ? "text-red" : "text-subtle")} aria-hidden="true">
+							<span className={cx(DOT, botNeeds ? "bg-yellow-glyph" : botsFailed ? "bg-red-glyph" : "bg-green-glyph")} data-rail-dot="bots" />
+							{botsFailed ? `${botFailed} failed` : botCount}
+						</span>
 					)}
+				</RailRow>
+				{showDocuments && <RailRow icon={FileText} label="Documents" {...place("documents")} />}
+				<RailRow icon={Archive} label="Pika Archive" {...place("pika")} />
+			</nav>
 
-					<button
-						type="button"
-						aria-label={botNeeds > 0 ? `Bots (${botNeeds === 1 ? "1 needs you" : `${botNeeds} need you`})` : "Bots"}
-						aria-pressed={domain === "bots"}
-						data-rail-domain="bots"
-						data-active={domain === "bots" ? "true" : undefined}
-						onClick={() => onSelectDomain("bots")}
-						{...tip(botNeeds > 0 ? `Bots · ${botNeeds === 1 ? "1 needs you" : `${botNeeds} need you`}` : "Bots")}
-						className={cx(RAIL_DOMAIN_BUTTON, domain === "bots" && RAIL_DOMAIN_ACTIVE)}
-					>
-						{domain === "bots" && <ActiveRailPill />}
-						<span className="relative z-10 flex items-center justify-center"><KubaiBotsIcon active={domain === "bots"} /></span>
-						{botNeeds > 0 && (
-							<span
-								className="pointer-events-none absolute top-1.5 right-1.5 z-20 size-[6px] rounded-full bg-yellow-glyph ring-2 ring-[var(--ws-rail,var(--color-sidebar))]"
-								data-rail-dot="bots"
-								aria-hidden="true"
-							/>
-						)}
-					</button>
+			<SidebarContent />
 
-					<button
-						type="button"
-						aria-label="Pika Archive"
-						aria-pressed={domain === "pika"}
-						data-rail-domain="pika"
-						data-active={domain === "pika" ? "true" : undefined}
-						onClick={() => onSelectDomain("pika")}
-						{...tip("Pika Archive")}
-						className={cx(RAIL_DOMAIN_BUTTON, domain === "pika" && RAIL_DOMAIN_ACTIVE)}
-					>
-						{domain === "pika" && <ActiveRailPill />}
-						<span className="relative z-10 flex items-center justify-center"><KubaiArchiveIcon active={domain === "pika"} /></span>
-					</button>
-				</nav>
-
-				<div className="flex flex-col items-center gap-1.5">
-					<button
-						type="button"
-						aria-label={`Active fleet: ${fleetSummary}`}
-						aria-pressed={domain === "fleet"}
-						data-rail-domain="fleet"
-						data-fleet-trigger=""
-						data-socket-status={socket}
-						data-health-tone={healthTone}
-						data-active={domain === "fleet" ? "true" : undefined}
-						onClick={() => onSelectDomain("fleet")}
-						{...tip(`Active fleet · ${fleetSummary}`)}
-						className={cx(RAIL_DOMAIN_BUTTON, domain === "fleet" && RAIL_DOMAIN_ACTIVE)}
-					>
-						{domain === "fleet" && <ActiveRailPill />}
-						<span className="relative z-10 flex items-center justify-center"><KubaiFleetIcon active={domain === "fleet"} /></span>
+			<div className="flex shrink-0 flex-col gap-0.5 border-t border-line p-2">
+				<RailRow
+					icon={Activity}
+					label="Fleet"
+					{...place("fleet")}
+					aria-label={`Active fleet: ${fleetSummary}`}
+					data-fleet-trigger=""
+					data-socket-status={socket}
+					data-health-tone={healthTone}
+					{...tip(`Active fleet · ${fleetSummary}`)}
+				>
+					<span className={cx("flex min-w-0 items-center gap-1.5 text-meta font-normal tnum", FLEET_INK[healthTone])} aria-hidden="true">
 						<span
-							className={cx(
-								"pointer-events-none absolute top-1.5 right-1.5 z-20 size-[6px] rounded-full ring-2 ring-[var(--ws-rail,var(--color-sidebar))] transition-colors duration-[140ms]",
-								healthTone === "reconnecting"
-									? "border-[1.5px] border-dashed border-subtle bg-[var(--ws-rail,var(--color-sidebar))]"
-									: healthTone === "failed"
-										? "bg-red-glyph"
-										: healthTone === "needs"
-											? "bg-yellow-glyph"
-											: allNodesOffline
-												? "bg-muted"
-												: "bg-green-glyph",
-							)}
+							className={cx(DOT, connected && healthTone === "connected" && nodes > 0 && online === 0 ? "bg-muted" : FLEET_DOT[healthTone])}
 							data-health-dot={healthTone}
-							aria-hidden="true"
 						/>
-					</button>
-
-					<button
-						type="button"
-						aria-label="Settings"
-						aria-pressed={Boolean(settingsOpen)}
-						data-app-menu-open=""
-						data-settings-open={settingsOpen ? "true" : undefined}
-						onClick={() => onSettings?.()}
-						{...tip(settingsShortcut ? `Settings (${settingsShortcut})` : "Settings")}
-						className={cx(RAIL_DOMAIN_BUTTON, settingsOpen && RAIL_DOMAIN_ACTIVE)}
-					>
-						{settingsOpen && <span className="pointer-events-none absolute inset-0 rounded-[7px] bg-ink" aria-hidden="true" />}
-						<span className="relative z-10 flex items-center justify-center"><KubaiSettingsIcon size={19} active={Boolean(settingsOpen)} /></span>
-					</button>
-				</div>
+						<span className="truncate" data-fleet-state="">
+							{fleetState}
+						</span>
+					</span>
+				</RailRow>
+				<RailRow
+					icon={Settings}
+					label="Settings"
+					active={settingsOpen}
+					onClick={() => onSettings?.()}
+					data-app-menu-open=""
+					data-settings-open={settingsOpen ? "true" : undefined}
+					{...tip(settingsShortcut ? `Settings (${settingsShortcut})` : "Settings")}
+				/>
 			</div>
-		</aside>
+		</>
 	);
 }

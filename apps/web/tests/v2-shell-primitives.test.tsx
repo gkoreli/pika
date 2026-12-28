@@ -84,14 +84,11 @@ const railEl = (overrides: Partial<ActivityRailProps> = {}) => (
 );
 
 describe("ActivityRail", () => {
-	it("renders 56px rail with macOS drag clearance, 20px domain icons, active indicator pill, and no Chatrooms, theme toggle, or Archive fleet dot", () => {
+	it("lists the places in words with 16px icons, marks the current one softly, and has no Chatrooms, theme toggle, or Archive dot", () => {
 		const onSelectDomain = vi.fn();
-		const { container, rerender } = render(railEl({ onSelectDomain, darwinDesktop: true, onlineSessions: 3, botNeeds: 2 }));
+		const { container, rerender } = render(railEl({ onSelectDomain, onlineSessions: 3, botNeeds: 2 }));
 
-		const rail = q("[data-activity-rail]", container)!;
-		expect(rail).not.toBeNull();
-		expect(rail.className).toContain("w-[56px]");
-		expect(q("[data-electron-drag]", rail)).not.toBeNull();
+		const rail = container;
 		expect(q("[data-theme-toggle]", rail)).toBeNull();
 		expect(q('[data-rail-domain="chatrooms"]', rail)).toBeNull();
 
@@ -99,20 +96,19 @@ describe("ActivityRail", () => {
 			(d) => q<HTMLButtonElement>(`[data-rail-domain="${d}"]`, rail)!,
 		);
 		expect(agentsBtn.getAttribute("aria-pressed")).toBe("true");
-		expect(q("[data-rail-active-pill]", agentsBtn)).not.toBeNull();
-		expect(q("svg", agentsBtn)?.getAttribute("width")).toBe("20");
-		expect(q("[data-rail-active-pill]", convBtn)).toBeNull();
+		expect([agentsBtn.dataset.active, convBtn.dataset.active]).toEqual(["true", undefined]);
+		expect(agentsBtn.className).toContain("ws-nav-row");
+		expect(agentsBtn.className).not.toContain("bg-ink");
+		expect(q("svg", agentsBtn)?.getAttribute("width")).toBe("16");
 		for (const btn of [convBtn, botsBtn, pikaBtn, fleetBtn]) expect(btn.getAttribute("aria-pressed")).toBe("false");
 
-		// Verify 4 core top domains + bottom Fleet, with Bots carrying a 6px yellow dot when botNeeds > 0
+		// Verify 4 core top domains + bottom Fleet, with Bots carrying an amber dot and the count when botNeeds > 0
 		const railOrder = [...rail.querySelectorAll<HTMLElement>("[data-rail-domain]")].map((el) => el.dataset.railDomain);
 		expect(railOrder).toEqual(["agents", "conversations", "bots", "pika", "fleet"]);
-		expect(q('[data-kubai-icon="bots"]', botsBtn)).not.toBeNull();
 		expect(q('[data-rail-dot="bots"]', botsBtn)).not.toBeNull();
 
 		expect(q('[data-rail-dot="pika"]', pikaBtn)).toBeNull();
-		expect(q('[data-kubai-icon="fleet"]', fleetBtn)).not.toBeNull();
-		expect([botsBtn.textContent?.trim(), pikaBtn.textContent?.trim(), fleetBtn.textContent?.trim()]).toEqual(["", "", ""]);
+		expect([botsBtn.textContent, pikaBtn.textContent, fleetBtn.textContent]).toEqual(["Bots2", "Pika Archive", "Fleet2 online"]);
 
 		for (const [btn, domain] of [[convBtn, "conversations"], [botsBtn, "bots"], [pikaBtn, "pika"], [fleetBtn, "fleet"]] as const) {
 			fireEvent.click(btn);
@@ -120,9 +116,9 @@ describe("ActivityRail", () => {
 		}
 		expect(rail.textContent ?? "").not.toMatch(FORBIDDEN_GLYPHS);
 
-		rerender(railEl({ domain: "fleet", darwinDesktop: false, onlineSessions: 0, botNeeds: 0 }));
-		expect(q('[data-rail-domain="fleet"] [data-rail-active-pill]', container)).not.toBeNull();
-		for (const sel of ["[data-electron-drag]", '[data-rail-dot="bots"]', '[data-rail-dot="pika"]']) expect(q(sel, container)).toBeNull();
+		rerender(railEl({ domain: "fleet", onlineSessions: 0, botNeeds: 0 }));
+		expect(q('[data-rail-domain="fleet"]', container)?.dataset.active).toBe("true");
+		for (const sel of ['[data-rail-dot="bots"]', '[data-rail-dot="pika"]']) expect(q(sel, container)).toBeNull();
 	});
 
 	it("reflects socket, needs, and failed health tones on the Fleet icon status dot", () => {
@@ -214,8 +210,8 @@ describe("PikaArchiveView", () => {
 		for (const bad of ["active", "devices", "publishing", "settings", "unknown"]) expect(isPikaArchiveSection(bad)).toBe(false);
 		expect([getPikaArchiveSectionLabel("sessions"), getPikaArchiveSectionLabel("arena"), getPikaArchiveSectionLabel("search")]).toEqual(["Sessions", "Arena", "Search"]);
 
-		const [onSelectSection, onCollapse] = [vi.fn(), vi.fn()];
-		const { container, rerender } = render(<PikaArchiveSidebar section="sessions" onSelectSection={onSelectSection} onCollapse={onCollapse} />);
+		const onSelectSection = vi.fn();
+		const { container, rerender } = render(<PikaArchiveSidebar section="sessions" onSelectSection={onSelectSection} />);
 
 		const sidebar = q("[data-pika-archive-sidebar]", container)!;
 		expect(sidebar).not.toBeNull();
@@ -227,8 +223,6 @@ describe("PikaArchiveView", () => {
 
 		fireEvent.click(q<HTMLButtonElement>('[data-pika-section="memory"]', sidebar)!);
 		expect(onSelectSection).toHaveBeenCalledWith("memory");
-		fireEvent.click(screen.getByRole("button", { name: "Hide sidebar" }));
-		expect(onCollapse).toHaveBeenCalledTimes(1);
 
 		rerender(<PikaArchiveSidebar section="search" onSelectSection={onSelectSection} />);
 		expect(q('[data-pika-section="search"]', container)?.getAttribute("aria-current")).toBe("page");
@@ -461,7 +455,7 @@ describe("WorkspaceTopStrip", () => {
 		const onToggle = vi.fn();
 		const { container, rerender } = render(
 			<WorkspaceTopStrip
-				domain="agents" majorMode="agent" sidebarOpen title="Refactor tokens"
+				domain="agents" majorMode="agent" title="Refactor tokens"
 				statusBadge={<span data-pane-badge="working">Working</span>}
 				place={{ label: "pika · main", onOpen: vi.fn() }}
 				highlights={{ open: false, onToggle, hasActivity: true }}
@@ -474,7 +468,7 @@ describe("WorkspaceTopStrip", () => {
 		fireEvent.click(q<HTMLButtonElement>("[data-toggle-highlights]", bar)!);
 		expect(onToggle).toHaveBeenCalledTimes(1);
 
-		rerender(<WorkspaceTopStrip domain="agents" majorMode="agent" sidebarOpen title="Refactor tokens" highlights={{ open: true, onToggle, hasActivity: true }} />);
+		rerender(<WorkspaceTopStrip domain="agents" majorMode="agent" title="Refactor tokens" highlights={{ open: true, onToggle, hasActivity: true }} />);
 		expect(q("[data-highlights-activity-dot]", container)).toBeNull();
 	});
 
@@ -485,7 +479,7 @@ describe("WorkspaceTopStrip", () => {
 		});
 		const strip = (runState: AgentRunState) => (
 			<WorkspaceTopStrip
-				domain="agents" majorMode="agent" sidebarOpen title="carrel"
+				domain="agents" majorMode="agent" title="carrel"
 				place={{ label: "79c8869 carrel", onOpen: vi.fn() }}
 				statusBadge={<AgentStatusBadge agent={{ ...baseAgent, runState }} runState={runState} />}
 			/>

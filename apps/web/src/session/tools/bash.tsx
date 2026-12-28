@@ -65,13 +65,13 @@ function BashTruncationFooter({
 	if (!canOpenPath) {
 		const parts = [info.prefix, pathValue ? `full output in ${pathValue}` : undefined].filter(Boolean);
 		return (
-			<div className={cx("mt-1.5 font-sans text-[11px] italic", isError ? "text-muted" : "text-subtle")} data-bash-truncation="">
+			<div className={cx("mt-1.5 font-sans text-meta italic", isError ? "text-muted" : "text-subtle")} data-bash-truncation="">
 				{parts.join("; ")}
 			</div>
 		);
 	}
 	return (
-		<div className={cx("mt-1.5 font-sans text-[11px] italic", isError ? "text-muted" : "text-subtle")} data-bash-truncation="">
+		<div className={cx("mt-1.5 font-sans text-meta italic", isError ? "text-muted" : "text-subtle")} data-bash-truncation="">
 			{info.prefix}
 			{info.prefix ? "; " : null}
 			{"full output in "}
@@ -80,7 +80,7 @@ function BashTruncationFooter({
 				data-bash-open-log={pathValue}
 				title={`Open ${pathValue}`}
 				onClick={() => onOpenFile!({ path: pathValue!, isDir: false })}
-				className="cursor-pointer font-mono not-italic text-ink underline decoration-line-strong underline-offset-2 transition-colors hover:text-blue hover:decoration-blue"
+				className="cursor-pointer font-mono not-italic text-blue underline-offset-2 hover:underline"
 			>
 				{pathValue}
 			</button>
@@ -133,7 +133,7 @@ export function BashOutput({
 	note?: string | null;
 }) {
 	const status = (
-		<div className="mb-1 flex items-center gap-2 text-[13px] text-muted">
+		<div className="mb-1 flex items-center gap-2 text-ui text-muted">
 			<span>Output</span>
 			{exitCode !== null ? (
 				<Pill tone={exitCode === 0 ? "neutral" : "red"}>exit {exitCode}</Pill>
@@ -145,7 +145,7 @@ export function BashOutput({
 	const body = (
 		<>
 			<OutputBlock text={output} />
-			{note && <div className="mt-1 text-[13px] text-muted italic">{note}</div>}
+			{note && <div className="mt-1 text-ui text-muted italic">{note}</div>}
 		</>
 	);
 	if (isError) {
@@ -177,13 +177,13 @@ function BashArgToken({
 	resolveFile?: (rawPath: string) => string | undefined;
 }) {
 	if (arg.kind === "flag") {
-		return <span className="font-mono text-[12px] text-subtle">{arg.text}</span>;
+		return <span className="font-mono text-meta text-subtle">{arg.text}</span>;
 	}
 	if (arg.kind === "url") {
-		return <span className="break-all font-mono text-[12px] text-blue/90">{arg.text}</span>;
+		return <span className="break-all font-mono text-meta text-ink">{arg.text}</span>;
 	}
 	if (arg.kind === "quote") {
-		return <span className="break-words font-mono text-[12px] text-green">{arg.text}</span>;
+		return <span className="break-words font-mono text-meta text-green">{arg.text}</span>;
 	}
 	if (arg.kind === "path" && arg.pathValue) {
 		const absPath = onOpenFile ? (resolveStepFilePath(arg.pathValue, baseCwd) ?? resolveFile?.(arg.pathValue)) : undefined;
@@ -194,15 +194,15 @@ function BashArgToken({
 					data-bash-open-file={absPath}
 					title={`Open ${absPath}`}
 					onClick={() => onOpenFile({ path: absPath, isDir: false })}
-					className="cursor-pointer break-all rounded-[3px] font-mono text-[12px] text-ink underline decoration-line-strong underline-offset-2 outline-none transition-colors hover:text-blue hover:decoration-blue focus-visible:outline-2 focus-visible:outline-accent"
+					className="cursor-pointer break-all rounded-xs font-mono text-meta text-blue underline-offset-2 outline-none hover:underline focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph"
 				>
 					{arg.text}
 				</button>
 			);
 		}
-		return <span className="break-all font-mono text-[12px] text-ink">{arg.text}</span>;
+		return <span className="break-all font-mono text-meta text-ink">{arg.text}</span>;
 	}
-	return <span className="break-words font-mono text-[12px] text-ink/85">{arg.text}</span>;
+	return <span className="break-words font-mono text-meta text-ink/85">{arg.text}</span>;
 }
 
 function BashStageLine({
@@ -224,21 +224,21 @@ function BashStageLine({
 			data-bash-piped={isPiped ? "true" : "false"}
 		>
 			{isPiped && (
-				<span className="shrink-0 font-mono text-[11px] text-subtle/75 select-none" aria-label={`piped via ${stage.pipeFrom}`}>
+				<span className="shrink-0 font-mono text-meta text-subtle select-none" aria-label={`piped via ${stage.pipeFrom}`}>
 					↳
 				</span>
 			)}
 			{stage.envs.map((env, idx) => (
-				<span key={`${env}-${idx}`} className="rounded-[4px] bg-soft px-1.5 py-px font-mono text-[11px] text-muted">
+				<span key={`${env}-${idx}`} className="rounded-xs bg-soft px-1.5 py-px font-mono text-meta text-muted">
 					{env}
 				</span>
 			))}
 			{stage.wrappers.map((wrap, idx) => (
-				<span key={`${wrap}-${idx}`} className="font-mono text-[12px] text-subtle">
+				<span key={`${wrap}-${idx}`} className="font-mono text-meta text-subtle">
 					{wrap}
 				</span>
 			))}
-			<span className="font-mono text-[12px] font-semibold text-ink" data-bash-step-command={stage.commandText}>
+			<span className="font-mono text-meta font-semibold text-ink" data-bash-step-command={stage.commandText}>
 				{stage.commandText}
 			</span>
 			{stage.args.map((arg, idx) => (
@@ -251,7 +251,7 @@ function BashStageLine({
 				/>
 			))}
 			{stage.redirects.map((redir, idx) => (
-				<span key={`${redir}-${idx}`} className="rounded-[4px] bg-sidebar px-1.5 py-px font-mono text-[11px] text-subtle">
+				<span key={`${redir}-${idx}`} className="rounded-xs bg-sidebar px-1.5 py-px font-mono text-meta text-subtle">
 					{redir}
 				</span>
 			))}
@@ -280,8 +280,8 @@ function BashStepRow({
 			{showIndex && (
 				<span
 					className={cx(
-						"mt-[2px] w-4 shrink-0 text-right font-mono text-[11px] select-none tnum",
-						step.operator === "||" ? "font-medium text-yellow" : "text-subtle/65",
+						"mt-[2px] w-4 shrink-0 text-right font-mono text-meta select-none tnum",
+						step.operator === "||" ? "font-medium text-muted" : "text-subtle",
 					)}
 					title={step.operator === "||" ? "Runs if previous step fails" : undefined}
 				>
@@ -307,11 +307,11 @@ function BashStepRow({
 					title={copied ? "Copied step" : "Copy step command"}
 					aria-label={copied ? "Copied step" : `Copy step ${index + 1}`}
 					className={cx(
-						"mt-[2px] inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-[4px] px-1 py-0.5 font-sans text-[11px] text-subtle transition-opacity duration-100 hover:bg-hover hover:text-ink focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-accent",
+						"mt-[2px] inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-xs px-1 py-0.5 font-sans text-meta text-subtle transition-opacity duration-100 hover:bg-hover hover:text-ink focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph",
 						copied ? "opacity-100 text-green" : "opacity-0 group-hover/bstep:opacity-100",
 					)}
 				>
-					<Icon name={copied ? "check" : "copy"} size={11} />
+					<Icon name={copied ? "check" : "copy"} size={14} />
 				</button>
 			)}
 		</div>
@@ -371,24 +371,24 @@ export function BashTool({ call, result }: ToolRenderProps) {
 
 	return (
 		<div className="space-y-2">
-			<div className="overflow-hidden rounded-[6px] border border-line bg-page" data-bash-card="">
-				<div className="flex min-h-[28px] items-center justify-between gap-2 border-b border-line/80 bg-sidebar/70 px-2.5 py-1">
+			<div className="overflow-hidden rounded-sm border border-line bg-page" data-bash-card="">
+				<div className="flex min-h-7 items-center justify-between gap-2 border-b border-line/80 bg-sidebar/70 px-2.5 py-1">
 					<div className="flex min-w-0 items-center gap-1.5">
 						{plan.cwd ? (
 							<>
-								<Icon name="folder" size={11} className="shrink-0 text-subtle" />
-								<span className="min-w-0 truncate font-mono text-[11px] text-muted" title={plan.cwd} data-bash-cwd="">
+								<Icon name="folder" size={14} className="shrink-0 text-subtle" />
+								<span className="min-w-0 truncate font-mono text-meta text-muted" title={plan.cwd} data-bash-cwd="">
 									{shortenHomePath(plan.cwd)}
 								</span>
 							</>
 						) : (
 							<>
-								<Icon name="terminal" size={11} className="shrink-0 text-subtle" />
-								<span className="font-mono text-[11px] text-subtle">bash</span>
+								<Icon name="terminal" size={14} className="shrink-0 text-subtle" />
+								<span className="font-mono text-meta text-subtle">bash</span>
 							</>
 						)}
 						{timeout !== undefined && (
-							<span className="shrink-0 font-mono text-[11px] text-subtle/85 tnum">timeout {timeout}s</span>
+							<span className="shrink-0 font-mono text-meta text-subtle tnum">timeout {timeout}s</span>
 						)}
 					</div>
 					<div className="flex shrink-0 items-center gap-2">
@@ -422,7 +422,7 @@ export function BashTool({ call, result }: ToolRenderProps) {
 					/>
 				) : (
 					<div className="px-3 py-2" data-bash-raw="">
-						<pre className="m-0 overflow-x-auto font-mono text-[12px] leading-[1.55] whitespace-pre-wrap break-words text-ink">
+						<pre className="m-0 overflow-x-auto font-mono text-meta whitespace-pre-wrap break-words text-ink">
 							<code>{command}</code>
 						</pre>
 					</div>

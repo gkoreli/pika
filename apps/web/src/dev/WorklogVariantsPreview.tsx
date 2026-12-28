@@ -524,9 +524,9 @@ export function WorklogVariantsPreview() {
 		<div className="flex min-h-0 flex-1 flex-col bg-page text-ink" data-worklog-variants-preview="">
 			<div className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-line px-5">
 				<div className="flex min-w-0 items-center gap-3">
-					<h1 className="truncate text-[14px] font-semibold tracking-[-0.01em] text-ink">Worklog List Variants (15-tool real fixture)</h1>
+					<h1 className="truncate text-ui font-semibold text-ink">Worklog List Variants (15-tool real fixture)</h1>
 					{lastOpened && (
-						<span className="inline-flex min-w-0 items-center gap-1.5 rounded-[4px] bg-soft px-2 py-0.5 font-mono text-[11px] text-blue" data-worklog-preview-opened="">
+						<span className="inline-flex min-w-0 items-center gap-1.5 rounded-xs bg-soft px-2 py-0.5 font-mono text-meta text-blue" data-worklog-preview-opened="">
 							<span className="truncate">
 								Open editor → {stripCwdPrefix(lastOpened.path, SAMPLE_CWD)}
 								{lastOpened.line !== undefined ? `:${lastOpened.line}` : ""}
@@ -534,7 +534,7 @@ export function WorklogVariantsPreview() {
 						</span>
 					)}
 				</div>
-				<div className="inline-flex shrink-0 items-center gap-0.5 rounded-[6px] bg-sidebar p-0.5" role="group" aria-label="Worklog variant view">
+				<div className="inline-flex shrink-0 items-center gap-0.5 rounded-sm bg-sidebar p-0.5" role="group" aria-label="Worklog variant view">
 					{SCOPE_OPTIONS.map((opt) => (
 						<button
 							key={opt.id}
@@ -543,7 +543,7 @@ export function WorklogVariantsPreview() {
 							aria-pressed={scope === opt.id}
 							data-worklog-preview-scope={opt.id}
 							className={cx(
-								"inline-flex h-6 items-center rounded-[4px] px-2 text-[11px] font-medium transition-colors",
+								"inline-flex h-6 items-center rounded-xs px-2 text-meta font-medium transition-colors",
 								scope === opt.id ? "bg-page text-ink" : "text-subtle hover:text-ink",
 							)}
 						>
@@ -560,16 +560,16 @@ export function WorklogVariantsPreview() {
 							<section
 								key={variant.id}
 								data-worklog-variant-card={variant.id}
-								className="flex min-w-0 flex-col overflow-hidden rounded-[6px] border border-line bg-page"
+								className="flex min-w-0 flex-col overflow-hidden rounded-sm border border-line bg-page"
 							>
 								<header className="border-b border-line/80 bg-sidebar/70 px-3.5 py-2.5">
 									<div className="flex items-center gap-2">
-										<span className="inline-flex size-5 shrink-0 items-center justify-center rounded-[4px] bg-hover font-mono text-[11px] font-semibold text-ink">
+										<span className="inline-flex size-5 shrink-0 items-center justify-center rounded-xs bg-hover font-mono text-meta font-semibold text-ink">
 											{variant.badge}
 										</span>
-										<h2 className="truncate text-[13px] font-semibold text-ink">{variant.title}</h2>
+										<h2 className="truncate text-ui font-semibold text-ink">{variant.title}</h2>
 									</div>
-									<p className="mt-1 text-[11px] leading-[1.45] text-muted">{variant.subtitle}</p>
+									<p className="mt-1 text-meta text-muted">{variant.subtitle}</p>
 								</header>
 								<div className="p-3.5">
 									<WorklogGroupView
@@ -586,20 +586,20 @@ export function WorklogVariantsPreview() {
 					</div>
 
 					<section
-						className={cx("mx-auto mt-5 space-y-3 rounded-[6px] border border-line bg-page px-4 py-3", scope === "all" ? "max-w-[1440px]" : "max-w-[780px]")}
+						className={cx("mx-auto mt-5 space-y-3 rounded-sm border border-line bg-page px-4 py-3", scope === "all" ? "max-w-[1440px]" : "max-w-[780px]")}
 						data-cli-logo-showcase=""
 					>
 						<div>
 							<div className="mb-1.5 flex items-center justify-between gap-2">
-								<h2 className="text-[12px] font-semibold text-ink">CLI Binaries · 保持终端短名 + 品牌 Logo（未知回退哈希色）</h2>
-								<span className="text-[11px] text-subtle">{CLI_BINARY_SHOWCASE.length} samples</span>
+								<h2 className="text-meta font-semibold text-ink">CLI Binaries · 保持终端短名 + 品牌 Logo（未知回退哈希色）</h2>
+								<span className="text-meta text-subtle">{CLI_BINARY_SHOWCASE.length} samples</span>
 							</div>
 							<div className="flex flex-wrap items-center gap-1.5">
 								{CLI_BINARY_SHOWCASE.map((bin) => {
 									const logo = classifyCliToolLogo(bin);
 									return logo ? (
 										<span key={bin} data-bash-cli={bin} className="cli-chip cli-chip-branded">
-											<CliToolLogo kind={logo} size={12} />
+											<CliToolLogo kind={logo} size={14} />
 											<span>{bin}</span>
 										</span>
 									) : (
@@ -612,8 +612,8 @@ export function WorklogVariantsPreview() {
 						</div>
 						<div className="border-t border-line/70 pt-2.5">
 							<div className="mb-1.5 flex items-center justify-between gap-2">
-								<h2 className="text-[12px] font-semibold text-ink">MCP Servers · 规范产品名 + 品牌 Logo（未知回退哈希色）</h2>
-								<span className="text-[11px] text-subtle">{MCP_SERVER_SHOWCASE.length} samples</span>
+								<h2 className="text-meta font-semibold text-ink">MCP Servers · 规范产品名 + 品牌 Logo（未知回退哈希色）</h2>
+								<span className="text-meta text-subtle">{MCP_SERVER_SHOWCASE.length} samples</span>
 							</div>
 							<div className="flex flex-wrap items-center gap-1.5">
 								{MCP_SERVER_SHOWCASE.map((server) => {
@@ -621,7 +621,7 @@ export function WorklogVariantsPreview() {
 									const label = formatMcpServerName(server);
 									return logo ? (
 										<span key={server} data-mcp-server-chip={server} className="cli-chip cli-chip-branded cli-chip-mcp">
-											<CliToolLogo kind={logo} size={12} />
+											<CliToolLogo kind={logo} size={14} />
 											<span>{label}</span>
 										</span>
 									) : (

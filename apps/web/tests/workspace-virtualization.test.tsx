@@ -179,7 +179,7 @@ describe("flattenFileTree", () => {
 
 describe("FilePanel Explorer virtualization", () => {
 	it("windows 600+ file rows to a bounded DOM slice under mockLayout while preserving ARIA, clicks, context menu, dotfiles, and keyboard nav", async () => {
-		restoreLayout = mockLayout({ viewport: 520, rowHeight: 26 });
+		restoreLayout = mockLayout({ viewport: 520, rowHeight: 28 });
 		const rootEntries: DirEntry[] = [
 			makeEntry("dir-alpha", "dir"),
 			makeEntry(".secret-config"),
@@ -219,7 +219,7 @@ describe("FilePanel Explorer virtualization", () => {
 		});
 
 		const initialItems = [...tree.querySelectorAll<HTMLElement>('[role="treeitem"]')];
-		// 520px viewport / 26px row = 20 visible + 12 overscan => well under 80 nodes out of 601 entries.
+		// 520px viewport / 28px row = 19 visible + 12 overscan => well under 80 nodes out of 601 entries.
 		expect(initialItems.length).toBeLessThan(80);
 		expect(tree.querySelector('[data-tree-entry="/repo/file-0599.ts"]')).toBeNull();
 
@@ -265,7 +265,7 @@ describe("FilePanel Explorer virtualization", () => {
 
 		// Scroll down to near the bottom of the 600+ file tree -> top unmounts, bottom mounts, still bounded.
 		await act(async () => {
-			tree.scrollTop = 14_000;
+			tree.scrollTop = 15_080;
 			tree.dispatchEvent(new Event("scroll"));
 		});
 		await waitFor(() => {

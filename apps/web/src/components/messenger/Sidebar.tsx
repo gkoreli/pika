@@ -1,18 +1,16 @@
 import { Hash, MessageSquarePlus, Plus, Search } from "lucide-react";
 import { type MutableRefObject, type ReactNode, useEffect, useRef, useState } from "react";
 import { formatDateTime } from "../../lib/format";
-import { shortAgo } from "../../nodes/workspace/inbox";
 import { tip } from "../../nodes/chrome/Tooltips";
 import type { PageCommands } from "../../nodes/keys";
+import { shortAgo } from "../../nodes/workspace/inbox";
 import { SidebarSearch } from "../../nodes/workspace/SidebarSearch";
-import { SidebarHeader } from "../../nodes/workspace/sidebarShared";
-import { UI_ICON_STROKE } from "../icons";
+import { SidebarHeader, ThreadDraft } from "../../nodes/workspace/sidebarShared";
+import { uiIcon } from "../icons";
 import { cx } from "../ui";
 import { formatError, isProjectRoomVisible, roomKindOf, STATE_WORD } from "./helpers";
 import { RepBadge, SessionName, StateDot } from "./primitives";
 import type { DmThread, RoomThread, ThreadItem, ThreadSelection } from "./types";
-
-const ICON = { strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true, "aria-hidden": true as const };
 
 function ThreadRow({
 	item,
@@ -41,8 +39,8 @@ function ThreadRow({
 					data-active={selected ? "true" : undefined}
 					aria-current={selected ? "true" : undefined}
 					className={cx(
-						"group flex w-full flex-col gap-0.5 rounded-[6px] px-2 text-left transition-colors duration-[120ms] outline-none ws-nav-row focus-visible:outline-2 focus-visible:outline-accent",
-						hasPreview ? "py-1.5" : "h-[30px] justify-center",
+						"group flex w-full flex-col gap-0.5 rounded-sm px-2 text-left transition-colors duration-[120ms] outline-none ws-nav-row focus-visible:outline-2 focus-visible:outline-blue-glyph max-sm:min-h-11 max-sm:justify-center",
+						hasPreview ? "py-1.5" : "h-7 justify-center",
 					)}
 				>
 					<span className="flex min-w-0 items-center gap-2">
@@ -51,22 +49,23 @@ function ThreadRow({
 								<StateDot state="busy" />
 							</span>
 						) : (
-							<Hash size={13} {...ICON} className={cx("shrink-0", selected ? "text-ink" : "text-subtle group-hover:text-muted")} />
+							<Hash {...uiIcon(14)} className={cx("shrink-0", selected ? "text-ink" : "text-subtle group-hover:text-muted")} />
 						)}
-						<span className={cx("min-w-0 flex-1 truncate text-[13px] leading-[1.35]", selected ? "font-medium text-ink" : "text-ink/90")}>
+						<span className={cx("min-w-0 flex-1 truncate text-ui leading-[1.35]", selected ? "font-medium text-ink" : "text-ink/90")}>
 							{item.room.name}
 						</span>
 						{hasRep && <RepBadge />}
+						<ThreadDraft threadKey={item.key} />
 						{item.room.lastMessage && item.lastAt > 0 ? (
-							<span className="tnum shrink-0 text-[11px] text-subtle" title={formatDateTime(new Date(item.lastAt).toISOString())}>
+							<span className="tnum shrink-0 text-meta text-subtle" title={formatDateTime(new Date(item.lastAt).toISOString())}>
 								{shortAgo(item.lastAt, now)}
 							</span>
 						) : (
-							countMeta && <span className="tnum shrink-0 text-[11px] text-subtle">{countMeta}</span>
+							countMeta && <span className="tnum shrink-0 text-meta text-subtle">{countMeta}</span>
 						)}
 					</span>
 					{hasPreview && (
-						<span className="truncate pl-[22px] text-[12px] leading-[1.35] text-subtle">{item.preview}</span>
+						<span className="truncate pl-[22px] text-meta leading-[1.35] text-subtle">{item.preview}</span>
 					)}
 				</button>
 			</li>
@@ -84,8 +83,8 @@ function ThreadRow({
 				data-active={selected ? "true" : undefined}
 				aria-current={selected ? "true" : undefined}
 				className={cx(
-					"group flex w-full flex-col gap-0.5 rounded-[6px] px-2 text-left transition-colors duration-[120ms] outline-none ws-nav-row focus-visible:outline-2 focus-visible:outline-accent",
-					secondary ? "py-1.5" : "h-[30px] justify-center",
+					"group flex w-full flex-col gap-0.5 rounded-sm px-2 text-left transition-colors duration-[120ms] outline-none ws-nav-row focus-visible:outline-2 focus-visible:outline-blue-glyph max-sm:min-h-11 max-sm:justify-center",
+					secondary ? "py-1.5" : "h-7 justify-center",
 				)}
 			>
 				<span className="flex min-w-0 items-center gap-2">
@@ -94,21 +93,22 @@ function ThreadRow({
 					</span>
 					<span
 						className={cx(
-							"min-w-0 flex-1 truncate text-[13px] leading-[1.35]",
+							"min-w-0 flex-1 truncate text-ui leading-[1.35]",
 							selected ? "font-medium text-ink" : "text-ink/90",
 							!item.named && "mono",
 						)}
 					>
 						<SessionName label={item.label} title={item.title} />
 					</span>
+					<ThreadDraft threadKey={item.key} />
 					{item.lastAt > 0 && (
-						<span className="tnum shrink-0 text-[11px] text-subtle" title={formatDateTime(new Date(item.lastAt).toISOString())}>
+						<span className="tnum shrink-0 text-meta text-subtle" title={formatDateTime(new Date(item.lastAt).toISOString())}>
 							{shortAgo(item.lastAt, now)}
 						</span>
 					)}
 				</span>
 				{secondary && (
-					<span className="truncate pl-[22px] text-[12px] leading-[1.35] text-subtle">
+					<span className="truncate pl-[22px] text-meta leading-[1.35] text-subtle">
 						<span className="sr-only">{STATE_WORD[item.state]} · </span>
 						{secondary}
 					</span>
@@ -132,8 +132,8 @@ function ThreadGroup({
 	return (
 		<section aria-label={title} data-room-group={groupKind} className="pt-2 first:pt-0">
 			<div className="flex h-6 items-center justify-between gap-2 px-2">
-				<span className="text-[12px] font-medium text-subtle">{title}</span>
-				<span className="tnum text-[11px] text-subtle">{count}</span>
+				<span className="text-meta font-medium text-subtle">{title}</span>
+				<span className="tnum text-meta text-subtle">{count}</span>
 			</div>
 			<ul className="space-y-0.5">{children}</ul>
 		</section>
@@ -143,8 +143,6 @@ function ThreadGroup({
 export interface ChatroomsSidebarProps {
 	/** When true, renders directly inside the recessed Workbench `<aside>` without its own fixed width or outer border. */
 	embeddedInShell?: boolean;
-	darwinDesktop?: boolean;
-	onCollapse?: () => void;
 	commands?: MutableRefObject<PageCommands>;
 	hiddenOnMobile?: boolean;
 	search: string;
@@ -166,8 +164,6 @@ export interface ChatroomsSidebarProps {
 
 export function Sidebar({
 	embeddedInShell = false,
-	darwinDesktop = false,
-	onCollapse,
 	commands,
 	hiddenOnMobile = false,
 	search,
@@ -262,36 +258,39 @@ export function Sidebar({
 		);
 	};
 
+	const searchToggle = (
+		<button
+			type="button"
+			onClick={() => {
+				if (searchOpen && !search.trim()) {
+					setSearchOpen(false);
+				} else {
+					openSearch();
+				}
+			}}
+			aria-label="Filter rooms or sessions"
+			aria-pressed={searchOpen || isSearching}
+			data-imessage-search-toggle=""
+			{...tip("Filter rooms or sessions")}
+			className={cx(
+				"flex size-7 shrink-0 items-center justify-center rounded-sm ws-ghost max-sm:size-11",
+				(searchOpen || isSearching) && "bg-hover text-ink",
+			)}
+		>
+			<Search {...uiIcon(14)} />
+		</button>
+	);
+
 	const content = (
 		<>
-			<SidebarHeader
-				darwinDesktop={darwinDesktop}
-				headerAttr="data-chatrooms-header"
-				left={<h1 className="truncate text-[14px] font-semibold tracking-[-0.015em] text-ink">Chatrooms</h1>}
-				right={
-					<button
-						type="button"
-						onClick={() => {
-							if (searchOpen && !search.trim()) {
-								setSearchOpen(false);
-							} else {
-								openSearch();
-							}
-						}}
-						aria-label="Filter rooms or sessions"
-						aria-pressed={searchOpen || isSearching}
-						data-imessage-search-toggle=""
-						{...tip("Filter rooms or sessions")}
-						className={cx(
-							"flex size-7 shrink-0 items-center justify-center rounded-[6px] ws-ghost",
-							(searchOpen || isSearching) && "bg-hover text-ink",
-						)}
-					>
-						<Search size={14} {...ICON} />
-					</button>
-				}
-				onCollapse={onCollapse}
-			/>
+			{embeddedInShell ? (
+				<SidebarHeader heading="Chatrooms" headerAttr="data-chatrooms-header" right={searchToggle} />
+			) : (
+				<div data-chatrooms-header="" className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-line px-4">
+					<h1 className="truncate text-ui font-semibold text-ink">Chatrooms</h1>
+					{searchToggle}
+				</div>
+			)}
 
 			<SidebarSearch
 				inputRef={searchInputRef}
@@ -310,21 +309,21 @@ export function Sidebar({
 					type="button"
 					onClick={onNewRoom}
 					data-imessage-new-room=""
-					className="group flex h-[28px] w-full items-center gap-2 rounded-[6px] px-2 text-left text-[13px] font-medium text-ink transition-colors duration-[120ms] ws-nav-row"
+					className="group flex h-7 w-full items-center gap-2 rounded-sm px-2 text-left text-ui font-medium text-ink transition-colors duration-[120ms] ws-nav-row max-sm:h-11"
 				>
-					<Plus size={14} {...ICON} className="shrink-0 text-muted transition-colors duration-[120ms] group-hover:text-ink" />
+					<Plus {...uiIcon(14)} className="shrink-0 text-muted transition-colors duration-[120ms] group-hover:text-ink" />
 					<span className="min-w-0 flex-1 truncate">New room</span>
 				</button>
 				<button
 					type="button"
 					onClick={onMessageSession}
 					data-imessage-new-dm=""
-					className="group flex h-[28px] w-full items-center gap-2 rounded-[6px] px-2 text-left text-[13px] font-medium text-muted transition-colors duration-[120ms] hover:text-ink ws-nav-row"
+					className="group flex h-7 w-full items-center gap-2 rounded-sm px-2 text-left text-ui font-medium text-muted transition-colors duration-[120ms] hover:text-ink ws-nav-row max-sm:h-11"
 				>
-					<MessageSquarePlus size={14} {...ICON} className="shrink-0 text-subtle transition-colors duration-[120ms] group-hover:text-ink" />
+					<MessageSquarePlus {...uiIcon(14)} className="shrink-0 text-subtle transition-colors duration-[120ms] group-hover:text-ink" />
 					<span className="min-w-0 flex-1 truncate">Message session</span>
 					{onlineSessionCount > 0 && (
-						<span className="tnum shrink-0 text-[11px] font-normal text-subtle">{onlineSessionCount}</span>
+						<span className="tnum shrink-0 text-meta font-normal text-subtle">{onlineSessionCount}</span>
 					)}
 				</button>
 			</div>
@@ -333,7 +332,7 @@ export function Sidebar({
 				<div
 					role="alert"
 					data-imessage-rooms-error=""
-					className="mx-2 mb-2 flex items-start justify-between gap-2 rounded-[6px] bg-red-soft px-2.5 py-2 text-[12px] text-red"
+					className="mx-2 mb-2 flex items-start justify-between gap-2 rounded-sm bg-red-soft px-2.5 py-2 text-meta text-red"
 				>
 					<span className="min-w-0 flex-1">Couldn’t load rooms: {formatError(roomsError)}</span>
 					<button
@@ -354,7 +353,7 @@ export function Sidebar({
 				data-imessage-threads=""
 			>
 				{!hasAnyResults ? (
-					<div className="px-2 py-6 text-[12px] leading-[1.5] text-subtle" data-imessage-sidebar-empty="">
+					<div className="px-2 py-6 text-meta leading-[1.5] text-subtle" data-imessage-sidebar-empty="">
 						{isSearching
 							? `Nothing matches “${search.trim()}”.`
 							: restingCount === 0
