@@ -30,6 +30,7 @@ export interface FakeMonacoModel {
 	getValueLength: () => number;
 	getLanguageId: () => string;
 	getEOL: () => "\n" | "\r\n";
+	getAlternativeVersionId: () => number;
 	setEOL: (eol: number) => void;
 	pushEOL: (eol: number) => void;
 	pushStackElement: () => void;
@@ -172,6 +173,7 @@ export function createMonacoMock() {
 			getValueLength: () => model.value.length,
 			getLanguageId: () => model.language,
 			getEOL: () => model.eol,
+			getAlternativeVersionId: () => 1,
 			setEOL: (eol: number) => {
 				model.eol = eol === 1 ? "\r\n" : "\n";
 				model.value = model.value.replace(/\r\n|\r|\n/g, model.eol);

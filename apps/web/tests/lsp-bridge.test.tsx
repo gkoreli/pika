@@ -3,7 +3,6 @@
  * (NEVER mocking `../src/nodes/monaco/setup`):
  * - `resolveLspLanguageId`, full LSP <-> Monaco enum/coordinate adapters, `clipReadOnlyPreviewRange`
  * - Exhaustive transport-expiry `AbortController` across ALL 13 `lsp.*` RPCs on a real `NodeChannel`
- *   + send-bound `<= 1.0 MiB` byte budget holding credits until `sendPromise` settles (zero unhandledRejection!)
  * - Document sync: `commitState = "unknown"` on timeout vs `"known"` on `busy`, typing-during-`fs.write`
  *   Case 1 / Case 2a / Case 2b (`skipDidSave: true`), versioned `diagPubSeq` ABA, `diagnostics_evicted`
  *   1-click `recheckDiagnostics()`, CRLF expansion `LSP · Too large`, universal `!binding.inSync` guard
@@ -142,7 +141,7 @@ class FakeLspChannel implements LspClientChannelLike {
 		params: Record<string, unknown>,
 		requestId: string,
 		signal?: AbortSignal,
-	) => { promise: Promise<unknown>; sendPromise?: Promise<void> };
+	) => { promise: Promise<unknown> };
 
 	constructor(
 		capabilities: readonly string[] = ["lsp"],
@@ -153,7 +152,6 @@ class FakeLspChannel implements LspClientChannelLike {
 			handler ??
 			(() => ({
 				promise: Promise.resolve({}),
-				sendPromise: Promise.resolve(),
 			}));
 	}
 
@@ -161,16 +159,13 @@ class FakeLspChannel implements LspClientChannelLike {
 		type: K,
 		params: Requests[K],
 		signal?: AbortSignal,
-	): { requestId: string; promise: Promise<Results[K]>; sendPromise: Promise<void> } {
+	): { requestId: string; promise: Promise<Results[K]> } {
 		const requestId = `r${++this.#reqSeq}`;
 		this.calls.push({ type, params: params as Record<string, unknown>, requestId, ...(signal ? { signal } : {}) });
 		const res = this.handler(type, params as Record<string, unknown>, requestId, signal);
-		const sendPromise = res.sendPromise ?? Promise.resolve();
-		sendPromise.catch(() => {});
 		return {
 			requestId,
 			promise: res.promise as Promise<Results[K]>,
-			sendPromise,
 		};
 	}
 
@@ -563,82 +558,6 @@ describe("RFC-011 Step 3 — adapters, URIs, and unmocked Monaco 0.57.0 bridge",
 			channel.close();
 		} finally {
 			vi.stubGlobal("crypto", prevCrypto);
-		}
-	});
-
-	it("holds <= 1.0 MiB outbound byte credits until sendPromise settles even after premature RPC expiry (zero unhandledRejection)", async () => {
-		const unhandled: unknown[] = [];
-		const onUnhandled = (reason: unknown) => unhandled.push(reason);
-		process.on("unhandledRejection", onUnhandled);
-		try {
-			let rejectSend!: (err: Error) => void;
-			const stalledSend = new Promise<void>((_res, rej) => {
-				rejectSend = rej;
-			});
-
-			let callIdx = 0;
-			const ch = new FakeLspChannel(["lsp"], (_type, _params, _id, signal) => {
-				callIdx++;
-				if (callIdx === 1) {
-					const promise = new Promise((_res, rej) => {
-						signal?.addEventListener("abort", () => {
-							rej(new DOMException(String(signal.reason || "aborted"), "AbortError"));
-						});
-					});
-					return { promise, sendPromise: stalledSend };
-				}
-				return {
-					promise: Promise.resolve({
-						provisioningSupported: true,
-						supportedMethods: ["hover"],
-						policy: "prompt",
-						servers: [],
-						catalog: [],
-					}),
-					sendPromise: Promise.resolve(),
-				};
-			});
-
-			const lsp = new NodeLspClient(NODE_A, ch, {
-				defaultTimeoutMs: 25,
-				maxOutboundBytes: 1024,
-			});
-
-			// 1. First request consumes almost the full 1024 B budget and expires while `sendPromise` is STILL STALLED!
-			const bigText = "x".repeat(900);
-			await expect(
-				lsp.open({
-					filePath: "/repo/big.ts",
-					languageId: "typescript",
-					bindingId: "b-stall",
-					docVersion: 1,
-					bufHash: "b".repeat(64),
-					text: bigText,
-					visible: true,
-				}),
-			).rejects.toSatisfy((e: unknown) => isLspTransportTimeoutError(e));
-
-			// Byte budget MUST STILL BE HELD because `stalledSend` hasn't settled!
-			expect(lsp.outboundBytesInFlight).toBeGreaterThan(900);
-
-			// 2. A second request exceeding remaining headroom MUST wait behind the stalled send!
-			let secondDispatched = false;
-			const secondPromise = lsp.status().then((res) => {
-				secondDispatched = true;
-				return res;
-			});
-			await new Promise((r) => setTimeout(r, 20));
-			expect(secondDispatched).toBe(false);
-
-			// 3. Now reject `stalledSend` AFTER expiry -> credits release, second request completes, ZERO unhandledRejection!
-			rejectSend(new Error("socket_backpressure_closed"));
-			await expect(secondPromise).resolves.toMatchObject({ policy: "prompt" });
-			await new Promise((r) => setTimeout(r, 20));
-			expect(lsp.outboundBytesInFlight).toBe(0);
-			expect(unhandled).toEqual([]);
-			lsp.dispose();
-		} finally {
-			process.off("unhandledRejection", onUnhandled);
 		}
 	});
 
@@ -1696,57 +1615,6 @@ describe("RFC-011 Step 3 — adapters, URIs, and unmocked Monaco 0.57.0 bridge",
 		expect((installBtn as HTMLButtonElement).disabled).toBe(true);
 		cleanup();
 
-		// `#channelEpoch`: late `sendPromise` from closed channel MUST NOT subtract from reconnected channel's byte budget!
-		let resolveOldSend!: () => void;
-		const oldSend = new Promise<void>((res) => {
-			resolveOldSend = res;
-		});
-		let resolveNewSend!: () => void;
-		const newSend = new Promise<void>((res) => {
-			resolveNewSend = res;
-		});
-		let resolveOldResp!: () => void;
-		let resolveNewResp!: () => void;
-		const chOld = new FakeLspChannel(["lsp"], () => ({
-			promise: new Promise<void>((res) => {
-				resolveOldResp = res;
-			}),
-			sendPromise: oldSend,
-		}));
-		const chNew = new FakeLspChannel(["lsp"], () => ({
-			promise: new Promise<void>((res) => {
-				resolveNewResp = res;
-			}),
-			sendPromise: newSend,
-		}));
-		const lspEpoch = new NodeLspClient(NODE_A, chOld, { defaultTimeoutMs: 5_000, maxOutboundBytes: 4096 });
-		const pOld = lspEpoch.status().catch(() => {});
-		await Promise.resolve();
-		expect(lspEpoch.outboundBytesInFlight).toBeGreaterThan(0);
-
-		lspEpoch.setChannel(chNew);
-		expect(lspEpoch.outboundBytesInFlight).toBe(0);
-		const pNew = lspEpoch.status().catch(() => {});
-		await Promise.resolve();
-		const bytesOnNew = lspEpoch.outboundBytesInFlight;
-		expect(bytesOnNew).toBeGreaterThan(0);
-
-		// Old channel's sendPromise settles late -> MUST NOT subtract from chNew's bytes!
-		resolveOldSend();
-		await Promise.resolve();
-		await Promise.resolve();
-		expect(lspEpoch.outboundBytesInFlight).toBe(bytesOnNew);
-
-		// New channel's sendPromise settles -> cleanly drops to 0!
-		resolveNewSend();
-		await Promise.resolve();
-		await Promise.resolve();
-		expect(lspEpoch.outboundBytesInFlight).toBe(0);
-
-		resolveOldResp();
-		resolveNewResp();
-		lspEpoch.dispose();
-		await Promise.allSettled([pOld, pNew]);
 		lsp.dispose();
 	});
 
@@ -2079,7 +1947,13 @@ describe("RFC-011 Step 3 — adapters, URIs, and unmocked Monaco 0.57.0 bridge",
 
 		// Clicking Install starts async install job -> binding transitions to `installing` WITHOUT premature reopen!
 		fireEvent.click(installBtn);
-		for (let i = 0; i < 20 && installCalls.length < 1; i++) await new Promise((r) => setTimeout(r, 5));
+		for (
+			let i = 0;
+			i < 20 && (installCalls.length < 1 || bridge.getTabStatus(NODE_A, "/repo/index.ts")?.state !== "installing");
+			i++
+		) {
+			await new Promise((r) => setTimeout(r, 5));
+		}
 		expect(installCalls).toEqual([{ serverId: "vtsls" }]);
 		expect(openCount).toBe(1);
 		expect(bridge.getTabStatus(NODE_A, "/repo/index.ts")?.state).toBe("installing");

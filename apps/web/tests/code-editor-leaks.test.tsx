@@ -130,7 +130,7 @@ describe("CodeEditor invariants", () => {
 
 	it("prunes closed text models from FilePanel even when the active tab switches to a non-text body", async () => {
 		const store = new EditorStore();
-		const textTab = fileTab("/repo/readme.md", "# hi\n");
+		const textTab = fileTab("/repo/readme.ts", "# hi\n");
 		const binaryTab: FileTab = { ...fileTab("/repo/logo.png", ""), body: { kind: "binary", size: 64 } };
 
 		const view = render(tabBodyEl(store, textTab, [textTab.key, binaryTab.key]));
@@ -303,8 +303,8 @@ describe("Deck multi-node beforeunload dirty check", () => {
 	it("warns on beforeunload when a non-active background node has an unsaved tab, and stays silent when all nodes are clean", async () => {
 		const { node1, node2, fs1, fs2, keyStore, socket } = await setupTwoNodes();
 		const [repo1, repo2] = [gitCheckout("c1", `${DEFAULT_HOME}/repo-one`), gitCheckout("c2", `${DEFAULT_HOME}/repo-two`)];
-		fs1.put(`${DEFAULT_HOME}/repo-one/notes.md`, "original\n");
-		fs2.put(`${DEFAULT_HOME}/repo-two/notes.md`, "clean\n");
+		fs1.put(`${DEFAULT_HOME}/repo-one/notes.ts`, "original\n");
+		fs2.put(`${DEFAULT_HOME}/repo-two/notes.ts`, "clean\n");
 		fs1.status = { top: repo1.path, branch: "main", entries: [], truncated: false };
 		fs2.status = { top: repo2.path, branch: "main", entries: [], truncated: false };
 
@@ -335,7 +335,7 @@ describe("Deck multi-node beforeunload dirty check", () => {
 		fireEvent.click(document.querySelector("[data-quick-open-bar]")!);
 		await waitFor(() => expect(document.querySelector("[data-quick-open-input]")).not.toBeNull());
 		const quickInput = document.querySelector<HTMLInputElement>("[data-quick-open-input]")!;
-		fireEvent.change(quickInput, { target: { value: "notes.md" } });
+		fireEvent.change(quickInput, { target: { value: "notes.ts" } });
 		await waitFor(() => expect(document.querySelector("[role='option'][data-kind='file']")).not.toBeNull());
 		fireEvent.click(document.querySelector("[role='option'][data-kind='file']")!);
 		await waitFor(() => expect(monacoMock.models).toHaveLength(1));
@@ -367,8 +367,8 @@ describe("Deck multi-node beforeunload dirty check", () => {
 		await waitFor(() => expect(document.querySelector("[data-machine-canvas='node-1']")).not.toBeNull());
 		expect(fireBeforeUnload()).toBe(true);
 		fireEvent.click(document.querySelector(`[data-machine-checkout='${repo1.id}'] button`)!);
-		await waitFor(() => expect(document.querySelector("[data-tab-id='file:/home/me/repo-one/notes.md']")).not.toBeNull());
-		fireEvent.click(document.querySelector("[data-tab-id='file:/home/me/repo-one/notes.md'] [role='tab']")!);
+		await waitFor(() => expect(document.querySelector("[data-tab-id='file:/home/me/repo-one/notes.ts']")).not.toBeNull());
+		fireEvent.click(document.querySelector("[data-tab-id='file:/home/me/repo-one/notes.ts'] [role='tab']")!);
 		await waitFor(() => expect(document.querySelector("[data-code-editor]")).not.toBeNull());
 		const activeModel = monacoMock.editors.at(-1)?.getModel();
 		expect(activeModel?.value).toBe("unsaved edit\n");

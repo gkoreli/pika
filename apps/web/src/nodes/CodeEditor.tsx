@@ -1,6 +1,7 @@
+import { hunks } from "@pika/docs-text/merge";
 import { MessageSquarePlus, Plus } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { UI_ICON_STROKE } from "../components/icons";
+import { uiIcon } from "../components/icons";
 import { copyText } from "../lib/clipboard";
 import type { Theme } from "../lib/theme";
 import { type MenuEntry, menuAtPointer, useMenu } from "./chrome/Menu";
@@ -18,6 +19,9 @@ import { languageFor } from "./language";
 import { getLspBridge, setLspBridge } from "./lsp-bridge-handle";
 import { LspBridge } from "./monaco/lspBridge";
 import { monaco, themeName } from "./monaco/setup";
+import { clearUndo } from "./monaco/undo";
+import { choiceAfter, type UndoStep } from "./document-sync";
+import { toLf } from "./document-text";
 import type { CodeContextSelection } from "./workspace/surfaceContext";
 
 /**
@@ -132,8 +136,13 @@ export interface ModelEntry {
 	reloadGeneration: number;
 	/** True while an undo/redo-safe EOL + text reload is running (suppresses intermediate feedback). */
 	reloading: boolean;
+	/** Of a tab that saves by itself: what of `DocumentTab` the model shows. */
+	step: number;
+	generation: number;
 }
 
+/** Monaco tells nothing of the event in some tests. */
+const undoStepOf = (event?: { isUndoing: boolean; isRedoing: boolean }): UndoStep | undefined => (event?.isUndoing ? "undo" : event?.isRedoing ? "redo" : undefined);
 const EMPTY_OPEN: ReadonlySet<string> = new Set();
 const entryKey = (scope: string, key: string) => `${scope}\0${key}`;
 const language = (path: string) => languageFor(path, monaco.languages.getLanguages());
@@ -226,7 +235,7 @@ export class ModelRegistry {
 		}
 	}
 
-	modelFor(scope: string, tab: Pick<FileTab, "key" | "path">, text: string): ModelEntry {
+	modelFor(scope: string, tab: Pick<FileTab, "key" | "path" | "document">, text: string): ModelEntry {
 		const normalizedPath = normalizePosixPath(tab.path);
 		const normalizedKey = `file:${normalizedPath}`;
 		const mapKey = entryKey(scope, normalizedKey);
@@ -246,13 +255,17 @@ export class ModelRegistry {
 				modelIncarnation: ++this.#nextModelIncarnation,
 				reloadGeneration: 0,
 				reloading: false,
+				step: tab.document?.step ?? 0,
+				generation: tab.document?.generation ?? 0,
 			};
 			this.#models.set(mapKey, entry);
 			return entry;
 		}
 		// Re-acquiring an attached model cancels any deferred disposal queued by pruneModels().
 		entry.pendingDispose = false;
-		if (entry.text !== normalizedText) {
+		if (tab.document) {
+			this.#follow(entry, tab.document, normalizedText, eolSequence);
+		} else if (entry.text !== normalizedText) {
 			const currentEol = entry.model.getEOL() === "\r\n" ? MONACO_EOL_CRLF : MONACO_EOL_LF;
 			entry.reloading = true;
 			entry.text = normalizedText;
@@ -271,6 +284,49 @@ export class ModelRegistry {
 			for (const listener of [...this.#reloadListeners]) listener(entry);
 		}
 		return entry;
+	}
+
+	/**
+	 * Brings a file that saves by itself into its model, change by change, so that the caret stays where nothing changed.
+	 * What others wrote is never undone. Monaco cannot leave an edit out of its history and keep the steps before it, so
+	 * these go; the owner's part of a choice is then a step again.
+	 */
+	#follow(entry: ModelEntry, document: NonNullable<FileTab["document"]>, text: string, eol: monaco.editor.EndOfLineSequence): void {
+		const { model } = entry;
+		const fresh = document.generation !== entry.generation;
+		const chosen = choiceAfter(entry.step, document, toLf(text));
+		const missed = chosen === undefined && document.step !== entry.step;
+		if (!fresh && chosen === undefined && !missed && entry.text === text) return;
+		const between = chosen === undefined ? text : eol === MONACO_EOL_CRLF ? chosen.replace(/\n/g, "\r\n") : chosen;
+		const editsTo = (next: string) =>
+			hunks(model.getValue(), next).map(({ from, to, insert }) => ({
+				range: monaco.Range.fromPositions(model.getPositionAt(from), model.getPositionAt(to)),
+				text: insert,
+			}));
+		const changes = entry.text !== text;
+		entry.reloading = true;
+		entry.text = text;
+		entry.step = document.step;
+		entry.generation = document.generation;
+		if (changes) entry.reloadGeneration += 1;
+		try {
+			const otherEnds = (model.getEOL() === "\r\n") !== (eol === MONACO_EOL_CRLF);
+			if (otherEnds) model.setEOL(eol);
+			const others = editsTo(between);
+			if (others.length > 0) model.applyEdits(others);
+			if (others.length > 0 || otherEnds || fresh || missed) {
+				clearUndo(model);
+			}
+			const own = editsTo(text);
+			if (own.length > 0) {
+				model.pushStackElement();
+				model.pushEditOperations([], own, () => null);
+				model.pushStackElement();
+			}
+		} finally {
+			entry.reloading = false;
+		}
+		if (changes) for (const listener of [...this.#reloadListeners]) listener(entry);
 	}
 
 	/** Drops unattached models (and marks attached models `pendingDispose = true`) for tabs no longer open in `scope`. */
@@ -408,7 +464,6 @@ interface FloatingSelectionPillState {
 	left: number;
 }
 
-const CHAT_PILL_ICON = { strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true, "aria-hidden": true as const };
 
 function computeSelectionPill(
 	editor: monaco.editor.IStandaloneCodeEditor,
@@ -784,17 +839,17 @@ function FloatingSelectionChatBar({
 			data-editor-selection-bar=""
 			style={{ top: `${Math.round(pill.top)}px`, left: `${Math.round(pill.left)}px` }}
 			onMouseDown={(e) => e.preventDefault()}
-			className="surface-popover pointer-events-auto absolute z-20 flex h-[28px] items-center gap-0.5 rounded-[6px] px-1 text-[11px] select-none"
+			className="surface-popover pointer-events-auto absolute z-20 flex h-7 items-center gap-0.5 rounded-sm px-1 text-meta select-none"
 		>
 			<button
 				type="button"
 				onClick={() => onAddToChat(pill.selection)}
 				data-editor-add-to-chat=""
-				className="inline-flex h-[22px] items-center gap-1.5 rounded-[4px] px-1.5 font-medium text-ink transition-colors hover:bg-hover outline-none focus-visible:outline-2 focus-visible:outline-accent"
+				className="inline-flex h-6 items-center gap-1.5 rounded-xs px-1.5 font-medium text-ink transition-colors hover:bg-hover outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph"
 			>
-				<MessageSquarePlus size={12} {...CHAT_PILL_ICON} className="shrink-0 text-accent" />
+				<MessageSquarePlus {...uiIcon(14)} className="shrink-0 text-accent" />
 				<span>Add to Chat</span>
-				<span className="font-mono text-[11px] text-subtle">{IS_MAC ? "⌘L" : "Ctrl+L"}</span>
+				<span className="font-mono text-meta text-subtle">{IS_MAC ? "⌘L" : "Ctrl+L"}</span>
 			</button>
 			{onAddToNewChat && (
 				<>
@@ -803,9 +858,9 @@ function FloatingSelectionChatBar({
 						type="button"
 						onClick={() => onAddToNewChat(pill.selection)}
 						data-editor-add-to-new-chat=""
-						className="inline-flex h-[22px] items-center gap-1 rounded-[4px] px-1.5 text-muted transition-colors hover:bg-hover hover:text-ink outline-none focus-visible:outline-2 focus-visible:outline-accent"
+						className="inline-flex h-6 items-center gap-1 rounded-xs px-1.5 text-muted transition-colors hover:bg-hover hover:text-ink outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph"
 					>
-						<Plus size={12} {...CHAT_PILL_ICON} className="shrink-0" />
+						<Plus {...uiIcon(14)} className="shrink-0" />
 						<span>New Chat</span>
 					</button>
 				</>
@@ -823,8 +878,11 @@ export interface CodeEditorProps {
 	theme: Theme;
 	/** Optional tab-group ID for split-aware Go-to-Definition and `F8` navigation. */
 	sourceGroupId?: string;
-	onChange: (key: string, text: string) => void;
+	/** `undo`: the text is one from before, or after, an edit that was taken back or made again. */
+	onChange: (key: string, text: string, undo?: UndoStep) => void;
 	onSave: (key: string) => void;
+	/** An input method starts and ends a composition. */
+	onComposing?: (key: string, on: boolean) => void;
 	/** Clears a consumed reveal request so switching tabs back does not re-jump. */
 	onClearReveal?: (key: string) => void;
 	/** Emits non-empty selections from Monaco (or `null` when cleared) for Composer Context Chips. */
@@ -963,13 +1021,13 @@ function CodeView(props: CodeEditorProps & { tab: FileTab }) {
 				};
 			},
 		);
-		const changes = editor.onDidChangeModelContent(() => {
+		const changes = editor.onDidChangeModelContent((event) => {
 			const active = current.current;
 			if (!active || active.reloading || active.scope !== handlers.current.scope) return;
 			const next = active.model.getValue();
 			if (next === active.text) return;
 			active.text = next;
-			handlers.current.onChange(active.key, active.text);
+			handlers.current.onChange(active.key, active.text, undoStepOf(event));
 		});
 		const publishStatus = (active: ModelEntry | undefined) => {
 			if (!active || active.scope !== handlers.current.scope) return;
@@ -1014,7 +1072,23 @@ function CodeView(props: CodeEditorProps & { tab: FileTab }) {
 			typeof editor.onDidChangeModelOptions === "function"
 				? editor.onDidChangeModelOptions(() => publishStatus(current.current))
 				: undefined;
+		let composing: string | undefined;
+		const composed = () => {
+			const key = composing;
+			composing = undefined;
+			if (key) handlers.current.onComposing?.(key, false);
+		};
+		const compositionSubs = [
+			editor.onDidCompositionStart?.(() => {
+				composing = current.current?.key;
+				if (composing) handlers.current.onComposing?.(composing, true);
+			}),
+			// The last letters can arrive after the event.
+			editor.onDidCompositionEnd?.(() => setTimeout(composed)),
+		];
 		return () => {
+			for (const subscription of compositionSubs) subscription?.dispose();
+			composed();
 			const active = current.current;
 			if (active) {
 				active.view = editor.saveViewState();
@@ -1120,6 +1194,7 @@ function CompareView(props: CodeEditorProps & { tab: FileTab; disk: string }) {
 	const handlers = useHandlers(props);
 	const initialTheme = useRef(theme);
 	const text = tab.body.kind === "text" ? tab.body.text : "";
+	const [inline, setInline] = useState(false);
 	const latest = useRef({ tab, text });
 	latest.current = { tab, text };
 
@@ -1135,6 +1210,12 @@ function CompareView(props: CodeEditorProps & { tab: FileTab; disk: string }) {
 			theme: themeName(initialTheme.current),
 		});
 		diff.setModel({ original, modified: buffer.model });
+		// Monaco shows one column where there is little room, and tells of it only in the class of its element.
+		const root = host.current!.querySelector(".monaco-diff-editor");
+		const look = () => setInline(root !== null && !root.classList.contains("side-by-side"));
+		const layout = new MutationObserver(look);
+		if (root) layout.observe(root, { attributeFilter: ["class"] });
+		look();
 		const modified = diff.getModifiedEditor();
 		modified.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => handlers.current.onSave(buffer.key));
 		const publishStatus = () => {
@@ -1153,12 +1234,12 @@ function CompareView(props: CodeEditorProps & { tab: FileTab; disk: string }) {
 		const statusFocus = typeof modified.onDidFocusEditorText === "function" ? modified.onDidFocusEditorText(publishStatus) : undefined;
 		const statusModelOpts =
 			typeof buffer.model.onDidChangeOptions === "function" ? buffer.model.onDidChangeOptions(publishStatus) : undefined;
-		const changes = buffer.model.onDidChangeContent(() => {
+		const changes = buffer.model.onDidChangeContent((event) => {
 			if (buffer.reloading) return;
 			const next = buffer.model.getValue();
 			if (next === buffer.text) return;
 			buffer.text = next;
-			handlers.current.onChange(buffer.key, buffer.text);
+			handlers.current.onChange(buffer.key, buffer.text, undoStepOf(event));
 		});
 		publishStatus();
 		modified.focus();
@@ -1167,6 +1248,7 @@ function CompareView(props: CodeEditorProps & { tab: FileTab; disk: string }) {
 			statusFocus?.dispose();
 			statusModelOpts?.dispose();
 			clearActiveEditorStatus(buffer.key);
+			layout.disconnect();
 			changes.dispose();
 			diff.setModel(null);
 			diff.dispose();
@@ -1180,7 +1262,14 @@ function CompareView(props: CodeEditorProps & { tab: FileTab; disk: string }) {
 		modelRegistry.modelFor(scope, tab, text);
 	}, [scope, tab, text]);
 
-	return <div ref={host} className="min-h-0 flex-1" data-compare-editor={tab.path} />;
+	return (
+		<div className="flex min-h-0 flex-1 flex-col">
+			<p className="shrink-0 border-b border-line px-4 py-1 text-meta text-muted" data-compare-words={inline ? "inline" : "split"}>
+				{inline ? "Red is in the file, green is in yours. You can go on editing yours." : "Left: the file. Right: yours, still editable."}
+			</p>
+			<div ref={host} className="min-h-0 flex-1" data-compare-editor={tab.path} />
+		</div>
+	);
 }
 
 /**

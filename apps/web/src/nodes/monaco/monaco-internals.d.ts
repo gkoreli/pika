@@ -71,3 +71,22 @@ declare module "monaco-editor/platform/commands/common/commands" {
 		getCommand(id: string): ICommandDescriptor | undefined;
 	};
 }
+
+declare module "monaco-editor/editor/standalone/common/standaloneTheme" {
+	export const IStandaloneThemeService: unknown;
+}
+
+declare module "monaco-editor/editor/standalone/common/themes" {
+	interface BuiltinTheme {
+		readonly rules: readonly { readonly token: string }[];
+	}
+	export const vs: BuiltinTheme;
+	export const vs_dark: BuiltinTheme;
+}
+
+declare module "monaco-editor/platform/undoRedo/common/undoRedo" {
+	import type * as monaco from "monaco-editor/editor/editor.api";
+	import type { ServiceIdentifier } from "monaco-editor/editor/standalone/browser/standaloneServices";
+
+	export const IUndoRedoService: ServiceIdentifier<{ removeElements(resource: monaco.Uri): void }>;
+}

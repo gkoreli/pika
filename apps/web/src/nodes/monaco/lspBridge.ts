@@ -2749,7 +2749,7 @@ export class LspBridge implements LspBridgeController {
 							languageId: languageFor(parsed.path, monaco.languages.getLanguages()),
 						};
 					}
-					// `pika-preview://` -> workspace file read via `NodeFiles.read`, cached in 8-entry LRU & charged to byte scheduler!
+					// `pika-preview://` -> workspace file read via `NodeFiles.read`, cached in 8-entry LRU.
 					const cached = this.#previewLru.get(targetKey);
 					if (cached) {
 						this.#previewLru.delete(targetKey);
@@ -2757,12 +2757,9 @@ export class LspBridge implements LspBridgeController {
 						return { text: cached.text, languageId: cached.languageId };
 					}
 					if (!reg.files) return null;
-					const result = await reg.lsp.chargeOutboundBytes(128 * 1024, async () => {
-						const r = await reg.files!.read(parsed.path);
-						if (r.encoding !== "utf8") return null;
-						const text = decodeText(r.encoding, r.data);
-						return { text, stat: r.stat };
-					});
+					const r = await reg.files.read(parsed.path);
+					if (r.encoding !== "utf8") return null;
+					const result = { text: decodeText(r.encoding, r.data), stat: r.stat };
 					if (!result) return null;
 					const languageId = languageFor(parsed.path, monaco.languages.getLanguages());
 					this.#previewLru.set(targetKey, {

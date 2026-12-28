@@ -1,7 +1,6 @@
 /**
  * Monaco, bundled and set up for pika's Content Security Policy (NODE.md, "Server hardening": `script-src 'self'`,
- * `worker-src 'self' blob:`, no eval). Only Workspace's editor imports this module, through a dynamic import, so
- * no other page loads it.
+ * `worker-src 'self' blob:`, no eval). Shared by Code, diffs and document sources.
  *
  * - **Workers:** the one editor worker (diffs, word suggestions, links) is a Vite `?worker` chunk served from 'self';
  *   `getWorker` hands Monaco that worker, so it never builds a worker from a blob or another origin.
@@ -21,7 +20,8 @@ import {
 } from "monaco-editor/editor/standalone/browser/standaloneServices";
 import EditorWorker from "monaco-editor/editor/editor.worker?worker";
 import type { Theme } from "../../lib/theme";
-import { blend, WORKSPACE_TOKENS } from "../chrome/tokens";
+import { blend, selectionGround, WORKSPACE_TOKENS } from "../chrome/tokens";
+import { CODE_FONT } from "../fonts";
 
 declare global {
 	interface Window {
@@ -30,6 +30,18 @@ declare global {
 }
 
 window.MonacoEnvironment = { getWorker: () => new EditorWorker() };
+
+// Monaco measures each font size and display scale separately, but a web font
+// replacing its fallback has the same cache key. Invalidate all sizes as each
+// face arrives. Monaco preserves the model selection and viewport as it rewraps.
+// Watching FontFace.loaded neither starts a download nor delays the first paint.
+document.fonts?.forEach((face) => {
+	if (face.family.replace(/["']/g, "") !== CODE_FONT || face.status === "loaded") return;
+	void face.loaded.then(
+		() => monaco.editor.remeasureFonts(),
+		() => { /* The fallback measurements still apply. */ },
+	);
+});
 
 export type TextModelReferenceHandler = (resource: monaco.Uri) => Promise<ITextModelReference>;
 
@@ -81,26 +93,76 @@ try {
 	// Already initialized in a test environment.
 }
 
+/**
+ * Monaco's own colours of words that are too faint on the ground of a selection, moved towards ink until they reach
+ * 4.5:1 there: Monaco cannot give selected words another colour. By colour, the tokens that have it.
+ */
+const SHADES: Record<Theme, Record<string, readonly string[]>> = {
+	light: {
+		"007600": ["comment"],
+		"08734c": ["number", "attribute.value.number", "attribute.value.unit"],
+		"006f6f": ["type"],
+		a800d2: ["keyword.flow"],
+		cb0000: ["constant"],
+		cc0000: ["metatag", "metatag.content.html", "attribute.name", "string.sql"],
+		bd2d2d: ["invalid"],
+		"646464": ["annotation", "metatag.html", "metatag.xml", "operator.scss", "operator.swift"],
+		"596673": ["operator.sql"],
+		"4762a7": ["variable.predefined"],
+		"446594": ["tag.id.pug", "tag.class.pug"],
+		b300b3: ["predefined.sql"],
+	},
+	dark: {
+		"88a87a": ["comment"],
+		"65a5da": ["constant", "tag", "metatag.html", "metatag.xml", "keyword", "keyword.flow.scss"],
+		c78bc3: ["keyword.flow"],
+		f77979: ["invalid"],
+		c88eb1: ["regexp"],
+		d88b8b: ["annotation"],
+		a0a0a0: ["delimiter.html", "delimiter.xml", "operator.scss", "operator.swift"],
+		"94a1ae": ["operator.sql"],
+		"8e9fca": ["variable.predefined"],
+		"87a2c7": ["tag.id.pug", "tag.class.pug"],
+		ac9e7b: ["meta.scss"],
+		e38589: ["metatag"],
+		ff7373: ["string.sql"],
+		ff52ff: ["predefined.sql"],
+	},
+};
+
+/** The same for the brackets that Monaco colours by depth, and for one without a partner. */
+const BRACKETS: Record<Theme, Record<string, string>> = {
+	light: { "editorBracketHighlight.foreground2": "#267326", "editorBracketHighlight.unexpectedBracket.foreground": "#c90e0e" },
+	dark: {
+		"editorBracketHighlight.foreground2": "#dd7bd9",
+		"editorBracketHighlight.foreground3": "#25a5ff",
+		"editorBracketHighlight.unexpectedBracket.foreground": "#ff7373",
+	},
+};
+
 // Workspace's ground, ink, and accent (`chrome/tokens.ts`), as the terminal uses them.
 for (const theme of ["light", "dark"] as const) {
 	const tokens = WORKSPACE_TOKENS[theme];
 	monaco.editor.defineTheme(`pika-${theme}`, {
 		base: theme === "dark" ? "vs-dark" : "vs",
 		inherit: true,
-		rules: [],
+		rules: Object.entries(SHADES[theme]).flatMap(([foreground, tokens]) => tokens.map((token) => ({ token, foreground }))),
 		colors: {
 			"editor.background": tokens.ground,
 			"editor.foreground": tokens.ink,
 			"editorCursor.foreground": tokens.accent,
-			"editor.selectionBackground": blend(tokens.accent, tokens.ground, theme === "dark" ? 0.32 : 0.2),
+			"editor.selectionBackground": selectionGround(theme),
+			// Grey while the keyboard is elsewhere; Monaco's own is bluish.
+			"editor.inactiveSelectionBackground": blend(tokens.ink, tokens.ground, 0.12),
 			"editor.lineHighlightBackground": tokens.chrome,
 			"editor.lineHighlightBorder": tokens.chrome,
-			"editorLineNumber.foreground": blend(tokens.ink2, tokens.ground, 0.7),
+			"editorLineNumber.foreground": tokens.subtle,
 			"editorLineNumber.activeForeground": tokens.ink,
 			"editorGutter.background": tokens.ground,
 			"editorWidget.background": tokens.chrome,
 			"editorWidget.border": tokens.line,
-			"focusBorder": tokens.accent,
+			"focusBorder": tokens.focus,
+			...BRACKETS[theme],
 		},
 	});
 }
