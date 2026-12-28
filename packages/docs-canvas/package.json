@@ -1,0 +1,27 @@
+{
+	"name": "@pika/docs-canvas",
+	"version": "0.9.1",
+	"private": true,
+	"description": "What slides and diagrams share: rich text and its layout, order keys, geometry, snapping, the text field behind a canvas, and the PNG engine. No DOM at import time.",
+	"type": "module",
+	"license": "MIT",
+	"exports": {
+		".": "./src/index.ts",
+		"./editor": "./src/editor/index.ts",
+		"./pdf": "./src/pdf/index.ts",
+		"./raster": "./src/raster/index.ts"
+	},
+	"scripts": {
+		"test": "vitest run",
+		"typecheck": "tsc -p tsconfig.json"
+	},
+	"dependencies": {
+		"canvaskit-wasm": "0.40.0",
+		"yjs": "catalog:"
+	},
+	"devDependencies": {
+		"@types/node": "catalog:",
+		"typescript": "catalog:",
+		"vitest": "catalog:"
+	}
+}
