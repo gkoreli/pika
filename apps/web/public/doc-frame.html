@@ -1,0 +1,88 @@
+<!doctype html>
+<!--
+	The frame a web document runs in. The server sends this file with its own Content-Security-Policy (see
+	`apps/web/src/documents/modes/web/policy.ts`); the meta tag repeats what a meta tag can hold. The app embeds it with `sandbox="allow-scripts allow-forms"`,
+	so it has an opaque origin: no storage, no cookies, no access to the app.
+
+	The page itself runs one level deeper, in a srcdoc frame that inherits this policy. `frame-src 'none'` then also
+	stops the page from navigating its own frame to another address, which would be a way to send data out.
+	This file only relays messages: between the app (`parent`) and the page's frame. It trusts neither.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; worker-src 'none'; form-action 'none'; base-uri 'none'">
+<meta name="referrer" content="no-referrer">
+<title>Page preview</title>
+<style>html,body{margin:0;height:100%;overflow:hidden;background:#fff}iframe{position:absolute;inset:0;width:100%;height:100%;border:0}</style>
+</head>
+<body>
+<script>
+"use strict";
+const LOAD_LIMIT_MS = 1500;
+// The answer comes at once; only a very busy computer needs longer.
+const PROBE_LIMIT_MS = 5000;
+/*
+	Whether this browser enforces `Connection-Allowlist` here, seen by what it does: with an empty list a WebRTC
+	connection fails at once, before there is any other side, and without one it stays "new". Nothing is sent, since no
+	server is named. Anything but that failure counts as not enforced, and then no script of the page may run.
+*/
+const enclosed = new Promise((resolve) => {
+	setTimeout(() => resolve(false), PROBE_LIMIT_MS);
+	const probe = new RTCPeerConnection();
+	probe.oniceconnectionstatechange = () => resolve(probe.iceConnectionState === "failed");
+	probe.createDataChannel("probe");
+	probe.createOffer().then((offer) => probe.setLocalDescription(offer)).catch(() => resolve(false));
+}).catch(() => false);
+let isEnclosed = false;
+let page = null;
+let coming = null;
+function render(message) {
+	if (!isEnclosed && !message.still) throw new Error("Scripts may not run here");
+	const next = document.createElement("iframe");
+	next.setAttribute("sandbox", message.still ? "allow-scripts" : "allow-scripts allow-forms");
+	next.setAttribute("referrerpolicy", "no-referrer");
+	next.title = "Page";
+	next.style.visibility = "hidden";
+	next.srcdoc = String(message.html);
+	if (coming) coming.remove();
+	coming = next;
+	// The old page stays in sight until the new one is drawn and scrolled to the same place.
+	const show = () => {
+		if (coming !== next) return;
+		coming = null;
+		// Someone who types in the page goes on in the new one. Focus elsewhere in the app stays there.
+		const focused = page && document.hasFocus() && document.activeElement === page;
+		if (page) page.remove();
+		page = next;
+		next.contentWindow.postMessage({ pika: "doc-frame", type: "scroll", x: message.x, y: message.y }, "*");
+		next.style.visibility = "";
+		if (focused) next.focus();
+		parent.postMessage({ pika: "doc-frame", type: "shown", version: message.version }, "*");
+	};
+	next.addEventListener("load", show, { once: true });
+	setTimeout(show, LOAD_LIMIT_MS);
+	document.body.append(next);
+}
+addEventListener("message", (event) => {
+	if (event.source === parent) {
+		const message = event.data;
+		if (!message || message.pika !== "doc-frame") return;
+		if (message.type === "render") render(message);
+		else if (page) page.contentWindow.postMessage(message, "*");
+		// No page yet: that this frame can answer at all says that its process does not hang.
+		else if (message.type === "ping") parent.postMessage({ pika: "doc-page", type: "answer", request: message.request, answer: {} }, "*");
+	} else if (page && event.source === page.contentWindow && event.data && event.data.pika === "doc-page") {
+		parent.postMessage(event.data, "*");
+	} else if (coming && event.source === coming.contentWindow && event.data && event.data.pika === "doc-page" && event.data.type === "error") {
+		parent.postMessage(event.data, "*");
+	}
+});
+parent.postMessage({ pika: "doc-frame", type: "ready" }, "*");
+enclosed.then((yes) => {
+	isEnclosed = yes;
+	parent.postMessage({ pika: "doc-frame", type: "shell", enclosed: yes }, "*");
+});
+</script>
+</body>
+</html>

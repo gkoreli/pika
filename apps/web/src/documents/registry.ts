@@ -33,6 +33,7 @@ export const MODE_LOADERS: ModeLoaders = {
 	text: late(() => import("./modes/text")),
 	typst: late(() => import("./modes/typst")),
 	latex: late(() => import("./modes/latex")),
+	web: late(() => import("./modes/web")),
 	table: late(() => import("./modes/table")),
 };
 

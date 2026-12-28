@@ -3,6 +3,7 @@ import type { IncomingMessage } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Plugin } from "vite";
+import { FRAME_HEADERS } from "../src/documents/modes/web/policy.ts";
 
 const webDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const feedbackDir = path.join(webDir, ".agentation");
@@ -68,6 +69,13 @@ export function devPreview(mode: string): Plugin {
 		async configureServer(server) {
 			server.middlewares.use(async (req, res, next) => {
 				const rawUrl = req.url ?? "/";
+				// As in production: a web document's frame has its own policy and no network.
+				if (rawUrl.split("?")[0] === "/doc-frame.html") {
+					for (const [name, value] of Object.entries(FRAME_HEADERS)) res.setHeader(name, value);
+					res.setHeader("content-type", "text/html; charset=utf-8");
+					res.end(fs.readFileSync(path.join(webDir, "public/doc-frame.html")));
+					return;
+				}
 				if (!rawUrl.startsWith("/__agentation")) return next();
 				if (req.method === "GET") {
 					res.setHeader("Content-Type", "application/json");
