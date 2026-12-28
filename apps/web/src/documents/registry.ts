@@ -31,6 +31,7 @@ export type ModeLoaders = Partial<Record<KnownDocumentType, ModeLoader>>;
 
 export const MODE_LOADERS: ModeLoaders = {
 	text: late(() => import("./modes/text")),
+	table: late(() => import("./modes/table")),
 };
 
 /** What a server that does not say `types` can create. Diagrams came after these and before the field, so such a server may lack them. */
