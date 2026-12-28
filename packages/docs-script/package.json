@@ -1,0 +1,33 @@
+{
+	"name": "@pika/docs-script",
+	"private": true,
+	"description": "Metered JavaScript edits for Pika documents.",
+	"type": "module",
+	"license": "MIT",
+	"exports": {
+		".": "./src/index.ts",
+		"./contract": "./src/contract.ts",
+		"./reference": "./src/reference.ts",
+		"./worker": "./src/worker.ts"
+	},
+	"scripts": {
+		"test": "vitest run --maxWorkers=2",
+		"typecheck": "tsc -p tsconfig.json",
+		"perf": "node perf/run.mjs",
+		"prepare": "node scripts/meter.mjs"
+	},
+	"dependencies": {
+		"@pika/docs-canvas": "workspace:*",
+		"@pika/docs-diagram": "workspace:*",
+		"@pika/docs-slides": "workspace:*",
+		"@pika/docs-table": "workspace:*",
+		"@pika/documents": "workspace:*",
+		"quickjs-wasi": "3.6.2",
+		"yjs": "catalog:"
+	},
+	"devDependencies": {
+		"@types/node": "catalog:",
+		"typescript": "catalog:",
+		"vitest": "catalog:"
+	}
+}
