@@ -1,0 +1,31 @@
+{
+	"name": "@pika/documents",
+	"version": "0.9.1",
+	"private": true,
+	"description": "Runtime-neutral contract, authority, client session, and in-memory implementation of Pika cloud documents.",
+	"type": "module",
+	"license": "MIT",
+	"exports": {
+		".": "./src/index.ts",
+		"./browser": "./src/browser.ts",
+		"./memory": "./src/memory.ts",
+		"./authority": "./src/authority.ts",
+		"./hub": "./src/hub.ts",
+		"./storage": "./src/storage.ts",
+		"./table": "./src/table.ts",
+		"./testing": "./src/testing.ts"
+	},
+	"scripts": {
+		"test": "vitest run --maxWorkers=2",
+		"typecheck": "tsc -p tsconfig.json"
+	},
+	"dependencies": {
+		"@pika/outbox": "workspace:*",
+		"y-protocols": "catalog:",
+		"yjs": "catalog:"
+	},
+	"devDependencies": {
+		"typescript": "catalog:",
+		"vitest": "catalog:"
+	}
+}
