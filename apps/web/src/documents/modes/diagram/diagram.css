@@ -1,0 +1,16 @@
+/* Marks that lie on the figure. Its colours do not follow the accent of the app, which is grey and would look like a shape. */
+[data-diagram-canvas] {
+	--diagram-select: #2f7bf6;
+	--diagram-guide: #e5484d;
+	--slide-select: var(--diagram-select);
+	touch-action: none;
+}
+[data-diagram-canvas][data-mode="line"] {
+	cursor: crosshair;
+}
+[data-diagram-canvas][data-mode="paint"] {
+	cursor: copy;
+}
+[data-diagram-canvas][data-mode="pan"] {
+	cursor: grab;
+}
