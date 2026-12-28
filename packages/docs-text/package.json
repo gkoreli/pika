@@ -1,0 +1,45 @@
+{
+	"name": "@pika/docs-text",
+	"version": "0.9.1",
+	"private": true,
+	"description": "Headless model of Pika text documents: Markdown source in a Y.Text, its rich-text projection, block addresses, anchors, and agent edits.",
+	"type": "module",
+	"license": "MIT",
+	"exports": {
+		".": "./src/index.ts",
+		"./merge": "./src/merge.ts",
+		"./rich": "./src/rich/index.ts",
+		"./docx": "./src/docx.ts"
+	},
+	"scripts": {
+		"test": "vitest run --maxWorkers=2",
+		"typecheck": "tsc -p tsconfig.json"
+	},
+	"dependencies": {
+		"@pika/documents": "workspace:*",
+		"decode-named-character-reference": "^1.2.0",
+		"fflate": "^0.8.4",
+		"mdast-util-from-markdown": "^2.0.2",
+		"mdast-util-gfm": "^3.1.0",
+		"mdast-util-math": "^3.0.0",
+		"micromark": "^4.0.2",
+		"micromark-extension-cjk-friendly": "^2.0.3",
+		"micromark-extension-cjk-friendly-gfm-strikethrough": "^2.0.2",
+		"micromark-extension-gfm-autolink-literal": "^2.1.0",
+		"micromark-extension-gfm-footnote": "^2.1.0",
+		"micromark-extension-gfm-table": "^2.1.0",
+		"micromark-extension-gfm-task-list-item": "^2.1.0",
+		"micromark-extension-math": "^3.1.0",
+		"micromark-util-types": "^2.0.2",
+		"prosemirror-model": "^1.26.0",
+		"prosemirror-state": "^1.4.4",
+		"prosemirror-transform": "^1.13.1",
+		"yjs": "catalog:"
+	},
+	"devDependencies": {
+		"@types/mdast": "^4.0.4",
+		"@types/node": "catalog:",
+		"typescript": "catalog:",
+		"vitest": "catalog:"
+	}
+}
