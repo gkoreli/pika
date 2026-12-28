@@ -8,6 +8,7 @@ import {
 } from "../host-context.ts";
 import { isAssistant, SessionCapture, type TimingEntryDraft } from "./capture.ts";
 import { type ConfigResult, isExcluded, loadConfig } from "./config.ts";
+import documentsExtension from "./documents/index.ts";
 import memoryExtension from "./memory/index.ts";
 import { projectCommand, projectExtension } from "./project.ts";
 import recallExtension from "./recall/index.ts";
@@ -74,6 +75,7 @@ export function createModule(host: AgentHostContext = createAgentHostContext()):
 		projectExtension(pi, capture.refresh, host);
 		const relay = relayExtension(pi, host);
 		recallExtension(pi, host);
+		documentsExtension(pi, host);
 		memoryExtension(pi, host, relay);
 		usageExtension(pi);
 	};

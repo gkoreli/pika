@@ -1,8 +1,9 @@
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { access, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm } from "node:fs/promises";
-import { devNull, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve, sep, win32 } from "node:path";
+import { NO_HOOKS, withoutNamedHooks } from "../../shared/quiet-git.ts";
 import { errorMessage, isPlainObject } from "./types.ts";
 
 export const HERDER_DIR = "herder";
@@ -93,33 +94,6 @@ const LOCATION_VARS = [
 	"GIT_ALTERNATE_OBJECT_DIRECTORIES",
 	"GIT_NAMESPACE",
 ];
-const HOOK_EVENTS = [
-	"applypatch-msg",
-	"pre-applypatch",
-	"post-applypatch",
-	"pre-commit",
-	"pre-merge-commit",
-	"prepare-commit-msg",
-	"commit-msg",
-	"post-commit",
-	"pre-rebase",
-	"post-checkout",
-	"post-merge",
-	"pre-push",
-	"pre-receive",
-	"update",
-	"proc-receive",
-	"post-receive",
-	"post-update",
-	"reference-transaction",
-	"push-to-checkout",
-	"pre-auto-gc",
-	"post-rewrite",
-	"sendemail-validate",
-	"fsmonitor-watchman",
-	"post-index-change",
-];
-const NO_HOOKS = ["-c", `core.hooksPath=${devNull}`, "-c", "core.fsmonitor=false", ...HOOK_EVENTS.flatMap((event) => ["-c", `hook.${event}.enabled=false`])];
 const OID = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
 const DIFF_FLAGS = ["--no-color", "--no-ext-diff", "--no-textconv", "--no-relative", "--find-renames", "--submodule=short"];
 const FALLBACK_IDENTITY = { name: "Pika Orchestration", email: "orchestration@localhost" };
@@ -260,20 +234,7 @@ async function disableNamedHooks(cwd: string, env: NodeJS.ProcessEnv): Promise<N
 	if (found.status !== 0 && found.status !== 1) {
 		throw new GitError(["config", "--get-regexp", "hook"], found.status, found.stderr);
 	}
-	const names = found.stdout
-		.toString("utf8")
-		.split("\0")
-		.filter(Boolean)
-		.map((key) => key.slice("hook.".length, -".command".length));
-	if (!names.length) return env;
-	const result = { ...env };
-	let count = Number(env.GIT_CONFIG_COUNT ?? 0);
-	for (const name of names) {
-		result[`GIT_CONFIG_KEY_${count}`] = `hook.${name}.enabled`;
-		result[`GIT_CONFIG_VALUE_${count++}`] = "false";
-	}
-	result.GIT_CONFIG_COUNT = String(count);
-	return result;
+	return withoutNamedHooks(env, found.stdout.toString("utf8").split("\0"));
 }
 
 async function spawnGit(cwd: string, args: string[], options: RunOptions = {}): Promise<Output> {

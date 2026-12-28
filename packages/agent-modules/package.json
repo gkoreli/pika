@@ -10,6 +10,7 @@
 		"./magpie-provider": "./magpie-provider/index.ts",
 		"./host-context": "./host-context.ts",
 		"./orchestration-contract": "./orchestration-contract.ts",
+		"./shared/quiet-git": "./shared/quiet-git.ts",
 		"./shared/path-policy": "./shared/path-policy.ts",
 		"./shared/secret-screen": "./shared/secret-screen.ts"
 	},
