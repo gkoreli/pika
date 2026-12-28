@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { Icon } from "../components/icons";
+import { PlainTextarea } from "../components/PlainField";
+import { Icon, uiIcon } from "../components/icons";
 import { ShortcutKeys } from "../components/Keycap";
 import { Callout, cx } from "../components/ui";
 import { Button } from "../components/ui-shadcn/button";
@@ -153,13 +154,13 @@ export function KeysHelpContent({ className, onFeedback }: KeysHelpContentProps 
 	const customCount = preview.custom.size;
 
 	return (
-		<div className={cx("text-[13px]", className)} data-keys-recording={recording ?? undefined}>
+		<div className={cx("text-ui", className)} data-keys-recording={recording ?? undefined}>
 			{/* Toolbar: Filter + Reset custom + JSON toggle */}
 			<div className="flex flex-wrap items-center gap-2">
 				<div className="relative min-w-[180px] flex-1">
 					<Icon
 						name="search"
-						size={13}
+						{...uiIcon(14)}
 						className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-subtle"
 					/>
 					<Input
@@ -169,7 +170,7 @@ export function KeysHelpContent({ className, onFeedback }: KeysHelpContentProps 
 						placeholder="Filter shortcuts…"
 						aria-label="Filter shortcuts"
 						data-keys-filter=""
-						className="pl-7 font-sans text-[12px]"
+						className="pl-7 font-sans text-ui"
 					/>
 				</div>
 				{customCount > 0 && (
@@ -180,7 +181,7 @@ export function KeysHelpContent({ className, onFeedback }: KeysHelpContentProps 
 						data-keys-reset-all=""
 						title="Restore all default shortcuts"
 					>
-						<Icon name="rotateCcw" size={13} />
+						<Icon name="rotateCcw" {...uiIcon(14)} />
 						<span>Reset ({customCount})</span>
 					</Button>
 				)}
@@ -194,7 +195,7 @@ export function KeysHelpContent({ className, onFeedback }: KeysHelpContentProps 
 					data-keys-edit=""
 					title="Edit raw JSON keybindings"
 				>
-					<Icon name="code" size={13} />
+					<Icon name="code" {...uiIcon(14)} />
 					<span>{editing ? "Hide JSON" : "Edit JSON…"}</span>
 				</Button>
 			</div>
@@ -202,7 +203,7 @@ export function KeysHelpContent({ className, onFeedback }: KeysHelpContentProps 
 			{preview.problems.length > 0 && (
 				<div className="mt-3" data-keys-problems={preview.problems.length}>
 					<Callout tone="red" title={editing ? "These settings have problems" : "Some key settings were not applied"}>
-						<ul className="list-disc pl-4 text-[12px]">
+						<ul className="list-disc pl-4 text-meta">
 							{preview.problems.map((problem, index) => (
 								<li key={index}>{problem.message}</li>
 							))}
@@ -214,14 +215,14 @@ export function KeysHelpContent({ className, onFeedback }: KeysHelpContentProps 
 			{editing && (
 				<section className="mt-4 border-y border-line py-3.5" data-keys-json-section="">
 					<div className="flex flex-wrap items-center justify-between gap-2">
-						<span className="text-[13px] font-medium text-ink">JSON keybindings</span>
-						<span className="font-mono text-[11px] text-subtle">localStorage[&quot;{storageKey(KEYS_KEY)}&quot;]</span>
+						<span className="text-ui font-medium text-ink">JSON keybindings</span>
+						<span className="font-mono text-meta text-subtle">localStorage[&quot;{storageKey(KEYS_KEY)}&quot;]</span>
 					</div>
-					<p className="mt-1 text-[12px] text-muted">
+					<p className="mt-1 text-talk text-muted">
 						Map action IDs to a chord such as <code className="code-chip">{keymap.mac ? "Cmd+Alt+N" : "Ctrl+Shift+Alt+N"}</code>, a list of chords, or <code className="code-chip">[]</code>.
 					</p>
-					<textarea
-						className="mt-2 h-36 w-full rounded-[4px] border border-line-strong bg-raised p-2 font-mono text-[12px] text-ink outline-none focus:border-accent"
+					<PlainTextarea
+						className="mt-2 h-36 w-full rounded-xs border border-line-strong bg-raised p-2 font-mono text-ui text-ink outline-none focus:border-blue-glyph"
 						spellCheck={false}
 						aria-label="Key bindings JSON"
 						value={draft}
@@ -245,7 +246,7 @@ export function KeysHelpContent({ className, onFeedback }: KeysHelpContentProps 
 						</Button>
 						{text !== null && (
 							<Button type="button" variant="ghost" className="ml-auto" onClick={resetAll} data-keys-reset="">
-								<Icon name="rotateCcw" size={13} />
+								<Icon name="rotateCcw" {...uiIcon(14)} />
 								<span>Back to defaults</span>
 							</Button>
 						)}
@@ -256,12 +257,12 @@ export function KeysHelpContent({ className, onFeedback }: KeysHelpContentProps 
 			{/* Flat hairline grouped shortcut rows */}
 			<div className="mt-5 space-y-6">
 				{filteredGroups.length === 0 && filteredBuiltIn.length === 0 ? (
-					<p className="py-4 text-[12px] text-muted">No shortcuts match “{filter}”.</p>
+					<p className="py-4 text-talk text-muted">No shortcuts match “{filter}”.</p>
 				) : (
 					<>
 						{filteredGroups.map(({ group, specs }) => (
 							<section key={group}>
-								<h3 className="text-[14px] font-semibold text-ink">{group}</h3>
+								<h3 className="text-ui font-semibold text-ink">{group}</h3>
 								<div className="mt-2 border-t border-line">
 									{specs.map((spec) => {
 										const chords = preview.bindings.get(spec.id) ?? [];
@@ -275,7 +276,7 @@ export function KeysHelpContent({ className, onFeedback }: KeysHelpContentProps 
 												className="flex flex-wrap items-center justify-between gap-2 border-b border-line py-2"
 											>
 												<div className="flex min-w-0 flex-1 items-center gap-2">
-													<span className="truncate text-[13px] text-ink">{spec.label}</span>
+													<span className="truncate text-ui text-ink">{spec.label}</span>
 													{isCustom && (
 														<span
 															className="size-1.5 shrink-0 rounded-full bg-accent"
@@ -284,7 +285,7 @@ export function KeysHelpContent({ className, onFeedback }: KeysHelpContentProps 
 														/>
 													)}
 													{firstNote && (
-														<span className="shrink-0 text-[11px] text-subtle">{firstNote}</span>
+														<span className="shrink-0 text-meta text-subtle">{firstNote}</span>
 													)}
 												</div>
 												<div className="flex shrink-0 items-center gap-1.5">
@@ -295,9 +296,9 @@ export function KeysHelpContent({ className, onFeedback }: KeysHelpContentProps 
 															title={`Reset “${spec.label}” to default`}
 															aria-label={`Reset ${spec.label} to default`}
 															data-reset-key={spec.id}
-															className="inline-flex size-6 items-center justify-center rounded-[4px] text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
+															className="inline-flex size-6 items-center justify-center rounded-xs text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
 														>
-															<Icon name="rotateCcw" size={13} />
+															<Icon name="rotateCcw" {...uiIcon(14)} />
 														</button>
 													)}
 													<button
@@ -307,9 +308,9 @@ export function KeysHelpContent({ className, onFeedback }: KeysHelpContentProps 
 														title={isRecording ? "Press a key combination (Esc to cancel)" : "Click to record a new shortcut"}
 														data-record-key={spec.id}
 														className={cx(
-															"inline-flex h-7 min-w-[72px] items-center justify-center gap-1 rounded-[4px] border px-2 font-sans text-[12px] transition-colors duration-[120ms]",
+															"inline-flex h-7 min-w-[72px] items-center justify-center gap-1 rounded-xs border px-2 font-sans text-ui transition-colors duration-[120ms]",
 															isRecording
-																? "border-accent bg-page font-medium text-ink outline-2 outline-offset-[-1px] outline-accent"
+																? "border-blue-glyph bg-page font-medium text-ink outline-2 outline-offset-[-1px] outline-blue-glyph"
 																: "border-line bg-code text-ink hover:border-line-strong",
 														)}
 													>
@@ -336,11 +337,11 @@ export function KeysHelpContent({ className, onFeedback }: KeysHelpContentProps 
 
 						{filteredBuiltIn.length > 0 && (
 							<section>
-								<h3 className="text-[14px] font-semibold text-ink">Built in</h3>
+								<h3 className="text-ui font-semibold text-ink">Built in</h3>
 								<div className="mt-2 border-t border-line">
 									{filteredBuiltIn.map((item) => (
 										<div key={item.label} className="flex items-center justify-between gap-3 border-b border-line py-2">
-											<span className="text-[13px] text-ink">{item.label}</span>
+											<span className="text-ui text-ink">{item.label}</span>
 											<ShortcutKeys chord={keymap.mac ? item.mac : item.other} mac={keymap.mac} tone="subtle" decorative={false} />
 										</div>
 									))}
@@ -351,7 +352,7 @@ export function KeysHelpContent({ className, onFeedback }: KeysHelpContentProps 
 				)}
 			</div>
 
-			<p className="mt-4 text-[12px] text-muted">
+			<p className="mt-4 text-talk text-muted">
 				In the terminal, only {keymap.mac ? "⌘ chords" : "Ctrl+Shift chords"} reach these shortcuts; every other key goes to the shell or pi.
 				Browser-reserved keys ({keymap.mac ? "⌘W, ⌘T, ⌘N, ⌘L" : "Ctrl+W, Ctrl+T, Ctrl+N, Ctrl+L"}) cannot be bound.
 			</p>

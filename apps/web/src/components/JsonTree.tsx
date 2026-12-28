@@ -15,7 +15,7 @@ function preview(value: unknown): string {
 function Chevron({ open }: { open: boolean }) {
 	return (
 		<ChevronRight
-			size={13}
+			size={14}
 			strokeWidth={UI_ICON_STROKE}
 			absoluteStrokeWidth
 			aria-hidden="true"
@@ -35,7 +35,7 @@ function Scalar({ value }: { value: unknown }) {
 					<button
 						type="button"
 						onClick={() => setFull(!full)}
-						className="ml-1 rounded-sm px-1 font-sans text-[12px] text-muted hover:bg-hover hover:text-ink"
+						className="ml-1 rounded-sm px-1 font-sans text-meta text-muted hover:bg-hover hover:text-ink"
 					>
 						{full ? "less" : `${value.length.toLocaleString("en-US")} chars`}
 					</button>
@@ -89,7 +89,7 @@ function Node({ name, value, depth, defaultOpen }: { name?: string; value: unkno
 						<button
 							type="button"
 							onClick={() => setShown(shown + CHILD_PAGE)}
-							className="ml-4 rounded-sm px-1 font-sans text-[12px] text-muted hover:bg-hover hover:text-ink"
+							className="ml-4 rounded-sm px-1 font-sans text-meta text-muted hover:bg-hover hover:text-ink"
 						>
 							Show {Math.min(CHILD_PAGE, entries.length - shown)} more of {entries.length - shown}
 						</button>
@@ -104,7 +104,7 @@ function Node({ name, value, depth, defaultOpen }: { name?: string; value: unkno
 export function JsonTree({ value, className }: { value: unknown; className?: string }) {
 	return (
 		<div
-			className={cx("mono overflow-x-auto rounded-sm border border-line bg-code px-2.5 py-2 text-[12.5px] leading-[1.5]", className)}
+			className={cx("mono overflow-x-auto rounded-sm border border-line bg-code px-2.5 py-2 text-meta", className)}
 			data-json-tree=""
 		>
 			<Node value={value} depth={0} defaultOpen />

@@ -11,6 +11,13 @@ export async function copyText(text: string): Promise<boolean> {
 		area.setAttribute("readonly", "");
 		area.style.position = "fixed";
 		area.style.opacity = "0";
+		// A text field turns every line end into "\n".
+		area.addEventListener("copy", (event) => {
+			if (!event.clipboardData) return;
+			event.clipboardData.setData("text/plain", text);
+			event.preventDefault();
+			event.stopPropagation();
+		});
 		document.body.append(area);
 		area.select();
 		try {

@@ -279,18 +279,18 @@ export function Keycap({
 		<Tag
 			data-keycap={token}
 			className={cx(
-				"inline-flex shrink-0 select-none items-center justify-center font-sans text-[11px] font-medium leading-none transition-colors tnum",
+				"inline-flex shrink-0 select-none items-center justify-center font-sans text-meta font-medium leading-none transition-colors tnum",
 				tone === "plain"
 					? "h-4 min-w-[12px] text-current"
 					: cx(
-							"rounded-[4px]",
+							"rounded-xs",
 							size === "xs"
 								? wide
 									? "h-4 px-1"
 									: "h-4 min-w-4 px-[3px]"
 								: wide
-									? "h-[18px] px-1.5"
-									: "h-[18px] min-w-[18px] px-1",
+									? "h-5 px-1.5"
+									: "h-5 min-w-[18px] px-1",
 						),
 				tone === "solid" && "bg-page/15 text-page/85",
 				tone === "inverted" && "bg-tip-ink/15 text-tip-ink/90",
@@ -300,7 +300,7 @@ export function Keycap({
 						? "border border-blue/35 bg-blue/10 text-blue"
 						: elevated
 							? "border border-line-strong bg-soft text-ink"
-							: "border border-line bg-sidebar/80 text-subtle/85"),
+							: "border border-line bg-sidebar/80 text-subtle"),
 				className,
 			)}
 		>

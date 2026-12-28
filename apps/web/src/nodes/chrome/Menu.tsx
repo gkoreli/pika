@@ -33,7 +33,7 @@ import {
 	DropdownMenuSubTrigger,
 } from "../../components/ui-shadcn/dropdown-menu";
 import { Tooltip, TooltipContent } from "../../components/ui-shadcn/tooltip";
-import { Icon, type IconName } from "../../components/icons";
+import { Icon, type IconName, uiIcon } from "../../components/icons";
 
 /** An item's icon: one of the shared icons, or a glyph only menus draw. */
 export type MenuGlyph = IconName | "split-right" | "split-down" | "restart" | "kill" | "pin" | "fold" | "node" | "keyboard" | "reveal";
@@ -259,7 +259,7 @@ function Entries({ entries, reasonIds, onChoose }: { entries: readonly MenuEntry
 			group = { key: `group-${index}`, label: entry.label, children: [] };
 		} else if (!isMenuItem(entry)) {
 			(group?.children ?? rendered).push(
-				<div key={`note-${index}`} className="max-w-[300px] py-[5px] pr-2 pl-[30px] text-[12px] leading-4 whitespace-normal text-muted" data-menu-note="">
+				<div key={`note-${index}`} className="max-w-[300px] py-[5px] pr-2 pl-[30px] text-meta whitespace-normal text-muted" data-menu-note="">
 					{entry.text}
 				</div>,
 			);
@@ -360,5 +360,5 @@ export function MenuIcon({ glyph }: { glyph: MenuGlyph | "check" }) {
 			</svg>
 		);
 	}
-	return <Icon name={glyph as IconName} size={14} />;
+	return <Icon name={glyph as IconName} {...uiIcon(14)} />;
 }

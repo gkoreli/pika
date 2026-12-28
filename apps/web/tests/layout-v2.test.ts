@@ -23,10 +23,10 @@ const focuses: KeyFocus[] = [
 describe("Workspace v2 layout persistence", () => {
 	it("exposes default values and pane bounds", () => {
 		expect(LAYOUT_DEFAULTS).toEqual({
-			rail: 272, railOpen: true, files: 300, filesOpen: true, hidden: false, sidebar: "files", diffInline: false,
+			rail: null, railOpen: true, files: 300, filesOpen: true, hidden: false, sidebar: "files", diffInline: false,
 			highlightsOpen: false, companionOpen: true, majorMode: "agent", domain: "agents",
 		});
-		expect(LAYOUT_BOUNDS).toEqual({ rail: [220, 500], files: [200, 720] });
+		expect(LAYOUT_BOUNDS).toEqual({ rail: [184, 500], files: [200, 720] });
 	});
 
 	it("fills defaults for omitted fields when loading partial stored blobs", () => {

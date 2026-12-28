@@ -1,6 +1,6 @@
 import { ArrowUp, ChevronRight, Home } from "lucide-react";
 import { type KeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
-import { Icons, UI_ICON_STROKE } from "../../components/icons";
+import { Icons, uiIcon } from "../../components/icons";
 import { Button } from "../../components/ui-shadcn/button";
 import { Combobox, ComboboxInput, ComboboxItem, ComboboxList } from "../../components/ui-shadcn/combobox";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from "../../components/ui-shadcn/dialog";
@@ -91,7 +91,6 @@ function compareFolderNames(a: string, b: string): number {
 	return a.localeCompare(b, undefined, { sensitivity: "base", numeric: true });
 }
 
-const ICON_STROKED = { strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true, "aria-hidden": true as const };
 
 /**
  * In-app Graphite Flat Compact directory browser backed by a node's `fs.readDir` (`listFolders`).
@@ -349,14 +348,14 @@ function FolderPickerDialogBody({
 			<div className="flex items-start justify-between gap-2 border-b border-line px-4 pt-3.5 pb-2.5">
 				<div className="min-w-0">
 					<DialogTitle>{title ?? `Browse folders on ${nodeName}`}</DialogTitle>
-					<DialogDescription className="mt-0.5 text-[12px]">
+					<DialogDescription className="mt-0.5 text-talk">
 						Click a folder to highlight, double-click or press Enter to open.
 					</DialogDescription>
 				</div>
 				<DialogClose
 					render={<Button type="button" variant="ghost" size="sm" className="h-6 w-6 px-0 text-muted hover:text-ink" aria-label="Close" />}
 				>
-					<Icons.close size={14} />
+					<Icons.close {...uiIcon(14)} />
 				</DialogClose>
 			</div>
 
@@ -364,9 +363,9 @@ function FolderPickerDialogBody({
 				<div
 					role="alert"
 					data-folder-picker-notice=""
-					className="flex items-center gap-1.5 border-b border-line bg-red-soft px-4 py-1.5 text-[12px] text-red"
+					className="flex items-center gap-1.5 border-b border-line bg-red-soft px-4 py-1.5 text-meta text-red"
 				>
-					<Icons.alert size={13} className="shrink-0" />
+					<Icons.alert {...uiIcon(14)} className="shrink-0" />
 					<span className="min-w-0 truncate" title={notice}>
 						{notice}
 					</span>
@@ -383,10 +382,10 @@ function FolderPickerDialogBody({
 					onClick={goUp}
 					aria-label="Parent folder"
 					title={canGoUp ? `Go up to ${homePath(dirName(currentDir), normalizedHome)} (Backspace)` : "At filesystem root"}
-					className="h-7 gap-1 px-2 font-mono text-[12px]"
+					className="h-7 gap-1 px-2 font-mono text-ui"
 					data-folder-picker-up=""
 				>
-					<ArrowUp size={12} {...ICON_STROKED} />
+					<ArrowUp {...uiIcon(14)} />
 					<span>..</span>
 				</Button>
 
@@ -399,7 +398,7 @@ function FolderPickerDialogBody({
 						const isCurrent = index === breadcrumbs.length - 1;
 						return (
 							<span key={segment.path} className="inline-flex shrink-0 items-center gap-0.5">
-								{index > 0 && <ChevronRight size={11} {...ICON_STROKED} className="shrink-0 text-subtle" />}
+								{index > 0 && <ChevronRight {...uiIcon(14)} className="shrink-0 text-subtle" />}
 								<button
 									type="button"
 									onClick={() => navigateTo(segment.path)}
@@ -407,7 +406,7 @@ function FolderPickerDialogBody({
 									title={segment.path}
 									data-breadcrumb-path={segment.path}
 									className={cn(
-										"h-6 shrink-0 rounded-[4px] px-1.5 font-mono text-[12px] transition-colors duration-[120ms] outline-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent",
+										"h-6 shrink-0 rounded-xs px-1.5 font-mono text-ui transition-colors duration-[120ms] outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph",
 										isCurrent ? "bg-accent-soft font-medium text-ink" : "text-muted hover:bg-hover hover:text-ink",
 									)}
 								>
@@ -424,9 +423,9 @@ function FolderPickerDialogBody({
 					aria-label={copied ? "Path copied" : "Copy current path"}
 					title={copied ? "Copied" : `Copy ${currentDir}`}
 					data-folder-picker-copy=""
-					className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[4px] text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent"
+					className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-xs text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-glyph"
 				>
-					{copied ? <Icons.check size={13} className="text-green-glyph" /> : <Icons.copy size={13} />}
+					{copied ? <Icons.check {...uiIcon(14)} className="text-green-glyph" /> : <Icons.copy {...uiIcon(14)} />}
 				</button>
 			</div>
 
@@ -449,16 +448,16 @@ function FolderPickerDialogBody({
 								aria-current={isActive ? "location" : undefined}
 								data-quick-root={root.path}
 								className={cn(
-									"inline-flex h-6 shrink-0 items-center gap-1.5 rounded-[4px] px-2 text-[12px] transition-colors duration-[120ms] outline-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent",
+									"inline-flex h-6 shrink-0 items-center gap-1.5 rounded-xs px-2 text-ui transition-colors duration-[120ms] outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph",
 									isActive ? "bg-accent-soft font-medium text-ink" : "text-muted hover:bg-hover hover:text-ink",
 								)}
 							>
 								{root.kind === "home" ? (
-									<Home size={12} {...ICON_STROKED} className="shrink-0" />
+									<Home {...uiIcon(14)} className="shrink-0" />
 								) : root.kind === "git" ? (
-									<Icons.branch size={12} className="shrink-0" />
+									<Icons.branch {...uiIcon(14)} className="shrink-0" />
 								) : (
-									<Icons.folder size={12} className="shrink-0" />
+									<Icons.folder {...uiIcon(14)} className="shrink-0" />
 								)}
 								<span className="max-w-[140px] truncate">{root.label}</span>
 							</button>
@@ -493,7 +492,7 @@ function FolderPickerDialogBody({
 			>
 				<div className="flex items-center gap-1.5 border-b border-line px-3 py-2">
 					<div className="relative min-w-0 flex-1">
-						<Icons.search size={13} className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-subtle" />
+						<Icons.search {...uiIcon(14)} className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-subtle" />
 						<ComboboxInput
 							ref={filterRef}
 							onKeyDown={handleKeyDown}
@@ -502,7 +501,7 @@ function FolderPickerDialogBody({
 							spellCheck={false}
 							autoComplete="off"
 							autoFocus
-							className="pl-7 pr-7 font-sans text-[12px]"
+							className="pl-7 pr-7 font-sans text-meta"
 							data-folder-picker-filter=""
 						/>
 						{filter.length > 0 && (
@@ -514,9 +513,9 @@ function FolderPickerDialogBody({
 									filterRef.current?.focus();
 								}}
 								aria-label="Clear filter"
-								className="absolute top-1/2 right-1.5 inline-flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded-[3px] text-subtle hover:bg-hover hover:text-ink"
+								className="absolute top-1/2 right-1.5 inline-flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded-xs text-subtle hover:bg-hover hover:text-ink"
 							>
-								<Icons.close size={11} />
+								<Icons.close {...uiIcon(14)} />
 							</button>
 						)}
 					</div>
@@ -528,13 +527,13 @@ function FolderPickerDialogBody({
 						title={showHidden ? "Hide dotfiles" : "Show hidden folders (dotfiles)"}
 						data-folder-picker-hidden-toggle=""
 						className={cn(
-							"inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[4px] border px-2 text-[12px] font-medium transition-colors duration-[120ms] outline-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent",
+							"inline-flex h-7 shrink-0 items-center gap-1.5 rounded-xs border px-2 text-ui font-medium transition-colors duration-[120ms] outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph",
 							effectiveShowHidden
 								? "border-accent bg-accent-soft text-ink"
 								: "border-line-strong bg-raised text-muted hover:bg-hover hover:text-ink",
 						)}
 					>
-						<Icons.eye size={13} />
+						<Icons.eye {...uiIcon(14)} />
 						<span>Hidden</span>
 					</button>
 				</div>
@@ -543,18 +542,18 @@ function FolderPickerDialogBody({
 				<div className="h-[248px] overflow-y-auto px-1.5 py-1.5">
 					{status === "loading" ? (
 						<div className="space-y-1.5 px-2 py-2" role="status" data-folder-picker-loading="">
-							<div className="text-[12px] text-muted">Loading folders in {displayCurrentPath}…</div>
-							<div className="h-6 w-3/4 rounded-[4px] bg-skeleton/70" />
-							<div className="h-6 w-1/2 rounded-[4px] bg-skeleton/55" />
-							<div className="h-6 w-2/3 rounded-[4px] bg-skeleton/40" />
+							<div className="text-meta text-muted">Loading folders in {displayCurrentPath}…</div>
+							<div className="h-6 w-3/4 rounded-xs bg-skeleton/70" />
+							<div className="h-6 w-1/2 rounded-xs bg-skeleton/55" />
+							<div className="h-6 w-2/3 rounded-xs bg-skeleton/40" />
 						</div>
 					) : status === "error" ? (
 						<div className="flex h-full flex-col items-start justify-center px-3 py-4" role="alert" data-folder-picker-error="">
-							<div className="flex items-center gap-1.5 text-[13px] font-medium text-ink">
-								<Icons.alert size={14} className="shrink-0 text-red" />
+							<div className="flex items-center gap-1.5 text-ui font-medium text-ink">
+								<Icons.alert {...uiIcon(14)} className="shrink-0 text-red" />
 								<span>Cannot read directory</span>
 							</div>
-							<p className="mt-1 break-all font-mono text-[12px] text-red">{errorMessage ?? "Permission denied or folder not found."}</p>
+							<p className="mt-1 break-all font-mono text-meta text-red">{errorMessage ?? "Permission denied or folder not found."}</p>
 							<div className="mt-3 flex flex-wrap items-center gap-1.5">
 								<Button type="button" variant="outline" size="sm" onClick={retry}>
 									Retry
@@ -573,11 +572,11 @@ function FolderPickerDialogBody({
 						</div>
 					) : visibleFolders.length === 0 ? (
 						<div className="flex h-full flex-col items-center justify-center px-4 text-center" data-folder-picker-empty="">
-							<Icons.folder size={18} className="text-subtle" />
+							<Icons.folder {...uiIcon(16)} className="text-subtle" />
 							{trimmedFilter ? (
 								<>
-									<p className="mt-1.5 text-[13px] font-medium text-ink">No matching folders</p>
-									<p className="mt-0.5 text-[12px] text-muted">
+									<p className="mt-1.5 text-talk font-medium text-ink">No matching folders</p>
+									<p className="mt-0.5 text-talk text-muted">
 										No subfolders match <span className="font-mono text-ink">{trimmedFilter}</span> in {displayCurrentPath}.
 									</p>
 									<Button
@@ -595,8 +594,8 @@ function FolderPickerDialogBody({
 								</>
 							) : (
 								<>
-									<p className="mt-1.5 text-[13px] font-medium text-ink">No subfolders</p>
-									<p className="mt-0.5 text-[12px] text-muted">
+									<p className="mt-1.5 text-talk font-medium text-ink">No subfolders</p>
+									<p className="mt-0.5 text-talk text-muted">
 										{hiddenCount > 0 && !effectiveShowHidden
 											? `${hiddenCount} hidden ${hiddenCount === 1 ? "folder is" : "folders are"} hidden.`
 											: "You can select this directory directly."}
@@ -629,12 +628,12 @@ function FolderPickerDialogBody({
 										data-folder-option={name}
 										onDoubleClick={() => enterFolder(name)}
 										className={cn(
-											"group min-h-0 h-7 gap-2 rounded-[4px] px-2 py-0 text-[12px] transition-colors duration-[120ms] select-none",
+											"group min-h-0 h-7 gap-2 rounded-xs px-2 py-0 text-meta transition-colors duration-[120ms] select-none",
 											isHighlighted ? "bg-accent-soft font-medium text-ink data-highlighted:bg-accent-soft" : "text-ink hover:bg-menu-hi",
 										)}
 									>
-										<Icons.folder size={14} className={cn("shrink-0", isHighlighted ? "text-ink" : "text-muted")} />
-										<span className={cn("min-w-0 flex-1 truncate font-mono text-[12px]", isDot && !isHighlighted && "text-muted")}>
+										<Icons.folder {...uiIcon(14)} className={cn("shrink-0", isHighlighted ? "text-ink" : "text-muted")} />
+										<span className={cn("min-w-0 flex-1 truncate font-mono text-meta", isDot && !isHighlighted && "text-muted")}>
 											{name}
 										</span>
 										<button
@@ -647,11 +646,11 @@ function FolderPickerDialogBody({
 												enterFolder(name);
 											}}
 											className={cn(
-												"inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[3px] text-subtle transition-opacity duration-[120ms] hover:bg-hover hover:text-ink",
+												"inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-xs text-subtle transition-opacity duration-[120ms] hover:bg-hover hover:text-ink",
 												isHighlighted ? "opacity-100" : "opacity-0 group-hover:opacity-100",
 											)}
 										>
-											<ChevronRight size={12} {...ICON_STROKED} />
+											<ChevronRight {...uiIcon(14)} />
 										</button>
 									</ComboboxItem>
 								);
@@ -663,7 +662,7 @@ function FolderPickerDialogBody({
 
 			{/* Footer with unambiguous target path preview and actions */}
 			<div className="border-t border-line bg-soft px-4 py-2.5">
-				<div className="flex items-center justify-between gap-2 text-[11px] text-subtle">
+				<div className="flex items-center justify-between gap-2 text-meta text-subtle">
 					<div className="flex items-center gap-1.5">
 						<span>{activeHighlighted ? "Selected subfolder" : "Current folder"}</span>
 						{activeHighlighted && (
@@ -683,7 +682,7 @@ function FolderPickerDialogBody({
 						</span>
 					)}
 				</div>
-				<div className="mt-0.5 truncate font-mono text-[12px] text-ink" title={selectedTargetPath} data-folder-picker-selection="">
+				<div className="mt-0.5 truncate font-mono text-meta text-ink" title={selectedTargetPath} data-folder-picker-selection="">
 					{displaySelectedPath}
 				</div>
 				<div className="mt-2.5 flex items-center justify-end gap-2">

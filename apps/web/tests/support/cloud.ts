@@ -1,0 +1,108 @@
+import { vi } from "vitest";
+import type { CloudConversationsController } from "../../src/cloud/useCloudConversations";
+import { type CloudConversationDetail, DEFAULT_CLOUD_TOOLS, matchesVerifiedCloudExport } from "../../src/lib/cloud";
+import type { CloudCapability } from "../../src/lib/types";
+
+export function makeConversation(overrides: Partial<CloudConversationDetail> = {}): CloudConversationDetail {
+	return {
+		id: "cc_01",
+		lifecycleState: "active",
+		dataAccessMode: "unrestricted",
+		name: "Architecture Review",
+		nameSource: "owner",
+		provider: "magpie",
+		model: "claude-sonnet-5-5",
+		thinking: "medium",
+		serviceTier: "standard",
+		language: null,
+		tools: { ...DEFAULT_CLOUD_TOOLS },
+		sessionId: "sess-cloud-01",
+		pinned: false,
+		archived: false,
+		status: "idle",
+		lastError: null,
+		archiveState: "ok",
+		createdAt: 1_798_000_000_000,
+		updatedAt: 1_798_000_100_000,
+		lastTurnAt: 1_798_000_100_000,
+		...overrides,
+	};
+}
+
+export function makeController(overrides: Partial<CloudConversationsController> = {}): CloudConversationsController {
+	const detail = overrides.activeDetail ?? makeConversation();
+	const verifiedExports = overrides.verifiedExports ?? {};
+	return {
+		enabled: true,
+		capabilities: new Set<CloudCapability>(["messages", "sse", "memory", "web", "images", "drain"]),
+		cloudMode: undefined,
+		drainMode: false,
+		pauseExec: false,
+		acceptNew: true,
+		canSeal: false,
+		conversations: [detail],
+		showArchived: false,
+		setShowArchived: vi.fn(),
+		hasMoreConversations: false,
+		loadingMoreConversations: false,
+		loadMoreConversations: vi.fn(async () => {}),
+		loadingList: false,
+		listError: null,
+		models: {
+			providers: [
+				{
+					providerId: "magpie",
+					name: "Cloud Magpie",
+					configured: true,
+					models: [{ id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", reasoning: true, contextWindow: 200_000 }],
+				},
+			],
+			models: [{ id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", provider: "magpie", reasoning: true, contextWindow: 200_000 }],
+		},
+		loadingModels: false,
+		selectedId: detail.id,
+		draftMode: false,
+		activeSummary: detail,
+		activeDetail: detail,
+		messages: [],
+		hasMoreBefore: false,
+		loadingDetail: false,
+		loadingMore: false,
+		streaming: { text: "", thinking: "", activeTools: [] },
+		transportMode: "sse",
+		sending: false,
+		compacting: false,
+		repairing: false,
+		sealing: false,
+		exporting: false,
+		actionError: null,
+		actionErrorCode: undefined,
+		exportNotice: null,
+		verifiedExports,
+		pendingInboxBytes: 0,
+		hasVerifiedExport: (conv) => (conv ? matchesVerifiedCloudExport(verifiedExports[conv.id], conv) : false),
+		selectConversation: vi.fn(),
+		startNewDraft: vi.fn(),
+		createAndSend: vi.fn(async () => detail),
+		sendMessage: vi.fn(async () => {}),
+		patchConversation: vi.fn(async () => detail),
+		sendCommand: vi.fn(async () => {}),
+		repairArchive: vi.fn(async () => {}),
+		sealConversation: vi.fn(async () => {}),
+		exportConversation: vi.fn(async () => ({
+			ndjson: '{"type":"session"}\n',
+			sealedEntryId: 4,
+			count: 4,
+			sha256: "abc123def456",
+			incomplete: false,
+		})),
+		deleteConversation: vi.fn(async () => {}),
+		loadEarlierMessages: vi.fn(async () => {}),
+		retryLoadActive: vi.fn(),
+		refreshList: vi.fn(async () => {}),
+		refreshModels: vi.fn(async () => {}),
+		clearError: vi.fn(),
+		clearExportNotice: vi.fn(),
+		...overrides,
+	};
+}

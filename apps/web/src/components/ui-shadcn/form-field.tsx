@@ -52,7 +52,7 @@ export interface FormErrorProps extends ComponentPropsWithoutRef<"p"> {
 export function FormError({ className, children, ...props }: FormErrorProps) {
 	if (!children) return null;
 	return (
-		<p role="alert" className={cn("text-[12px] text-red", className)} {...props}>
+		<p role="alert" className={cn("text-ui text-red", className)} {...props}>
 			{children}
 		</p>
 	);
@@ -71,11 +71,11 @@ export interface FormFieldProps {
 export function FormField({ label, htmlFor, labelClassName, className, hint, error, children }: FormFieldProps) {
 	return (
 		<div className={cn("space-y-1", className)}>
-			<label htmlFor={htmlFor} className={cn("block text-[12px] text-muted", labelClassName)}>
+			<label htmlFor={htmlFor} className={cn("block text-ui text-muted", labelClassName)}>
 				{label}
 			</label>
 			{children}
-			{error ? <FormError>{error}</FormError> : hint ? <p className="text-[11px] text-subtle">{hint}</p> : null}
+			{error ? <FormError>{error}</FormError> : hint ? <p className="text-meta text-subtle">{hint}</p> : null}
 		</div>
 	);
 }

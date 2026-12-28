@@ -1,11 +1,17 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { Component, lazy, Suspense, useMemo, useState, type CSSProperties, type ErrorInfo, type ReactNode } from "react";
+import { Component, type ComponentProps, Suspense, useMemo, useState, type CSSProperties, type ErrorInfo, type ReactNode } from "react";
 import { type DiffLine, diffLines, summarizeDiffLines, unifiedDiff, unifiedDiffFromLines } from "../lib/diff";
+import { latePart } from "../lib/onDemand";
 import { useAppliedTheme } from "../lib/theme";
 import { FileTypeIcon } from "./FileTypeIcon";
+import type PierreDiffSurface from "./PierreDiffSurface";
 import { cx } from "./ui";
 
-const LazyPierreDiffSurface = lazy(() => import("./PierreDiffSurface"));
+/** Without it the plain diff stays, which has all lines. The highlighted one takes its place when the connection is back. */
+const LazyPierreDiffSurface = latePart<ComponentProps<typeof PierreDiffSurface> & { plain: ReactNode }>(
+	() => import("./PierreDiffSurface").then((module) => module.default),
+	{ failure: ({ plain }) => plain },
+);
 
 const PROSE_WRAP_EXTENSIONS = new Set(["md", "mdx", "markdown", "txt", "rst", "adoc"]);
 const SKIPPED_LINES_RE = /^⋯ (\d+) unchanged line/;
@@ -141,10 +147,10 @@ function FallbackDiffRow({ row, wrap }: { row: ParsedFallbackLine; wrap: boolean
 	const lineKind = row.kind === "hunk" ? "context" : row.kind;
 	return (
 		<div className={cx("flex items-baseline", wrap ? "w-full" : "w-max min-w-full", style.row)}>
-			<span aria-hidden="true" className={cx("tnum w-9 shrink-0 border-r px-1.5 text-right text-[11px] select-none", style.gutter)}>
+			<span aria-hidden="true" className={cx("tnum w-9 shrink-0 border-r px-1.5 text-right text-meta select-none", style.gutter)}>
 				{row.oldLabel}
 			</span>
-			<span aria-hidden="true" className={cx("tnum w-9 shrink-0 border-r px-1.5 text-right text-[11px] select-none", style.gutter)}>
+			<span aria-hidden="true" className={cx("tnum w-9 shrink-0 border-r px-1.5 text-right text-meta select-none", style.gutter)}>
 				{row.newLabel}
 			</span>
 			<span className={cx("min-w-0 flex-1 px-2.5", style.code)} data-diff-line={lineKind}>
@@ -195,8 +201,8 @@ function VirtualizedFallbackDiff({
 		<pre
 			ref={setScroller}
 			className={cx(
-				"font-mono text-[12px] leading-[1.6] bg-page overflow-auto",
-				!bare && "rounded-[4px] border border-line",
+				"font-mono text-meta bg-page overflow-auto",
+				!bare && "rounded-xs border border-line",
 				wrap ? "whitespace-pre-wrap break-words" : "whitespace-pre",
 			)}
 			style={maxHeight && maxHeight !== "none" ? { maxHeight } : undefined}
@@ -248,7 +254,7 @@ export function FallbackDiffView({ before, after, patch, lines, wrap = false, ba
 
 	if (rows.length === 0) {
 		return (
-			<div className="px-3 py-2.5 text-[12px] text-subtle" data-diff-unchanged="">
+			<div className="px-3 py-2.5 text-meta text-subtle" data-diff-unchanged="">
 				No textual changes.
 			</div>
 		);
@@ -261,8 +267,8 @@ export function FallbackDiffView({ before, after, patch, lines, wrap = false, ba
 	return (
 		<pre
 			className={cx(
-				"font-mono text-[12px] leading-[1.6] bg-page overflow-auto",
-				!bare && "rounded-[4px] border border-line",
+				"font-mono text-meta bg-page overflow-auto",
+				!bare && "rounded-xs border border-line",
 				wrap ? "whitespace-pre-wrap break-words" : "whitespace-pre",
 			)}
 			style={maxHeight && maxHeight !== "none" ? { maxHeight } : undefined}
@@ -311,7 +317,7 @@ export interface CodeDiffViewerProps {
 }
 
 const TOGGLE_BTN_BASE =
-	"inline-flex h-6 items-center rounded-[4px] px-1.5 text-[11px] font-medium transition-colors duration-(--dur-fast) ease-(--ease-standard)";
+	"inline-flex h-6 items-center rounded-xs px-1.5 text-meta font-medium transition-colors duration-(--dur-fast) ease-(--ease-standard)";
 
 /**
  * Shared Graphite diff viewer powered by lazy-loaded `@pierre/diffs` (`shiki-js` + Web Worker pool + Virtualizer)
@@ -392,7 +398,7 @@ export function CodeDiffViewer({
 		<div
 			className={cx(
 				"overflow-hidden bg-page",
-				!seamless && "rounded-[6px] border border-line",
+				!seamless && "rounded-sm border border-line",
 				className,
 			)}
 			style={hostThemeVars}
@@ -402,22 +408,22 @@ export function CodeDiffViewer({
 		>
 			<div
 				className={cx(
-					"flex min-h-8 flex-wrap items-center justify-between gap-2 border-b text-[11px]",
+					"flex min-h-7 flex-wrap items-center justify-between gap-2 border-b text-meta",
 					seamless ? "border-line bg-sidebar/35 px-3.5 py-1.5" : "border-line/80 bg-sidebar/75 px-2.5 py-1",
 				)}
 			>
 				<div className="flex min-w-0 items-center gap-1.5">
 					{!compactHeader && (
 						<>
-							<FileTypeIcon path={path || "file.txt"} size={13} />
-							<span className="min-w-0 truncate font-mono text-[12px] font-medium text-ink" title={path}>
+							<FileTypeIcon path={path || "file.txt"} size={14} />
+							<span className="min-w-0 truncate font-mono text-meta font-medium text-ink" title={path}>
 								{path || "change"}
 							</span>
 						</>
 					)}
 					{badges}
 					{(stats.added > 0 || stats.removed > 0) && (
-						<span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-[11px] tnum" data-diff-stats="">
+						<span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-meta tnum" data-diff-stats="">
 							{stats.added > 0 && <span className="text-green">+{stats.added}</span>}
 							{stats.removed > 0 && <span className="text-red">−{stats.removed}</span>}
 						</span>
@@ -426,7 +432,7 @@ export function CodeDiffViewer({
 
 				{hasChanges && (
 					<div className="ml-auto flex shrink-0 items-center gap-1">
-						<div className="inline-flex items-center gap-0.5 rounded-[4px] bg-sidebar p-0.5" role="group" aria-label="Diff layout">
+						<div className="inline-flex items-center gap-0.5 rounded-xs bg-sidebar p-0.5" role="group" aria-label="Diff layout">
 							<button
 								type="button"
 								onClick={() => setDiffStyle("unified")}
@@ -461,13 +467,14 @@ export function CodeDiffViewer({
 
 			<div className="bg-page">
 				{!hasChanges ? (
-					<div className="px-3 py-2.5 text-[12px] text-subtle" data-diff-unchanged="">
+					<div className="px-3 py-2.5 text-meta text-subtle" data-diff-unchanged="">
 						No textual changes.
 					</div>
 				) : canUsePierre ? (
 					<DiffErrorBoundary fallback={fallback}>
 						<Suspense fallback={fallback}>
 							<LazyPierreDiffSurface
+								plain={fallback}
 								path={path}
 								before={before}
 								after={after}

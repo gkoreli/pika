@@ -659,6 +659,7 @@ export interface CloudMode {
 
 /** `GET {base}/api/health`. */
 export interface Health {
+	uid?: string;
 	ok: boolean;
 	version: string;
 	basePath: string;
@@ -938,6 +939,8 @@ export interface NodeSummary {
 	name: string;
 	online?: boolean;
 	readAccess: boolean;
+	/** Whether its agents may read and edit documents. Absent on an older server. */
+	documentAccess?: boolean;
 	publicKey?: string | null;
 	createdAt?: string;
 	lastSeenAt?: string | number | null;
@@ -950,6 +953,7 @@ export interface NodePatchResult {
 	id: string;
 	name: string;
 	readAccess: boolean;
+	documentAccess?: boolean;
 }
 
 export interface JoinTicketAdminClient {

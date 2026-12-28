@@ -1,5 +1,5 @@
 import { type FocusEvent, type InputHTMLAttributes, type KeyboardEvent, useEffect, useId, useMemo, useRef, useState } from "react";
-import { Icons } from "../../components/icons";
+import { Icons, uiIcon } from "../../components/icons";
 import { Autocomplete, AutocompleteInput, AutocompleteItem, AutocompleteList } from "../../components/ui-shadcn/autocomplete";
 import { Button } from "../../components/ui-shadcn/button";
 import { Input } from "../../components/ui-shadcn/input";
@@ -259,7 +259,7 @@ export function FolderPathField({
 		inputRef.current?.focus();
 	};
 
-	const sharedInputClassName = cn("flex-1 font-mono text-[12px]", compact && "h-6 px-2", extraInputClassName);
+	const sharedInputClassName = cn("flex-1 font-mono text-meta", compact && "h-6 px-2", extraInputClassName);
 
 	const browseButton = canBrowse ? (
 		<Button
@@ -267,10 +267,10 @@ export function FolderPathField({
 			variant="outline"
 			disabled={disabled || nativePicking}
 			onClick={() => void handleBrowse()}
-			className={cn(compact ? "h-6 gap-1 px-2 text-[12px]" : "h-7 gap-1.5 px-2.5 text-[12px]")}
+			className={cn(compact ? "h-6 gap-1 px-2 text-ui" : "h-7 gap-1.5 px-2.5 text-ui")}
 			data-folder-browse=""
 		>
-			<Icons.folder size={compact ? 12 : 13} className="shrink-0 text-muted" />
+			<Icons.folder {...uiIcon(14)} className="shrink-0 text-muted" />
 			<span>{nativePicking ? "Opening…" : "Browse…"}</span>
 		</Button>
 	) : null;
@@ -320,7 +320,7 @@ export function FolderPathField({
 								className={cn(
 									inlineSuggestions
 										? "mt-1"
-										: "absolute right-0 left-0 top-full z-40 mt-1 rounded-[6px] border-menu-line bg-float shadow-float",
+										: "absolute right-0 left-0 top-full z-40 mt-1 rounded-sm border-menu-line bg-float shadow-float",
 								)}
 								data-folder-suggestions=""
 							>
@@ -366,7 +366,7 @@ export function FolderPathField({
 			</div>
 
 			{nativeError && !pickerOpen && (
-				<p className="mt-1 text-[12px] text-red" role="alert" data-folder-browse-error="">
+				<p className="mt-1 text-talk text-red" role="alert" data-folder-browse-error="">
 					{nativeError}
 				</p>
 			)}

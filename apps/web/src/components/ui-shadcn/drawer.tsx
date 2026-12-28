@@ -101,7 +101,7 @@ function DrawerContent({
 }
 
 function DrawerTitle({ className, ...props }: DrawerPrimitive.Title.Props) {
-	const base = "text-[14px] font-semibold tracking-[-0.01em] text-ink break-words";
+	const base = "text-ui font-semibold text-ink break-words";
 	return (
 		<DrawerPrimitive.Title
 			data-slot="drawer-title"
@@ -112,7 +112,7 @@ function DrawerTitle({ className, ...props }: DrawerPrimitive.Title.Props) {
 }
 
 function DrawerDescription({ className, ...props }: DrawerPrimitive.Description.Props) {
-	const base = "text-[13px] text-muted";
+	const base = "text-ui text-muted";
 	return (
 		<DrawerPrimitive.Description
 			data-slot="drawer-description"

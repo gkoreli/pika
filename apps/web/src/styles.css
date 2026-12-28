@@ -127,7 +127,7 @@
 	/*
 	 * Two-voice typography (`docs/specs/DESIGN_SYSTEM.md`):
 	 * - `--font-sans`: Native SF Pro Text (optical 400/500/600 cuts ahead of `-apple-system` to avoid Blink weight collapse) for UI chrome, sidebars, toolbars, menus, and controls.
-	 * - `--font-reading`: Self-hosted Google Sans (with PingFang SC CJK fallback) for reading prose, chat content, and composer text.
+	 * - `--font-reading`: SF Pro Text, with PingFang SC for Chinese and the self-hosted Google Sans where SF Pro is missing, for reading prose, chat content, and composer text.
 	 * - `--font-display`: Native SF Pro Display for `16px+` UI display headings.
 	 * - `--font-mono`: Self-hosted Google Sans Code for code, diffs, paths, and terminals.
 	 */
@@ -137,20 +137,20 @@
 	--font-brand: "Aileron", "Google Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
 	--font-mono: "Google Sans Code", "Symbols Nerd Font Mono", ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
 
-	/* Industrial Instrument matte-neutral surface ladder, crisp ink hierarchy, and single-point signal accent. */
+	/* Industrial Instrument matte-neutral surface ladder, and crisp ink hierarchy. */
 	--color-page: #ffffff;
-	--color-sidebar: #eeeeec;
-	--color-soft: #f5f5f2;
+	--color-sidebar: #f5f5f2;
+	--color-soft: #f3f3ef;
 	--color-hover: rgb(14 14 13 / 0.05);
 	--color-code: #f0f0ed;
 	--color-raised: #ffffff;
 	--color-float: #ffffff;
-	--color-ink: #111110;
+	--color-ink: #181816;
 	--color-ink-strong: #090908;
-	--color-muted: #575753;
-	--color-subtle: #85857f;
-	--color-line: #e6e5e1;
-	--color-line-strong: rgb(14 14 13 / 0.155);
+	--color-muted: #575550;
+	--color-subtle: #67645e;
+	--color-line: #eae9e4;
+	--color-line-strong: #d8d6cf;
 	--color-menu-line: rgb(14 14 13 / 0.1);
 	--color-menu-hi: rgb(14 14 13 / 0.06);
 	--color-tip: #111110;
@@ -159,12 +159,12 @@
 	--color-skeleton: #e4e4e0;
 
 	/* App masthead band aligned with the anodized matte shell. */
-	--color-band: #eeeeec;
-	--color-band-ink: #111110;
-	--color-band-muted: #575753;
+	--color-band: #f5f5f2;
+	--color-band-ink: #181816;
+	--color-band-muted: #575550;
 	--color-band-hover: rgb(14 14 13 / 0.055);
 
-	/* 95% monochrome architectural ink accent + Leica/Industrial single-point signal orange + 4 status hues. */
+	/* 95% monochrome architectural ink accent + 4 status hues. `signal` is only the colour of tools in the charts of a turn. */
 	--color-accent: #111110;
 	--color-on-accent: #ffffff;
 	--color-accent-soft: rgb(17 17 16 / 0.08);
@@ -172,19 +172,19 @@
 	--color-signal: #e54d2e;
 	--color-signal-soft: rgb(229 77 46 / 0.1);
 
-	--color-blue: #1f58c4;
-	--color-blue-glyph: #2360d4;
-	--color-blue-soft: rgb(35 96 212 / 0.1);
+	--color-blue: #1d4ed8;
+	--color-blue-glyph: #2563eb;
+	--color-blue-soft: rgb(37 99 235 / 0.09);
 
-	--color-green: #156e39;
-	--color-green-glyph: #167a3e;
-	--color-green-soft: rgb(22 122 62 / 0.11);
+	--color-green: #11592b;
+	--color-green-glyph: #15803d;
+	--color-green-soft: rgb(21 128 61 / 0.1);
 
-	--color-yellow: #964809;
+	--color-yellow: #8a3e08;
 	--color-yellow-glyph: #b45309;
-	--color-yellow-soft: rgb(180 83 9 / 0.12);
+	--color-yellow-soft: rgb(217 145 22 / 0.13);
 
-	--color-red: #b5261e;
+	--color-red: #991f18;
 	--color-red-glyph: #c82c23;
 	--color-on-red: #ffffff;
 	--color-red-soft: rgb(200 44 35 / 0.1);
@@ -272,10 +272,47 @@
 	--color-model-mistral: #f32e02;
 	--color-model-zai: #0e9aa7;
 
+	/*
+	 * The closed scales of the interface; `tests/design-system-gate.test.ts` counts every size outside them.
+	 * Text comes with its line height, chosen for Chinese and shared by Latin: `meta` for facts about a thing (time, count,
+	 * path), `ui` for labels and controls on one line, `talk` for sentences in chat and comments, `read` for documents,
+	 * and two heading sizes. Heights are 24 (chip), 28 (row, button, field), and 44 px (bar); icons are in `icons.tsx`.
+	 */
+	--text-meta: 12px;
+	--text-meta--line-height: 20px;
+	--text-ui: 13px;
+	--text-ui--line-height: 20px;
+	--text-talk: 13px;
+	--text-talk--line-height: 22px;
+	--text-read: 15px;
+	--text-read--line-height: 26px;
+	--text-heading: 18px;
+	--text-heading--line-height: 26px;
+	--text-title: 24px;
+	--text-title--line-height: 32px;
+
+	/*
+	 * The avatars of an agent and a person, and marked text: `wait` waits for the owner, `quiet` for somebody else (both
+	 * the amber of a comment, underlined in `line`), `added` came from an agent. `del` and `add` are the words an agent's
+	 * change took out and put in.
+	 */
+	--color-agent: #e8eefb;
+	--color-on-agent: #274c9b;
+	--color-person: #e7e5df;
+	--color-on-person: #383632;
+	--color-mark-wait: rgb(217 145 22 / 0.15);
+	--color-mark-wait-active: rgb(217 145 22 / 0.25);
+	--color-mark-quiet: rgb(217 145 22 / 0.15);
+	--color-mark-line: rgb(180 83 9 / 0.55);
+	--color-del: rgb(200 44 35 / 0.1);
+	--color-on-del: #991f18;
+	--color-add: rgb(21 128 61 / 0.11);
+	--color-on-add: #11592b;
+
 	--radius-xs: 4px;
 	--radius-sm: 6px;
 	--radius-md: 12px;
-	--radius-lg: 14px;
+	--radius-lg: 12px;
 }
 
 /*
@@ -327,19 +364,19 @@
 }
 
 [data-theme="dark"] {
-	--color-page: #111110;
-	--color-sidebar: #0b0b0a;
-	--color-soft: #181816;
+	--color-page: #181816;
+	--color-sidebar: #121211;
+	--color-soft: #20201d;
 	--color-hover: rgb(255 255 255 / 0.06);
-	--color-code: #1f1f1d;
-	--color-raised: #161614;
-	--color-float: #1a1a18;
-	--color-ink: #f2f2ee;
+	--color-code: #262624;
+	--color-raised: #1e1e1b;
+	--color-float: #20201e;
+	--color-ink: #eeeeea;
 	--color-ink-strong: #fafafa;
-	--color-muted: #9a9a94;
-	--color-subtle: #6e6e68;
-	--color-line: #262624;
-	--color-line-strong: rgb(255 255 255 / 0.145);
+	--color-muted: #a8a69f;
+	--color-subtle: #9d9b94;
+	--color-line: #272724;
+	--color-line-strong: #363632;
 	--color-menu-line: rgb(255 255 255 / 0.11);
 	--color-menu-hi: rgb(255 255 255 / 0.085);
 	--color-tip: #f2f2ee;
@@ -347,9 +384,9 @@
 	--color-chip: #f0f0ec;
 	--color-skeleton: #222220;
 
-	--color-band: #0b0b0a;
-	--color-band-ink: #f2f2ee;
-	--color-band-muted: #9a9a94;
+	--color-band: #121211;
+	--color-band-ink: #eeeeea;
+	--color-band-muted: #a8a69f;
 	--color-band-hover: rgb(255 255 255 / 0.065);
 
 	--color-accent: #fafafa;
@@ -359,22 +396,22 @@
 	--color-signal: #ff5c38;
 	--color-signal-soft: rgb(255 92 56 / 0.15);
 
-	--color-blue: #6aa8f8;
-	--color-blue-glyph: #6aa8f8;
-	--color-blue-soft: rgb(106 168 248 / 0.14);
+	--color-blue: #93c5fd;
+	--color-blue-glyph: #60a5fa;
+	--color-blue-soft: rgb(96 165 250 / 0.14);
 
-	--color-green: #52d183;
-	--color-green-glyph: #52d183;
-	--color-green-soft: rgb(82 209 131 / 0.14);
+	--color-green: #86efac;
+	--color-green-glyph: #4ade80;
+	--color-green-soft: rgb(74 222 128 / 0.14);
 
-	--color-yellow: #f5ba42;
-	--color-yellow-glyph: #f5ba42;
-	--color-yellow-soft: rgb(245 186 66 / 0.15);
+	--color-yellow: #fcd378;
+	--color-yellow-glyph: #f5b942;
+	--color-yellow-soft: rgb(245 185 66 / 0.14);
 
-	--color-red: #f6796d;
-	--color-red-glyph: #f6796d;
+	--color-red: #ffb4b4;
+	--color-red-glyph: #f87171;
 	--color-on-red: #141413;
-	--color-red-soft: rgb(246 121 109 / 0.14);
+	--color-red-soft: rgb(248 113 113 / 0.16);
 
 	--color-cli-amber: #eab354;
 	--color-cli-amber-bg: rgb(234 179 84 / 0.14);
@@ -448,6 +485,19 @@
 	--color-model-mistral: #ff5a33;
 	--color-model-zai: #2cc3cf;
 
+	--color-agent: #1e2a42;
+	--color-on-agent: #93c5fd;
+	--color-person: #2c2c28;
+	--color-on-person: #e4e3dd;
+	--color-mark-wait: rgb(245 185 66 / 0.17);
+	--color-mark-wait-active: rgb(245 185 66 / 0.28);
+	--color-mark-quiet: rgb(245 185 66 / 0.17);
+	--color-mark-line: rgb(245 185 66 / 0.58);
+	--color-del: rgb(248 113 113 / 0.16);
+	--color-on-del: #ffb4b4;
+	--color-add: rgb(74 222 128 / 0.14);
+	--color-on-add: #a7f3c2;
+
 	--scrollbar-thumb: rgb(236 235 229 / 0.22);
 
 	color-scheme: dark;
@@ -467,10 +517,20 @@
 		accent-color: var(--color-accent);
 		font-family: var(--font-sans);
 		font-size: 13px;
-		line-height: 1.45;
-		letter-spacing: -0.006em;
+		/* 20 px at 13 px. Chinese needs the height, and no negative spacing; `text-autospace` parts it from Latin words. */
+		line-height: 1.5385;
+		text-autospace: normal;
 		/* Native macOS light-mode stem darkening for crisp SF Pro ink-on-paper legibility. */
 		-webkit-font-smoothing: auto;
+	}
+
+	/* Columns of fixed-width text stay columns. */
+	pre,
+	code,
+	kbd,
+	.monaco-editor,
+	.xterm {
+		text-autospace: no-autospace;
 	}
 
 	h1,
@@ -487,9 +547,15 @@
 		-moz-osx-font-smoothing: grayscale;
 	}
 
+	/* Blue in both themes, and the words keep their own colour: ink, muted, or the red and green of a change. */
+	:root {
+		--selection: color-mix(in srgb, var(--color-blue-glyph) 14%, transparent);
+	}
+	:root[data-theme="dark"] {
+		--selection: color-mix(in srgb, var(--color-blue-glyph) 22%, transparent);
+	}
 	::selection {
-		background: var(--color-accent-soft);
-		color: var(--color-ink);
+		background: var(--selection);
 	}
 
 	* {
@@ -506,7 +572,7 @@
 	}
 
 	:focus-visible {
-		outline: 2px solid var(--color-accent);
+		outline: 2px solid var(--color-blue-glyph);
 		outline-offset: 2px;
 		border-radius: var(--radius-sm);
 	}
@@ -545,7 +611,7 @@
 @layer components {
 	/* Canonical single-layer Industrial surface primitives (strict shadow-vs-border separation). */
 	.surface-composer {
-		border-radius: 10px;
+		border-radius: var(--radius-md);
 		border: 1px solid var(--color-line-strong);
 		background: var(--color-raised);
 		box-shadow: var(--shadow-composer);
@@ -554,18 +620,18 @@
 			box-shadow var(--dur-fast, 120ms) var(--ease-standard, ease);
 	}
 	.surface-composer:focus-within {
-		border-color: color-mix(in srgb, var(--color-ink) 28%, transparent);
+		border-color: color-mix(in srgb, var(--color-ink) 25%, transparent);
 	}
 
 	.surface-popover {
-		border-radius: 10px;
+		border-radius: var(--radius-md);
 		border: 1px solid var(--color-menu-line);
 		background: var(--color-float);
 		box-shadow: var(--shadow-popover);
 	}
 
 	.surface-inspector {
-		border-radius: 10px;
+		border-radius: var(--radius-md);
 		border: 1px solid var(--color-menu-line);
 		background: color-mix(in srgb, var(--color-float) 94%, transparent);
 		backdrop-filter: blur(12px);
@@ -602,8 +668,8 @@
 
 	.mono {
 		font-family: var(--font-mono);
-		font-size: 12.5px;
-		line-height: 1.55;
+		font-size: 12px;
+		line-height: 20px;
 	}
 
 	.code-chip {
@@ -645,8 +711,8 @@
 		color: var(--color-blue);
 	}
 	button.code-chip-file-openable:focus-visible {
-		outline: 2px solid var(--color-accent);
-		outline-offset: 1px;
+		outline: 2px solid var(--color-blue-glyph);
+		outline-offset: 2px;
 	}
 
 	.cli-chip {
@@ -657,7 +723,7 @@
 		border-radius: var(--radius-xs);
 		padding: 1px 6px;
 		font-family: var(--font-mono);
-		font-size: 11px;
+		font-size: 12px;
 		font-weight: 500;
 		line-height: 1.35;
 		background: var(--color-soft);
@@ -846,8 +912,8 @@
 	}
 	.file-ref-link:focus-visible,
 	.prose-pika a.file-ref-link:focus-visible {
-		outline: 2px solid var(--color-accent);
-		outline-offset: 1px;
+		outline: 2px solid var(--color-blue-glyph);
+		outline-offset: 2px;
 	}
 	.file-ref-link .code-chip {
 		border: 0;
@@ -898,52 +964,76 @@
 	[data-theme="dark"] .file-icon-git { color: #ec7960; }
 	[data-theme="dark"] .file-icon-image { color: #d384c6; }
 
+	/*
+	 * Markdown in its two sizes. Text of 13 px is the default, as in the body; `text-read`, on the Markdown or around it,
+	 * makes it 15 px. That class alone chooses the headings and the code too, so they cannot disagree with the text.
+	 */
 	.prose-pika {
+		--prose-cell-x: 14px;
+		--prose-cell-y: 10px;
+		--prose-h1: var(--text-heading);
+		--prose-h1-line: var(--text-heading--line-height);
+		--prose-h1-above: 24px;
+		--prose-h2: var(--text-read);
+		--prose-h2-line: 24px;
+		--prose-h2-above: 20px;
+		--prose-h3: var(--text-talk);
+		--prose-h3-line: var(--text-talk--line-height);
+		--prose-h3-above: 12px;
+		--prose-code: var(--text-meta);
 		font-family: var(--font-reading);
 		overflow-wrap: break-word;
 		word-break: normal;
-		line-height: 1.65;
-		letter-spacing: -0.004em;
+		line-height: 1.7;
 		font-variant-numeric: proportional-nums;
+	}
+	.text-read .prose-pika,
+	.prose-pika.text-read {
+		--prose-h1: var(--text-title);
+		--prose-h1-line: var(--text-title--line-height);
+		--prose-h1-above: 28px;
+		--prose-h2: var(--text-heading);
+		--prose-h2-line: var(--text-heading--line-height);
+		--prose-h2-above: 24px;
+		--prose-h3: var(--text-read);
+		--prose-h3-line: var(--text-read--line-height);
+		--prose-h3-above: 16px;
+		--prose-code: var(--text-ui);
 	}
 	.prose-pika > * + * {
 		margin-top: 0.72em;
 	}
-	.prose-pika h1,
-	.prose-pika h2,
-	.prose-pika h3,
-	.prose-pika h4 {
+	/* Level 3 and below; levels 1 and 2 follow. */
+	.prose-pika :is(h1, h2, h3, h4, h5, h6) {
 		font-family: var(--font-reading);
+		font-size: var(--prose-h3);
 		font-weight: 600;
-		color: var(--color-ink-strong, var(--color-ink));
-		line-height: 1.32;
-		letter-spacing: -0.018em;
-		margin-top: 1.45em;
-		margin-bottom: 0.4em;
-	}
-	.prose-pika > h1:first-child,
-	.prose-pika > h2:first-child,
-	.prose-pika > h3:first-child,
-	.prose-pika > h4:first-child {
-		margin-top: 0.15em;
-	}
-	.prose-pika h1 + *,
-	.prose-pika h2 + *,
-	.prose-pika h3 + *,
-	.prose-pika h4 + * {
-		margin-top: 0;
+		line-height: var(--prose-h3-line);
+		color: var(--color-ink);
+		margin-top: var(--prose-h3-above);
+		margin-bottom: 6px;
 	}
 	.prose-pika h1 {
-		font-size: 1.38em;
+		font-size: var(--prose-h1);
+		line-height: var(--prose-h1-line);
+		margin-top: var(--prose-h1-above);
 	}
 	.prose-pika h2 {
-		font-size: 1.2em;
+		font-size: var(--prose-h2);
+		line-height: var(--prose-h2-line);
+		margin-top: var(--prose-h2-above);
 	}
-	.prose-pika h3 {
-		font-size: 1.09em;
+	.prose-pika > :is(h1, h2, h3, h4, h5, h6):first-child {
+		margin-top: 2px;
 	}
-	.prose-pika h4 {
-		font-size: 1.02em;
+	/* The 6 px below a heading are all there is, except before another heading, which keeps its own space above. */
+	.prose-pika :is(h1, h2, h3, h4, h5, h6) + :not(h1, h2, h3, h4, h5, h6),
+	.prose-pika :is(h1, h2, h3, h4, h5, h6) + [data-markdown-table] {
+		margin-top: 0;
+	}
+	.prose-pika .code-chip,
+	.prose-pika .code-block {
+		font-size: var(--prose-code);
 	}
 	.prose-pika strong {
 		font-weight: 600;
@@ -1004,7 +1094,7 @@
 	.prose-pika td {
 		border: 0;
 		border-bottom: 1px solid color-mix(in srgb, var(--color-line) 72%, transparent);
-		padding: 10px 14px;
+		padding: var(--prose-cell-y) var(--prose-cell-x);
 		text-align: left;
 		vertical-align: middle;
 		overflow-wrap: break-word;
@@ -1021,6 +1111,29 @@
 		border-bottom: 1px solid var(--color-line);
 		white-space: nowrap;
 	}
+	/* The room of the sort mark (6 + 14 px) that a settled table has, so that its columns do not move when a message ends. */
+	.prose-pika [data-markdown-table]:not([data-markdown-table-interactive]) th {
+		padding-right: calc(var(--prose-cell-x) + 20px);
+	}
+	/* Beside something else a conversation is narrow: four short columns fit into 340 px, also beside a scrollbar. */
+	[data-docked-turn] .prose-pika {
+		--prose-cell-x: 6px;
+		--prose-cell-y: 8px;
+	}
+	/* A table that is wider still has a bar that stays, since the last column can end exactly at the edge. */
+	[data-docked-turn] [data-markdown-table-scroll] {
+		scrollbar-color: auto;
+		scrollbar-width: auto;
+	}
+	[data-docked-turn] [data-markdown-table-scroll]::-webkit-scrollbar {
+		width: 8px;
+		height: 8px;
+	}
+	[data-docked-turn] [data-markdown-table-scroll]::-webkit-scrollbar-thumb {
+		border: 2px solid transparent;
+		border-radius: 9999px;
+		background: var(--scrollbar-thumb) content-box;
+	}
 	.prose-pika tbody tr:last-child td {
 		border-bottom: 0;
 	}
@@ -1030,9 +1143,6 @@
 	.prose-pika tbody tr:hover td {
 		background: color-mix(in srgb, var(--color-sidebar) 45%, transparent);
 	}
-	.prose-pika td .code-chip {
-		font-size: 12px;
-	}
 	.prose-pika input[type="checkbox"] {
 		margin-right: 0.4em;
 		accent-color: var(--color-accent);
@@ -1041,18 +1151,16 @@
 	/* Compact Markdown prose tuned for expanded Thinking disclosures (`12px` subtle scale). */
 	.prose-thinking {
 		font-size: 12px;
-		line-height: 1.55;
+		line-height: 20px;
 		color: var(--color-muted);
 	}
 	.prose-thinking > * + * {
 		margin-top: 0.45em;
 	}
-	.prose-thinking h1,
-	.prose-thinking h2,
-	.prose-thinking h3,
-	.prose-thinking h4 {
+	.prose-thinking :is(h1, h2, h3, h4, h5, h6) {
 		font-size: 12px;
 		font-weight: 600;
+		line-height: 1.4;
 		color: var(--color-ink);
 		margin-top: 0.7em;
 		margin-bottom: 0.2em;
@@ -1069,19 +1177,19 @@
 		margin-top: 0.15em;
 	}
 	.prose-thinking .code-chip {
-		font-size: 11px;
+		font-size: 12px;
 		padding: 0.08em 0.34em;
 	}
 	.prose-thinking .code-chip-file {
 		padding: 0.05em 0.34em 0.05em 0.24em;
 	}
 	.prose-thinking .code-block {
-		font-size: 11px;
+		font-size: 12px;
 		line-height: 1.5;
 		padding: 0.45rem 0.65rem;
 	}
 	.prose-thinking table {
-		font-size: 11px;
+		font-size: 12px;
 		line-height: 1.45;
 	}
 	.prose-thinking th,
@@ -1131,13 +1239,11 @@
 
 	.hud-model-title {
 		font-family: var(--font-sans);
-		letter-spacing: -0.018em;
 	}
 
 	.hud-fig-svg text {
 		font-family: var(--font-sans);
 		font-variant-numeric: tabular-nums;
-		letter-spacing: -0.01em;
 	}
 }
 

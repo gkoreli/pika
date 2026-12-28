@@ -1,5 +1,5 @@
 /*
- * Workspace chrome rules (`docs/specs/DESIGN_SYSTEM.md` & `docs/specs/DESIGN.workspace.v2.md`),
+ * Workspace chrome rules (`docs/specs/DESIGN_SYSTEM.md`),
  * scoped under `[data-workspace]`.
  *
  * Palette tokens live once in `styles.css` (`@theme` and `[data-theme="dark"]` — Subtle Warm Graphite).
@@ -11,7 +11,7 @@
 [data-workspace] {
 	/* Workspace v2 Industrial flat tiled shell, anodized rail step, and crisp hairline separation. */
 	--ws-shell: var(--color-sidebar);
-	--ws-rail: #e6e6e3;
+	--ws-rail: var(--color-sidebar);
 	--ws-card: transparent;
 	--ws-card-shadow: none;
 	--ws-pill: var(--color-raised);
@@ -30,7 +30,7 @@
 	--ws-hud-shadow: var(--shadow-hud);
 
 	font-size: 13px;
-	line-height: 1.45;
+	line-height: 1.5385;
 	/* Desktop chrome: arrow cursor everywhere, nothing selects by accident. */
 	cursor: default;
 	-webkit-user-select: none;
@@ -41,7 +41,7 @@
 [data-theme="dark"] [data-workspace],
 [data-theme="dark"][data-workspace] {
 	--ws-shell: var(--color-sidebar);
-	--ws-rail: #070706;
+	--ws-rail: var(--color-sidebar);
 	--ws-card: transparent;
 	--ws-card-shadow: none;
 	--ws-pill: var(--color-raised);
@@ -78,11 +78,6 @@
 	}
 	[data-workspace] :is(input:not([type]), input[type="text"], input[type="search"], textarea, [data-selectable]) {
 		cursor: text;
-	}
-
-	[data-workspace] ::selection {
-		background: var(--color-accent-soft);
-		color: inherit;
 	}
 }
 
@@ -195,6 +190,49 @@
 		color: var(--color-ink);
 	}
 
+	/*
+	 * A row of an agent: pointed at anywhere, its buttons too, it has one ground, and a selected row keeps its own. The
+	 * buttons lie over the end of the row, so theirs is the same ground made opaque: the shell, the ground of the section,
+	 * and the tint of the row.
+	 */
+	[data-workspace] .ws-row:hover {
+		--row-tint: var(--ws-hover);
+	}
+	[data-workspace] .ws-row:has(> [aria-current="true"]) {
+		--row-tint: var(--ws-nav-active-bg);
+	}
+	[data-workspace] .ws-row > .ws-nav-row:not(:disabled) {
+		background: var(--row-tint, transparent);
+	}
+	[data-workspace] .ws-row > [data-row-actions] {
+		background: var(--ws-shell);
+		box-shadow:
+			inset 0 0 0 99px var(--row-tint, transparent),
+			inset 0 0 0 99px var(--row-under, transparent);
+	}
+	/* On amber the usual greys fall to 3.7 on a selected row; this one keeps 4.5 on every ground there, in both themes. */
+	[data-workspace] .ws-needs {
+		--row-under: var(--color-yellow-soft);
+		--color-muted: color-mix(in srgb, var(--color-ink) 75%, var(--ws-shell));
+		--color-subtle: var(--color-muted);
+	}
+
+	/* The current entry of what a view lists: the soft fill of a place, and a short bar at its left. */
+	[data-sidebar-content] :is([aria-current="page"], [aria-current="true"], [aria-current="location"]) {
+		position: relative;
+		background: var(--ws-nav-active-bg);
+		color: var(--color-ink);
+	}
+	[data-sidebar-content] :is([aria-current="page"], [aria-current="true"], [aria-current="location"])::before {
+		content: "";
+		position: absolute;
+		inset-block: 6px;
+		left: 0;
+		width: 2px;
+		border-radius: 9999px;
+		background: var(--color-ink);
+	}
+
 	[data-workspace] .ws-transition {
 		transition:
 			background-color var(--dur-fast, 120ms) var(--ease-standard, ease),
@@ -205,7 +243,7 @@
 	}
 }
 
-/* Compact 28 px buttons inside Workspace chrome, unified on 6 px control radius. */
+/* Compact 28 px buttons inside Workspace chrome, unified on the 8 px control radius. */
 [data-workspace] .ui-button {
 	height: 28px;
 	border-radius: var(--radius-sm);

@@ -275,6 +275,12 @@ export interface BotMemoryUndoResponse {
 	hasUndo: boolean;
 }
 
+export interface AgentRead {
+	node: string;
+	agent: string;
+	through: number;
+}
+
 export interface CreateBotAutomationRequest {
 	name: string;
 	prompt: string;
@@ -515,8 +521,12 @@ export class PikaApi {
 		return this.request("nodes");
 	}
 
-	/** RFC-004 update a node's display name and/or `readAccess` (`PATCH /api/v1/nodes/:id`). */
-	patchNode(id: string, body: { name?: string; readAccess?: boolean }): Promise<NodePatchResult> {
+	syncAgentReads(batch: { uid: string; after: number; reads: AgentRead[] }): Promise<{ items: (AgentRead & { revision: number })[]; more: boolean }> {
+		return this.send("agent-reads", "POST", batch);
+	}
+
+	/** RFC-004 update a node's display name, `readAccess`, and/or `documentAccess` (`PATCH /api/v1/nodes/:id`). */
+	patchNode(id: string, body: { name?: string; readAccess?: boolean; documentAccess?: boolean }): Promise<NodePatchResult> {
 		return this.send(`nodes/${encodeURIComponent(id)}`, "PATCH", body);
 	}
 
@@ -738,7 +748,7 @@ export class PikaApi {
 	}
 
 	/** Sends a message from the user to a session or a chatroom; a refusal is an `ApiError` whose message is the reason. */
-	sendRelayMessage(body: { to?: string; room?: string; mentions?: string[]; text: string; urgent: boolean; replyTo?: string }): Promise<RelaySendResult> {
+	sendRelayMessage(body: { id?: string; to?: string; room?: string; mentions?: string[]; text: string; urgent: boolean; replyTo?: string }): Promise<RelaySendResult> {
 		return this.send("relay/messages", "POST", body);
 	}
 

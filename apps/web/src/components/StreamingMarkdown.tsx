@@ -940,7 +940,7 @@ const StreamingPlainFenceBlock = memo(function StreamingPlainFenceBlock({ raw }:
 
 	return (
 		<div className="overflow-hidden rounded-sm border border-line bg-code" data-code-block="" data-streaming-large-fence="true">
-			<div className="flex h-[26px] items-center justify-between border-b border-line/80 bg-sidebar/70 px-2.5 text-[11px] text-muted">
+			<div className="flex h-7 items-center justify-between border-b border-line/80 bg-sidebar/70 px-2.5 text-meta text-muted">
 				<span className="mono">{lang || "text"}</span>
 				<button
 					type="button"
@@ -949,11 +949,11 @@ const StreamingPlainFenceBlock = memo(function StreamingPlainFenceBlock({ raw }:
 					title={copied ? "Copied" : "Copy code"}
 					data-code-copy=""
 					className={cx(
-						"inline-flex size-5 cursor-pointer items-center justify-center rounded-[4px] transition-colors hover:bg-hover",
+						"inline-flex size-5 cursor-pointer items-center justify-center rounded-xs transition-colors hover:bg-hover",
 						copied ? "text-green" : "text-subtle hover:text-ink",
 					)}
 				>
-					<Icon name={copied ? "check" : "copy"} size={12} />
+					<Icon name={copied ? "check" : "copy"} size={14} />
 				</button>
 			</div>
 			<pre className="code-block !rounded-none !border-0" style={{ maxHeight: "28rem" }} data-language={lang}>

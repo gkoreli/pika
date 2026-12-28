@@ -44,6 +44,7 @@ export type ActionId =
 	| "search.files"
 	| "search.replace"
 	| "chat.addSelection"
+	| "doc.comment"
 	| "diff.next"
 	| "diff.previous"
 	| "rail.filter"
@@ -52,7 +53,7 @@ export type ActionId =
 	| "rail.remove";
 
 /** Switch between Workspace v2's five Emacs-inspired Major Modes (and summon the Magnetic Arc Fan switcher). */
-export type ModeActionId = "mode.switcher" | "mode.agent" | "mode.code" | "mode.writing" | "mode.browser" | "mode.desktop";
+export type ModeActionId = "mode.switcher" | "mode.agent" | "mode.code" | "mode.writing" | "mode.browser" | "mode.desktop" | "mode.documents";
 
 /** "Go to tab N" in the focused group; tab 9 is the last tab, as in browsers. */
 export type TabNumberId = "tab.1" | "tab.2" | "tab.3" | "tab.4" | "tab.5" | "tab.6" | "tab.7" | "tab.8" | "tab.9";
@@ -81,6 +82,8 @@ export const ACTIONS: readonly ActionSpec[] = [
 	{ id: "search.files", label: "Search in files", group: "Files", mac: ["Cmd+Shift+F"], other: ["Ctrl+Shift+S"], terminal: true, text: true },
 	{ id: "search.replace", label: "Replace in files", group: "Files", mac: ["Cmd+Shift+H"], other: ["Ctrl+Shift+H"], terminal: true, text: true },
 	{ id: "chat.addSelection", label: "Add selected code or file to chat", group: "Files", mac: ["Cmd+Alt+L"], other: ["Ctrl+Shift+A"], terminal: true, text: true },
+	// Ctrl+Alt+M would be AltGr+M, which types a letter on several layouts.
+	{ id: "doc.comment", label: "Comment on the selection in a document", group: "Files", mac: ["Cmd+Alt+M"], other: ["Ctrl+Shift+Alt+C"], terminal: false, text: true },
 	// Workspace v2 Major Modes and Minor Mode overlays:
 	// - Cmd+1..5 / Ctrl+1..5 are browser tab keys (RESERVED), Cmd+Alt+1..3 / Ctrl+Shift+1..3 focus panes,
 	//   Cmd+Ctrl+1..9 / Ctrl+Shift+Alt+1..9 jump tabs, and Cmd+Shift+3..5 are macOS screenshot chords.
@@ -95,6 +98,7 @@ export const ACTIONS: readonly ActionSpec[] = [
 	{ id: "mode.writing", label: "Switch to Writing mode", group: "General", mac: ["Cmd+Alt+Shift+3"], other: ["Ctrl+Shift+F3"], terminal: true, text: true },
 	{ id: "mode.browser", label: "Switch to Browser mode", group: "General", mac: ["Cmd+Alt+Shift+4"], other: ["Ctrl+Shift+F4"], terminal: true, text: true },
 	{ id: "mode.desktop", label: "Switch to Desktop mode", group: "General", mac: ["Cmd+Alt+Shift+5"], other: ["Ctrl+Shift+F5"], terminal: true, text: true },
+	{ id: "mode.documents", label: "Open Documents", group: "General", mac: ["Cmd+Alt+Shift+6"], other: ["Ctrl+Shift+F6"], terminal: true, text: true },
 	{ id: "companion.toggle", label: "Show or hide the docked Agent companion", group: "General", mac: ["Cmd+Ctrl+\\"], other: ["Ctrl+Shift+L"], terminal: true, text: true },
 	{ id: "highlights.toggle", label: "Show or hide the Highlights card", group: "General", mac: ["Cmd+Ctrl+H"], other: ["Ctrl+Shift+Alt+H"], terminal: true, text: true },
 	{ id: "rail.filter", label: "Filter the agent list", group: "Agents", mac: ["Cmd+Alt+F"], other: ["Ctrl+Shift+Alt+F"], terminal: true, text: true },

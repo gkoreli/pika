@@ -98,7 +98,7 @@ export function Toggle({
 				className={cn("-mx-1 flex max-w-full items-center gap-1.5 rounded-sm px-1 text-left hover:bg-hover", labelClassName)}
 			>
 				<ChevronRight
-					size={12}
+					size={14}
 					strokeWidth={UI_ICON_STROKE}
 					absoluteStrokeWidth
 					aria-hidden="true"
@@ -130,14 +130,14 @@ export interface Property {
 /** Database properties: icon, muted label, value. */
 export function Properties({ items }: { items: Property[] }) {
 	return (
-		<dl className="my-4 grid grid-cols-[minmax(120px,160px)_1fr] gap-y-0.5 text-[13.5px]">
+		<dl className="my-4 grid grid-cols-[minmax(120px,160px)_1fr] gap-y-1.5 text-ui">
 			{items.map((item) => (
 				<div key={item.label} className="contents">
-					<dt className="flex h-[34px] items-center gap-2 rounded-sm px-1.5 text-muted">
+					<dt className="flex h-7 items-center gap-2 rounded-sm px-1.5 text-muted">
 						<Icon name={item.icon} className="shrink-0" />
 						<span className="truncate">{item.label}</span>
 					</dt>
-					<dd className="flex min-h-[34px] min-w-0 flex-wrap items-center gap-1.5 rounded-sm px-2 hover:bg-hover">{item.value}</dd>
+					<dd className="flex min-h-7 min-w-0 flex-wrap items-center gap-1.5 rounded-sm px-2 hover:bg-hover">{item.value}</dd>
 				</div>
 			))}
 		</dl>
@@ -154,13 +154,13 @@ export function Page({ children, className }: { children: ReactNode; className?:
 
 /** The page's title; `badges` (status pills) follow its last word inline, at the cap height. */
 export function PageTitle({ children, badges }: { children: ReactNode; badges?: ReactNode }) {
-	const title = "font-semibold tracking-[-0.02em]";
-	if (!badges) return <h1 className={cn("text-[24px] leading-[1.2] break-words text-balance", title)}>{children}</h1>;
+	const title = "font-semibold";
+	if (!badges) return <h1 className={cn("text-title break-words text-balance", title)}>{children}</h1>;
 	// No wrap between the title's last word and the badges, so they move to the next line together.
 	return (
-		<div className="text-[24px] leading-[1.2] break-words whitespace-nowrap">
+		<div className="text-title break-words whitespace-nowrap">
 			<h1 className={cn("inline whitespace-normal", title)}>{children}</h1>
-			<span className="ml-3 inline-flex gap-1.5 align-[4px] text-[12px] leading-5" data-title-badges="">
+			<span className="ml-3 inline-flex gap-1.5 align-[4px] text-meta" data-title-badges="">
 				{badges}
 			</span>
 		</div>
@@ -171,8 +171,8 @@ export function EmptyState({ title, visual, children }: { title: string; visual?
 	return (
 		<div className="py-16 text-center" data-state="empty">
 			{visual && <div className="mb-4 flex justify-center">{visual}</div>}
-			<div className="text-[14.5px] font-medium">{title}</div>
-			{children && <div className="mt-1 text-[13.5px] text-muted">{children}</div>}
+			<div className="text-read font-medium">{title}</div>
+			{children && <div className="mt-1 text-ui text-muted">{children}</div>}
 		</div>
 	);
 }
@@ -182,9 +182,9 @@ export function ErrorState({ error, onRetry }: { error: unknown; onRetry?: () =>
 	return (
 		<div className="py-6" data-state="error">
 			<Callout tone="red" title="Something went wrong">
-				<div className="text-[13.5px]">{message}</div>
+				<div className="text-ui">{message}</div>
 				{onRetry && (
-					<Button type="button" variant="outline" size="sm" onClick={onRetry} className="mt-2 h-auto px-2.5 py-0.5 text-[12.5px]">
+					<Button type="button" variant="outline" size="sm" onClick={onRetry} className="mt-2 h-auto px-2.5 py-0.5 text-meta">
 						Try again
 					</Button>
 				)}
@@ -316,7 +316,7 @@ export function ConfirmDialog({
 	const cancelRef = useRef<HTMLButtonElement>(null);
 	return (
 		<Dialog title={title} onCancel={onCancel} locked={locked} label={label} initialFocus={cancelRef}>
-			<div className="mt-2 text-[13.5px] text-muted">{children}</div>
+			<div className="mt-2 text-ui text-muted">{children}</div>
 			<DialogFooter>
 				<Button ref={cancelRef} type="button" variant="outline" size="md" onClick={onCancel} disabled={locked} className="ui-button">
 					Cancel

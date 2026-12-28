@@ -368,10 +368,6 @@ const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 
 export const CLOUD_MCP_MAX_SERVERS = MAX_CLOUD_MCP_SERVERS;
 
-export type CloudLocalBackupVerificationResult =
-	| { verified: true; computedSha256: string; fileSize: number }
-	| { verified: false; reason: string; computedSha256?: string };
-
 /**
  * True when a server response indicates the Cloud conversation has been permanently deleted/purged
  * (`HTTP 410` or `error === "conversation_deleted"`).
@@ -379,6 +375,11 @@ export type CloudLocalBackupVerificationResult =
 export function isCloudConversationDeletedError(cause: unknown): boolean {
 	if (!(cause instanceof ApiError)) return false;
 	return cause.status === 410 || apiErrorCode(cause) === "conversation_deleted";
+}
+
+/** True when Cloud Conversations returns `409 idempotency_key_conflict`, meaning the server already has this `requestId`. */
+export function isCloudIdempotencyConflict(cause: unknown): boolean {
+	return cause instanceof ApiError && cause.status === 409 && apiErrorCode(cause) === "idempotency_key_conflict";
 }
 
 /**
@@ -466,43 +467,6 @@ export async function computeCloudBlobSha256(file: Blob): Promise<{ sha256: stri
 		if (chunk.byteLength === 0) break;
 	}
 	return { sha256: hasher.digestHex(), byteLength: offset };
-}
-
-/**
- * Re-verifies a user-selected local NDJSON backup file by streaming its bytes chunk-by-chunk
- * through incremental SHA-256 (`file.stream()`) and comparing against the conversation's sealed manifest (`sealedSha256`).
- */
-export async function verifyLocalCloudBackupFile(
-	file: Blob,
-	expected: Pick<CloudConversationSummary, "sealedSha256">,
-): Promise<CloudLocalBackupVerificationResult> {
-	const expectedSha = expected.sealedSha256?.trim().toLowerCase() ?? "";
-	if (!SHA256_HEX_RE.test(expectedSha)) {
-		return {
-			verified: false,
-			reason: "Conversation is missing a valid 64-character sealed SHA-256 manifest.",
-		};
-	}
-	let computedSha256: string;
-	let fileSize: number;
-	try {
-		const hashed = await computeCloudBlobSha256(file);
-		computedSha256 = hashed.sha256;
-		fileSize = hashed.byteLength;
-	} catch (cause) {
-		return {
-			verified: false,
-			reason: cause instanceof Error ? cause.message : "Unable to hash local backup file.",
-		};
-	}
-	if (computedSha256 !== expectedSha) {
-		return {
-			verified: false,
-			computedSha256,
-			reason: `Local file SHA-256 (${computedSha256.slice(0, 12)}…) does not match sealed manifest (${expectedSha.slice(0, 12)}…).`,
-		};
-	}
-	return { verified: true, computedSha256, fileSize };
 }
 
 /**

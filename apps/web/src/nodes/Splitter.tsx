@@ -1,6 +1,28 @@
 import { useRef, type KeyboardEvent, type PointerEvent } from "react";
 import { cx } from "../components/ui";
 
+/** The line of a divider in a hit area of 7px or 8px: stronger under the pointer, blue with the focus. */
+export const SPLITTER_LINE =
+	"outline-none before:absolute before:inset-y-0 before:left-[3px] before:w-px before:bg-line hover:before:bg-line-strong focus-visible:before:w-[2px] focus-visible:before:bg-blue-glyph";
+
+/**
+ * The size that a key on a divider asks for, within the limits: an arrow moves the divider its own way (Shift for
+ * bigger steps), Home and End go to the limits. Undefined for a key that is not for the divider.
+ */
+export function splitterKeySize(
+	event: Pick<KeyboardEvent, "key" | "shiftKey">,
+	{ value, min, max, side }: { value: number; min: number; max: number; side: "left" | "right" },
+): number | undefined {
+	const step = (event.shiftKey ? 64 : 16) * (side === "left" ? 1 : -1);
+	let next: number;
+	if (event.key === "ArrowRight") next = value + step;
+	else if (event.key === "ArrowLeft") next = value - step;
+	else if (event.key === "Home") next = min;
+	else if (event.key === "End") next = max;
+	else return undefined;
+	return Math.round(Math.min(max, Math.max(min, next)));
+}
+
 /**
  * A vertical divider between two panes that resizes the pane on one side: drag it, or focus it and use the arrow
  * keys (Shift for bigger steps). `side` says which pane it sizes, so dragging towards that pane shrinks it.
@@ -51,17 +73,10 @@ export function Splitter({
 		if (state) onCommit(state.last);
 	};
 	const key = (event: KeyboardEvent<HTMLDivElement>) => {
-		const step = event.shiftKey ? 64 : 16;
-		const grow = side === "left" ? "ArrowRight" : "ArrowLeft";
-		const shrink = side === "left" ? "ArrowLeft" : "ArrowRight";
-		let next: number | undefined;
-		if (event.key === grow) next = value + step;
-		else if (event.key === shrink) next = value - step;
-		else if (event.key === "Home") next = min;
-		else if (event.key === "End") next = max;
+		const next = splitterKeySize(event, { value, min, max, side });
 		if (next === undefined) return;
 		event.preventDefault();
-		onCommit(clamp(next));
+		onCommit(next);
 	};
 
 	return (
@@ -80,10 +95,10 @@ export function Splitter({
 			onKeyDown={key}
 			className={cx(
 				// A 1px rule with a wider hit area over it.
-				"relative z-10 -mx-[3px] w-[7px] shrink-0 cursor-col-resize touch-none outline-none",
+				"relative z-10 -mx-[3px] w-[7px] shrink-0 cursor-col-resize touch-none",
 				subtle
-					? "before:absolute before:inset-y-3 before:left-[3px] before:w-px before:bg-transparent before:transition-colors hover:before:bg-line-strong focus-visible:before:w-[2px] focus-visible:before:bg-accent"
-					: "before:absolute before:inset-y-0 before:left-[3px] before:w-px before:bg-line hover:before:bg-line-strong focus-visible:before:w-[2px] focus-visible:before:bg-accent",
+					? "outline-none before:absolute before:inset-y-3 before:left-[3px] before:w-px before:bg-transparent before:transition-colors hover:before:bg-line-strong focus-visible:before:w-[2px] focus-visible:before:bg-blue-glyph"
+					: SPLITTER_LINE,
 			)}
 			data-splitter={name}
 		/>

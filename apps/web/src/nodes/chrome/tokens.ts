@@ -1,7 +1,7 @@
 import type { Theme } from "../../lib/theme";
 
 /**
- * Workspace display name (`docs/specs/DESIGN.workspace.md`). Its scoped chrome rules live in `workspace.css` under
+ * Workspace display name (`docs/specs/DESIGN_SYSTEM.md`). Its scoped chrome rules live in `workspace.css` under
  * `[data-workspace]`, sharing the unified palette tokens in `styles.css`.
  */
 export const WORKSPACE = "Workspace";
@@ -14,9 +14,12 @@ export const WORKSPACE_ROOT = { "data-workspace": "" } as const;
  * what a canvas or a Monaco theme needs is here; the page reads CSS variables.
  */
 export const WORKSPACE_TOKENS = {
-	light: { ground: "#ffffff", chrome: "#eeeeec", line: "#e6e5e1", ink: "#111110", ink2: "#575753", accent: "#111110" },
-	dark: { ground: "#111110", chrome: "#0b0b0a", line: "#262624", ink: "#f2f2ee", ink2: "#9a9a94", accent: "#fafafa" },
+	light: { ground: "#ffffff", chrome: "#f5f5f2", line: "#eae9e4", ink: "#181816", subtle: "#67645e", accent: "#111110", focus: "#2563eb" },
+	dark: { ground: "#181816", chrome: "#121211", line: "#272724", ink: "#eeeeea", subtle: "#9d9b94", accent: "#fafafa", focus: "#60a5fa" },
 } as const satisfies Record<Theme, Record<string, string>>;
+
+/** The ground of selected text as a literal: `--selection` of `styles.css` over the page. */
+export const selectionGround = (theme: Theme): string => blend(WORKSPACE_TOKENS[theme].focus, WORKSPACE_TOKENS[theme].ground, theme === "dark" ? 0.22 : 0.14);
 
 /** `hex` over `base` at `alpha`, as `#rrggbb`: the terminal's search decorations accept no transparency. */
 export function blend(hex: string, base: string, alpha: number): string {

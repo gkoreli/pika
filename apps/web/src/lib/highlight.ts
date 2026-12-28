@@ -1,4 +1,5 @@
 // highlight.js core and a few grammars, loaded on first use in a separate chunk.
+import { late } from "./late";
 
 export interface HighlightOptions {
 	/** Whether to read/write `highlightCache`. Pass `false` while streaming so transient prefixes never pollute the LRU. */
@@ -136,9 +137,11 @@ export function clearHighlightCache(): void {
 	totalHighlightCacheBytes = 0;
 }
 
+const languages = late(() => import("./highlight-languages"));
+
 export function loadHighlighter(): Promise<Highlighter> {
 	if (!loader) {
-		const pending: Promise<Highlighter> = import("./highlight-languages")
+		const pending: Promise<Highlighter> = languages()
 			.then(({ default: hljs }) => {
 				const rawHighlight = (code: string, language: string): string | null => {
 					const lang = normalizeLanguage(language);

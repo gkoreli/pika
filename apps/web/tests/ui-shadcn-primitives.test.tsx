@@ -180,7 +180,7 @@ describe("ui-shadcn primitives", () => {
 				const trigger = screen.getByRole("combobox", { name: "Trigger type" });
 				expect(trigger.id).toBe("trigger-select");
 				expect(trigger.hasAttribute("data-automation-trigger")).toBe(true);
-				expect(trigger.className).toContain("h-8");
+				expect(trigger.className).toContain("h-7");
 				expect(trigger.textContent).toContain("Choose trigger…");
 
 				fireEvent.click(trigger);

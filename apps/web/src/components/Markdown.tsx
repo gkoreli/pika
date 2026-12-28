@@ -74,7 +74,7 @@ function InlineCodeChip({ children }: { children: ReactNode }) {
 					});
 				}}
 			>
-				<FileTypeIcon path={parsed.path} size={13} />
+				<FileTypeIcon path={parsed.path} size={14} />
 				<span>{children}</span>
 			</button>
 		);
@@ -87,7 +87,7 @@ function InlineCodeChip({ children }: { children: ReactNode }) {
 			{...(parsed.line !== undefined ? { "data-file-line": String(parsed.line) } : {})}
 			{...(parsed.endLine !== undefined ? { "data-file-end-line": String(parsed.endLine) } : {})}
 		>
-			<FileTypeIcon path={parsed.path} size={13} />
+			<FileTypeIcon path={parsed.path} size={14} />
 			<span>{children}</span>
 		</code>
 	);
@@ -131,7 +131,7 @@ function MarkdownFileLink({ parsed, children }: { parsed: ParsedFileLink; childr
 }
 
 const MENTION_CHIP_CLASS =
-	"rounded-sm border border-line bg-soft px-1 py-px font-mono text-[12px] font-medium text-ink";
+	"rounded-sm border border-line bg-soft px-1 py-px font-mono text-meta font-medium text-ink";
 
 const SKIP_TAGS = new Set(["a", "code", "pre", "script", "style"]);
 
@@ -255,7 +255,7 @@ function createMarkdownComponents(streaming: boolean): Components {
 			}
 			if (href?.startsWith(STREAMING_LINK_SCHEME)) {
 				return (
-					<span className="text-blue/80 underline decoration-blue/30 underline-offset-[3px]" data-streaming-link="">
+					<span className="underline decoration-muted underline-offset-[3px]" data-streaming-link="">
 						{children}
 					</span>
 				);
@@ -270,8 +270,8 @@ function createMarkdownComponents(streaming: boolean): Components {
 		},
 		table: ({ children }) =>
 			streaming ? (
-				<div className="overflow-hidden rounded-[6px] border border-line bg-page" data-markdown-table="">
-					<div className="max-w-full overflow-x-auto">
+				<div className="overflow-hidden rounded-sm border border-line bg-page" data-markdown-table="">
+					<div className="max-w-full overflow-x-auto" data-markdown-table-scroll="">
 						<table className="!my-0 !w-full">{children}</table>
 					</div>
 				</div>
@@ -301,7 +301,7 @@ function createMarkdownComponents(streaming: boolean): Components {
 						target="_blank"
 						rel="noopener noreferrer"
 						data-blocked-external-image=""
-						className="inline-flex max-w-full items-center rounded-sm border border-line bg-soft px-1.5 py-0.5 text-[12.5px] text-muted underline decoration-ink/30 underline-offset-[3px] hover:text-ink hover:decoration-ink"
+						className="inline-flex max-w-full items-center rounded-sm border border-line bg-soft px-1.5 py-0.5 text-meta text-muted underline decoration-ink/30 underline-offset-[3px] hover:text-ink hover:decoration-ink"
 					>
 						[External image: {label}]
 					</a>
@@ -312,7 +312,7 @@ function createMarkdownComponents(streaming: boolean): Components {
 				<span
 					title={title}
 					data-blocked-image=""
-					className="inline-flex max-w-full items-center rounded-sm border border-line bg-soft px-1.5 py-0.5 text-[12.5px] text-muted"
+					className="inline-flex max-w-full items-center rounded-sm border border-line bg-soft px-1.5 py-0.5 text-meta text-muted"
 				>
 					{label ? `[Blocked image: ${label}]` : "[Blocked image]"}
 				</span>

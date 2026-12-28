@@ -46,14 +46,18 @@ const UNITS: [Intl.RelativeTimeFormatUnit, number][] = [
 	["minute", 60],
 ];
 
+// Made once: making one takes far longer than using it.
+const RELATIVE = new Intl.RelativeTimeFormat("en", { numeric: "auto" });
+const DATE_TIME = new Intl.DateTimeFormat("en-US", { year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+const TIME = new Intl.DateTimeFormat("en-US", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+
 export function formatRelative(iso: string | null | undefined, now: number = Date.now()): string {
 	if (!iso) return "—";
 	const time = Date.parse(iso);
 	if (Number.isNaN(time)) return "—";
 	const seconds = Math.round((time - now) / 1000);
-	const rtf = new Intl.RelativeTimeFormat("en", { numeric: "auto" });
 	for (const [unit, size] of UNITS) {
-		if (Math.abs(seconds) >= size) return rtf.format(Math.round(seconds / size), unit);
+		if (Math.abs(seconds) >= size) return RELATIVE.format(Math.round(seconds / size), unit);
 	}
 	return "just now";
 }
@@ -62,20 +66,14 @@ export function formatDateTime(iso: string | number | null | undefined): string 
 	if (iso === null || iso === undefined) return "—";
 	const date = new Date(iso);
 	if (Number.isNaN(date.getTime())) return "—";
-	return date.toLocaleString("en-US", {
-		year: "numeric",
-		month: "short",
-		day: "numeric",
-		hour: "2-digit",
-		minute: "2-digit",
-	});
+	return DATE_TIME.format(date);
 }
 
 export function formatTime(iso: string | number | null | undefined): string {
 	if (iso === null || iso === undefined) return "";
 	const date = new Date(iso);
 	if (Number.isNaN(date.getTime())) return "";
-	return date.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+	return TIME.format(date);
 }
 
 /** A wait as "N seconds" under a minute, otherwise "N minutes" rounded up. */

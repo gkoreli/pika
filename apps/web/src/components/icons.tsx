@@ -81,8 +81,16 @@ import type { SVGProps } from "react";
 
 export type IconProps = SVGProps<SVGSVGElement> & { size?: number; strokeWidth?: number };
 
-/** Default optical CSS stroke width for all Lucide UI icons (absolute across 11–20px sizes). */
-export const UI_ICON_STROKE = 1.55;
+/** The stroke of every icon, for call sites that do not use `uiIcon` yet. */
+export const UI_ICON_STROKE = 1.5;
+
+/** The two icon sizes: 16 px for navigation rows and buttons of a bar; 14 px beside text, in a chip, and for states. */
+export type UiIconSize = 14 | 16;
+
+/** Props of a Lucide icon at one of the two sizes, with one stroke that falls on whole pixels at 2x. */
+export function uiIcon(size: UiIconSize = 16) {
+	return { size, strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true, "aria-hidden": true } as const;
+}
 
 function fromLucide(Glyph: LucideIcon, defaults?: { fill?: string; strokeWidth?: number }) {
 	return function WrappedLucideIcon({ size = 16, strokeWidth = defaults?.strokeWidth ?? UI_ICON_STROKE, ...props }: IconProps) {

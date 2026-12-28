@@ -17,6 +17,7 @@ import { ArrowDown, ArrowUp, ArrowUpDown } from "lucide-react";
 import { Children, isValidElement, type ReactElement, type ReactNode, useDeferredValue, useMemo, useRef, useState } from "react";
 import { useCopyFeedback } from "../lib/clipboard";
 import { formatCount } from "../lib/format";
+import { PlainInput } from "./PlainField";
 import { Icon, UI_ICON_STROKE } from "./icons";
 import { cx } from "./ui";
 
@@ -322,19 +323,19 @@ function InteractiveMarkdownTableView({ parsed }: { parsed: ParsedTable }) {
 
 	return (
 		<div
-			className="group/mdtable relative overflow-hidden rounded-[6px] border border-line bg-page"
+			className="group/mdtable relative overflow-hidden rounded-sm border border-line bg-page"
 			data-markdown-table=""
 			data-markdown-table-interactive="true"
 			data-markdown-table-virtualized={shouldVirtualize ? "true" : undefined}
 		>
 			{filterOpen && (
 				<div
-					className="flex min-h-[34px] items-center justify-between gap-2 border-b border-line bg-sidebar/45 px-3.5 py-1.5"
+					className="flex min-h-7 items-center justify-between gap-2 border-b border-line bg-sidebar/45 px-3.5 py-1.5"
 					data-md-table-filter-bar=""
 				>
 					<div className="flex min-w-0 flex-1 items-center gap-2">
-						<Icon name="search" size={12} className="shrink-0 text-subtle" />
-						<input
+						<Icon name="search" size={14} className="shrink-0 text-subtle" />
+						<PlainInput
 							ref={filterInputRef}
 							type="text"
 							value={query}
@@ -349,10 +350,10 @@ function InteractiveMarkdownTableView({ parsed }: { parsed: ParsedTable }) {
 							placeholder={`Filter ${formatCount(parsed.rows.length)} rows…`}
 							aria-label="Filter table rows"
 							data-md-table-filter-input=""
-							className="min-w-0 flex-1 bg-transparent font-sans text-[12px] text-ink outline-none placeholder:text-subtle"
+							className="min-w-0 flex-1 bg-transparent font-sans text-meta text-ink outline-none placeholder:text-subtle"
 						/>
 						{hasActiveFilter && (
-							<span className="shrink-0 font-mono text-[11px] text-muted tnum" data-md-table-filter-count="">
+							<span className="shrink-0 font-mono text-meta text-muted tnum" data-md-table-filter-count="">
 								{formatCount(tableRows.length)}/{formatCount(parsed.rows.length)}
 							</span>
 						)}
@@ -362,7 +363,7 @@ function InteractiveMarkdownTableView({ parsed }: { parsed: ParsedTable }) {
 							<button
 								type="button"
 								onClick={() => table.resetSorting()}
-								className="inline-flex h-5 cursor-pointer items-center rounded-[4px] px-1.5 font-sans text-[11px] text-subtle transition-colors hover:bg-hover hover:text-ink"
+								className="inline-flex h-5 cursor-pointer items-center rounded-xs px-1.5 font-sans text-meta text-subtle transition-colors hover:bg-hover hover:text-ink"
 							>
 								Reset
 							</button>
@@ -374,11 +375,11 @@ function InteractiveMarkdownTableView({ parsed }: { parsed: ParsedTable }) {
 							aria-label="Copy CSV"
 							data-md-table-copy-csv=""
 							className={cx(
-								"inline-flex h-5 cursor-pointer items-center gap-1 rounded-[4px] px-1.5 font-mono text-[11px] transition-colors hover:bg-hover",
+								"inline-flex h-5 cursor-pointer items-center gap-1 rounded-xs px-1.5 font-mono text-meta transition-colors hover:bg-hover",
 								copiedCsv ? "text-green" : "text-subtle hover:text-ink",
 							)}
 						>
-							<Icon name={copiedCsv ? "check" : "copy"} size={11} />
+							<Icon name={copiedCsv ? "check" : "copy"} size={14} />
 							<span>CSV</span>
 						</button>
 						<button
@@ -388,11 +389,11 @@ function InteractiveMarkdownTableView({ parsed }: { parsed: ParsedTable }) {
 							aria-label="Copy Markdown"
 							data-md-table-copy-md=""
 							className={cx(
-								"inline-flex h-5 cursor-pointer items-center gap-1 rounded-[4px] px-1.5 font-mono text-[11px] transition-colors hover:bg-hover",
+								"inline-flex h-5 cursor-pointer items-center gap-1 rounded-xs px-1.5 font-mono text-meta transition-colors hover:bg-hover",
 								copiedMd ? "text-green" : "text-subtle hover:text-ink",
 							)}
 						>
-							<Icon name={copiedMd ? "check" : "copy"} size={11} />
+							<Icon name={copiedMd ? "check" : "copy"} size={14} />
 							<span>MD</span>
 						</button>
 						<button
@@ -404,9 +405,9 @@ function InteractiveMarkdownTableView({ parsed }: { parsed: ParsedTable }) {
 							aria-label="Close table filter"
 							title="Close filter (Esc)"
 							data-md-table-filter-toggle=""
-							className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-[4px] text-subtle transition-colors hover:bg-hover hover:text-ink"
+							className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-xs text-subtle transition-colors hover:bg-hover hover:text-ink"
 						>
-							<Icon name="close" size={11} />
+							<Icon name="close" size={14} />
 						</button>
 					</div>
 				</div>
@@ -415,7 +416,7 @@ function InteractiveMarkdownTableView({ parsed }: { parsed: ParsedTable }) {
 			{!filterOpen && (
 				<div
 					className={cx(
-						"absolute top-[7px] right-1.5 z-10 inline-flex items-center gap-0.5 rounded-[6px] border border-line bg-page/95 p-0.5 backdrop-blur-xs transition-opacity duration-150",
+						"absolute top-[7px] right-1.5 z-10 inline-flex items-center gap-0.5 rounded-sm border border-line bg-page p-0.5 transition-opacity duration-150",
 						keepToolbarVisible
 							? "opacity-100"
 							: "pointer-events-none opacity-0 group-hover/mdtable:pointer-events-auto group-hover/mdtable:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100",
@@ -426,7 +427,7 @@ function InteractiveMarkdownTableView({ parsed }: { parsed: ParsedTable }) {
 						<button
 							type="button"
 							onClick={() => table.resetSorting()}
-							className="inline-flex h-5 cursor-pointer items-center rounded-[4px] px-1.5 font-sans text-[11px] text-subtle transition-colors hover:bg-hover hover:text-ink"
+							className="inline-flex h-5 cursor-pointer items-center rounded-xs px-1.5 font-sans text-meta text-subtle transition-colors hover:bg-hover hover:text-ink"
 						>
 							Reset
 						</button>
@@ -438,9 +439,9 @@ function InteractiveMarkdownTableView({ parsed }: { parsed: ParsedTable }) {
 						title="Filter rows"
 						aria-label="Filter rows"
 						data-md-table-filter-toggle=""
-						className="inline-flex size-5 cursor-pointer items-center justify-center rounded-[4px] text-subtle transition-colors hover:bg-hover hover:text-ink"
+						className="inline-flex size-5 cursor-pointer items-center justify-center rounded-xs text-subtle transition-colors hover:bg-hover hover:text-ink"
 					>
-						<Icon name="search" size={11} />
+						<Icon name="search" size={14} />
 					</button>
 					<button
 						type="button"
@@ -449,11 +450,11 @@ function InteractiveMarkdownTableView({ parsed }: { parsed: ParsedTable }) {
 						aria-label="Copy CSV"
 						data-md-table-copy-csv=""
 						className={cx(
-							"inline-flex h-5 cursor-pointer items-center gap-1 rounded-[4px] px-1.5 font-mono text-[11px] transition-colors hover:bg-hover",
+							"inline-flex h-5 cursor-pointer items-center gap-1 rounded-xs px-1.5 font-mono text-meta transition-colors hover:bg-hover",
 							copiedCsv ? "text-green" : "text-subtle hover:text-ink",
 						)}
 					>
-						<Icon name={copiedCsv ? "check" : "copy"} size={11} />
+						<Icon name={copiedCsv ? "check" : "copy"} size={14} />
 						<span>CSV</span>
 					</button>
 					<button
@@ -463,17 +464,17 @@ function InteractiveMarkdownTableView({ parsed }: { parsed: ParsedTable }) {
 						aria-label="Copy Markdown"
 						data-md-table-copy-md=""
 						className={cx(
-							"inline-flex h-5 cursor-pointer items-center gap-1 rounded-[4px] px-1.5 font-mono text-[11px] transition-colors hover:bg-hover",
+							"inline-flex h-5 cursor-pointer items-center gap-1 rounded-xs px-1.5 font-mono text-meta transition-colors hover:bg-hover",
 							copiedMd ? "text-green" : "text-subtle hover:text-ink",
 						)}
 					>
-						<Icon name={copiedMd ? "check" : "copy"} size={11} />
+						<Icon name={copiedMd ? "check" : "copy"} size={14} />
 						<span>MD</span>
 					</button>
 				</div>
 			)}
 
-			<div ref={setScrollContainer} className={cx("max-w-full overflow-x-auto", shouldVirtualize && "max-h-[32rem] overflow-y-auto")}>
+			<div ref={setScrollContainer} data-markdown-table-scroll="" className={cx("max-w-full overflow-x-auto", shouldVirtualize && "max-h-[32rem] overflow-y-auto")}>
 				<table className="!my-0 !w-full">
 					<thead className={shouldVirtualize ? "sticky top-0 z-[1]" : undefined}>
 						{table.getHeaderGroups().map((headerGroup) => (
@@ -495,7 +496,7 @@ function InteractiveMarkdownTableView({ parsed }: { parsed: ParsedTable }) {
 												onClick={header.column.getToggleSortingHandler()}
 												data-md-table-sort={String(colIdx)}
 												className={cx(
-													"group/th flex w-full cursor-pointer items-center gap-1.5 px-[14px] py-[10px] text-left font-semibold text-ink transition-colors hover:bg-hover/40",
+													"group/th flex w-full cursor-pointer items-center gap-1.5 px-(--prose-cell-x,14px) py-(--prose-cell-y,10px) text-left font-semibold text-ink transition-colors hover:bg-hover/40",
 													align === "right" && "justify-end",
 													align === "center" && "justify-center",
 												)}
@@ -505,7 +506,7 @@ function InteractiveMarkdownTableView({ parsed }: { parsed: ParsedTable }) {
 												</span>
 												{activeSort === "asc" ? (
 													<ArrowUp
-														size={11}
+														size={14}
 														strokeWidth={UI_ICON_STROKE}
 														absoluteStrokeWidth
 														className="shrink-0 text-ink"
@@ -513,7 +514,7 @@ function InteractiveMarkdownTableView({ parsed }: { parsed: ParsedTable }) {
 													/>
 												) : activeSort === "desc" ? (
 													<ArrowDown
-														size={11}
+														size={14}
 														strokeWidth={UI_ICON_STROKE}
 														absoluteStrokeWidth
 														className="shrink-0 text-ink"
@@ -521,7 +522,7 @@ function InteractiveMarkdownTableView({ parsed }: { parsed: ParsedTable }) {
 													/>
 												) : (
 													<ArrowUpDown
-														size={11}
+														size={14}
 														strokeWidth={UI_ICON_STROKE}
 														absoluteStrokeWidth
 														className="shrink-0 text-subtle opacity-0 transition-opacity group-hover/th:opacity-55"
@@ -538,7 +539,7 @@ function InteractiveMarkdownTableView({ parsed }: { parsed: ParsedTable }) {
 					<tbody>
 						{tableRows.length === 0 ? (
 							<tr>
-								<td colSpan={parsed.headers.length} className="!py-3 text-[12px] italic text-subtle">
+								<td colSpan={parsed.headers.length} className="!py-3 text-meta italic text-subtle">
 									No rows match “{query.trim()}”.
 								</td>
 							</tr>
@@ -579,8 +580,8 @@ export function InteractiveMarkdownTable({ children }: { children: ReactNode }) 
 
 	if (!parsed || parsed.rows.length < 2) {
 		return (
-			<div className="overflow-hidden rounded-[6px] border border-line bg-page" data-markdown-table="">
-				<div className="max-w-full overflow-x-auto">
+			<div className="overflow-hidden rounded-sm border border-line bg-page" data-markdown-table="">
+				<div className="max-w-full overflow-x-auto" data-markdown-table-scroll="">
 					<table className="!my-0 !w-full">{children}</table>
 				</div>
 			</div>

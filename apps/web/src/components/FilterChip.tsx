@@ -1,6 +1,6 @@
 import { Check, ChevronDown } from "lucide-react";
 import { type ButtonHTMLAttributes, type ReactNode, useState } from "react";
-import { Icon, type IconName, UI_ICON_STROKE } from "./icons";
+import { Icon, type IconName, UI_ICON_STROKE, uiIcon } from "./icons";
 import { cx } from "./ui";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "./ui-shadcn/dropdown-menu";
 
@@ -33,7 +33,7 @@ export function FilterChip({
 				<DropdownMenuTrigger
 					title={value && glyph ? `${label}: ${value}` : undefined}
 					className={cx(
-						"flex h-7 items-center gap-1.5 rounded-sm border px-2.5 text-[13px] transition-colors duration-150",
+						"flex h-7 items-center gap-1.5 rounded-sm border px-2.5 text-ui transition-colors duration-150",
 						value
 							? "border-accent/45 bg-accent-soft text-accent hover:border-accent/65"
 							: "border-line-strong bg-raised text-ink hover:bg-hover",
@@ -55,7 +55,7 @@ export function FilterChip({
 						</span>
 					)}
 					<ChevronDown
-						size={11}
+						size={14}
 						strokeWidth={UI_ICON_STROKE}
 						absoluteStrokeWidth
 						aria-hidden="true"
@@ -73,7 +73,7 @@ export function FilterChip({
 							event.preventBaseUIHandler();
 						}
 					}}
-					className="max-h-80 min-w-[220px] p-1 text-[13px]"
+					className="max-h-80 min-w-[220px] p-1 text-ui"
 				>
 					{children(() => setOpen(false))}
 				</DropdownMenuContent>
@@ -105,13 +105,13 @@ export function MenuOption({ selected, onSelect, children }: { selected?: boolea
 			role="menuitemradio"
 			aria-checked={selected ?? false}
 			onClick={onSelect}
-			className={cx("h-7 px-2 text-[13px]", selected && "font-medium")}
+			className={cx("h-7 px-2 text-ui", selected && "font-medium")}
 		>
 			<span className="flex w-3.5 shrink-0 items-center justify-center text-accent" aria-hidden="true">
 				{selected ? (
 					<>
 						<span className="sr-only">✓</span>
-						<Check size={12} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" />
+						<Check {...uiIcon(14)} />
 					</>
 				) : null}
 			</span>
@@ -141,16 +141,16 @@ export function MenuCheck({
 			onClick={onToggle}
 			nativeButton
 			render={<button type="button" {...rest} />}
-			className={cx("h-8 gap-2.5 px-2 text-[13px]", className)}
+			className={cx("h-7 gap-2.5 px-2 text-ui", className)}
 		>
 			<span
 				aria-hidden="true"
 				className={cx(
-					"flex size-3.5 shrink-0 items-center justify-center rounded-[3px] border transition-colors duration-150",
+					"flex size-4 shrink-0 items-center justify-center rounded-xs border transition-colors duration-150",
 					checked ? "border-accent bg-accent text-on-accent" : "border-line-strong bg-raised",
 				)}
 			>
-				{checked && <Icon name="check" size={10} />}
+				{checked && <Icon name="check" size={14} />}
 			</span>
 			{children}
 		</DropdownMenuItem>

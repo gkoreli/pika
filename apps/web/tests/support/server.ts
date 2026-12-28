@@ -597,7 +597,7 @@ export function createFakeServer({
 			if (parts.length === 2 && method === "PATCH") {
 				const node = state.nodes.find((item) => item.id === parts[1]);
 				if (!node) return json(404, { error: "not_found" });
-				const request = (body ?? {}) as { name?: unknown; readAccess?: unknown };
+				const request = (body ?? {}) as { name?: unknown; readAccess?: unknown; documentAccess?: unknown };
 				if ("name" in request) {
 					if (typeof request.name !== "string" || !validName(request.name)) return json(400, { error: "invalid_name" });
 					node.name = request.name.trim();
@@ -606,7 +606,11 @@ export function createFakeServer({
 					if (typeof request.readAccess !== "boolean") return json(400, { error: "invalid_body" });
 					node.readAccess = request.readAccess;
 				}
-				return json(200, { id: node.id, name: node.name, readAccess: node.readAccess });
+				if ("documentAccess" in request) {
+					if (typeof request.documentAccess !== "boolean") return json(400, { error: "invalid_body" });
+					node.documentAccess = request.documentAccess;
+				}
+				return json(200, { id: node.id, name: node.name, readAccess: node.readAccess, documentAccess: node.documentAccess });
 			}
 			if (parts.length === 2 && method === "DELETE") {
 				const idx = state.nodes.findIndex((item) => item.id === parts[1]);

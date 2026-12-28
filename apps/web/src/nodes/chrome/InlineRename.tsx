@@ -1,12 +1,27 @@
 import { useEffect, useRef, useState } from "react";
 import { cn } from "../../components/ui-shadcn/utils";
+import { PlainInput } from "../../components/PlainField";
 
 /**
  * A name edited in place: Enter or leaving the field saves (blank text clears the name), Escape gives up. The field
  * stops the rail's own keys while it has focus.
  */
-export function InlineRename({ initial, label, onCommit, onCancel, className }: { initial: string; label: string; onCommit: (name: string | null) => void; onCancel: () => void; className?: string }) {
+export function InlineRename({
+	initial,
+	label,
+	onCommit,
+	onCancel,
+	className,
+}: {
+	initial: string;
+	label: string;
+	onCommit: (name: string | null) => void;
+	onCancel: () => void;
+	className?: string;
+}) {
 	const [value, setValue] = useState(initial);
+	/** Somebody else may rename it meanwhile: a name left as it was found is no new name. */
+	const [began] = useState(initial);
 	const field = useRef<HTMLInputElement>(null);
 	const done = useRef(false);
 	useEffect(() => {
@@ -18,13 +33,13 @@ export function InlineRename({ initial, label, onCommit, onCancel, className }: 
 		done.current = true;
 		if (!commit) return onCancel();
 		const trimmed = value.trim();
-		if (trimmed === initial.trim()) return onCancel();
+		if (trimmed === began.trim()) return onCancel();
 		onCommit(trimmed || null);
 	};
 	return (
-		<input
+		<PlainInput
 			ref={field}
-			className={cn("h-6 min-w-0 flex-1 rounded-[2px] border border-accent bg-page px-1 text-[13px] text-ink outline-none", className)}
+			className={cn("h-6 min-w-0 flex-1 rounded-xs border border-blue-glyph bg-page px-1 text-ui text-ink outline-none", className)}
 			value={value}
 			aria-label={label}
 			maxLength={120}

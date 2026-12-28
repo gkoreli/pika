@@ -1,3 +1,4 @@
+import type { UseQueryResult } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 
 /** How long buttons stay disabled after a polled list changes, so a click aimed before the items moved can't land on another. */
@@ -45,4 +46,20 @@ export function useMediaQuery(query: string): boolean {
 		return () => media.removeEventListener?.("change", update);
 	}, [query]);
 	return matches;
+}
+
+/**
+ * Why the last request of a query failed, known at the first failure and until the next answer. The query itself forgets it
+ * while it asks again without data, and what is shown because of it would flicker.
+ */
+export function useFailure({
+	failureReason,
+	error,
+	isSuccess,
+	isPlaceholderData,
+}: Pick<UseQueryResult, "failureReason" | "error" | "isSuccess" | "isPlaceholderData">): Error | null {
+	const [last, setLast] = useState<Error | null>(null);
+	const failure = failureReason ?? error ?? (isSuccess && !isPlaceholderData ? null : last);
+	if (failure !== last) setLast(failure);
+	return failure;
 }

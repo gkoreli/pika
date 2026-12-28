@@ -1,10 +1,11 @@
 // Relay on the web: availability, the shared queries, and labels for sessions and messages (docs/RELAY.md).
 import { type QueryClient, useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
 import { useCallback, useEffect } from "react";
-import { ApiError, apiErrorCode, useApi } from "./api";
+import { ApiError, apiErrorCode, type PikaApi, useApi } from "./api";
 import { deviceLabel } from "./devices";
 import { formatDuration } from "./format";
-import { useNow } from "./hooks";
+import { useFailure, useNow } from "./hooks";
+import { readLocal, removeLocal, writeLocal } from "./storage";
 import type { CloudCapability, CloudMode, Health, OnlineSession, RelayRejection, RelaySender, RelayTarget } from "./types";
 
 export type { CloudMode };
@@ -70,9 +71,36 @@ export function hasCloudConversationsFeature(health: Health | undefined): boolea
 	return Boolean(health?.features?.includes("cloud_conversations"));
 }
 
-/** Whether `/api/health` allows entering Workspace (physical nodes OR Cloud Conversations). */
+/** Whether `/api/health` advertises cloud documents. */
+export function hasDocumentsFeature(health: Health | undefined): boolean {
+	return Boolean(health?.features?.includes("documents"));
+}
+
+/** The address of the server that offered documents when it last answered; in the desktop app two can share a base path. */
+const DOCUMENTS_SERVER_KEY = "pika-documents-server";
+
+export function rememberDocuments(api: PikaApi, health: Health): void {
+	if (hasDocumentsFeature(health)) writeLocal(DOCUMENTS_SERVER_KEY, api.url(""));
+	else forgetDocuments();
+}
+
+export const forgetDocuments = (): void => removeLocal(DOCUMENTS_SERVER_KEY);
+
+/**
+ * Whether Documents can be reached, and why health failed. This device keeps documents, so while the server gives no
+ * answer, its last one counts. A refusal is an answer; a 5xx is none.
+ */
+export function useDocumentsReachable(): { documents: boolean; failure: Error | null } {
+	const api = useApi();
+	const health = useHealth();
+	const failure = useFailure(health);
+	const unanswered = failure !== null && !(failure instanceof ApiError && failure.status < 500);
+	return { documents: health.data ? hasDocumentsFeature(health.data) : unanswered && readLocal(DOCUMENTS_SERVER_KEY) === api.url(""), failure };
+}
+
+/** Whether `/api/health` allows entering Workspace (physical nodes, Cloud Conversations, or documents). */
 export function hasWorkspaceFeature(health: Health | undefined): boolean {
-	return hasNodesFeature(health) || hasCloudConversationsFeature(health);
+	return hasNodesFeature(health) || hasCloudConversationsFeature(health) || hasDocumentsFeature(health);
 }
 
 /** Parses additive RFC-010 `cloudCapabilities` from `/api/health`. */

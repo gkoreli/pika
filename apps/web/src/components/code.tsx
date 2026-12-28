@@ -123,7 +123,7 @@ export function CodeBlock({
 
 	return (
 		<div className={cx("overflow-hidden rounded-sm border border-line bg-code", className)} data-code-block="">
-			<div className="flex h-[26px] items-center justify-between border-b border-line/80 bg-sidebar/70 px-2.5 text-[11px] text-muted">
+			<div className="flex h-7 items-center justify-between border-b border-line/80 bg-sidebar/70 px-2.5 text-meta text-muted">
 				<span className="mono">{lang || "text"}</span>
 				<button
 					type="button"
@@ -132,11 +132,11 @@ export function CodeBlock({
 					title={copied ? "Copied" : "Copy code"}
 					data-code-copy=""
 					className={cx(
-						"inline-flex size-5 cursor-pointer items-center justify-center rounded-[4px] transition-colors hover:bg-hover",
+						"inline-flex size-5 cursor-pointer items-center justify-center rounded-xs transition-colors hover:bg-hover",
 						copied ? "text-green" : "text-subtle hover:text-ink",
 					)}
 				>
-					<Icon name={copied ? "check" : "copy"} size={12} />
+					<Icon name={copied ? "check" : "copy"} size={14} />
 				</button>
 			</div>
 			<pre
@@ -162,7 +162,7 @@ export function CodeBlock({
 					<button
 						type="button"
 						data-code-toggle-full=""
-						className="rounded-sm px-1 text-[13px] text-ink underline decoration-ink/30 underline-offset-[3px] hover:decoration-ink"
+						className="rounded-sm px-1 text-ui text-ink underline decoration-ink/30 underline-offset-[3px] hover:decoration-ink"
 						onClick={() => setShowAll((prev) => !prev)}
 					>
 						{showAll ? "Show less" : `Show all ${code.length.toLocaleString("en-US")} characters`}
@@ -186,7 +186,7 @@ export function OutputBlock({ text, className, empty = "(no output)" }: { text: 
 			{tooLong && (
 				<button
 					type="button"
-					className="mt-1 rounded-sm px-1 text-[13px] text-ink underline decoration-ink/30 underline-offset-[3px] hover:decoration-ink"
+					className="mt-1 rounded-sm px-1 text-ui text-ink underline decoration-ink/30 underline-offset-[3px] hover:decoration-ink"
 					onClick={() => setShowAll(!showAll)}
 				>
 					{showAll ? "Show less" : `Show all ${text.length.toLocaleString("en-US")} characters`}

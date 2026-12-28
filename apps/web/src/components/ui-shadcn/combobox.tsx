@@ -6,7 +6,8 @@
  */
 import { Combobox as ComboboxPrimitive } from "@base-ui/react/combobox";
 import { Check } from "lucide-react";
-import { UI_ICON_STROKE } from "../icons";
+import { useTextField } from "../../lib/composition";
+import { uiIcon } from "../icons";
 import { usePortalContainer } from "./portal";
 import { cn } from "./utils";
 
@@ -16,13 +17,14 @@ const ComboboxCollection = ComboboxPrimitive.Collection;
 const useComboboxFilter = ComboboxPrimitive.useFilter;
 
 const COMBOBOX_INPUT =
-	"h-7 w-full min-w-0 rounded-[6px] border border-line-strong bg-raised px-2.5 text-[12px] text-ink outline-none placeholder:text-subtle focus-visible:border-accent disabled:cursor-default disabled:opacity-45 data-disabled:cursor-default data-disabled:opacity-45";
+	"h-7 w-full min-w-0 rounded-sm border border-line-strong bg-raised px-2.5 text-ui text-ink outline-none placeholder:text-subtle focus-visible:border-blue-glyph disabled:cursor-default disabled:opacity-45 data-disabled:cursor-default data-disabled:opacity-45";
 
 function ComboboxInput({ className, ...props }: ComboboxPrimitive.Input.Props) {
 	return (
 		<ComboboxPrimitive.Input
 			data-slot="combobox-input"
 			className={typeof className === "function" ? (state) => cn(COMBOBOX_INPUT, className(state)) : cn(COMBOBOX_INPUT, className)}
+			{...useTextField(props)}
 			{...props}
 		/>
 	);
@@ -41,7 +43,7 @@ function ComboboxTrigger({ className, ...props }: ComboboxPrimitive.Trigger.Prop
 }
 
 const COMBOBOX_POPUP =
-	"surface-popover z-50 max-h-(--available-height) min-w-(--anchor-width) origin-(--transform-origin) overflow-x-hidden overflow-y-auto rounded-[6px] border border-menu-line bg-float p-1 text-[12px] leading-4 text-ink shadow-float outline-none transition-[opacity,scale,translate] duration-(--dur-enter) ease-(--ease-out-expo) data-starting-style:opacity-0 data-starting-style:scale-[var(--scale-pop)] data-[side=top]:data-starting-style:translate-y-1 data-[side=bottom]:data-starting-style:-translate-y-1 data-[side=right]:data-starting-style:-translate-x-1 data-[side=inline-end]:data-starting-style:-translate-x-1 data-[side=left]:data-starting-style:translate-x-1 data-[side=inline-start]:data-starting-style:translate-x-1 data-ending-style:opacity-0 data-ending-style:scale-[0.985] data-ending-style:duration-(--dur-exit) data-ending-style:ease-(--ease-exit) data-instant:duration-0 motion-reduce:transition-none";
+	"surface-popover z-50 max-h-(--available-height) min-w-(--anchor-width) origin-(--transform-origin) overflow-x-hidden overflow-y-auto rounded-md border border-menu-line bg-float p-1 text-ui text-ink shadow-float outline-none transition-[opacity,scale,translate] duration-(--dur-enter) ease-(--ease-out-expo) data-starting-style:opacity-0 data-starting-style:scale-[var(--scale-pop)] data-[side=top]:data-starting-style:translate-y-1 data-[side=bottom]:data-starting-style:-translate-y-1 data-[side=right]:data-starting-style:-translate-x-1 data-[side=inline-end]:data-starting-style:-translate-x-1 data-[side=left]:data-starting-style:translate-x-1 data-[side=inline-start]:data-starting-style:translate-x-1 data-ending-style:opacity-0 data-ending-style:scale-[0.985] data-ending-style:duration-(--dur-exit) data-ending-style:ease-(--ease-exit) data-instant:duration-0 motion-reduce:transition-none";
 
 function ComboboxContent({
 	anchor,
@@ -93,7 +95,7 @@ function ComboboxList({ className, ...props }: ComboboxPrimitive.List.Props) {
 }
 
 const COMBOBOX_ITEM =
-	"group/combobox-item relative flex min-h-[26px] w-full cursor-default items-center gap-2 rounded-[4px] px-2 py-1 text-left text-[12px] text-ink transition-colors duration-(--dur-hover) ease-(--ease-standard) outline-none select-none motion-reduce:transition-none data-highlighted:bg-menu-hi data-disabled:pointer-events-none data-disabled:text-ink/40";
+	"group/combobox-item relative flex min-h-7 w-full cursor-default items-center gap-2 rounded-sm px-2 py-1 text-left text-ui text-ink transition-colors duration-(--dur-hover) ease-(--ease-standard) outline-none select-none motion-reduce:transition-none data-highlighted:bg-menu-hi data-disabled:pointer-events-none data-disabled:text-ink/40";
 
 function ComboboxItem({ className, ...props }: ComboboxPrimitive.Item.Props) {
 	return (
@@ -113,13 +115,13 @@ function ComboboxItemIndicator({ className, children, ...props }: ComboboxPrimit
 			className={typeof className === "function" ? (state) => cn(base, className(state)) : cn(base, className)}
 			{...props}
 		>
-			{children ?? <Check size={13} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" />}
+			{children ?? <Check {...uiIcon(14)} />}
 		</ComboboxPrimitive.ItemIndicator>
 	);
 }
 
 function ComboboxEmpty({ className, ...props }: ComboboxPrimitive.Empty.Props) {
-	const base = "px-2.5 py-3 text-center text-[12px] text-muted empty:p-0";
+	const base = "px-2.5 py-3 text-center text-ui text-muted empty:p-0";
 	return (
 		<ComboboxPrimitive.Empty
 			data-slot="combobox-empty"
@@ -140,7 +142,7 @@ function ComboboxGroup({ className, ...props }: ComboboxPrimitive.Group.Props) {
 }
 
 function ComboboxGroupLabel({ className, ...props }: ComboboxPrimitive.GroupLabel.Props) {
-	const base = "truncate px-2 pt-1.5 pb-1 text-[11px] leading-[14px] font-semibold text-subtle first:pt-1";
+	const base = "truncate px-2 pt-1.5 pb-1 text-meta font-semibold text-subtle first:pt-1";
 	return (
 		<ComboboxPrimitive.GroupLabel
 			data-slot="combobox-group-label"

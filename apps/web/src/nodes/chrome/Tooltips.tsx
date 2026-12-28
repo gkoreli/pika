@@ -7,7 +7,9 @@
  *
  * The bubble is shadcn/ui's tooltip on Base UI (`components/ui-shadcn/tooltip.tsx`), anchored to the control the
  * pointer rests on, which places it below (above at the window's bottom) and inside the window. One tooltip serves
- * every control, so the ~40 controls that carry a tip need no wrapper each.
+ * every control, so the ~40 controls that carry a tip need no wrapper each. Inside `data-tip-side="right"` (the rows of a
+ * sidebar) it stands to the right instead, so that it does not cover the rows below. Each line of a tip is a line of its
+ * own, the first one the name.
  */
 
 import { useEffect, useState } from "react";
@@ -37,20 +39,47 @@ export function WorkspaceTooltips({ root }: { root: HTMLElement | null }) {
 	useEffect(() => {
 		if (!root) return;
 		let timer: ReturnType<typeof setTimeout> | undefined;
+		let observer: MutationObserver | undefined;
 		let current: HTMLElement | undefined;
 		let showing = false;
 		let warmUntil = 0;
+		const stopObserving = () => {
+			observer?.disconnect();
+			observer = undefined;
+		};
 		const hide = () => {
 			clearTimeout(timer);
+			stopObserving();
 			if (showing) warmUntil = Date.now() + WARM_MS;
 			showing = false;
 			current = undefined;
 			setShown(undefined);
 		};
+		const sync = (element: HTMLElement) => {
+			const text = element.dataset.tip;
+			if (!element.isConnected || !text) {
+				hide();
+				return;
+			}
+			const keys = element.dataset.tipKeys || undefined;
+			setShown((prev) => {
+				if (prev && prev.element === element && prev.text === text && prev.keys === keys) return prev;
+				return { text, ...(keys ? { keys } : {}), element };
+			});
+		};
 		const show = (element: HTMLElement) => {
-			if (!element.isConnected || !element.dataset.tip) return;
+			if (!element.isConnected || !element.dataset.tip) {
+				current = undefined;
+				return;
+			}
 			showing = true;
-			setShown({ text: element.dataset.tip, ...(element.dataset.tipKeys ? { keys: element.dataset.tipKeys } : {}), element });
+			sync(element);
+			stopObserving();
+			if (typeof MutationObserver !== "undefined") {
+				observer = new MutationObserver(() => sync(element));
+				observer.observe(element, { attributes: true, attributeFilter: ["data-tip", "data-tip-keys"] });
+				observer.observe(root, { childList: true, subtree: true });
+			}
 		};
 		const over = (event: PointerEvent) => {
 			if (event.pointerType === "touch" || event.buttons !== 0) return;
@@ -78,6 +107,7 @@ export function WorkspaceTooltips({ root }: { root: HTMLElement | null }) {
 		window.addEventListener("blur", hide);
 		return () => {
 			clearTimeout(timer);
+			stopObserving();
 			root.removeEventListener("pointerover", over);
 			root.removeEventListener("pointerout", out);
 			root.removeEventListener("pointerdown", hide, true);
@@ -87,10 +117,24 @@ export function WorkspaceTooltips({ root }: { root: HTMLElement | null }) {
 		};
 	}, [root]);
 	if (!shown) return null;
+	const beside = shown.element.closest<HTMLElement>("[data-tip-side='right']") !== null;
+	const [name, ...facts] = shown.text.split("\n");
 	return (
 		<Tooltip open>
-			<TooltipContent anchor={shown.element} aria-hidden="true" data-tooltip={shown.text}>
-				<span>{shown.text}</span>
+			<TooltipContent
+				anchor={shown.element}
+				{...(beside ? { side: "right" as const, sideOffset: 14, className: "max-w-[260px]" } : {})}
+				aria-hidden="true"
+				data-tooltip={shown.text}
+			>
+				<span className="min-w-0">
+					{name}
+					{facts.map((fact) => (
+						<span key={fact} className="block text-meta opacity-80">
+							{fact}
+						</span>
+					))}
+				</span>
 				{shown.keys && <ShortcutKeys chord={shown.keys} tone="inverted" size="xs" />}
 			</TooltipContent>
 		</Tooltip>

@@ -1,10 +1,11 @@
 /**
- * The fonts the Nodes terminal and editor draw with. The system monospace fonts come first; the bundled Symbols Nerd
+ * The fonts the Nodes terminal and editor draw with. System monospace fonts back up Google Sans Code. The bundled Symbols Nerd
  * Font Mono (`styles.css`, Private Use Area only) fills in the icons pi's footer and other TUIs print, which no
  * system font has. Its `unicode-range` keeps it off every other character, so it never replaces text.
  */
 export const SYMBOLS_FONT = "Symbols Nerd Font Mono";
-const MONO_FONTS = '"Google Sans Code", ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas';
+export const CODE_FONT = "Google Sans Code";
+const MONO_FONTS = `"${CODE_FONT}", ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas`;
 export const MONO_FONT_FAMILY = `${MONO_FONTS}, "${SYMBOLS_FONT}", monospace`;
 
 /** An icon in the symbols font's range (md-source-branch, pi's branch icon): a face loads only for text it covers. */
