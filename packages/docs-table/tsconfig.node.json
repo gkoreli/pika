@@ -1,0 +1,7 @@
+{
+	"extends": "./tsconfig.json",
+	"compilerOptions": {
+		"types": ["node"]
+	},
+	"include": ["tests/engine", "tests/host", "scripts/perf.ts", "scripts/perf-scripts.ts", "scripts/perf-csv.ts"]
+}

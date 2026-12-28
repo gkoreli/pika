@@ -1,0 +1,29 @@
+{
+	"name": "@pika/docs-table",
+	"version": "0.9.1",
+	"private": true,
+	"description": "Table document type: what the values of each column type mean. No DOM required.",
+	"type": "module",
+	"license": "MIT",
+	"exports": {
+		".": "./src/index.ts",
+		"./engine": "./src/engine/index.ts",
+		"./authority": "./src/host/index.ts",
+		"./memory": "./src/memory/index.ts"
+	},
+	"scripts": {
+		"test": "vitest run --maxWorkers=2",
+		"typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.node.json",
+		"perf": "node scripts/perf.ts"
+	},
+	"dependencies": {
+		"@pika/documents": "workspace:*",
+		"yjs": "catalog:"
+	},
+	"devDependencies": {
+		"@pika/docs-text": "workspace:*",
+		"@sqlite.org/sqlite-wasm": "3.55.0-build1",
+		"typescript": "catalog:",
+		"vitest": "catalog:"
+	}
+}
