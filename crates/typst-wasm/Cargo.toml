@@ -1,0 +1,30 @@
+[package]
+name = "typst-wasm"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+publish = false
+description = "The Typst compiler for Pika's document preview: a small C ABI over the official crates, without wasm-bindgen."
+
+# Its own workspace: Typst's dependency tree must not enter the lockfile of the server.
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+comemo = "0.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+typst = "0.15.1"
+typst-ide = "0.15.1"
+typst-layout = "0.15.1"
+typst-pdf = "0.15.1"
+typst-svg = "0.15.1"
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
