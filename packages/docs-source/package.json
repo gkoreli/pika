@@ -1,0 +1,24 @@
+{
+	"name": "@pika/docs-source",
+	"version": "0.9.1",
+	"private": true,
+	"description": "Typst and web page document types: model, anchors, and agent interface. No DOM required.",
+	"type": "module",
+	"license": "MIT",
+	"exports": {
+		".": "./src/index.ts"
+	},
+	"scripts": {
+		"test": "vitest run --maxWorkers=2",
+		"typecheck": "tsc -p tsconfig.json"
+	},
+	"dependencies": {
+		"@pika/documents": "workspace:*",
+		"parse5": "8.1.1",
+		"yjs": "catalog:"
+	},
+	"devDependencies": {
+		"typescript": "catalog:",
+		"vitest": "catalog:"
+	}
+}
