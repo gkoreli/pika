@@ -1,0 +1,29 @@
+/*
+ * Marks that lie on the slide: selection, handles, text selection, marquee, and snap guides. The colours of a slide do
+ * not follow the theme of the app, so the ink accent of the app could vanish on it: in the dark theme it is nearly white,
+ * and slides are often white. Controls on the app's own surfaces use the design tokens.
+ */
+[data-slide-stage] {
+	--slide-select: #2f7bf6;
+	--slide-guide: #e5484d;
+}
+
+/* The caret of text on a slide. It restarts when it moves, because each position is a new element. */
+.slide-caret {
+	animation: slide-caret-blink 1.06s steps(1) infinite;
+}
+@keyframes slide-caret-blink {
+	0%,
+	50% {
+		opacity: 1;
+	}
+	50.01%,
+	100% {
+		opacity: 0;
+	}
+}
+@media (prefers-reduced-motion: reduce) {
+	.slide-caret {
+		animation: none;
+	}
+}

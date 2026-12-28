@@ -1,0 +1,10 @@
+/*
+ * Marks on a slide, or on a figure shown as on paper: their ground does not follow the theme of the app, so in the dark
+ * theme the marks keep the colours of the light one. The soft yellow is opaque, because a slide can be dark by itself.
+ */
+[data-own-ground] {
+	--color-yellow: #8a3e08;
+	--color-yellow-glyph: #b45309;
+	--color-yellow-soft: #faf0df;
+	--color-green-glyph: #15803d;
+}
