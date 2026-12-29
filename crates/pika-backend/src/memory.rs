@@ -2,9 +2,10 @@ use std::collections::BTreeSet;
 
 use pika_core::catalog;
 use pika_core::memory_search::{
-    ARCHIVAL, CATEGORIES, MemoryNote, MemoryScope, MemorySearchQuery, MemorySource, PINNED,
-    ROOM_SCOPE_KIND, TIERS, USER_SCOPE_KEY, normalize_repository, project_scope_from_key,
-    resolve_target_scope, search_memory, search_memory_with_extra,
+    ARCHIVAL, BOT_SCOPE_KIND, CATEGORIES, MemoryNote, MemoryScope, MemorySearchQuery, MemorySource,
+    PINNED, PROJECT_SCOPE_KIND, ROOM_SCOPE_KIND, TIERS, USER_SCOPE_KEY,
+    load_memory_search_inputs_for_scopes, normalize_repository, project_scope_from_key,
+    resolve_target_scope, search_memory_notes_in_scopes, search_memory_with_extra,
 };
 use pika_core::redact::{scrub_cut_text, scrub_text};
 use pika_core::traits::{Clock, IdGen, Meta, MetaRead, MetaReadExt, MetaTx, RowCursor, SqlRow, SqlVal};
@@ -516,6 +517,7 @@ pub fn render_index(groups: &[(MemoryScope, Vec<MemoryNote>)]) -> String {
         });
         match scope.kind.as_str() {
             USER_SCOPE_KEY => out.push_str("# User memory\n"),
+            BOT_SCOPE_KIND => out.push_str(&format!("# Bot memory: {}\n", one_line(&scope.label))),
             ROOM_SCOPE_KIND => out.push_str(&format!("# Room memory: {}\n", one_line(&scope.label))),
             _ => out.push_str(&format!("# Project memory: {}\n", one_line(&scope.label))),
         }
@@ -537,17 +539,62 @@ pub fn render_index(groups: &[(MemoryScope, Vec<MemoryNote>)]) -> String {
 }
 
 fn stored_scope(r: &dyn MetaRead, scope: MemoryScope) -> anyhow::Result<MemoryScope> {
-    let resolved_key = if scope.kind == "project" {
-        catalog::resolve_project_key_rebind(r, &scope.key)?
+    let resolved_key = if scope.kind == PROJECT_SCOPE_KIND && !scope.key.starts_with("project:") {
+        let rebound = catalog::resolve_project_key_rebind(r, &scope.key)?;
+        if let Some(proj_id) = catalog::resolve_legacy_physical_project_id(r, &rebound)? {
+            let logical_key = format!("project:{proj_id}");
+            let has_logical = r.exists(
+                "SELECT 1 FROM memory_scopes WHERE key = ?1 LIMIT 1",
+                sql_params!(logical_key.as_str()),
+            )?;
+            let has_physical = if has_logical {
+                false
+            } else {
+                r.exists(
+                    "SELECT 1 FROM memory_scopes WHERE key = ?1 LIMIT 1",
+                    sql_params!(rebound.as_str()),
+                )?
+            };
+            if has_physical { rebound } else { logical_key }
+        } else {
+            rebound
+        }
     } else {
         scope.key.clone()
     };
-    let label = r
-        .query_scalar::<String>(
-            "SELECT label FROM memory_scopes WHERE key = ?1",
-            sql_params!(&resolved_key),
-        )?
-        .unwrap_or(scope.label);
+    let existing_label = r.query_scalar::<String>(
+        "SELECT label FROM memory_scopes WHERE key = ?1",
+        sql_params!(&resolved_key),
+    )?;
+    let label = match existing_label {
+        Some(l) => l,
+        None if scope.kind == PROJECT_SCOPE_KIND => {
+            if let Some(proj_id) = resolved_key.strip_prefix("project:") {
+                r.query_scalar::<Option<String>>(
+                    "SELECT name FROM projects WHERE id = ?1",
+                    sql_params!(proj_id),
+                )?
+                .flatten()
+                .filter(|n| !n.is_empty())
+                .unwrap_or(scope.label)
+            } else {
+                scope.label
+            }
+        }
+        None if scope.kind == BOT_SCOPE_KIND => {
+            if let Some(bot_id) = resolved_key.strip_prefix("bot:") {
+                r.query_scalar::<String>(
+                    "SELECT slug FROM bots WHERE bot_id = ?1",
+                    sql_params!(bot_id),
+                )?
+                .filter(|s| !s.is_empty())
+                .unwrap_or(scope.label)
+            } else {
+                scope.label
+            }
+        }
+        None => scope.label,
+    };
     Ok(MemoryScope {
         key: resolved_key,
         label,
@@ -993,7 +1040,7 @@ fn written_response(
     note: MemoryNote,
     project: Option<MemoryScope>,
 ) -> anyhow::Result<Written> {
-    let scopes = if note.scope.kind == ROOM_SCOPE_KIND {
+    let scopes = if note.scope.kind == ROOM_SCOPE_KIND || note.scope.kind == BOT_SCOPE_KIND {
         vec![note.scope.clone()]
     } else {
         request_scopes(tx, project)?
@@ -1241,6 +1288,32 @@ pub fn handle_search_memory<M: Meta>(
     to_json_value(&res)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn handle_search_memory_in_scopes<M: Meta>(
+    meta: &M,
+    authorized_scopes: &[MemoryScope],
+    query_str: &str,
+    scope: Option<&str>,
+    category: Option<&str>,
+    tier: Option<&str>,
+    limit: Option<usize>,
+) -> Result<Value, MemoryError> {
+    let q = MemorySearchQuery {
+        q: query_str,
+        scope_key: None,
+        project_name: None,
+        scope,
+        category,
+        tier,
+        limit,
+    };
+    let res = meta
+        .read(|r| Ok(search_memory_notes_in_scopes(r, authorized_scopes, &q)))
+        .map_err(MemoryError::from_err)?
+        .map_err(map_core_err)?;
+    to_json_value(&res)
+}
+
 pub fn handle_save_note<M: Meta>(
     meta: &M,
     clock: &dyn Clock,
@@ -1292,9 +1365,11 @@ pub fn handle_save_note<M: Meta>(
         }
         (None, req_room.or(key_room).map(str::to_owned))
     } else {
-        if req_scope.is_some_and(|s| s != USER_SCOPE_KEY && s != "project") {
+        if req_scope.is_some_and(|s| {
+            s != USER_SCOPE_KEY && s != PROJECT_SCOPE_KIND && s != BOT_SCOPE_KIND
+        }) {
             return Err(MemoryError::bad_request(
-                "scope must be user, project, or room",
+                "scope must be user, project, bot, or room",
             ));
         }
         let target_raw = if req_scope == Some(USER_SCOPE_KEY) && req_scope_key.is_none() {
@@ -1557,6 +1632,8 @@ macro_rules! scope_sessions_sql {
 }
 
 const SCOPE_PROJECT_KEY_SESSIONS_SQL: &str = scope_sessions_sql!("s.project_key = ?1", "?2");
+const SCOPE_LOGICAL_PROJECT_KEY_SESSIONS_SQL: &str =
+    scope_sessions_sql!("s.project_key = ?2", "?3");
 const SCOPE_LOCAL_SESSIONS_SQL: &str =
     scope_sessions_sql!("s.node_id = ?2 AND s.project = ?3", "?4");
 const SCOPE_REPO_ONE_SESSIONS_SQL: &str =
@@ -1579,52 +1656,94 @@ fn dream_session_from_row(r: &SqlRow) -> anyhow::Result<DreamSession> {
     })
 }
 
+fn collect_repo_sessions(
+    r: &dyn MetaRead,
+    checkpoint_scope_key: &str,
+    phys_repo_key: &str,
+    url: &str,
+    limit: i64,
+    by_id: &mut std::collections::BTreeMap<String, DreamSession>,
+) -> anyhow::Result<()> {
+    for row in r.query(
+        SCOPE_LOGICAL_PROJECT_KEY_SESSIONS_SQL,
+        &[
+            SqlVal::Text(checkpoint_scope_key.to_owned()),
+            SqlVal::Text(phys_repo_key.to_owned()),
+            SqlVal::Int(limit),
+        ],
+    )? {
+        let ds = dream_session_from_row(&row)?;
+        by_id.insert(ds.id.clone(), ds);
+    }
+    let raw_repos = r.query(SCOPE_REPOSITORIES_SQL, &[])?;
+    let mut matched = Vec::new();
+    for row in raw_repos {
+        let raw = row.get_str(0)?.to_owned();
+        if normalize_repository(&raw).as_deref() == Some(url) {
+            matched.push(raw);
+        }
+    }
+    let legacy_rows = match matched.as_slice() {
+        [] => Vec::new(),
+        [single] => r.query(
+            SCOPE_REPO_ONE_SESSIONS_SQL,
+            &[
+                SqlVal::Text(checkpoint_scope_key.to_owned()),
+                SqlVal::Text(single.clone()),
+                SqlVal::Int(limit),
+            ],
+        )?,
+        many => {
+            let json = serde_json::to_string(many)?;
+            r.query(
+                SCOPE_REPO_MANY_SESSIONS_SQL,
+                &[
+                    SqlVal::Text(checkpoint_scope_key.to_owned()),
+                    SqlVal::Text(json),
+                    SqlVal::Int(limit),
+                ],
+            )?
+        }
+    };
+    for row in legacy_rows {
+        let ds = dream_session_from_row(&row)?;
+        by_id.entry(ds.id.clone()).or_insert(ds);
+    }
+    Ok(())
+}
+
 fn scope_sessions(r: &dyn MetaRead, key: &str) -> anyhow::Result<Vec<DreamSession>> {
     let limit = DREAM_SESSION_LIMIT as i64;
+    if let Some(proj_id) = key.strip_prefix("project:") {
+        let physical_keys = catalog::resolve_physical_keys_for_project(r, proj_id)?;
+        let mut by_id: std::collections::BTreeMap<String, DreamSession> =
+            std::collections::BTreeMap::new();
+        for phys_key in &physical_keys {
+            if let Some(url) = phys_key.strip_prefix("repo:") {
+                collect_repo_sessions(r, key, phys_key, url, limit, &mut by_id)?;
+            } else {
+                for row in r.query(
+                    SCOPE_LOGICAL_PROJECT_KEY_SESSIONS_SQL,
+                    &[
+                        SqlVal::Text(key.to_owned()),
+                        SqlVal::Text(phys_key.clone()),
+                        SqlVal::Int(limit),
+                    ],
+                )? {
+                    let ds = dream_session_from_row(&row)?;
+                    by_id.insert(ds.id.clone(), ds);
+                }
+            }
+        }
+        let mut out: Vec<DreamSession> = by_id.into_values().collect();
+        out.sort_by(|a, b| a.last_at.cmp(&b.last_at).then_with(|| a.id.cmp(&b.id)));
+        out.truncate(DREAM_SESSION_LIMIT);
+        return Ok(out);
+    }
     if let Some(url) = key.strip_prefix("repo:") {
         let mut by_id: std::collections::BTreeMap<String, DreamSession> =
             std::collections::BTreeMap::new();
-        for row in r.query(
-            SCOPE_PROJECT_KEY_SESSIONS_SQL,
-            &[SqlVal::Text(key.to_owned()), SqlVal::Int(limit)],
-        )? {
-            let ds = dream_session_from_row(&row)?;
-            by_id.insert(ds.id.clone(), ds);
-        }
-        let raw_repos = r.query(SCOPE_REPOSITORIES_SQL, &[])?;
-        let mut matched = Vec::new();
-        for row in raw_repos {
-            let raw = row.get_str(0)?.to_owned();
-            if normalize_repository(&raw).as_deref() == Some(url) {
-                matched.push(raw);
-            }
-        }
-        let legacy_rows = match matched.as_slice() {
-            [] => Vec::new(),
-            [single] => r.query(
-                SCOPE_REPO_ONE_SESSIONS_SQL,
-                &[
-                    SqlVal::Text(key.to_owned()),
-                    SqlVal::Text(single.clone()),
-                    SqlVal::Int(limit),
-                ],
-            )?,
-            many => {
-                let json = serde_json::to_string(many)?;
-                r.query(
-                    SCOPE_REPO_MANY_SESSIONS_SQL,
-                    &[
-                        SqlVal::Text(key.to_owned()),
-                        SqlVal::Text(json),
-                        SqlVal::Int(limit),
-                    ],
-                )?
-            }
-        };
-        for row in legacy_rows {
-            let ds = dream_session_from_row(&row)?;
-            by_id.entry(ds.id.clone()).or_insert(ds);
-        }
+        collect_repo_sessions(r, key, key, url, limit, &mut by_id)?;
         let mut out: Vec<DreamSession> = by_id.into_values().collect();
         out.sort_by(|a, b| a.last_at.cmp(&b.last_at).then_with(|| a.id.cmp(&b.id)));
         out.truncate(DREAM_SESSION_LIMIT);
@@ -2455,27 +2574,46 @@ pub fn read_cloud_user_memory_bounded_tx(
     r: &dyn MetaRead,
     query: Option<&str>,
 ) -> Result<Value, MemoryError> {
+    read_cloud_scoped_memory_bounded_tx(r, &MemoryScope::user(), query)
+}
+
+/// Reads memory notes STRICTLY within `target_scope` inside an existing transaction (`RFC-014`
+/// §4.1, `RFC-016` Phase A).
+///
+/// NEVER loads `"user"` notes when `target_scope` is `bot:<botId>`, `project:<id>`, or
+/// `room:<room>`, and bounds output to `<= 20` notes AND `<= 64 KiB` total serialized JSON.
+pub fn read_cloud_scoped_memory_bounded_tx(
+    r: &dyn MetaRead,
+    target_scope: &MemoryScope,
+    query: Option<&str>,
+) -> Result<Value, MemoryError> {
+    let scope = stored_scope(r, target_scope.clone()).map_err(MemoryError::from_err)?;
     let trimmed_query = query.map(str::trim).filter(|q| !q.is_empty());
     let candidates: Vec<MemoryNote> = if let Some(q_str) = trimmed_query {
         let search_q = MemorySearchQuery {
             q: q_str,
             scope_key: None,
             project_name: None,
-            scope: Some(USER_SCOPE_KEY),
+            scope: Some(scope.kind.as_str()),
             category: None,
             tier: None,
             limit: Some(CLOUD_MEMORY_MAX_NOTES),
         };
-        let search_resp = search_memory(r, &search_q).map_err(map_core_err)?;
+        let search_resp =
+            search_memory_notes_in_scopes(r, std::slice::from_ref(&scope), &search_q)
+                .map_err(map_core_err)?;
         let mut out = Vec::with_capacity(search_resp.notes.len());
         for note in search_resp.notes {
-            if note.scope.key == USER_SCOPE_KEY && note.deleted_at.is_none() {
+            if note.scope.key == scope.key && note.deleted_at.is_none() {
                 out.push(note);
             }
         }
         out
     } else {
-        let mut notes = live_notes(r, USER_SCOPE_KEY).map_err(MemoryError::from_err)?;
+        let (_scopes, mut notes) =
+            load_memory_search_inputs_for_scopes(r, std::slice::from_ref(&scope))
+                .map_err(map_core_err)?;
+        notes.retain(|n| n.scope.key == scope.key && n.deleted_at.is_none());
         // Prioritize pinned notes first, then most recently updated.
         notes.sort_by(|a, b| {
             let a_pinned = a.tier != PINNED;
@@ -2491,8 +2629,14 @@ pub fn read_cloud_user_memory_bounded_tx(
 
     let mut selected: Vec<Value> = Vec::new();
     let mut truncated = false;
-    // Account for envelope overhead: `{"scope":"user","notes":[...],"truncated":true}`
-    let base_overhead = r#"{"scope":"user","notes":[],"truncated":true}"#.len();
+    // Account for envelope overhead: `{"scope":"<key>","notes":[...],"truncated":true}`
+    let base_overhead = serde_json::to_vec(&json!({
+        "scope": &scope.key,
+        "notes": [],
+        "truncated": true,
+    }))
+    .map_err(|e| MemoryError::from_err(e.into()))?
+    .len();
     let mut approx_bytes = base_overhead;
 
     for note in candidates {
@@ -2543,7 +2687,7 @@ pub fn read_cloud_user_memory_bounded_tx(
                         "updatedAt": format_iso_ms(note.updated_at),
                     });
                     let env_val = json!({
-                        "scope": USER_SCOPE_KEY,
+                        "scope": &scope.key,
                         "notes": [&candidate],
                         "truncated": true,
                     });
@@ -2567,7 +2711,7 @@ pub fn read_cloud_user_memory_bounded_tx(
     }
 
     Ok(json!({
-        "scope": USER_SCOPE_KEY,
+        "scope": scope.key,
         "notes": selected,
         "truncated": truncated,
     }))
@@ -2590,6 +2734,36 @@ pub fn create_cloud_archival_note_tx(
     hook: Option<&str>,
     body: &str,
 ) -> Result<MemoryNote, MemoryError> {
+    create_cloud_archival_note_in_scope_tx(
+        tx,
+        id_gen,
+        now_ms,
+        session_id,
+        &MemoryScope::user(),
+        category,
+        title,
+        hook,
+        body,
+    )
+}
+
+/// Creates a brand-new `archival` memory note strictly inside `target_scope` from a Cloud
+/// Conversation inside an existing transaction (`RFC-014` §4.1, `RFC-016` Phase A).
+///
+/// Ensures the `memory_scopes` row exists for `target_scope` and inserts into `target_scope.key`
+/// with `tier = "archival"`, `provenance = "cloud"`, `node_id = CLOUD_NODE_ID`.
+#[allow(clippy::too_many_arguments)]
+pub fn create_cloud_archival_note_in_scope_tx(
+    tx: &mut dyn MetaTx,
+    id_gen: &dyn IdGen,
+    now_ms: i64,
+    session_id: &str,
+    target_scope: &MemoryScope,
+    category: Option<&str>,
+    title: &str,
+    hook: Option<&str>,
+    body: &str,
+) -> Result<MemoryNote, MemoryError> {
     let eff_category = category
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -2607,8 +2781,8 @@ pub fn create_cloud_archival_note_tx(
     let fields = validate_fields(eff_category, Some(ARCHIVAL), title, eff_hook, body)?;
     let validated_session_id = validate_session_id(Some(session_id))?;
 
-    let target = stored_scope(tx, MemoryScope::user()).map_err(MemoryError::from_err)?;
-    let before_archival = archival_count(tx, USER_SCOPE_KEY).map_err(MemoryError::from_err)?;
+    let target = stored_scope(tx, target_scope.clone()).map_err(MemoryError::from_err)?;
+    let before_archival = archival_count(tx, &target.key).map_err(MemoryError::from_err)?;
     if before_archival >= MAX_ARCHIVAL_NOTES_PER_SCOPE {
         return Err(MemoryError::from_api(
             ApiError::new(422, "archival_limit_reached").with_message(format!(

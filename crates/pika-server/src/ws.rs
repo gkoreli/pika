@@ -426,6 +426,9 @@ mod tests {
             owner_token_hash: None,
             owner_token_id: None,
             owner_session_hash: Some("sess-hash".to_owned()),
+            capabilities: Vec::new(),
+            pairing_gen: None,
+            tenant_id: None,
         };
         let tags = attachment.tags();
         WsAcceptPlan {

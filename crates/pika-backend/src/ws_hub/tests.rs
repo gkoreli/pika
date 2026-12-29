@@ -187,6 +187,9 @@ fn make_att(conn_id: &str, kind: WsKind) -> WsAttachment {
         owner_token_hash: None,
         owner_token_id: None,
         owner_session_hash: None,
+        capabilities: Vec::new(),
+        pairing_gen: None,
+        tenant_id: None,
     }
 }
 

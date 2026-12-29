@@ -3,11 +3,11 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::{
-    PatchField, matches_webhook_event_filter, normalize_bot_slug, truncate_utf8, valid_bot_slug,
-    validate_abs_path_opt, validate_bot_event_filter, validate_bot_look_around,
-    validate_bot_memory_upkeep, validate_bot_tools, validate_default_model_opt,
-    validate_default_thinking_opt, validate_need_metadata, validate_safe_branch_opt,
-    validate_unix_ms_opt, verify_webhook_signature,
+    MAX_BOT_SOUL_BYTES, PatchField, bot_budget_period_key, matches_webhook_event_filter,
+    normalize_bot_slug, truncate_utf8, valid_bot_slug, validate_automation_trigger_kind,
+    validate_bot_event_filter, validate_budget_period, validate_conversation_mode,
+    validate_default_model_opt, validate_default_thinking_opt, validate_overlap_policy,
+    validate_preset, validate_soul_md_bytes, verify_webhook_signature,
 };
 
 fn sign_hex(secret: &str, body: &[u8]) -> String {
@@ -19,7 +19,10 @@ fn hmac_sha256_github_and_generic_verification() {
     let secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     let body = br#"{"action":"opened","repository":{"full_name":"minhuw/pika"}}"#;
     let good_sig = sign_hex(secret, body);
-    let upper_sig = format!("sha256={}", good_sig.strip_prefix("sha256=").unwrap().to_uppercase());
+    let upper_sig = format!(
+        "sha256={}",
+        good_sig.strip_prefix("sha256=").unwrap().to_uppercase()
+    );
 
     // GitHub strictly requires X-Hub-Signature-256
     assert!(verify_webhook_signature("github", secret, body, Some(&good_sig), None));
@@ -93,16 +96,36 @@ fn webhook_event_filter_matches_events_actions_and_repos() {
 }
 
 #[test]
-fn bot_slug_validation_and_normalization() {
+fn bot_slug_validation_reserves_all_and_everyone() {
     assert!(valid_bot_slug("repo-gardener"));
     assert!(valid_bot_slug("bot_1"));
     assert!(!valid_bot_slug(""));
     assert!(!valid_bot_slug("-leading"));
     assert!(!valid_bot_slug("UpperCase"));
     assert!(!valid_bot_slug("has space"));
+    assert!(!valid_bot_slug("all"));
+    assert!(!valid_bot_slug("everyone"));
 
     assert_eq!(normalize_bot_slug("Repo Gardener!"), "repo-gardener");
+    assert_eq!(normalize_bot_slug("all"), "bot");
+    assert_eq!(normalize_bot_slug("Everyone"), "bot");
     assert_eq!(normalize_bot_slug("   !!!   "), "bot");
+}
+
+#[test]
+fn soul_md_cap_is_8192_utf8_bytes() {
+    let at_cap = "a".repeat(MAX_BOT_SOUL_BYTES);
+    assert!(validate_soul_md_bytes(&at_cap).is_ok());
+
+    let over_cap = "a".repeat(MAX_BOT_SOUL_BYTES + 1);
+    let err = validate_soul_md_bytes(&over_cap).unwrap_err();
+    assert_eq!(err.status, 400);
+    assert_eq!(err.code, "soul_too_large");
+
+    // Multi-byte UTF-8 boundary check: 2731 * 3 = 8193 bytes > 8192
+    let utf8_over = "你".repeat(2731);
+    assert_eq!(utf8_over.len(), 8193);
+    assert_eq!(validate_soul_md_bytes(&utf8_over).unwrap_err().code, "soul_too_large");
 }
 
 #[test]
@@ -124,24 +147,36 @@ fn patch_field_distinguishes_absent_null_and_value() {
 }
 
 #[test]
-fn protocol_parity_validators_match_wire_contract() {
-    // absPath
+fn bot_v2_validators_match_rfc014_and_rfc016_contract() {
+    assert_eq!(validate_preset("reader").unwrap(), "reader");
+    assert_eq!(validate_preset("proposer").unwrap(), "proposer");
+    assert_eq!(validate_preset("operator").unwrap(), "operator");
+    assert_eq!(validate_preset("admin").unwrap_err().code, "invalid_preset");
+
+    for tk in ["cron", "interval", "once", "look_around"] {
+        assert_eq!(validate_automation_trigger_kind(tk).unwrap(), tk);
+    }
+    assert!(validate_automation_trigger_kind("webhook").is_err());
+
+    assert_eq!(validate_conversation_mode("persistent").unwrap(), "persistent");
+    assert_eq!(validate_conversation_mode("fresh").unwrap(), "fresh");
+    assert!(validate_conversation_mode("ephemeral").is_err());
+
+    assert_eq!(validate_overlap_policy("skip").unwrap(), "skip");
+    assert_eq!(validate_overlap_policy("queue_one").unwrap(), "queue_one");
+    assert!(validate_overlap_policy("parallel").is_err());
+
+    assert_eq!(validate_budget_period("daily").unwrap(), "daily");
+    assert_eq!(validate_budget_period("monthly").unwrap(), "monthly");
+    assert!(validate_budget_period("weekly").is_err());
+
     assert_eq!(
-        validate_abs_path_opt(Some("/Users/dev/pika".to_owned()), "invalid_cwd").unwrap(),
-        Some("/Users/dev/pika".to_owned())
+        bot_budget_period_key("daily", 1_765_195_200_000),
+        "2025-12-08"
     );
-    assert_eq!(validate_abs_path_opt(Some("  ".to_owned()), "invalid_cwd").unwrap(), None);
     assert_eq!(
-        validate_abs_path_opt(Some("~/work".to_owned()), "invalid_cwd")
-            .unwrap_err()
-            .code,
-        "invalid_cwd"
-    );
-    assert_eq!(
-        validate_abs_path_opt(Some("relative/path".to_owned()), "invalid_cwd")
-            .unwrap_err()
-            .code,
-        "invalid_cwd"
+        bot_budget_period_key("monthly", 1_765_195_200_000),
+        "2025-12"
     );
 
     // defaultModel & defaultThinking
@@ -163,59 +198,8 @@ fn protocol_parity_validators_match_wire_contract() {
     );
     assert!(validate_default_thinking_opt(Some("turbo".to_owned())).is_err());
 
-    // safeBranch
-    assert_eq!(
-        validate_safe_branch_opt(Some("bot/fix-1".to_owned())).unwrap(),
-        Some("bot/fix-1".to_owned())
-    );
-    assert!(validate_safe_branch_opt(Some("-bad-branch".to_owned())).is_err());
-    assert!(validate_safe_branch_opt(Some("line1\nline2".to_owned())).is_err());
-
-    // tools / lookAround / memoryUpkeep / eventFilter / need metadata
-    assert!(validate_bot_tools(&json!({ "mcp": false, "web": true, "memory": false })).is_ok());
-    assert!(validate_bot_tools(&json!({ "mcp": "yes" })).is_err());
-
     assert!(validate_bot_event_filter(&json!({ "events": ["push"], "repos": ["org/repo"] })).is_ok());
     assert!(validate_bot_event_filter(&json!({ "events": [123] })).is_err());
 
-    assert!(
-        validate_bot_look_around(&json!({
-            "enabled": true,
-            "intervalMinutes": 240,
-            "scheduleSpec": "4h",
-            "maxProposalsPerDay": 0,
-            "permissionMode": "read-only"
-        }))
-        .is_ok()
-    );
-    assert!(validate_bot_look_around(&json!({ "maxProposalsPerDay": 101 })).is_err());
-    assert!(validate_bot_look_around(&json!({ "intervalMinutes": 0 })).is_err());
-
-    assert!(
-        validate_bot_memory_upkeep(&json!({
-            "enabled": true,
-            "scheduleSpec": "0 3 * * *",
-            "timezone": "UTC",
-            "hourUtc": 3,
-            "maxMemoryBytes": 65536
-        }))
-        .is_ok()
-    );
-    assert!(validate_bot_memory_upkeep(&json!({ "hourUtc": 24 })).is_err());
-
-    assert!(validate_need_metadata(&json!({ "workerBranch": "bot/fix" })).is_ok());
-    let huge_meta = json!({ "blob": "a".repeat(33 * 1024) });
-    assert_eq!(validate_need_metadata(&huge_meta).unwrap_err().code, "invalid_metadata");
-
-    // Unix ms timestamps + UTF-8 safe truncation
-    assert_eq!(
-        validate_unix_ms_opt(Some(1_765_195_200_000), "invalid_started_at").unwrap(),
-        Some(1_765_195_200_000)
-    );
-    assert!(validate_unix_ms_opt(Some(-1), "invalid_started_at").is_err());
-    assert!(validate_bot_look_around(&json!({ "lastRunAt": 1_765_195_200_000i64 })).is_ok());
-    assert!(validate_bot_look_around(&json!({ "lastRunAt": "2026-12-08T12:00:00Z" })).is_err());
-    assert!(validate_bot_memory_upkeep(&json!({ "lastRunAt": 1_765_195_200_000i64 })).is_ok());
-    assert!(validate_bot_memory_upkeep(&json!({ "lastRunAt": -5 })).is_err());
     assert_eq!(truncate_utf8("你好世界", 7), "你好");
 }

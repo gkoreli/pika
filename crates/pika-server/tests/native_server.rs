@@ -447,26 +447,34 @@ async fn bots_native_server_vault_webhooks_and_ws_sync() {
     let n2 = json_body(&b2);
     let (n2_id, n2_tok) = (n2["id"].as_str().unwrap().to_owned(), n2["token"].as_str().unwrap().to_owned());
 
-    // Connect node 1 via real WebSocket
+    // Connect node 1 via real WebSocket advertising `cloud_agent_v1` capability.
     let mut n1_ws = common::connect_bearer_ws(addr, "/api/node/ws", &n1_tok).await;
-    common::ws_send_json(&mut n1_ws, &json!({ "type": "hello", "host": "studio.local", "version": "0.2.0" })).await;
-    assert_eq!(common::next_json(&mut n1_ws).await["type"], "welcome");
+    common::ws_send_json(
+        &mut n1_ws,
+        &json!({
+            "type": "hello",
+            "host": "studio.local",
+            "version": "0.11.0",
+            "capabilities": [pika_backend::ws_hub::CAP_CLOUD_AGENT_V1]
+        }),
+    )
+    .await;
+    let welcome = common::next_json(&mut n1_ws).await;
+    assert_eq!(welcome["type"], "welcome");
 
-    // Create Bot assigned to online node 1 -> node 1 immediately gets WS `bot_sync`
+    // Create v2 Cloud Bot (`Migration 1` retired legacy v1 `hostNodeId`/`bot_sync`).
     let (st, _, bot_bytes) = send_json(
         &app,
         Method::POST,
         "/api/v1/bots",
         &[],
-        &json!({ "name": "Native Bot", "slug": "native-bot", "hostNodeId": n1_id }),
+        &json!({ "name": "Native Bot", "slug": "native-bot" }),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED);
     let bot_id = json_body(&bot_bytes)["bot"]["id"].as_str().unwrap().to_owned();
-    let sync_frame = common::next_json(&mut n1_ws).await;
-    assert_eq!((&sync_frame["type"], &sync_frame["botId"]), (&json!("bot_sync"), &json!(bot_id)));
 
-    // Create GitHub webhook -> returns secret once with Cache-Control: no-store
+    // Create GitHub webhook -> returns secret once with Cache-Control: no-store.
     let (st, hdrs, wh_bytes) = send_json(
         &app,
         Method::POST,
@@ -481,42 +489,84 @@ async fn bots_native_server_vault_webhooks_and_ws_sync() {
     let hook_id = wh_j["webhook"]["id"].as_str().unwrap().to_owned();
     let secret = wh_j["secret"].as_str().unwrap().to_owned();
 
-    // Send signed webhook -> immediate WS `bot_webhook` frame to online node 1
+    // Send signed webhook -> durable outbox receipt (`202`, `status: "pending"`), idempotent on replay.
     let body = br#"{"action":"opened","repository":{"full_name":"minhuw/pika"}}"#;
     let mac = pika_core::util::hmac_sha256(secret.as_bytes(), body);
     let mac_hex: String = mac.iter().map(|b| format!("{b:02x}")).collect();
     let sig = format!("sha256={mac_hex}");
+    let wh_hdrs = [
+        ("content-type", "application/json"),
+        ("x-hub-signature-256", sig.as_str()),
+        ("x-github-event", "pull_request"),
+        ("x-github-delivery", "nat-1"),
+    ];
     let (st, _, ing_bytes) = send(
         &app,
         Method::POST,
         &format!("/api/public/webhooks/{hook_id}"),
-        &[
-            ("content-type", "application/json"),
-            ("x-hub-signature-256", &sig),
-            ("x-github-event", "pull_request"),
-            ("x-github-delivery", "nat-1"),
-        ],
+        &wh_hdrs,
         body.to_vec(),
     )
     .await;
     assert_eq!(st, StatusCode::ACCEPTED);
-    assert_eq!(json_body(&ing_bytes)["status"], "dispatched");
-    let wh_frame = common::next_json(&mut n1_ws).await;
-    assert_eq!((&wh_frame["type"], &wh_frame["delivery"]["eventName"]), (&json!("bot_webhook"), &json!("pull_request")));
+    let ing_j = json_body(&ing_bytes);
+    assert_eq!(ing_j["accepted"], true);
+    assert_eq!(ing_j["status"], "pending");
+    assert_eq!(ing_j["deduplicated"], false);
 
-    // Node 2 cannot sync node 1's bot
-    let (st, _, n2_sync) = send(&app, Method::GET, "/api/node/sync/bots", &[("authorization", &format!("Bearer {n2_tok}"))], vec![]).await;
+    let (st_dup, _, dup_bytes) = send(
+        &app,
+        Method::POST,
+        &format!("/api/public/webhooks/{hook_id}"),
+        &wh_hdrs,
+        body.to_vec(),
+    )
+    .await;
+    assert_eq!(st_dup, StatusCode::ACCEPTED);
+    let dup_j = json_body(&dup_bytes);
+    assert_eq!(dup_j["deduplicated"], true);
+    assert_eq!(dup_j["receiptId"], ing_j["receiptId"]);
+
+    // Retired legacy `/api/node/sync/bots` returns an empty bundle for `< 0.11.0` compatibility.
+    let (st, _, n2_sync) = send(
+        &app,
+        Method::GET,
+        "/api/node/sync/bots",
+        &[("authorization", &format!("Bearer {n2_tok}"))],
+        vec![],
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     assert!(json_body(&n2_sync)["bots"].as_array().unwrap().is_empty());
 
-    // Move bot to node 2 -> node 1 receives `bot_sync`, node 2 sees bot on sync
-    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/bots/{bot_id}/move"), &[], &json!({ "hostNodeId": n2_id })).await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(common::next_json(&mut n1_ws).await["type"], "bot_sync");
+    // Retired v1 `POST /api/v1/bots/:id/move` returns `410 bot_v1_retired`.
+    let (st, _, move_bytes) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/bots/{bot_id}/move"),
+        &[],
+        &json!({ "hostNodeId": n2_id }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::GONE);
+    assert_eq!(json_body(&move_bytes)["error"], "bot_v1_retired");
 
-    let (st, _, n2_sync2) = send(&app, Method::GET, "/api/node/sync/bots", &[("authorization", &format!("Bearer {n2_tok}"))], vec![]).await;
+    // v2 Bot Pause pushes `bot_epoch_sync` (`minEpoch: 2`) immediately to connected `cloud_agent_v1` nodes.
+    let (st, _, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/bots/{bot_id}/stop"),
+        &[],
+        &json!({}),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(json_body(&n2_sync2)["bots"][0]["id"], bot_id);
+    let sync_frame = common::next_json(&mut n1_ws).await;
+    assert_eq!(sync_frame["type"], "bot_epoch_sync");
+    assert_eq!(sync_frame["botId"], bot_id);
+    assert_eq!(sync_frame["minEpoch"], 2);
+
+    let _ = n1_id;
 
     drop(n1_ws);
     server_task.abort();

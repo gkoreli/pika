@@ -13,18 +13,20 @@ use crate::query::{
     parse_relay_rooms_include_archived,
 };
 use crate::ws_hub::{
-    AssignAgentWorkspaceInput, CreateRelayRoomInput, DeckProjectInput, PostRelayMessageInput,
-    RoomMemberActionInput, WS_CLOSE_UNAUTHORIZED, WS_HELLO_TIMEOUT_MS, WorkspaceCreateInput,
-    WorkspacePatchInput, WsAttachment, WsKind, backfill_relay_handles, broadcast_nodes_to_browsers,
-    build_cloud_browser_initial_frames, build_node_browser_initial_frames, close_conns_by_tag,
-    http_agents_list,
-    http_deck_project_create, http_deck_project_delete, http_deck_project_keys,
-    http_deck_project_patch, http_deck_projects_list, http_node_create, http_node_delete_at,
-    http_nodes_list, http_relay_board_detail, http_relay_events, http_relay_post_message,
-    http_relay_remembered, http_relay_room_boards, http_relay_room_create, http_relay_room_delete,
-    http_relay_room_detail, http_relay_room_member_apply, http_relay_room_members_list,
+    AssignAgentWorkspaceInput, CreateRelayRoomInput, PostRelayMessageInput, ProjectCreateInput,
+    ProjectRepoLinkInput, RoomMemberActionInput, WS_CLOSE_UNAUTHORIZED, WS_HELLO_TIMEOUT_MS,
+    WorkspaceCreateInput, WorkspacePatchInput, WsAttachment, WsKind, backfill_relay_handles,
+    broadcast_nodes_to_browsers, build_cloud_browser_initial_frames,
+    build_node_browser_initial_frames, close_conns_by_tag, http_agents_list, http_node_create,
+    http_node_delete_for_tenant_at, http_nodes_list, http_project_create, http_project_delete,
+    http_project_get, http_project_patch, http_project_repo_link, http_project_repo_unlink,
+    http_project_repos_list, http_projects_list, http_relay_board_detail, http_relay_events,
+    http_relay_post_message, http_relay_remembered, http_relay_room_boards,
+    http_relay_room_create, http_relay_room_delete, http_relay_room_detail,
+    http_relay_room_member_apply, http_relay_room_members_list,
     http_relay_rooms_list_with_options, http_relay_sessions, http_workspace_assign_agent,
-    http_workspace_create, http_workspace_delete, http_workspace_patch, http_workspaces_list,
+    http_workspace_create, http_workspace_delete, http_workspace_patch,
+    http_workspace_project_keys, http_workspaces_list,
 };
 
 use super::DispatchEnv;
@@ -46,6 +48,9 @@ fn new_ws_attachment(conn_id: String, kind: WsKind, now: i64, hello_done: bool) 
         owner_token_hash: None,
         owner_token_id: None,
         owner_session_hash: None,
+        capabilities: Vec::new(),
+        pairing_gen: None,
+        tenant_id: None,
     }
 }
 
@@ -90,6 +95,7 @@ where
     let mut att = new_ws_attachment(env.id_gen.next_ulid(now), WsKind::Node, now, false);
     att.node_id = Some(node.node_id.clone());
     att.token_hash = Some(node.token_hash.clone());
+    att.tenant_id = Some(env.uid.to_owned());
     effects.push_alarm(now + WS_HELLO_TIMEOUT_MS);
     HttpResponse::ws_accept(att, Vec::new())
 }
@@ -242,24 +248,26 @@ where
     }
     if req.method == "DELETE" && subpath.starts_with("/nodes/") {
         let nid = pct_decode(subpath.strip_prefix("/nodes/").unwrap_or(""));
-        return Some(match http_node_delete_at(env.meta, &nid, env.clock.now_ms()) {
-            Ok(Some(hash)) => {
-                // Atomically close the node's `/api/node/ws` socket(s) (`node:<id>` + `tok:<hash>`) with 4401.
-                for tag in [format!("node:{nid}"), format!("tok:{hash}")] {
-                    close_conns_by_tag(
-                        env.meta,
-                        env.ws_transport,
-                        &tag,
-                        WS_CLOSE_UNAUTHORIZED,
-                        "node_revoked",
-                    );
+        return Some(
+            match http_node_delete_for_tenant_at(env.meta, &nid, env.uid, env.clock.now_ms()) {
+                Ok(Some(hash)) => {
+                    // Atomically close the node's `/api/node/ws` socket(s) (`node:<id>` + `tok:<hash>`) with 4401.
+                    for tag in [format!("node:{nid}"), format!("tok:{hash}")] {
+                        close_conns_by_tag(
+                            env.meta,
+                            env.ws_transport,
+                            &tag,
+                            WS_CLOSE_UNAUTHORIZED,
+                            "node_revoked",
+                        );
+                    }
+                    broadcast_nodes_to_browsers(env.meta, env.ws_transport);
+                    HttpResponse::empty(204).with_no_store()
                 }
-                broadcast_nodes_to_browsers(env.meta, env.ws_transport);
-                HttpResponse::empty(204).with_no_store()
-            }
-            Ok(None) => HttpResponse::err(404, "unknown_node"),
-            Err(e) => map_hub_err(e),
-        });
+                Ok(None) => HttpResponse::err(404, "unknown_node"),
+                Err(e) => map_hub_err(e),
+            },
+        );
     }
 
     None
@@ -434,14 +442,96 @@ where
                 qp.get("workspaceId"),
             )))
         }
+        ("GET", "/projects") => Some(resp_hub(http_projects_list(env.meta))),
+        ("POST", "/projects") => {
+            let body: ProjectCreateInput = or_ret_some!(parse_json_body(req));
+            Some(
+                http_project_create(env.meta, env.clock, env.id_gen, body)
+                    .map_or_else(map_hub_err, |v| HttpResponse::json(201, &v).with_no_store()),
+            )
+        }
+        (_, s) if s.starts_with("/projects/") => {
+            let rest = s.strip_prefix("/projects/").unwrap_or("");
+            if let Some((id_raw, after)) = rest.split_once('/') {
+                let project_id = pct_decode(id_raw);
+                if after == "repos" {
+                    return Some(match req.method.as_str() {
+                        "GET" => resp_hub_opt(
+                            http_project_repos_list(env.meta, &project_id),
+                            "not_found",
+                        ),
+                        "POST" => {
+                            let body: ProjectRepoLinkInput = or_ret_some!(parse_json_body(req));
+                            resp_hub(http_project_repo_link(
+                                env.meta,
+                                env.clock,
+                                &project_id,
+                                body,
+                            ))
+                        }
+                        "DELETE" => {
+                            let repo_key =
+                                if let Some(rk) = qp.get("repoKey").filter(|s| !s.is_empty()) {
+                                    rk.to_owned()
+                                } else {
+                                    let body: ProjectRepoLinkInput =
+                                        or_ret_some!(parse_json_body(req));
+                                    body.repo_key
+                                };
+                            resp_hub(http_project_repo_unlink(env.meta, &project_id, &repo_key))
+                        }
+                        _ => HttpResponse::err(405, "method_not_allowed")
+                            .with_header("allow", "GET, POST, DELETE")
+                            .with_no_store(),
+                    });
+                }
+                if let Some(repo_raw) = after.strip_prefix("repos/")
+                    && !repo_raw.is_empty()
+                    && req.method == "DELETE"
+                {
+                    let repo_key = pct_decode(repo_raw);
+                    return Some(resp_hub(http_project_repo_unlink(
+                        env.meta,
+                        &project_id,
+                        &repo_key,
+                    )));
+                }
+                return Some(HttpResponse::err(404, "not_found"));
+            }
+            if !is_single_segment(rest) {
+                return Some(HttpResponse::err(404, "not_found"));
+            }
+            let project_id = pct_decode(rest);
+            Some(match req.method.as_str() {
+                "GET" => resp_hub_opt(http_project_get(env.meta, &project_id), "not_found"),
+                "PATCH" => {
+                    let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
+                        return Some(HttpResponse::err(400, "invalid"));
+                    };
+                    resp_hub(http_project_patch(env.meta, env.clock, &project_id, &body))
+                }
+                "DELETE" => resp_hub(
+                    http_project_delete(env.meta, &project_id)
+                        .map(|deleted| json!({ "deleted": deleted })),
+                ),
+                _ => HttpResponse::err(405, "method_not_allowed")
+                    .with_header("allow", "GET, PATCH, DELETE")
+                    .with_no_store(),
+            })
+        }
         ("POST", "/workspace/project-keys") => {
             let body: Value = or_ret_some!(parse_json_body(req));
-            Some(resp_hub(http_deck_project_keys(&body)))
+            Some(resp_hub(http_workspace_project_keys(&body)))
         }
-        ("GET", "/workspace/projects") => Some(resp_hub(http_deck_projects_list(env.meta))),
+        ("GET", "/workspace/projects") => Some(resp_hub(http_projects_list(env.meta))),
         ("POST", "/workspace/projects") => {
-            let body: DeckProjectInput = or_ret_some!(parse_json_body(req));
-            Some(resp_hub(http_deck_project_create(env.meta, env.clock, body)))
+            let body: ProjectCreateInput = or_ret_some!(parse_json_body(req));
+            Some(resp_hub(http_project_create(
+                env.meta,
+                env.clock,
+                env.id_gen,
+                body,
+            )))
         }
         ("PATCH" | "DELETE", s) if s.starts_with("/workspace/projects/") => {
             let key = pct_decode(s.strip_prefix("/workspace/projects/").unwrap_or(""));
@@ -449,10 +539,10 @@ where
                 let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
                     return Some(HttpResponse::err(400, "invalid"));
                 };
-                resp_hub(http_deck_project_patch(env.meta, env.clock, &key, &body))
+                resp_hub(http_project_patch(env.meta, env.clock, &key, &body))
             } else {
                 resp_hub(
-                    http_deck_project_delete(env.meta, &key)
+                    http_project_delete(env.meta, &key)
                         .map(|deleted| json!({ "deleted": deleted })),
                 )
             })

@@ -1,8 +1,10 @@
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 use pika_core::catalog::{
-    delete_node_channels_for_conn, get_bot_sync_rev, list_pending_node_deletes,
-    mark_relay_conn_offline, node_has_bots_or_pending_deliveries,
+    arbitrate_node_online_waits_tx, delete_node_channels_for_conn, get_blob_setting,
+    list_all_bot_min_epochs, list_pending_node_deletes, mark_relay_conn_offline,
+    record_node_bot_epoch_ack_tx,
 };
 use pika_core::sql_params;
 use pika_core::traits::{Clock, IdGen, Meta, MetaReadExt};
@@ -18,8 +20,9 @@ use super::nodes::{
 };
 use super::relay::handle_relay_ws_frame;
 use super::{
-    LAST_SEEN_REFRESH_MS, NODE_MAX_FRAME_BYTES, RELAY_MAX_FRAME_BYTES, WS_CLOSE_BAD_FRAME,
-    WS_CLOSE_POLICY, WS_CLOSE_UNAUTHORIZED, WsAttachment, WsKind, WsTransport,
+    CAP_CLOUD_AGENT_V1, CLOUD_AGENT_MAX_FRAME_BYTES, LAST_SEEN_REFRESH_MS, NODE_MAX_FRAME_BYTES,
+    RELAY_MAX_FRAME_BYTES, WS_CLOSE_ATTACHMENT_LOST, WS_CLOSE_BAD_FRAME, WS_CLOSE_POLICY,
+    WS_CLOSE_UNAUTHORIZED, WsAttachment, WsKind, WsTransport,
 };
 
 pub fn close_conns_by_tag<M: Meta>(
@@ -119,8 +122,51 @@ pub fn on_ws_close<M: Meta>(
     Ok(())
 }
 
-fn build_node_welcome(nid: &str, node_name: &str) -> Value {
-    json!({
+/// Parses bounded `capabilities` from a node `hello` frame (`<= 16` capabilities, `<= 64` ASCII chars).
+fn parse_hello_capabilities(val: &Value) -> Vec<String> {
+    const MAX_CAPABILITIES: usize = 16;
+    const MAX_CAP_LEN: usize = 64;
+    let Some(arr) = val.get("capabilities").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        if out.len() >= MAX_CAPABILITIES {
+            break;
+        }
+        let Some(raw) = item.as_str().map(str::trim) else {
+            continue;
+        };
+        if raw.is_empty()
+            || raw.len() > MAX_CAP_LEN
+            || !raw
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+        {
+            continue;
+        }
+        if !out.iter().any(|existing| existing == raw) {
+            out.push(raw.to_owned());
+        }
+    }
+    out
+}
+
+fn parse_hello_pairing_gen(val: &Value) -> Option<i64> {
+    val.get("pairingGen")
+        .and_then(Value::as_i64)
+        .filter(|&g| g >= 0)
+}
+
+fn build_node_welcome(
+    nid: &str,
+    node_name: &str,
+    has_cloud_agent_v1: bool,
+    pairing_gen: Option<i64>,
+    tenant_id: Option<&str>,
+    bot_min_epochs: Option<&BTreeMap<String, i64>>,
+) -> Value {
+    let mut welcome = json!({
         "type": "welcome",
         "node": nid,
         "nodeName": node_name,
@@ -131,7 +177,60 @@ fn build_node_welcome(nid: &str, node_name: &str) -> Value {
             "maxFrameBytes": NODE_MAX_FRAME_BYTES,
             "maxChannels": 64,
         },
-    })
+    });
+    if has_cloud_agent_v1 {
+        welcome["capabilities"] = json!([CAP_CLOUD_AGENT_V1]);
+        if let Some(tid) = tenant_id.filter(|t| !t.is_empty()) {
+            welcome["tenantId"] = json!(tid);
+        }
+        if let Some(pg) = pairing_gen {
+            welcome["pairingGen"] = json!(pg);
+        }
+        if let Some(epochs) = bot_min_epochs {
+            welcome["botMinEpochs"] = json!(epochs);
+        }
+    }
+    welcome
+}
+
+fn handle_cloud_control_ws_frame<M: Meta>(
+    meta: &M,
+    transport: &dyn WsTransport,
+    att: &WsAttachment,
+    msg_type: &str,
+    val: &Value,
+    now: i64,
+) -> anyhow::Result<()> {
+    let Some(ref nid) = att.node_id else {
+        transport.close_conn(&att.conn_id, WS_CLOSE_ATTACHMENT_LOST, "missing_node_id");
+        return Ok(());
+    };
+    if msg_type == "bot_epoch_ack" {
+        let Some(bot_id) = val
+            .get("botId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(());
+        };
+        let Some(acked_epoch) = val
+            .get("ackedEpoch")
+            .and_then(Value::as_i64)
+            .filter(|&e| e >= 1)
+        else {
+            return Ok(());
+        };
+        meta.tx(|tx| {
+            let _ = record_node_bot_epoch_ack_tx(tx, nid, bot_id, acked_epoch, now)?;
+            Ok(())
+        })?;
+        return Ok(());
+    }
+    // Other `cloud_agent.*` and future `bot_epoch_*` frames are accepted under the 512 KiB
+    // cap without triggering the 64 KiB Relay cap; Worker/DO orchestration layers may intercept
+    // or inspect them alongside `on_ws_message`.
+    Ok(())
 }
 
 /// Tolerant-reader WS envelope (`COMPATIBILITY.md` §1.2): borrows raw JSON slices so
@@ -164,7 +263,7 @@ pub fn on_ws_message<M: Meta>(
     raw_text: &str,
 ) -> anyhow::Result<()> {
     let Some(mut att) = transport.get_attachment(conn_id) else {
-        transport.close_conn(conn_id, WS_CLOSE_UNAUTHORIZED, "missing_attachment");
+        transport.close_conn(conn_id, WS_CLOSE_ATTACHMENT_LOST, "missing_attachment");
         return Ok(());
     };
     let now = clock.now_ms();
@@ -246,8 +345,8 @@ pub fn on_ws_message<M: Meta>(
                 handle_node_ws_frame(meta, transport, id_gen, &att, msg_type, &val, now)
             }
             "hello" => {
-                let Some(ref nid) = att.node_id else {
-                    transport.close_conn(conn_id, WS_CLOSE_UNAUTHORIZED, "missing_node_id");
+                let Some(ref nid) = att.node_id.clone() else {
+                    transport.close_conn(conn_id, WS_CLOSE_ATTACHMENT_LOST, "missing_node_id");
                     return Ok(());
                 };
                 let host = extract_raw_host(&val);
@@ -258,8 +357,56 @@ pub fn on_ws_message<M: Meta>(
                     transport.close_conn(conn_id, WS_CLOSE_UNAUTHORIZED, "node_revoked");
                     return Ok(());
                 };
-                send_json(transport, conn_id, &build_node_welcome(nid, &node_name));
+                if val.get("capabilities").is_some() {
+                    att.capabilities = parse_hello_capabilities(&val);
+                }
+                if let Some(pg) = parse_hello_pairing_gen(&val) {
+                    att.pairing_gen = Some(pg);
+                }
+                att.last_seen_ms = now;
+                transport.update_attachment(conn_id, &att);
+
+                let has_v1 = att.has_cloud_agent_v1();
+                let (bot_min_epochs, tenant_id) = meta.tx(|tx| {
+                    let _ = arbitrate_node_online_waits_tx(tx, nid, now)?;
+                    let epochs = if has_v1 {
+                        Some(list_all_bot_min_epochs(tx)?)
+                    } else {
+                        None
+                    };
+                    let tid = if att.tenant_id.is_some() {
+                        att.tenant_id.clone()
+                    } else {
+                        get_blob_setting(tx, crate::maintenance::SETTING_WORKER_UID)?
+                            .and_then(|b| String::from_utf8(b).ok())
+                            .filter(|s| !s.is_empty())
+                    };
+                    Ok((epochs, tid))
+                })?;
+
+                send_json(
+                    transport,
+                    conn_id,
+                    &build_node_welcome(
+                        nid,
+                        &node_name,
+                        has_v1,
+                        att.pairing_gen,
+                        tenant_id.as_deref(),
+                        bot_min_epochs.as_ref(),
+                    ),
+                );
                 Ok(())
+            }
+            t if t == "bot_epoch_ack"
+                || t.starts_with("bot_epoch_")
+                || t.starts_with("cloud_agent.") =>
+            {
+                if raw_text.len() > CLOUD_AGENT_MAX_FRAME_BYTES {
+                    transport.close_conn(conn_id, WS_CLOSE_POLICY, "frame_too_large");
+                    return Ok(());
+                }
+                handle_cloud_control_ws_frame(meta, transport, &att, msg_type, &val, now)
             }
             _ => {
                 if raw_text.len() > RELAY_MAX_FRAME_BYTES {
@@ -282,8 +429,8 @@ fn handle_ws_hello<M: Meta>(
 ) -> anyhow::Result<()> {
     match att.kind {
         WsKind::Node => {
-            let Some(ref nid) = att.node_id else {
-                transport.close_conn(conn_id, WS_CLOSE_UNAUTHORIZED, "missing_node_id");
+            let Some(ref nid) = att.node_id.clone() else {
+                transport.close_conn(conn_id, WS_CLOSE_ATTACHMENT_LOST, "missing_node_id");
                 return Ok(());
             };
             let host = extract_raw_host(val);
@@ -297,32 +444,54 @@ fn handle_ws_hello<M: Meta>(
             // Enforce single active socket per node id. Mark replaced sockets `hello_done = false`
             // immediately so Cloudflare DO hibernation queries never select a closing socket.
             replace_node_sockets(meta, transport, conn_id, nid, WsKind::Node);
+            att.capabilities = parse_hello_capabilities(val);
+            att.pairing_gen = parse_hello_pairing_gen(val);
             att.hello_done = true;
             att.last_seen_ms = now;
             transport.update_attachment(conn_id, &att);
 
-            // Snapshot initial sync state before sending `welcome` so post-welcome client
-            // requests cannot race ahead of hello's DB reads on multi-threaded native servers.
-            let pending_deletes: Vec<String> = meta
-                .read(|r| list_pending_node_deletes(r, nid, 500))
-                .ok()
-                .map(|pending| pending.into_iter().map(|p| p.root_session_id).collect())
-                .unwrap_or_default();
+            let has_v1 = att.has_cloud_agent_v1();
+
+            // Atomically arbitrate any `node_online` Waits (strict deadline priority!) and
+            // snapshot initial sync state + `botMinEpochs` from the same SQLite DB before sending
+            // `welcome` (`RFC-015` §4.1, `WaitLifecycle.tla`).
+            let (pending_deletes, bot_min_epochs, tenant_id) = meta.tx(|tx| {
+                let _ = arbitrate_node_online_waits_tx(tx, nid, now)?;
+                let pending = list_pending_node_deletes(tx, nid, 500)?
+                    .into_iter()
+                    .map(|p| p.root_session_id)
+                    .collect::<Vec<_>>();
+                let epochs = if has_v1 {
+                    Some(list_all_bot_min_epochs(tx)?)
+                } else {
+                    None
+                };
+                let tid = if att.tenant_id.is_some() {
+                    att.tenant_id.clone()
+                } else {
+                    get_blob_setting(tx, crate::maintenance::SETTING_WORKER_UID)?
+                        .and_then(|b| String::from_utf8(b).ok())
+                        .filter(|s| !s.is_empty())
+                };
+                Ok((pending, epochs, tid))
+            })?;
+
             let magpie_rev = crate::vault::current_magpie_revision(meta)
                 .ok()
                 .filter(|&r| r > 0);
-            let bot_sync_rev = meta
-                .read(|r| {
-                    Ok((
-                        get_bot_sync_rev(r)?,
-                        node_has_bots_or_pending_deliveries(r, nid)?,
-                    ))
-                })
-                .ok()
-                .filter(|&(rev, has_work)| rev > 0 || has_work)
-                .map(|(rev, _)| rev);
 
-            send_json(transport, conn_id, &build_node_welcome(nid, &node_name));
+            send_json(
+                transport,
+                conn_id,
+                &build_node_welcome(
+                    nid,
+                    &node_name,
+                    has_v1,
+                    att.pairing_gen,
+                    tenant_id.as_deref(),
+                    bot_min_epochs.as_ref(),
+                ),
+            );
 
             // RFC-004 §3.3.2: drain queued offline deletes for this node on connect.
             if !pending_deletes.is_empty() {
@@ -339,15 +508,6 @@ fn handle_ws_hello<M: Meta>(
                     transport,
                     conn_id,
                     &json!({ "type": "settings_sync", "scope": "magpie", "revision": rev }),
-                );
-            }
-
-            // Notify node to reconcile assigned Bots and drain buffered webhook deliveries on connect.
-            if let Some(bot_rev) = bot_sync_rev {
-                send_json(
-                    transport,
-                    conn_id,
-                    &json!({ "type": "bot_sync", "revision": bot_rev }),
                 );
             }
 

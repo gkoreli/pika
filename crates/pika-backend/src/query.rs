@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::str::FromStr;
 
 use pika_core::catalog::{CloudListOrder, MAX_CLOUD_LIST_LIMIT};
+use pika_core::policy::TriggerKind;
 use pika_core::read_pin::ReadScope;
 use pika_core::search_index::ReadScope as SearchScope;
 use pika_core::search_index::pipeline::{SearchRequestParams, parse_search_request};
@@ -528,15 +529,19 @@ pub fn parse_cloud_internal_conv_id_query(qp: &QueryParams) -> Result<String, Ap
 pub struct CloudInternalMemoryQuery {
     pub conversation_id: String,
     pub query: Option<String>,
+    pub scope_key: Option<String>,
+    pub trigger_kind: Option<TriggerKind>,
+    pub target_room: Option<String>,
+    pub owner_approved: bool,
 }
 
 pub fn parse_cloud_internal_memory_query(
     qp: &QueryParams,
 ) -> Result<CloudInternalMemoryQuery, ApiError> {
-    for forbidden in ["scopeKey", "projectName", "id", "tier", "scope"] {
+    for forbidden in ["projectName", "id", "tier", "scope"] {
         if qp.contains_key(forbidden) {
             return Err(ApiError::bad_request(format!(
-                "forbidden query parameter \"{forbidden}\": cloud memory is locked to user scope"
+                "forbidden query parameter \"{forbidden}\": cloud memory does not accept \"{forbidden}\""
             )));
         }
     }
@@ -546,9 +551,35 @@ pub fn parse_cloud_internal_memory_query(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let scope_key = qp
+        .get("scopeKey")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let trigger_kind = match qp.get("triggerKind").map(str::trim).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(raw) => Some(
+            TriggerKind::parse(raw)
+                .ok_or_else(|| ApiError::bad_request("invalid triggerKind"))?,
+        ),
+    };
+    let target_room = qp
+        .get("targetRoom")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let owner_approved = match qp.get("ownerApproved").map(str::trim) {
+        None | Some("") | Some("0") | Some("false") => false,
+        Some("1") | Some("true") => true,
+        Some(_) => return Err(ApiError::bad_request("invalid ownerApproved")),
+    };
     Ok(CloudInternalMemoryQuery {
         conversation_id,
         query,
+        scope_key,
+        trigger_kind,
+        target_room,
+        owner_approved,
     })
 }
 

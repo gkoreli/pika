@@ -5,7 +5,7 @@ use pika_core::catalog::{
     set_published_projects,
 };
 use pika_core::sql_params;
-use pika_core::traits::{Clock, Meta, MetaRead, MetaReadExt, SqlVal};
+use pika_core::traits::{Clock, Meta, MetaRead, MetaReadExt, MetaTx, SqlVal};
 use pika_core::util;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -140,9 +140,76 @@ pub struct AdoptLocalProjectResponse {
     pub rebound_memory_scopes: u64,
 }
 
+fn merge_memory_scope_tx(
+    tx: &mut dyn MetaTx,
+    old_scope_key: &str,
+    new_scope_key: &str,
+    repo_label: &str,
+    now_ms: i64,
+) -> anyhow::Result<bool> {
+    if old_scope_key == new_scope_key {
+        return Ok(false);
+    }
+    let Some(old_scope) = tx.query_opt(
+        "SELECT kind, label, created_at FROM memory_scopes WHERE key = ?1",
+        sql_params!(old_scope_key),
+    )?
+    else {
+        return Ok(false);
+    };
+    let mut c = old_scope.cursor();
+    let (old_kind, old_label, old_created) = (c.str()?, c.str()?, c.take::<i64>()?);
+    let target_label = if repo_label.is_empty() {
+        old_label
+    } else {
+        repo_label
+    };
+    if tx.exists(
+        "SELECT 1 FROM memory_scopes WHERE key = ?1",
+        sql_params!(new_scope_key),
+    )? {
+        tx.execute(
+            "UPDATE memory_scopes SET updated_at = ?2 WHERE key = ?1",
+            sql_params!(new_scope_key, now_ms),
+        )?;
+    } else {
+        tx.execute(
+            "INSERT INTO memory_scopes (key, kind, label, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            sql_params!(new_scope_key, old_kind, target_label, old_created, now_ms),
+        )?;
+    }
+
+    for sql in [
+        "UPDATE memory_notes SET scope_key = ?2 WHERE scope_key = ?1",
+        "UPDATE memory_dream_leases SET scope_key = ?2 WHERE scope_key = ?1",
+        "UPDATE memory_dream_batches SET scope_key = ?2 WHERE scope_key = ?1",
+    ] {
+        tx.execute(sql, sql_params!(old_scope_key, new_scope_key))?;
+    }
+    for cp in tx.query(
+        "SELECT session_id, seq FROM memory_checkpoints WHERE scope_key = ?1",
+        sql_params!(old_scope_key),
+    )? {
+        tx.execute(
+            "INSERT INTO memory_checkpoints (scope_key, session_id, seq) VALUES (?1, ?2, ?3)
+             ON CONFLICT(scope_key, session_id) DO UPDATE SET seq = MAX(memory_checkpoints.seq, excluded.seq)",
+            sql_params!(new_scope_key, cp.get_str(0)?, cp.get_i64(1)?),
+        )?;
+    }
+    tx.execute(
+        "DELETE FROM memory_checkpoints WHERE scope_key = ?1",
+        sql_params!(old_scope_key),
+    )?;
+    tx.execute(
+        "DELETE FROM memory_scopes WHERE key = ?1",
+        sql_params!(old_scope_key),
+    )?;
+    Ok(true)
+}
+
 /// Atomically rebinds a canonical local project key (`local:<nodeId>:<sha256_16(root)>`) to a
-/// canonical repository key (`repo:<normalized-url>`), persisting `projects.rebound_to` so future
-/// ingest and `pika reindex` remain consistent (RFC-008 §4.1.2).
+/// canonical repository key (`repo:<normalized-url>`), persisting `project_repos.rebound_to` so
+/// future ingest and `pika reindex` remain consistent (RFC-008 §4.1.2, RFC-016 §6.2).
 pub fn handle_adopt_local_project<M: Meta>(
     meta: &M,
     clock: &dyn Clock,
@@ -160,31 +227,28 @@ pub fn handle_adopt_local_project<M: Meta>(
     let repo_label = display_name_for_project_key(&to_key);
 
     meta.tx(|tx| {
+        // Snapshot the legacy logical project (if any) bound to `from_key` before rebinding.
+        let old_project_id = catalog::resolve_legacy_physical_project_id(tx, &from_key)?;
+        let old_project_meta = match old_project_id.as_deref() {
+            Some(pid) => catalog::get_project(tx, pid)?,
+            None => None,
+        };
+
+        // Persists `project_repos.rebound_to`, ensures `to_key` has a logical project anchor,
+        // and flattens any existing rebind chains pointing at `from_key`.
         catalog::upsert_project_key_rebind(tx, &from_key, &to_key, now_ms)?;
-        // Collapse any existing chains pointing to `from_key`.
-        tx.execute(
-            "UPDATE projects SET rebound_to = ?2, updated_at = ?3 WHERE rebound_to = ?1",
-            sql_params!(&from_key, &to_key, now_ms),
-        )?;
-        // Carry over workspace pin if `from_key` was pinned in the workspace sidebar.
-        if let Some(old_ws) = tx.query_opt(
-            "SELECT name, collapsed FROM projects WHERE key = ?1 AND in_workspace = 1",
-            sql_params!(&from_key),
-        )? {
-            let old_name = old_ws.get_opt_str(0)?.map(str::to_owned);
-            let old_collapsed = old_ws.get_i64(1)?;
+
+        let new_project_id = catalog::resolve_legacy_physical_project_id(tx, &to_key)?;
+        if let (Some(old_proj), Some(new_pid)) = (&old_project_meta, new_project_id.as_deref())
+            && old_proj.id != new_pid
+        {
             tx.execute(
-                "INSERT INTO projects (key, name, collapsed, in_workspace, published, updated_at)
-                 VALUES (?1, ?2, ?3, 1, 0, ?4)
-                 ON CONFLICT(key) DO UPDATE SET
-                    in_workspace = 1,
-                    name = COALESCE(projects.name, excluded.name),
-                    updated_at = excluded.updated_at",
-                sql_params!(&to_key, old_name.as_deref(), old_collapsed, now_ms),
-            )?;
-            tx.execute(
-                "UPDATE projects SET in_workspace = 0, updated_at = ?2 WHERE key = ?1",
-                sql_params!(&from_key, now_ms),
+                "UPDATE projects
+                 SET name = COALESCE(name, ?2),
+                     collapsed = CASE WHEN name IS NULL THEN ?3 ELSE collapsed END,
+                     updated_at = ?4
+                 WHERE id = ?1",
+                sql_params!(new_pid, old_proj.name.as_deref(), old_proj.collapsed, now_ms),
             )?;
         }
 
@@ -210,60 +274,22 @@ pub fn handle_adopt_local_project<M: Meta>(
             set_published_projects(tx, &published)?;
         }
 
-        // Rebind or merge `memory_scopes` (preserving foreign-key integrity).
+        // Rebind or merge `memory_scopes` (preserving foreign-key integrity) for both physical
+        // `from_key` and logical `project:<old_id>` into the target logical scope `project:<new_id>`.
+        let target_scope_key = new_project_id
+            .as_deref()
+            .map(|id| format!("project:{id}"))
+            .unwrap_or_else(|| to_key.clone());
         let mut rebound_memory_scopes = 0u64;
-        if let Some(old_scope) = tx.query_opt(
-            "SELECT kind, label, created_at FROM memory_scopes WHERE key = ?1",
-            sql_params!(&from_key),
-        )? {
-            let mut c = old_scope.cursor();
-            let (old_kind, old_label, old_created) = (c.str()?, c.str()?, c.take::<i64>()?);
-            let target_label = if repo_label.is_empty() {
-                old_label
-            } else {
-                &repo_label
-            };
-            if tx.exists(
-                "SELECT 1 FROM memory_scopes WHERE key = ?1",
-                sql_params!(&to_key),
-            )? {
-                tx.execute(
-                    "UPDATE memory_scopes SET updated_at = ?2 WHERE key = ?1",
-                    sql_params!(&to_key, now_ms),
-                )?;
-            } else {
-                tx.execute(
-                    "INSERT INTO memory_scopes (key, kind, label, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    sql_params!(&to_key, old_kind, target_label, old_created, now_ms),
-                )?;
+        if merge_memory_scope_tx(tx, &from_key, &target_scope_key, &repo_label, now_ms)? {
+            rebound_memory_scopes += 1;
+        }
+        if let Some(old_pid) = old_project_id.as_deref() {
+            let old_logical_scope = format!("project:{old_pid}");
+            if merge_memory_scope_tx(tx, &old_logical_scope, &target_scope_key, &repo_label, now_ms)?
+            {
+                rebound_memory_scopes += 1;
             }
-
-            for sql in [
-                "UPDATE memory_notes SET scope_key = ?2 WHERE scope_key = ?1",
-                "UPDATE memory_dream_leases SET scope_key = ?2 WHERE scope_key = ?1",
-                "UPDATE memory_dream_batches SET scope_key = ?2 WHERE scope_key = ?1",
-            ] {
-                tx.execute(sql, sql_params!(&from_key, &to_key))?;
-            }
-            for cp in tx.query(
-                "SELECT session_id, seq FROM memory_checkpoints WHERE scope_key = ?1",
-                sql_params!(&from_key),
-            )? {
-                tx.execute(
-                    "INSERT INTO memory_checkpoints (scope_key, session_id, seq) VALUES (?1, ?2, ?3)
-                     ON CONFLICT(scope_key, session_id) DO UPDATE SET seq = MAX(memory_checkpoints.seq, excluded.seq)",
-                    sql_params!(&to_key, cp.get_str(0)?, cp.get_i64(1)?),
-                )?;
-            }
-            tx.execute(
-                "DELETE FROM memory_checkpoints WHERE scope_key = ?1",
-                sql_params!(&from_key),
-            )?;
-            tx.execute(
-                "DELETE FROM memory_scopes WHERE key = ?1",
-                sql_params!(&from_key),
-            )?;
-            rebound_memory_scopes = 1;
         }
 
         // Update project room key if a room existed for `from_key` and none exists for `to_key`.
@@ -370,7 +396,7 @@ pub fn handle_list_adopt_candidates<M: Meta>(meta: &M) -> Result<Value, ReadErro
             let params: Vec<SqlVal> = chunk.iter().cloned().map(SqlVal::Text).collect();
             for key in tx.query_col::<String>(
                 &format!(
-                    "SELECT key FROM projects WHERE rebound_to IS NOT NULL AND key IN ({ph})"
+                    "SELECT repo_key FROM project_repos WHERE rebound_to IS NOT NULL AND repo_key IN ({ph})"
                 ),
                 &params,
             )? {
@@ -409,7 +435,18 @@ pub fn handle_list_adopt_candidates<M: Meta>(meta: &M) -> Result<Value, ReadErro
             }
             let session_count = session_counts.get(&from_key).copied().unwrap_or(0);
             let herder_run_count = herder_counts.get(&from_key).copied().unwrap_or(0);
-            let has_memory = memory_keys.contains(&from_key);
+            let has_logical_memory = if memory_keys.contains(&from_key) {
+                true
+            } else if let Some(pid) = catalog::resolve_legacy_physical_project_id(tx, &from_key)? {
+                let logical_key = format!("project:{pid}");
+                tx.exists(
+                    "SELECT 1 FROM memory_scopes WHERE kind = 'project' AND key = ?1 LIMIT 1",
+                    sql_params!(logical_key.as_str()),
+                )?
+            } else {
+                false
+            };
+            let has_memory = has_logical_memory;
             if session_count > 0 || herder_run_count > 0 || has_memory {
                 items.push(AdoptLocalCandidate {
                     from_key,

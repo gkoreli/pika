@@ -7,20 +7,22 @@ use serde::Serialize;
 use crate::api_error::ApiError;
 use crate::auth::{NodePrincipal, TurnHttpClient};
 use crate::bots::{
-    AckDeliveryRequest, BotError, CreateAutomationRequest, CreateBotRequest, CreateWebhookRequest,
-    MoveBotRequest, NodeBotMemoryRequest, NodeCreateNeedRequest, NodeCreateRunRequest,
-    NodePatchNeedRequest, NodePatchRunRequest, PatchAutomationRequest, PatchBotRequest,
-    PatchWebhookRequest, ResolveNeedRequest, WebhookContext, WebhookIngestInput,
-    ack_bot_delivery_from_node,
-    create_bot, create_bot_automation, create_bot_need_from_node, create_bot_run_from_node,
+    AckDeliveryRequest, BotError, BotProjectGrantRequest, CreateAutomationRequest,
+    CreateBotRequest, CreateWebhookRequest, MoveBotRequest, NodeBotMemoryRequest,
+    NodeCreateNeedRequest, NodeCreateRunRequest, NodePatchNeedRequest, NodePatchRunRequest,
+    PatchAutomationRequest, PatchBotRequest, PatchWebhookRequest, ResolveNeedRequest,
+    WebhookContext, WebhookIngestInput, ack_bot_delivery_from_node, create_bot,
+    create_bot_automation, create_bot_need_from_node, create_bot_run_from_node,
     create_bot_webhook, delete_bot, delete_bot_automation, delete_bot_webhook, get_bot_detail,
-    get_node_bots_bundle, ingest_signed_webhook, list_bot_automations, list_bot_needs,
-    list_bot_runs, list_bot_webhook_deliveries_at, list_bot_webhooks, list_bots, move_bot,
-    patch_bot,
+    get_bot_pause_status, get_node_bots_bundle, grant_bot_project_access, ingest_signed_webhook,
+    list_bot_automations, list_bot_needs, list_bot_projects, list_bot_runs,
+    list_bot_webhook_deliveries_at, list_bot_webhooks, list_bots, move_bot, patch_bot,
     patch_bot_automation, patch_bot_need_from_node, patch_bot_run_from_node, patch_bot_webhook,
-    resolve_bot_need, rotate_bot_webhook_secret, undo_bot_memory, update_bot_memory_from_node,
+    resolve_bot_need, resume_bot, revoke_bot_project_access, rotate_bot_webhook_secret, stop_bot,
+    undo_bot_memory, update_bot_memory_from_node,
 };
 use crate::query::{QueryParams, parse_bot_runs_limit};
+use crate::route_table::parse_empty_or_empty_json_object_body;
 use crate::ui::user_mount_base;
 
 use super::DispatchEnv;
@@ -277,7 +279,10 @@ where
     match (method, segs.as_slice()) {
         ("GET", [id_raw]) => {
             let id = pct_decode(id_raw);
-            Some(resp_bot(200, get_bot_detail(env.meta, &id, &ingest_base)))
+            Some(resp_bot(
+                200,
+                get_bot_detail(env.meta, env.ws_transport, &id, &ingest_base),
+            ))
         }
         ("PATCH", [id_raw]) => {
             let id = pct_decode(id_raw);
@@ -289,7 +294,71 @@ where
         }
         ("DELETE", [id_raw]) => {
             let id = pct_decode(id_raw);
-            Some(resp_bot(200, delete_bot(env.meta, env.ws_transport, &id)))
+            Some(resp_bot(
+                200,
+                delete_bot(env.meta, env.clock, env.ws_transport, &id),
+            ))
+        }
+        ("POST", [id_raw, "stop"]) | ("POST", [id_raw, "pause"]) => {
+            if let Err(e) =
+                parse_empty_or_empty_json_object_body(&req.body, req.header("content-type"))
+            {
+                return Some(e.with_no_store().into_http_response());
+            }
+            let id = pct_decode(id_raw);
+            Some(resp_bot(
+                200,
+                stop_bot(env.meta, env.clock, env.ws_transport, &id),
+            ))
+        }
+        ("POST", [id_raw, "resume"]) => {
+            if let Err(e) =
+                parse_empty_or_empty_json_object_body(&req.body, req.header("content-type"))
+            {
+                return Some(e.with_no_store().into_http_response());
+            }
+            let id = pct_decode(id_raw);
+            Some(resp_bot(200, resume_bot(env.meta, env.clock, &id)))
+        }
+        ("GET", [id_raw, "pause-status"]) => {
+            let id = pct_decode(id_raw);
+            Some(resp_bot(
+                200,
+                get_bot_pause_status(env.meta, env.ws_transport, &id),
+            ))
+        }
+        ("GET", [id_raw, "projects"]) => {
+            let id = pct_decode(id_raw);
+            Some(resp_bot(200, list_bot_projects(env.meta, &id)))
+        }
+        ("POST", [id_raw, "projects"]) => {
+            let id = pct_decode(id_raw);
+            let body: BotProjectGrantRequest = or_ret_some!(parse_json_body_no_store(req));
+            Some(resp_bot(
+                200,
+                grant_bot_project_access(env.meta, env.clock, &id, &body.project_id),
+            ))
+        }
+        ("DELETE", [id_raw, "projects"]) => {
+            let id = pct_decode(id_raw);
+            let project_id = if let Some(pid) = qp.get("projectId").filter(|s| !s.is_empty()) {
+                pid.to_owned()
+            } else {
+                let body: BotProjectGrantRequest = or_ret_some!(parse_json_body_no_store(req));
+                body.project_id
+            };
+            Some(resp_bot(
+                200,
+                revoke_bot_project_access(env.meta, &id, &project_id),
+            ))
+        }
+        ("DELETE", [id_raw, "projects", proj_raw]) => {
+            let id = pct_decode(id_raw);
+            let project_id = pct_decode(proj_raw);
+            Some(resp_bot(
+                200,
+                revoke_bot_project_access(env.meta, &id, &project_id),
+            ))
         }
         ("POST", [id_raw, "move"]) => {
             let id = pct_decode(id_raw);

@@ -1,9 +1,11 @@
 use std::collections::BTreeSet;
 
-use pika_core::catalog::{bump_catalog_rev, get_published_projects, insert_pending_node_delete};
+use pika_core::catalog::{
+    bump_catalog_rev, get_project, get_published_projects, insert_pending_node_delete,
+};
 use pika_core::gc::{
-    CrossProjectChild, delete_project_by_key_tx, delete_session_tx, plan_project_by_key,
-    plan_session,
+    CrossProjectChild, delete_project_by_id_tx, delete_project_by_key_tx, delete_session_tx,
+    plan_project_by_id, plan_project_by_key, plan_session,
 };
 use pika_core::read_pin::ReadScope;
 use pika_core::sql_params;
@@ -28,7 +30,10 @@ use crate::vault::{
     ack_node_magpie_sync, delete_magpie_settings, get_magpie_settings_view, get_node_magpie_payload,
     put_magpie_settings,
 };
-use crate::ws_hub::{WsTransport, broadcast_magpie_sync_to_nodes, push_pending_node_deletes};
+use crate::ws_hub::{
+    WsTransport, broadcast_magpie_sync_to_nodes, push_pending_node_deletes,
+    valid_logical_project_id,
+};
 
 use super::DispatchEnv;
 use super::http::{
@@ -209,6 +214,75 @@ fn preview_project_delete_resp<M: Meta>(meta: &M, project_key: &str) -> HttpResp
         ),
         Ok(None) => HttpResponse::err(404, "not_found"),
         Err(_) => HttpResponse::err(500, "internal_error"),
+    }
+}
+
+fn preview_project_delete_by_id_resp<M: Meta>(meta: &M, project_id: &str) -> HttpResponse {
+    if !valid_logical_project_id(project_id) {
+        return HttpResponse::err(400, "invalid_project");
+    }
+    match meta.read(|tx| -> anyhow::Result<ProjectDeletePreview> {
+        let plan = plan_project_by_id(tx, project_id)?;
+        let exists = get_project(tx, project_id)?.is_some();
+        if !exists && plan.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some((
+            plan.sessions.len() as u64,
+            plan.herder_runs.len() as u64,
+            plan.cross_project_children,
+        )))
+    }) {
+        Ok(Some((deleted_sessions, deleted_herder_runs, cross_project_children))) => ok_json(
+            &json!({
+                "deletedSessions": deleted_sessions,
+                "deletedHerderRuns": deleted_herder_runs,
+                "crossProjectChildren": cross_project_children,
+            }),
+        ),
+        Ok(None) => HttpResponse::err(404, "not_found"),
+        Err(_) => HttpResponse::err(500, "internal_error"),
+    }
+}
+
+fn execute_project_delete_by_id<M, O, Z, T>(
+    env: &DispatchEnv<'_, '_, M, O, Z, T>,
+    project_id: &str,
+    effects: &mut DispatchEffects,
+) -> HttpResponse
+where
+    M: Meta,
+    O: Objects,
+    Z: ZstdCodec,
+    T: TurnHttpClient,
+{
+    let now = env.clock.now_ms();
+    match env
+        .meta
+        .tx(|tx| Ok(delete_project_by_id_tx(tx, env.engine_cfg, env.uid, project_id, now)?))
+    {
+        Ok(Some(outcome)) => finish_delete_gc(
+            env,
+            DeleteGcSummary {
+                sweep_delay_secs: 1800,
+                followup_sweep_at: outcome.followup_sweep_at,
+                deleted_sessions: outcome.deleted_sessions,
+                deleted_herder_runs: outcome.deleted_herder_runs,
+            },
+            effects,
+        ),
+        Ok(None) => HttpResponse::err(404, "not_found"),
+        Err(err) => {
+            if let Some(pika_core::CoreError::CloudSessionActive { conversation_id }) =
+                err.downcast_ref::<pika_core::CoreError>()
+            {
+                return ApiError::new(409, "cloud_session_active")
+                    .with_message(format!("cloud session active: {conversation_id}"))
+                    .with_details(json!({ "conversationId": conversation_id }))
+                    .into_http_response();
+            }
+            HttpResponse::err(500, "internal_error")
+        }
     }
 }
 
@@ -548,6 +622,15 @@ where
     if (req.method == "GET" && subpath == "/projects/deletion")
         || (req.method == "DELETE" && subpath == "/projects")
     {
+        if let Some(project_id) = qp.get("projectId").filter(|s| !s.is_empty()) {
+            if req.method == "GET" {
+                return Some(preview_project_delete_by_id_resp(env.meta, project_id));
+            }
+            if !valid_logical_project_id(project_id) {
+                return Some(HttpResponse::err(400, "invalid_project"));
+            }
+            return Some(execute_project_delete_by_id(env, project_id, effects));
+        }
         let target = qp.get("projectKey").unwrap_or("");
         if req.method == "GET" {
             return Some(preview_project_delete_resp(env.meta, target));

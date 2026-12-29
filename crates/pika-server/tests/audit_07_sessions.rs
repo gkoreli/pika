@@ -537,6 +537,9 @@ fn attach_socket(srv: &Server, uid: &str, cookie: &str) {
         owner_token_hash: None,
         owner_token_id: None,
         owner_session_hash: Some(sha256_hex(token.as_bytes())),
+        capabilities: Vec::new(),
+        pairing_gen: None,
+        tenant_id: None,
     };
     let tags = attachment.tags();
     let plan = WsAcceptPlan { attachment, tags, initial_frames: Vec::new() };

@@ -1,29 +1,31 @@
 //! Bot webhook CRUD, AES-256-GCM secret encryption/rotation, constant-time HMAC-SHA256
-//! verification, event filtering, 7-day offline buffering, and immediate online WS push.
+//! verification, synchronous ingest-time event filtering, sanitized forwarding headers, and
+//! idempotent `bot_webhook_outbox` enqueueing (`RFC-016` §3.4).
 
 use std::collections::BTreeMap;
 
 use pika_core::catalog::{
-    self, BotWebhookDeliveryRow, BotWebhookRow, get_blob_setting, get_bot_automation,
+    self, BotWebhookOutboxRow, BotWebhookV2Row, get_blob_setting, get_bot_automation,
     get_bot_by_id, get_bot_webhook, get_bot_webhook_by_id, insert_bot_webhook,
-    insert_bot_webhook_delivery, list_bot_webhook_deliveries as cat_list_deliveries,
-    list_bot_webhooks as cat_list_webhooks, mark_bot_webhook_delivery_dispatched,
+    insert_bot_webhook_outbox_idempotent, list_bot_webhooks as cat_list_webhooks,
     set_blob_setting, touch_bot_webhook_delivery, update_bot_webhook,
 };
-use pika_core::traits::{Clock, IdGen, Meta, MetaRead, MetaTx};
-use pika_core::util::{constant_time_eq, hmac_sha256};
+use pika_core::sql_params;
+use pika_core::traits::{Clock, IdGen, Meta, MetaRead, MetaReadExt, MetaTx};
+use pika_core::util::{constant_time_eq, hmac_sha256, sha256_hex};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::auth::WorkerConfig;
 use crate::maintenance::{BOT_DELIVERY_EXPIRY_LAG_MS, BOT_DELIVERY_RETENTION_MS};
 use crate::vault::{self, EncryptedSecret};
-use crate::ws_hub::{WsTransport, push_bot_webhook_to_node};
+use crate::ws_hub::WsTransport;
 
 use super::{
-    BotError, MAX_WEBHOOK_BODY_BYTES, PatchField, WEBHOOK_BUFFER_TTL_MS, clean_opt_str,
-    delivery_row_to_json, validate_bot_event_filter, validate_name, validate_webhook_provider,
-    webhook_ingest_url, webhook_row_to_json,
+    BotError, BotWebhookDeliveriesResponse, BotWebhookDeliveryView, MAX_WEBHOOK_BODY_BYTES,
+    MAX_WEBHOOK_QUEUED_ITEM_BYTES, PatchField, WEBHOOK_OUTBOX_TTL_MS, clean_opt_str,
+    truncate_utf8, validate_bot_event_filter, validate_name, validate_safe_id_opt,
+    validate_webhook_provider, webhook_ingest_url, webhook_row_to_json,
 };
 
 const WEBHOOK_FALLBACK_KEY_SETTING: &str = "bot:webhook_fallback_key";
@@ -47,6 +49,8 @@ pub struct CreateWebhookRequest {
     #[serde(default)]
     pub event_filter: Option<Value>,
     #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
     pub enabled: Option<bool>,
 }
 
@@ -61,6 +65,8 @@ pub struct PatchWebhookRequest {
     pub automation_id: PatchField<String>,
     #[serde(default)]
     pub event_filter: Option<Value>,
+    #[serde(default)]
+    pub project_id: PatchField<String>,
     #[serde(default)]
     pub enabled: Option<bool>,
 }
@@ -82,7 +88,7 @@ pub struct WebhookIngestInput<'a> {
 pub struct WebhookIngestResult {
     pub status: u16,
     pub body: Value,
-    /// When maintenance has to expire or delete the stored delivery if nothing happens to it.
+    /// When maintenance has to expire or delete the stored outbox item if nothing happens to it.
     pub cleanup_at_ms: i64,
 }
 
@@ -267,7 +273,7 @@ fn header_ci<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str>
         .map(|(_, v)| v.as_str())
 }
 
-fn sanitize_webhook_headers(headers: &[(String, String)]) -> String {
+fn sanitize_webhook_headers(headers: &[(String, String)]) -> BTreeMap<String, String> {
     const SAFE_HEADERS: &[&str] = &[
         "content-type",
         "user-agent",
@@ -285,7 +291,104 @@ fn sanitize_webhook_headers(headers: &[(String, String)]) -> String {
             map.insert(lower, clean);
         }
     }
-    serde_json::to_string(&map).unwrap_or_else(|_| "{}".to_owned())
+    map
+}
+
+/// Builds the final serialized queued-item envelope strictly beneath `MAX_WEBHOOK_QUEUED_ITEM_BYTES`
+/// (`512 KiB`, `RFC-016` §3.4 / `Astra n2`), retaining ONLY the sanitized forwarding header allowlist
+/// and truncating the payload preview with an explicit `payloadTruncated: true` marker if escaping
+/// or wrapper overhead would otherwise exceed the cap.
+#[allow(clippy::too_many_arguments)]
+fn build_bounded_webhook_envelope(
+    receipt_id: &str,
+    webhook_id: &str,
+    bot_id: &str,
+    automation_id: Option<&str>,
+    project_id: Option<&str>,
+    provider: &str,
+    event_name: &str,
+    delivery_id: &str,
+    sanitized_headers: &BTreeMap<String, String>,
+    payload_preview_raw: &str,
+    received_at: i64,
+) -> String {
+    let build = |preview: &str, truncated: bool| -> String {
+        json!({
+            "kind": "webhook",
+            "triggerKind": "external_webhook",
+            "trustClass": "untrusted_external",
+            "receiptId": receipt_id,
+            "webhookId": webhook_id,
+            "botId": bot_id,
+            "automationId": automation_id,
+            "projectId": project_id,
+            "provider": provider,
+            "eventName": event_name,
+            "deliveryId": delivery_id,
+            "headers": sanitized_headers,
+            "payloadPreview": preview,
+            "payloadTruncated": truncated,
+            "receivedAt": received_at,
+        })
+        .to_string()
+    };
+
+    let full = build(payload_preview_raw, false);
+    if full.len() < MAX_WEBHOOK_QUEUED_ITEM_BYTES {
+        return full;
+    }
+
+    // Binary-search largest UTF-8 prefix whose final serialized JSON envelope (including JSON
+    // escaping overhead for quotes/backslashes/control chars) fits strictly beneath the cap.
+    let mut lo = 0usize;
+    let mut hi = payload_preview_raw.len();
+    let mut best = build("", true);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let cut = truncate_utf8(payload_preview_raw, mid);
+        let candidate = build(&cut, true);
+        if candidate.len() < MAX_WEBHOOK_QUEUED_ITEM_BYTES {
+            best = candidate;
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    best
+}
+
+fn outbox_row_from_sql(r: &pika_core::traits::SqlRow) -> anyhow::Result<BotWebhookOutboxRow> {
+    let mut c = r.cursor();
+    Ok(BotWebhookOutboxRow {
+        receipt_id: c.take()?,
+        webhook_id: c.take()?,
+        bot_id: c.take()?,
+        dedup_key: c.take()?,
+        conv_id: c.take()?,
+        frozen_admission_id: c.take()?,
+        serialized_envelope: c.take()?,
+        content_digest: c.take()?,
+        status: c.take()?,
+        expires_at: c.take()?,
+        created_at: c.take()?,
+        updated_at: c.take()?,
+    })
+}
+
+fn list_webhook_outbox_rows(
+    r: &dyn MetaRead,
+    hook_id: &str,
+    limit: usize,
+) -> anyhow::Result<Vec<BotWebhookOutboxRow>> {
+    r.query_map(
+        "SELECT receipt_id, webhook_id, bot_id, dedup_key, conv_id, frozen_admission_id, \
+                serialized_envelope, content_digest, status, expires_at, created_at, updated_at \
+         FROM bot_webhook_outbox \
+         WHERE webhook_id = ?1 \
+         ORDER BY created_at DESC, receipt_id DESC LIMIT ?2",
+        sql_params!(hook_id, limit.clamp(1, 200) as i64),
+        outbox_row_from_sql,
+    )
 }
 
 // ============================================================================
@@ -328,6 +431,7 @@ pub fn create_bot_webhook<M: Meta>(
         Some(v) => validate_bot_event_filter(v)?,
         None => "{}".to_owned(),
     };
+    let project_id = validate_safe_id_opt(req.project_id, "invalid_project_id")?;
 
     let now_ms = ctx.clock.now_ms();
     let hook_id = format!("whk_{}", ctx.id_gen.next_ulid(now_ms));
@@ -354,7 +458,7 @@ pub fn create_bot_webhook<M: Meta>(
                 Ok(s) => s,
                 Err(e) => return Ok(Err(e)),
             };
-            let row = BotWebhookRow {
+            let row = BotWebhookV2Row {
                 id: hook_id.clone(),
                 bot_id: bot_id.to_owned(),
                 automation_id,
@@ -363,6 +467,7 @@ pub fn create_bot_webhook<M: Meta>(
                 secret_enc,
                 secret_preview,
                 event_filter_json,
+                project_id,
                 enabled: req.enabled.unwrap_or(true),
                 created_at: now_ms,
                 updated_at: now_ms,
@@ -405,6 +510,11 @@ pub fn patch_bot_webhook<M: Meta>(
         Some(v) => Some(validate_bot_event_filter(v)?),
         None => None,
     };
+    let next_project_id = match req.project_id {
+        PatchField::Absent => None,
+        PatchField::Null => Some(None),
+        PatchField::Value(v) => Some(validate_safe_id_opt(Some(v), "invalid_project_id")?),
+    };
 
     let now_ms = clock.now_ms();
     let webhook_json = meta
@@ -428,6 +538,9 @@ pub fn patch_bot_webhook<M: Meta>(
             }
             if let Some(ef) = next_filter {
                 row.event_filter_json = ef;
+            }
+            if let Some(pid) = next_project_id {
+                row.project_id = pid;
             }
             if let Some(en) = req.enabled {
                 row.enabled = en;
@@ -505,9 +618,9 @@ pub fn list_bot_webhook_deliveries<M: Meta>(
         if get_bot_webhook(r, bot_id, hook_id)?.is_none() {
             return Ok(Err(BotError::new(404, "not_found")));
         }
-        let deliveries: Vec<Value> = cat_list_deliveries(r, hook_id, 50)?
+        let deliveries: Vec<BotWebhookDeliveryView> = list_webhook_outbox_rows(r, hook_id, 50)?
             .iter()
-            .map(delivery_row_to_json)
+            .map(BotWebhookDeliveryView::from)
             .collect();
         Ok(Ok(json!({ "deliveries": deliveries })))
     })
@@ -519,17 +632,17 @@ pub fn list_bot_webhook_deliveries_at<M: Meta>(
     clock: &dyn Clock,
     bot_id: &str,
     hook_id: &str,
-) -> Result<super::BotWebhookDeliveriesResponse, BotError> {
+) -> Result<BotWebhookDeliveriesResponse, BotError> {
     let now_ms = clock.now_ms();
-    meta.read(|r| -> anyhow::Result<Result<super::BotWebhookDeliveriesResponse, BotError>> {
+    meta.read(|r| -> anyhow::Result<Result<BotWebhookDeliveriesResponse, BotError>> {
         if get_bot_webhook(r, bot_id, hook_id)?.is_none() {
             return Ok(Err(BotError::new(404, "not_found")));
         }
-        let deliveries: Vec<super::BotWebhookDeliveryView> = cat_list_deliveries(r, hook_id, 50)?
+        let deliveries: Vec<BotWebhookDeliveryView> = list_webhook_outbox_rows(r, hook_id, 50)?
             .iter()
-            .map(|row| super::BotWebhookDeliveryView::from_row_at(row, now_ms))
+            .map(|row| BotWebhookDeliveryView::from_row_at(row, now_ms))
             .collect();
-        Ok(Ok(super::BotWebhookDeliveriesResponse { deliveries }))
+        Ok(Ok(BotWebhookDeliveriesResponse { deliveries }))
     })
     .map_err(BotError::internal)?
 }
@@ -547,7 +660,7 @@ pub fn ingest_signed_webhook<M: Meta>(
         return Err(BotError::new(413, "payload_too_large"));
     }
 
-    let (webhook, bot, auto_filter_json, secret) = meta
+    let (webhook, bot, secret) = meta
         .read(|r| -> anyhow::Result<Result<_, BotError>> {
             let Some(hook) = get_bot_webhook_by_id(r, input.hook_id)? else {
                 return Ok(Err(BotError::new(404, "not_found")));
@@ -561,16 +674,17 @@ pub fn ingest_signed_webhook<M: Meta>(
             if !bot.enabled {
                 return Ok(Err(BotError::new(404, "not_found")));
             }
-            let auto_filter = match hook.automation_id.as_deref() {
-                Some(aid) => get_bot_automation(r, &bot.id, aid)?
-                    .map(|a| a.event_filter_json),
-                None => None,
-            };
-            let secret = match decrypt_webhook_secret(r, ctx.worker_cfg, ctx.uid, &hook.id, &hook.secret_enc) {
+            let secret = match decrypt_webhook_secret(
+                r,
+                ctx.worker_cfg,
+                ctx.uid,
+                &hook.id,
+                &hook.secret_enc,
+            ) {
                 Ok(s) => s,
                 Err(e) => return Ok(Err(e)),
             };
-            Ok(Ok((hook, bot, auto_filter, secret)))
+            Ok(Ok((hook, bot, secret)))
         })
         .map_err(BotError::internal)??;
 
@@ -624,42 +738,41 @@ pub fn ingest_signed_webhook<M: Meta>(
         )
     };
 
-    let headers_json = sanitize_webhook_headers(input.headers);
+    let sanitized_headers = sanitize_webhook_headers(input.headers);
     let now_ms = ctx.clock.now_ms();
-    let expires_at = now_ms.saturating_add(WEBHOOK_BUFFER_TTL_MS);
-    let row_id = format!("whd_{}", ctx.id_gen.next_ulid(now_ms));
+    let expires_at = now_ms.saturating_add(WEBHOOK_OUTBOX_TTL_MS);
+    let receipt_id = format!("whr_{}", ctx.id_gen.next_ulid(now_ms));
+    let dedup_key = if !delivery_id.is_empty() {
+        format!("p:{}", sha256_hex(delivery_id.as_bytes()))
+    } else {
+        format!("g:{}", ctx.id_gen.next_ulid(now_ms))
+    };
 
     let passes_hook_filter =
         matches_webhook_event_filter(&webhook.event_filter_json, &event_name, &payload_val);
-    let passes_auto_filter = auto_filter_json
-        .as_deref()
-        .is_none_or(|f| matches_webhook_event_filter(f, &event_name, &payload_val));
 
-    if !passes_hook_filter || !passes_auto_filter {
-        let row = BotWebhookDeliveryRow {
-            id: row_id.clone(),
+    if !passes_hook_filter {
+        let row = BotWebhookOutboxRow {
+            receipt_id: receipt_id.clone(),
             webhook_id: webhook.id.clone(),
-            bot_id: bot.id.clone(),
-            automation_id: webhook.automation_id.clone(),
-            target_node_id: bot.host_node_id.clone(),
-            provider: webhook.provider.clone(),
-            event_name,
-            delivery_id,
-            headers_json,
-            payload_json,
-            status: "rejected".to_owned(),
-            error: Some("filtered".to_owned()),
-            received_at: now_ms,
+            bot_id: bot.bot_id.clone(),
+            dedup_key,
+            conv_id: format!("hook:{receipt_id}"),
+            frozen_admission_id: format!("adm_wh_{}", ctx.id_gen.next_ulid(now_ms)),
+            serialized_envelope: "{}".to_owned(),
+            content_digest: sha256_hex(b"{}"),
+            status: "filtered".to_owned(),
             expires_at,
-            dispatched_at: None,
-            acked_at: None,
+            created_at: now_ms,
+            updated_at: now_ms,
         };
-        meta.tx(|tx| {
-            insert_bot_webhook_delivery(tx, &row)?;
-            touch_bot_webhook_delivery(tx, &webhook.id, now_ms)?;
-            Ok(())
-        })
-        .map_err(BotError::internal)?;
+        let (stored, inserted) = meta
+            .tx(|tx| {
+                let pair = insert_bot_webhook_outbox_idempotent(tx, &row)?;
+                touch_bot_webhook_delivery(tx, &webhook.id, now_ms)?;
+                Ok(pair)
+            })
+            .map_err(BotError::internal)?;
 
         return Ok(WebhookIngestResult {
             status: 202,
@@ -667,63 +780,61 @@ pub fn ingest_signed_webhook<M: Meta>(
                 "ok": true,
                 "accepted": false,
                 "reason": "filtered",
-                "deliveryId": row_id,
+                "receiptId": stored.receipt_id,
+                "deliveryId": stored.receipt_id,
+                "deduplicated": !inserted,
             }),
             cleanup_at_ms: now_ms.saturating_add(BOT_DELIVERY_RETENTION_MS),
         });
     }
 
-    let mut row = BotWebhookDeliveryRow {
-        id: row_id.clone(),
+    let serialized_envelope = build_bounded_webhook_envelope(
+        &receipt_id,
+        &webhook.id,
+        &bot.bot_id,
+        webhook.automation_id.as_deref(),
+        webhook.project_id.as_deref(),
+        &webhook.provider,
+        &event_name,
+        &delivery_id,
+        &sanitized_headers,
+        &payload_json,
+        now_ms,
+    );
+    let content_digest = sha256_hex(serialized_envelope.as_bytes());
+    let row = BotWebhookOutboxRow {
+        receipt_id: receipt_id.clone(),
         webhook_id: webhook.id.clone(),
-        bot_id: bot.id.clone(),
-        automation_id: webhook.automation_id.clone(),
-        target_node_id: bot.host_node_id.clone(),
-        provider: webhook.provider.clone(),
-        event_name,
-        delivery_id,
-        headers_json,
-        payload_json,
-        status: "buffered".to_owned(),
-        error: None,
-        received_at: now_ms,
+        bot_id: bot.bot_id.clone(),
+        dedup_key,
+        conv_id: format!("hook:{receipt_id}"),
+        frozen_admission_id: format!("adm_wh_{}", ctx.id_gen.next_ulid(now_ms)),
+        serialized_envelope,
+        content_digest,
+        status: "pending".to_owned(),
         expires_at,
-        dispatched_at: None,
-        acked_at: None,
+        created_at: now_ms,
+        updated_at: now_ms,
     };
 
-    meta.tx(|tx| {
-        insert_bot_webhook_delivery(tx, &row)?;
-        touch_bot_webhook_delivery(tx, &webhook.id, now_ms)?;
-        Ok(())
-    })
-    .map_err(BotError::internal)?;
-
-    let mut final_status = "buffered";
-    if let Some(ref target_node) = bot.host_node_id {
-        let mut pushed_row = row.clone();
-        pushed_row.status = "dispatched".to_owned();
-        pushed_row.dispatched_at = Some(now_ms);
-        let delivery_json = delivery_row_to_json(&pushed_row);
-        if push_bot_webhook_to_node(ctx.transport, target_node, &delivery_json) {
-            row.status = "dispatched".to_owned();
-            row.dispatched_at = Some(now_ms);
-            let _ = meta.tx(|tx| {
-                mark_bot_webhook_delivery_dispatched(tx, &row_id, now_ms)?;
-                Ok(())
-            });
-            final_status = "dispatched";
-        }
-    }
+    let (stored, inserted) = meta
+        .tx(|tx| {
+            let pair = insert_bot_webhook_outbox_idempotent(tx, &row)?;
+            touch_bot_webhook_delivery(tx, &webhook.id, now_ms)?;
+            Ok(pair)
+        })
+        .map_err(BotError::internal)?;
 
     Ok(WebhookIngestResult {
         status: 202,
         body: json!({
             "ok": true,
-            "accepted": true,
-            "deliveryId": row_id,
-            "status": final_status,
+            "accepted": stored.status != "filtered",
+            "receiptId": stored.receipt_id,
+            "deliveryId": stored.receipt_id,
+            "status": stored.status,
+            "deduplicated": !inserted,
         }),
-        cleanup_at_ms: expires_at.saturating_add(BOT_DELIVERY_EXPIRY_LAG_MS),
+        cleanup_at_ms: stored.expires_at.saturating_add(BOT_DELIVERY_EXPIRY_LAG_MS),
     })
 }

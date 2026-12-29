@@ -191,6 +191,9 @@ pub enum RouteId {
     OwnerProjectsDeletion,
     OwnerProjectsAdoptCandidates,
     OwnerProjectsAdoptLocal,
+    OwnerProject,
+    OwnerProjectRepos,
+    OwnerProjectRepo,
     OwnerMemory,
     OwnerMemoryNotes,
     OwnerMemoryNote,
@@ -199,6 +202,12 @@ pub enum RouteId {
     OwnerMemoryBatchRevert,
     OwnerBots,
     OwnerBot,
+    OwnerBotStop,
+    OwnerBotPause,
+    OwnerBotResume,
+    OwnerBotPauseStatus,
+    OwnerBotProjects,
+    OwnerBotProject,
     OwnerBotMove,
     OwnerBotMemoryUndo,
     OwnerBotAutomations,
@@ -517,6 +526,12 @@ fn build_router() -> matchit::Router<RouteId> {
             "/api/v1/projects/adopt-local",
             RouteId::OwnerProjectsAdoptLocal,
         ),
+        ("/api/v1/projects/:id", RouteId::OwnerProject),
+        ("/api/v1/projects/:id/repos", RouteId::OwnerProjectRepos),
+        (
+            "/api/v1/projects/:id/repos/*repoKey",
+            RouteId::OwnerProjectRepo,
+        ),
         ("/api/v1/memory", RouteId::OwnerMemory),
         ("/api/v1/memory/notes", RouteId::OwnerMemoryNotes),
         ("/api/v1/memory/notes/:id", RouteId::OwnerMemoryNote),
@@ -531,6 +546,18 @@ fn build_router() -> matchit::Router<RouteId> {
         ),
         ("/api/v1/bots", RouteId::OwnerBots),
         ("/api/v1/bots/:id", RouteId::OwnerBot),
+        ("/api/v1/bots/:id/stop", RouteId::OwnerBotStop),
+        ("/api/v1/bots/:id/pause", RouteId::OwnerBotPause),
+        ("/api/v1/bots/:id/resume", RouteId::OwnerBotResume),
+        (
+            "/api/v1/bots/:id/pause-status",
+            RouteId::OwnerBotPauseStatus,
+        ),
+        ("/api/v1/bots/:id/projects", RouteId::OwnerBotProjects),
+        (
+            "/api/v1/bots/:id/projects/:projectId",
+            RouteId::OwnerBotProject,
+        ),
         ("/api/v1/bots/:id/move", RouteId::OwnerBotMove),
         ("/api/v1/bots/:id/memory/undo", RouteId::OwnerBotMemoryUndo),
         ("/api/v1/bots/:id/automations", RouteId::OwnerBotAutomations),
@@ -684,6 +711,9 @@ impl RouteId {
             | Self::OwnerNodesJoinTickets
             | Self::OwnerProjectsAdoptLocal
             | Self::OwnerMemoryBatchRevert
+            | Self::OwnerBotStop
+            | Self::OwnerBotPause
+            | Self::OwnerBotResume
             | Self::OwnerBotMove
             | Self::OwnerBotMemoryUndo
             | Self::OwnerBotWebhookRotate
@@ -703,7 +733,8 @@ impl RouteId {
             Self::OwnerAuthSession
             | Self::OwnerAuthClientsSelf
             | Self::OwnerAuthClient
-            | Self::OwnerProjects
+            | Self::OwnerProjectRepo
+            | Self::OwnerBotProject
             | Self::OwnerMemoryNote => "DELETE",
 
             Self::Health
@@ -769,6 +800,7 @@ impl RouteId {
             | Self::OwnerMemory
             | Self::OwnerMemoryNoteRevisions
             | Self::OwnerMemoryBatches
+            | Self::OwnerBotPauseStatus
             | Self::OwnerBotWebhookDeliveries
             | Self::OwnerBotRuns
             | Self::OwnerBotNeeds
@@ -811,7 +843,10 @@ impl RouteId {
             | Self::OwnerBotWebhook
             | Self::OwnerWorkspace
             | Self::OwnerDeckProject => "PATCH, DELETE",
-            Self::OwnerSession | Self::OwnerBot => "GET, PATCH, DELETE",
+            Self::OwnerSession | Self::OwnerBot | Self::OwnerProject => "GET, PATCH, DELETE",
+            Self::OwnerProjects | Self::OwnerProjectRepos | Self::OwnerBotProjects => {
+                "GET, POST, DELETE"
+            }
             Self::OwnerCloudConversation => "GET, HEAD, PATCH, DELETE",
             Self::OwnerSettingsMagpie
             | Self::OwnerSettingsMagpieCloud
@@ -952,6 +987,9 @@ impl RouteId {
             | Self::OwnerProjectsDeletion
             | Self::OwnerProjectsAdoptCandidates
             | Self::OwnerProjectsAdoptLocal
+            | Self::OwnerProject
+            | Self::OwnerProjectRepos
+            | Self::OwnerProjectRepo
             | Self::OwnerMemory
             | Self::OwnerMemoryNotes
             | Self::OwnerMemoryNote
@@ -960,6 +998,12 @@ impl RouteId {
             | Self::OwnerMemoryBatchRevert
             | Self::OwnerBots
             | Self::OwnerBot
+            | Self::OwnerBotStop
+            | Self::OwnerBotPause
+            | Self::OwnerBotResume
+            | Self::OwnerBotPauseStatus
+            | Self::OwnerBotProjects
+            | Self::OwnerBotProject
             | Self::OwnerBotMove
             | Self::OwnerBotMemoryUndo
             | Self::OwnerBotAutomations
@@ -1140,6 +1184,12 @@ impl RouteId {
             | Self::AgentDocument
             | Self::OwnerBots
             | Self::OwnerBot
+            | Self::OwnerBotStop
+            | Self::OwnerBotPause
+            | Self::OwnerBotResume
+            | Self::OwnerBotPauseStatus
+            | Self::OwnerBotProjects
+            | Self::OwnerBotProject
             | Self::OwnerBotMove
             | Self::OwnerBotMemoryUndo
             | Self::OwnerBotAutomations
@@ -1201,6 +1251,9 @@ impl RouteId {
             | Self::OwnerProjectsDeletion
             | Self::OwnerProjectsAdoptCandidates
             | Self::OwnerProjectsAdoptLocal
+            | Self::OwnerProject
+            | Self::OwnerProjectRepos
+            | Self::OwnerProjectRepo
             | Self::OwnerMemory
             | Self::OwnerMemoryNotes
             | Self::OwnerMemoryNote
@@ -1348,6 +1401,9 @@ impl RouteId {
             self,
             Self::OwnerCloudConversationSeal
                 | Self::OwnerCloudConversationArchiveRepair
+                | Self::OwnerBotStop
+                | Self::OwnerBotPause
+                | Self::OwnerBotResume
         ) && method == "POST"
         {
             if let Some(ct) = content_type {

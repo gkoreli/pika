@@ -23,4 +23,5 @@ url = "2.5.8"
 getrandom = { version = "0.4.3", features = ["wasm_js"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+pika-core = { path = "../pika-core", features = ["rusqlite"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time"] }

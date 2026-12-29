@@ -3,9 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use pika_core::catalog::{
     JoinTicketRow, OwnerTokenRow, PkceCodeRow, delete_owner_token, delete_rate_limit,
     delete_setting, get_blob_setting, get_node_by_token_hash, get_owner_token_by_hash,
-    insert_join_ticket, insert_owner_token, insert_pkce_code, prune_expired_join_tickets,
-    prune_expired_pkce_codes, prune_rate_limits_with_prefix, set_blob_setting, take_pkce_code,
-    touch_owner_token,
+    insert_join_ticket, insert_owner_token, insert_pkce_code, is_node_token_revoked,
+    prune_expired_join_tickets, prune_expired_pkce_codes, prune_rate_limits_with_prefix,
+    set_blob_setting, take_pkce_code, touch_owner_token,
 };
 use pika_core::sql_params;
 use pika_core::traits::{Clock, IdGen, Meta, MetaRead, MetaReadExt, MetaTx, SqlVal};
@@ -887,10 +887,21 @@ pub fn authenticate_node_pkn<M: Meta>(
         return Err(AuthError::new(401, "unauthorized"));
     }
     let hash = sha256_hex(token.as_bytes());
-    let row = meta
-        .read(|r| get_node_by_token_hash(r, &hash))
+    let (row, revoked) = meta
+        .read(|r| {
+            let node = get_node_by_token_hash(r, &hash)?;
+            let revoked = if node.is_none() {
+                is_node_token_revoked(r, &hash)?
+            } else {
+                false
+            };
+            Ok((node, revoked))
+        })
         .map_err(|_| AuthError::new(500, "internal_error"))?;
     let Some(node) = row else {
+        if revoked {
+            return Err(AuthError::new(401, "node_revoked"));
+        }
         return Err(AuthError::new(401, "unauthorized"));
     };
     Ok(NodePrincipal {

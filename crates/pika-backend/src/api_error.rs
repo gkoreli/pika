@@ -231,9 +231,13 @@ impl From<MemoryError> for ApiError {
 
 impl From<BotError> for ApiError {
     fn from(e: BotError) -> Self {
-        Self::new(e.status, e.code)
+        let mut api = Self::new(e.status, e.code)
             .with_opt_message(e.message)
-            .with_no_store()
+            .with_no_store();
+        if let Some(details) = e.details {
+            api = api.with_details(details);
+        }
+        api
     }
 }
 

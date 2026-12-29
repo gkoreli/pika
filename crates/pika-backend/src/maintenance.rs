@@ -247,7 +247,8 @@ fn is_reconcile_cursor_open(r: &dyn MetaRead) -> anyhow::Result<bool> {
 }
 
 /// Whether [`sweep_gc`] has work: an expired intent, a retired object past its grace, a project room
-/// archived for `ARCHIVED_PROJECT_ROOM_TTL_MS`, or an expired idempotency key.
+/// archived for `ARCHIVED_PROJECT_ROOM_TTL_MS`, an expired idempotency key, or an expired released
+/// cloud conversation archive.
 fn is_gc_due(r: &dyn MetaRead, now_ms: i64) -> anyhow::Result<bool> {
     let archived_cutoff = now_ms.saturating_sub(pika_core::gc::ARCHIVED_PROJECT_ROOM_TTL_MS);
     Ok(r.exists(
@@ -259,7 +260,7 @@ fn is_gc_due(r: &dyn MetaRead, now_ms: i64) -> anyhow::Result<bool> {
     )? || r.exists(
         "SELECT 1 FROM relay_rooms WHERE kind = 'project' AND archived_at IS NOT NULL AND archived_at <= ?1 LIMIT 1",
         sql_params!(archived_cutoff),
-    )? || catalog::inspect_cloud_idempotency_deadlines(r, now_ms)?.has_due)
+    )? || catalog::inspect_cloud_gc_deadlines(r, now_ms)?.has_due)
 }
 
 /// The earliest time after `now_ms` at which something in this database becomes due. What is due
@@ -301,20 +302,32 @@ fn next_deadline(
         after("SELECT MIN(expires_at) FROM flush_leases WHERE expires_at > ?1", 0)?,
         after("SELECT MIN(at) FROM index_dead_upto WHERE at > ?1", rewrite_age_ms)?,
         after("SELECT MIN(at) FROM index_dead_doc WHERE at > ?1", rewrite_age_ms)?,
-        catalog::inspect_cloud_idempotency_deadlines(r, now_ms)?.next_future_ms,
+        catalog::inspect_cloud_gc_deadlines(r, now_ms)?.next_future_ms,
         catalog::next_join_response_clear_at(r)?,
         // Seals an idle stream when nothing else happens.
         catalog::next_seal_due_ms(r, now_ms)?,
-        // The two rules of `ws_maintenance_tick` for webhook deliveries.
+        // Bot v2 webhook outbox expiry & terminal retention (`RFC-016` §3.4).
         after(
-            "SELECT MIN(expires_at) FROM bot_webhook_deliveries
-             WHERE status IN ('buffered', 'dispatched') AND expires_at > ?1",
+            "SELECT MIN(expires_at) FROM bot_webhook_outbox
+             WHERE status IN ('pending', 'dispatched') AND expires_at > ?1",
             BOT_DELIVERY_EXPIRY_LAG_MS,
         )?,
         after(
-            "SELECT MIN(received_at) FROM bot_webhook_deliveries
-             WHERE status IN ('acked', 'expired', 'failed', 'rejected') AND received_at > ?1",
+            "SELECT MIN(created_at) FROM bot_webhook_outbox
+             WHERE status IN ('settled', 'filtered', 'expired', 'dead_letter') AND created_at > ?1",
             BOT_DELIVERY_RETENTION_MS,
+        )?,
+        // Scoped `waits`, `cloud_abort_outbox`, and `bot_automations` deadlines (`RFC-016` Phase A).
+        catalog::next_wait_deadline_ms(r)?.filter(|&t| t > now_ms),
+        after(
+            "SELECT MIN(next_retry_at) FROM cloud_abort_outbox
+             WHERE status = 'pending' AND next_retry_at > ?1",
+            0,
+        )?,
+        after(
+            "SELECT MIN(next_run_at) FROM bot_automations
+             WHERE enabled = 1 AND revoked = 0 AND next_run_at IS NOT NULL AND next_run_at > ?1",
+            0,
         )?,
         plan_hot_flush(cfg, r, hot, now_ms)?.1,
     ];
@@ -640,8 +653,7 @@ pub fn ws_maintenance_tick(tx: &mut dyn MetaTx, now_ms: i64) -> CoreResult<WsMai
     // Also while visitor analytics is off: what it stored before still has to go.
     catalog::prune_visitor_days(tx, now_ms)?;
 
-    // Retention pruning for expired auth sessions, expired/old bot webhook deliveries, and old bot runs.
-    const BOT_RUN_RETENTION_MS: i64 = 30 * 86_400 * 1_000;
+    // Retention pruning for expired auth sessions, Bot v2 webhook outbox, and due Wait deadlines.
     tx.execute(
         "DELETE FROM auth_sessions WHERE expires_at <= ?1",
         sql_params!(now_ms),
@@ -649,17 +661,13 @@ pub fn ws_maintenance_tick(tx: &mut dyn MetaTx, now_ms: i64) -> CoreResult<WsMai
     // A stored join response holds the node credential: it goes as soon as its retry window ends.
     catalog::prune_expired_join_tickets(tx, now_ms)?;
     catalog::clear_lapsed_join_responses(tx, now_ms)?;
-    let _ = catalog::expire_bot_webhook_deliveries(tx, now_ms)?;
+    let _ = catalog::expire_bot_webhook_outbox(tx, now_ms)?;
     tx.execute(
-        "DELETE FROM bot_webhook_deliveries \
-         WHERE status IN ('acked', 'expired', 'failed', 'rejected') AND received_at <= ?1",
+        "DELETE FROM bot_webhook_outbox \
+         WHERE status IN ('settled', 'filtered', 'expired', 'dead_letter') AND created_at <= ?1",
         sql_params!(now_ms.saturating_sub(BOT_DELIVERY_RETENTION_MS)),
     )?;
-    tx.execute(
-        "DELETE FROM bot_runs \
-         WHERE status NOT IN ('queued', 'running') AND started_at <= ?1",
-        sql_params!(now_ms.saturating_sub(BOT_RUN_RETENTION_MS)),
-    )?;
+    let _ = catalog::arbitrate_due_wait_deadlines_tx(tx, now_ms, 64)?;
 
     let dead_cutoff = now_ms.saturating_sub(ws_state::DEAD_AFTER_MS);
     let dead_relay_conns: Vec<String> = tx.query_col(
@@ -910,6 +918,15 @@ pub struct AlarmPlan {
     /// What went wrong in [`restore_dropped_links`], for the log.
     #[serde(default)]
     pub link_failures: Vec<StepFailure>,
+    /// True when one or more `waits` rows are in `waking_event | waking_deadline` ready for dispatch.
+    #[serde(default)]
+    pub waking_waits_due: bool,
+    /// True when one or more `cloud_abort_outbox` rows are due for cutoff delivery.
+    #[serde(default)]
+    pub cloud_aborts_due: bool,
+    /// True when one or more enabled, unpaused `bot_automations` rows are due (`next_run_at <= now_ms`).
+    #[serde(default)]
+    pub bot_automations_due: bool,
 }
 
 /// Computes lightweight SQLite-only maintenance work for `PikaDO::alarm()` (`0` R2 I/O).
@@ -934,97 +951,121 @@ pub fn plan_alarm_jobs<M: Meta>(
 
     let mut jobs = Vec::new();
     let mut cloud_jobs = Vec::new();
-    let (alert_over_22h, next_alarm_ms) = meta
-        .tx(|tx| {
-            // 1. Streams that are due to be sealed. Each is moved on when it is handed out: the next
-            //    run takes others, and a lost message is repeated.
-            let mut due = catalog::list_seal_due_streams(tx, now_ms, MAX_SEALS_PER_TICK + 1)?;
-            let more_seals = due.len() > MAX_SEALS_PER_TICK;
-            due.truncate(MAX_SEALS_PER_TICK);
-            for stream_id in due {
-                let handed_out_ms = now_ms.saturating_add(SEAL_HANDOUT_MS);
-                catalog::defer_due_seal(tx, stream_id, now_ms, handed_out_ms)?;
-                jobs.push(JobMessage::Seal {
-                    uid: uid.to_owned(),
-                    stream_id,
-                    req_id: None,
-                });
-            }
-            let r: &dyn MetaRead = tx;
+    let (alert_over_22h, next_alarm_ms, waking_waits_due, cloud_aborts_due, bot_automations_due) =
+        meta
+            .tx(|tx| {
+                // 0. Expire released isolated Bot conversation archives past TTL (pure SQLite -> retired_objects).
+                let expired_released = catalog::expire_released_cloud_archives_tx(
+                    tx,
+                    cfg,
+                    uid,
+                    now_ms,
+                    catalog::CLOUD_RELEASED_EXPIRE_SWEEP_LIMIT,
+                )?;
 
-            // 2. SearchHot flush (unless quarantined; an hour later it gets one try)
-            let hot = read_search_hot_state(r)?;
-            if let (Some(force_all), _) = plan_hot_flush(cfg, r, &hot, now_ms)? {
-                jobs.push(JobMessage::FlushHot {
-                    uid: uid.to_owned(),
-                    force_all,
-                    req_id: None,
-                });
-            }
+                // 1. Streams that are due to be sealed. Each is moved on when it is handed out: the next
+                //    run takes others, and a lost message is repeated.
+                let mut due = catalog::list_seal_due_streams(tx, now_ms, MAX_SEALS_PER_TICK + 1)?;
+                let more_seals = due.len() > MAX_SEALS_PER_TICK;
+                due.truncate(MAX_SEALS_PER_TICK);
+                for stream_id in due {
+                    let handed_out_ms = now_ms.saturating_add(SEAL_HANDOUT_MS);
+                    catalog::defer_due_seal(tx, stream_id, now_ms, handed_out_ms)?;
+                    jobs.push(JobMessage::Seal {
+                        uid: uid.to_owned(),
+                        stream_id,
+                        req_id: None,
+                    });
+                }
+                let r: &dyn MetaRead = tx;
 
-            // 3. Compaction / tombstone GC (unless quarantined; an hour later it gets one try)
-            let status = tombstone_gc_status(cfg, r, now_ms).map_err(anyhow::Error::new)?;
-            if !quarantine_holds(r, SETTING_COMPACT_QUARANTINED_AT, now_ms)? {
-                let tiers = plan_size_tiered_merges(cfg, r, now_ms).map_err(anyhow::Error::new)?;
-                let can_purge_any_tombstone =
-                    if status.dead_upto_count + status.dead_doc_count > 0 {
-                        has_eligible_tombstone_purge(r, now_ms).map_err(anyhow::Error::new)?
-                    } else {
-                        false
-                    };
-                if !tiers.is_empty()
-                    || !status.rewrite_needed_ids.is_empty()
-                    || can_purge_any_tombstone
-                {
-                    jobs.push(JobMessage::CompactSplits {
+                // 2. SearchHot flush (unless quarantined; an hour later it gets one try)
+                let hot = read_search_hot_state(r)?;
+                if let (Some(force_all), _) = plan_hot_flush(cfg, r, &hot, now_ms)? {
+                    jobs.push(JobMessage::FlushHot {
+                        uid: uid.to_owned(),
+                        force_all,
+                        req_id: None,
+                    });
+                }
+
+                // 3. Compaction / tombstone GC (unless quarantined; an hour later it gets one try)
+                let status = tombstone_gc_status(cfg, r, now_ms).map_err(anyhow::Error::new)?;
+                if !quarantine_holds(r, SETTING_COMPACT_QUARANTINED_AT, now_ms)? {
+                    let tiers =
+                        plan_size_tiered_merges(cfg, r, now_ms).map_err(anyhow::Error::new)?;
+                    let can_purge_any_tombstone =
+                        if status.dead_upto_count + status.dead_doc_count > 0 {
+                            has_eligible_tombstone_purge(r, now_ms).map_err(anyhow::Error::new)?
+                        } else {
+                            false
+                        };
+                    if !tiers.is_empty()
+                        || !status.rewrite_needed_ids.is_empty()
+                        || can_purge_any_tombstone
+                    {
+                        jobs.push(JobMessage::CompactSplits {
+                            uid: uid.to_owned(),
+                            req_id: None,
+                        });
+                    }
+                }
+
+                // 4. Reprice chunks
+                let target_price_gen = catalog::get_u64_setting(r, SETTING_PRICE_GEN)?.unwrap_or(0);
+                let target_i64 = i64::try_from(target_price_gen).unwrap_or(i64::MAX);
+                if r.exists(
+                    "SELECT 1 FROM sessions WHERE price_gen < ?1 LIMIT 1",
+                    sql_params!(target_i64),
+                )? {
+                    jobs.push(JobMessage::RepriceChunk {
+                        uid: uid.to_owned(),
+                        target_price_gen,
+                        req_id: None,
+                    });
+                }
+
+                // 5. Sweep GC
+                if is_gc_due(r, now_ms)? {
+                    jobs.push(JobMessage::SweepGc {
                         uid: uid.to_owned(),
                         req_id: None,
                     });
                 }
-            }
 
-            // 4. Reprice chunks
-            let target_price_gen = catalog::get_u64_setting(r, SETTING_PRICE_GEN)?.unwrap_or(0);
-            let target_i64 = i64::try_from(target_price_gen).unwrap_or(i64::MAX);
-            if r.exists(
-                "SELECT 1 FROM sessions WHERE price_gen < ?1 LIMIT 1",
-                sql_params!(target_i64),
-            )? {
-                jobs.push(JobMessage::RepriceChunk {
-                    uid: uid.to_owned(),
-                    target_price_gen,
-                    req_id: None,
-                });
-            }
+                // 6. CloudMaintenance (split due/future queries for `PIKA_CLOUD_JOBS`, `RFC-010` §4.1.3).
+                let cloud_deadlines = catalog::inspect_cloud_maintenance_deadlines(r, now_ms)?;
+                if cloud_deadlines.has_due {
+                    cloud_jobs.push(JobMessage::CloudMaintenance {
+                        uid: uid.to_owned(),
+                        req_id: None,
+                    });
+                }
 
-            // 5. Sweep GC
-            if is_gc_due(r, now_ms)? {
-                jobs.push(JobMessage::SweepGc {
-                    uid: uid.to_owned(),
-                    req_id: None,
-                });
-            }
+                // 7. Control-plane due work (`waits`, `cloud_abort_outbox`, `bot_automations`).
+                let waking_waits_due = !catalog::list_waking_waits(r, 1)?.is_empty();
+                let cloud_aborts_due = !catalog::list_due_cloud_aborts(r, now_ms, 1)?.is_empty();
+                let bot_automations_due =
+                    !catalog::list_due_bot_automations(r, now_ms, 1)?.is_empty()
+                        || !catalog::list_pending_dispatched_schedule_claims(r, 1)?.is_empty();
 
-            // 6. CloudMaintenance (split due/future queries for `PIKA_CLOUD_JOBS`, `RFC-010` §4.1.3).
-            let cloud_deadlines = catalog::inspect_cloud_maintenance_deadlines(r, now_ms)?;
-            if cloud_deadlines.has_due {
-                cloud_jobs.push(JobMessage::CloudMaintenance {
-                    uid: uid.to_owned(),
-                    req_id: None,
-                });
-            }
-
-            let leftover = more_seals || links.has_more;
-            let next_leftover = leftover.then(|| now_ms.saturating_add(LEFTOVER_RETRY_MS));
-            let deadline = next_deadline(cfg, r, &hot, now_ms, true)?;
-            let next = [deadline, cloud_deadlines.next_future_ms, next_leftover]
-                .into_iter()
-                .flatten()
-                .filter(|&t| t > now_ms)
-                .min();
-            Ok((status.alert_over_22h, next))
-        })
-        .map_err(downcast_core_err)?;
+                let leftover = more_seals || links.has_more || expired_released.has_more;
+                let next_leftover = leftover.then(|| now_ms.saturating_add(LEFTOVER_RETRY_MS));
+                let deadline = next_deadline(cfg, r, &hot, now_ms, true)?;
+                let next = [deadline, cloud_deadlines.next_future_ms, next_leftover]
+                    .into_iter()
+                    .flatten()
+                    .filter(|&t| t > now_ms)
+                    .min();
+                Ok((
+                    status.alert_over_22h,
+                    next,
+                    waking_waits_due,
+                    cloud_aborts_due,
+                    bot_automations_due,
+                ))
+            })
+            .map_err(downcast_core_err)?;
 
     Ok(AlarmPlan {
         jobs,
@@ -1033,6 +1074,9 @@ pub fn plan_alarm_jobs<M: Meta>(
         alert_over_22h,
         next_alarm_ms,
         link_failures: links.failures,
+        waking_waits_due,
+        cloud_aborts_due,
+        bot_automations_due,
     })
 }
 
@@ -1267,6 +1311,18 @@ impl<M: Meta, O: Objects> AlarmTick<'_, M, O> {
 
     async fn gc(&mut self) -> CoreResult<()> {
         let now_ms = self.now_ms;
+        let cfg = self.cfg;
+        let uid = self.uid;
+        let expired_released = self.tx(|tx| {
+            Ok(catalog::expire_released_cloud_archives_tx(
+                tx,
+                cfg,
+                uid,
+                now_ms,
+                catalog::CLOUD_RELEASED_EXPIRE_SWEEP_LIMIT,
+            )?)
+        })?;
+        self.leftover |= expired_released.has_more;
         if self.read(|r| is_gc_due(r, now_ms))? {
             let stats =
                 sweep_gc(self.cfg, self.meta, self.objs, self.clock, DEFAULT_GC_BATCH_LIMIT).await?;

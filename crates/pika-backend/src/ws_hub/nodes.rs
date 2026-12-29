@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use pika_core::catalog::{
-    delete_node_channel, delete_pending_node_delete, get_node_channel, set_node_document_access,
-    upsert_node_channel,
+    delete_node_channel, delete_pending_node_delete, get_blob_setting, get_node_channel,
+    insert_revoked_node_token_tx, set_node_document_access, upsert_node_channel,
 };
 use pika_core::sql_params;
 use pika_core::traits::{Clock, IdGen, Meta, MetaReadExt};
@@ -31,19 +31,25 @@ fn build_nodes_list_json<M: Meta>(
     exclude_conn: Option<&str>,
 ) -> anyhow::Result<Value> {
     let conns = transport.list_conns_with_tag(WsKind::Node.kind_tag());
-    let mut online_by_node: BTreeMap<String, i64> = BTreeMap::new();
+    let mut online_by_node: BTreeMap<String, (i64, bool)> = BTreeMap::new();
     for (cid, a) in conns {
         if exclude_conn.is_some_and(|ex| ex == cid) {
             continue;
         }
         if a.kind == WsKind::Node
             && a.hello_done
-            && let Some(nid) = a.node_id
+            && let Some(nid) = a.node_id.clone()
         {
+            let has_v1 = a.has_cloud_agent_v1();
             online_by_node
                 .entry(nid)
-                .and_modify(|ts| *ts = (*ts).max(a.accepted_at_ms))
-                .or_insert(a.accepted_at_ms);
+                .and_modify(|(ts, cap)| {
+                    if a.accepted_at_ms >= *ts {
+                        *ts = a.accepted_at_ms;
+                        *cap = has_v1;
+                    }
+                })
+                .or_insert((a.accepted_at_ms, has_v1));
         }
     }
     let mut items = meta.read(|tx| {
@@ -61,12 +67,15 @@ fn build_nodes_list_json<M: Meta>(
             let last_seen_at = r.get_opt_i64(4)?;
             let read_access = r.get_bool(5)?;
             let document_access = r.get_bool(6)?;
-            let connected_at = online_by_node.get(&id).copied();
+            let online_info = online_by_node.get(&id).copied();
+            let connected_at = online_info.map(|(ts, _)| ts);
             let online = connected_at.is_some();
+            let cloud_agent_v1 = online_info.is_some_and(|(_, cap)| cap);
             let mut obj = json!({
                 "id": id,
                 "name": name,
                 "online": online,
+                "cloudAgentV1": cloud_agent_v1,
                 "readAccess": read_access,
                 "documentAccess": document_access,
             });
@@ -190,35 +199,59 @@ pub fn broadcast_magpie_sync_to_nodes(transport: &dyn WsTransport, revision: u64
     }
 }
 
-/// Pushes a non-fatal `bot_sync` invalidation frame to a target node's active `Node` socket(s).
-pub fn push_bot_sync_to_node(
-    transport: &dyn WsTransport,
-    node_id: &str,
-    bot_id: Option<&str>,
-    revision: Option<i64>,
-) -> bool {
-    let mut frame = json!({ "type": "bot_sync" });
-    if let Some(bid) = bot_id {
-        frame["botId"] = json!(bid);
+/// Lists distinct connected node IDs advertising `"cloud_agent_v1"` (`RFC-015` §4.1, `S1`).
+pub fn list_connected_control_node_ids(transport: &dyn WsTransport) -> Vec<String> {
+    let mut ids = BTreeSet::new();
+    for (_cid, att) in transport.list_conns_with_tag(WsKind::Node.kind_tag()) {
+        if att.kind == WsKind::Node
+            && att.hello_done
+            && att.has_cloud_agent_v1()
+            && let Some(nid) = att.node_id
+        {
+            ids.insert(nid);
+        }
     }
-    if let Some(rev) = revision {
-        frame["revision"] = json!(rev);
-    }
-    send_to_node_conns(transport, node_id, WsKind::Node, &frame.to_string())
+    ids.into_iter().collect()
 }
 
-/// Pushes a non-fatal `bot_webhook` delivery frame immediately to an online host node's `Node` socket.
-pub fn push_bot_webhook_to_node(
+/// Returns `true` iff `node_id` currently has at least one post-hello `WsKind::Node` socket.
+pub fn is_node_connected_online(transport: &dyn WsTransport, node_id: &str) -> bool {
+    transport
+        .list_conns_with_tag(&format!("node:{node_id}"))
+        .into_iter()
+        .any(|(_cid, att)| att.kind == WsKind::Node && att.hello_done)
+}
+
+/// Pushes `{ type: "bot_epoch_sync", botId, minEpoch }` ONLY to connected `WsKind::Node` sockets
+/// that completed `hello` AND advertised `"cloud_agent_v1"` (`RFC-015` §4.1, `RFC-016` §2.2).
+/// Never sends control frames to legacy `< 0.11.0` nodes lacking `"cloud_agent_v1"`.
+pub fn push_bot_epoch_sync_to_control_nodes(
     transport: &dyn WsTransport,
-    node_id: &str,
-    delivery: &Value,
-) -> bool {
+    bot_id: &str,
+    min_epoch: i64,
+) -> usize {
+    let conns = transport.list_conns_with_tag(WsKind::Node.kind_tag());
+    if conns.is_empty() {
+        return 0;
+    }
     let frame = json!({
-        "type": "bot_webhook",
-        "delivery": delivery,
+        "type": "bot_epoch_sync",
+        "botId": bot_id,
+        "minEpoch": min_epoch,
     })
     .to_string();
-    send_to_node_conns(transport, node_id, WsKind::Node, &frame)
+    let mut notified_nodes = BTreeSet::new();
+    for (cid, att) in conns {
+        if att.kind == WsKind::Node
+            && att.hello_done
+            && att.has_cloud_agent_v1()
+            && transport.send_text(&cid, &frame)
+            && let Some(nid) = att.node_id
+        {
+            notified_nodes.insert(nid);
+        }
+    }
+    notified_nodes.len()
 }
 
 pub(super) fn broadcast_nodes_to_browsers_excluding<M: Meta>(
@@ -639,6 +672,27 @@ pub fn http_node_delete_at<M: Meta>(
     node_id: &str,
     now_ms: i64,
 ) -> Result<Option<String>, HubHttpError> {
+    http_node_delete_inner(meta, node_id, None, now_ms)
+}
+
+/// Revokes and deletes a node, recording its token hash in `revoked_node_tokens` under `tenant_id`
+/// BEFORE deleting from `nodes` so offline revoked nodes reliably receive `401 node_revoked` on
+/// reconnect (`RFC-015` §6.2, `RFC-016` §2.1).
+pub fn http_node_delete_for_tenant_at<M: Meta>(
+    meta: &M,
+    node_id: &str,
+    tenant_id: &str,
+    now_ms: i64,
+) -> Result<Option<String>, HubHttpError> {
+    http_node_delete_inner(meta, node_id, Some(tenant_id), now_ms)
+}
+
+fn http_node_delete_inner<M: Meta>(
+    meta: &M,
+    node_id: &str,
+    tenant_id: Option<&str>,
+    now_ms: i64,
+) -> Result<Option<String>, HubHttpError> {
     meta.tx(|tx| {
         let Some(hash) = tx.query_scalar::<String>(
             "SELECT token_hash FROM nodes WHERE id = ?1",
@@ -647,6 +701,14 @@ pub fn http_node_delete_at<M: Meta>(
         else {
             return Ok(None);
         };
+        let eff_tenant = match tenant_id.filter(|t| !t.is_empty()) {
+            Some(t) => t.to_owned(),
+            None => get_blob_setting(tx, crate::maintenance::SETTING_WORKER_UID)?
+                .and_then(|b| String::from_utf8(b).ok())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| pika_core::DEFAULT_UID.to_owned()),
+        };
+        insert_revoked_node_token_tx(tx, &hash, node_id, &eff_tenant, now_ms)?;
         let affected_pks = tx.query_col::<String>(
             "SELECT DISTINCT project_key FROM node_agents WHERE node_id = ?1 AND project_key IS NOT NULL",
             sql_params!(node_id),

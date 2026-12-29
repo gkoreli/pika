@@ -4,12 +4,12 @@
 mod agents;
 mod alarms;
 mod boards;
-mod deck;
 mod delivery;
 mod handles;
 mod helpers;
 mod lifecycle;
 mod nodes;
+mod projects;
 mod relay;
 mod relay_http;
 mod rooms;
@@ -33,6 +33,9 @@ pub const WS_CLOSE_HELLO_TIMEOUT: u16 = 4408;
 pub const WS_CLOSE_CONFLICT: u16 = 4409;
 pub const WS_CLOSE_GONE: u16 = 4410;
 pub const WS_CLOSE_RATE_LIMITED: u16 = 4429;
+/// Retryable close code used when a DO attachment is missing or fails to serialize (`RFC-015` §4.1).
+/// Never use `4401` (revocation) or `4503` (already taken by Relay).
+pub const WS_CLOSE_ATTACHMENT_LOST: u16 = 4504;
 
 pub const WS_HELLO_TIMEOUT_MS: i64 = ws_state::HELLO_TIMEOUT_MS;
 pub const MAILBOX_TTL_MS: i64 = ws_state::RELAY_TTL_MS;
@@ -45,6 +48,10 @@ pub const RATE_WINDOW_MS: i64 = ws_state::RATE_WINDOW_MS;
 
 /// Hard `PikaDO` / `NodeSocket` WebSocket frame cap (`1 MiB`, RFC-007 §3.1.1).
 pub const NODE_MAX_FRAME_BYTES: usize = 1_048_576;
+/// Hard `PikaDO` / Cloud-Agent & `bot_epoch_*` control frame cap (`512 KiB`, RFC-015 §4.1).
+pub const CLOUD_AGENT_MAX_FRAME_BYTES: usize = 524_288;
+/// Explicit `hello` capability flag advertised by `0.11.0+` control-capable `pika-node` peers.
+pub const CAP_CLOUD_AGENT_V1: &str = "cloud_agent_v1";
 /// Hard `PikaDO` / Relay v2 WebSocket frame cap (`64 KiB`, RFC-007 §3.1.1).
 pub const RELAY_MAX_FRAME_BYTES: usize = 65_536;
 /// Maximum catalog sessions multiplexed over a single `/api/node/ws` socket.
@@ -87,9 +94,19 @@ pub struct WsAttachment {
     pub owner_token_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_session_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing_gen: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
 }
 
 impl WsAttachment {
+    pub fn has_cloud_agent_v1(&self) -> bool {
+        self.capabilities.iter().any(|c| c == CAP_CLOUD_AGENT_V1)
+    }
+
     pub fn tags(&self) -> Vec<String> {
         let mut out = Vec::with_capacity(6);
         out.push(self.kind.kind_tag().to_owned());
@@ -142,18 +159,22 @@ impl HubHttpError {
 pub use agents::http_agents_list;
 pub use alarms::{has_pending_hello_sockets, on_alarm_ws, on_alarm_ws_with_ttl};
 pub use boards::{http_relay_board_detail, http_relay_room_boards};
-pub use deck::{
-    DeckProjectInput, deck_project_key, http_deck_project_create, http_deck_project_delete,
-    http_deck_project_keys, http_deck_project_patch, http_deck_projects_list, valid_deck_key,
-};
 pub use handles::backfill_relay_handles;
 pub use helpers::is_reserved_room_prefix;
 pub use lifecycle::{close_conns_by_tag, on_ws_close, on_ws_message};
 pub use nodes::{
     authenticate_node, broadcast_cloud_conv_status, broadcast_magpie_sync_to_nodes,
     broadcast_nodes_to_browsers, build_cloud_browser_initial_frames,
-    build_node_browser_initial_frames, http_node_create, http_node_delete_at, http_nodes_list,
-    push_bot_sync_to_node, push_bot_webhook_to_node, push_pending_node_deletes,
+    build_node_browser_initial_frames, http_node_create, http_node_delete_at,
+    http_node_delete_for_tenant_at, http_nodes_list, is_node_connected_online,
+    list_connected_control_node_ids, push_bot_epoch_sync_to_control_nodes,
+    push_pending_node_deletes,
+};
+pub use projects::{
+    ProjectCreateInput, ProjectPatchInput, ProjectRepoLinkInput, canonical_physical_project_key,
+    http_project_create, http_project_delete, http_project_get, http_project_patch,
+    http_project_repo_link, http_project_repo_unlink, http_project_repos_list, http_projects_list,
+    http_workspace_project_keys, valid_canonical_repo_key, valid_logical_project_id,
 };
 pub use relay_http::{
     PostRelayMessageInput, http_relay_events, http_relay_post_message, http_relay_remembered,

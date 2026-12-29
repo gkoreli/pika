@@ -1,5 +1,12 @@
-//! Portable Bot registry, explicit host reassignment, node-sync endpoints, and
-//! signed HMAC-SHA256 webhook ingestion with 7-day offline buffering (`wasm32`-clean).
+//! Collapsed `0.11.0` `PikaDO` Bot control plane (`RFC-014`, `RFC-016` Phase A, `wasm32`-clean):
+//! - Bot CRUD (`bots`, `bot_slugs`, `bot_projects`)
+//! - Save-time `SOUL.md` `<= 8,192` UTF-8 byte enforcement (`400 soul_too_large`)
+//! - Synced `{ botId, minEpoch }` Pause, drain status, & Resume (`BotPauseFence.tla`)
+//! - Schedules (`bot_automations`, `bot_schedule_claims`)
+//! - Webhooks & synchronous ingest-time filtering (`bot_webhooks`, `bot_webhook_outbox`)
+//! - Append-only Bot budget ledger (`bot_budget_ledger`, `bot_usage_sources`)
+//! - Needs-you projection (`attention_items`)
+//! - Clean retirement of legacy `< 0.11.0` node-hosted Bot v1 sync endpoints
 
 mod crud;
 mod node_sync;
@@ -10,18 +17,24 @@ mod webhooks;
 use std::collections::BTreeMap;
 
 use pika_core::catalog::{
-    BotAutomationRow, BotCounts, BotNeedRow, BotRow, BotRunRow, BotWebhookDeliveryRow,
-    BotWebhookRow,
+    AttentionItemRow, BotAutomationV2Row, BotPauseDrainStatus, BotSlugRow, BotV2Row,
+    BotWebhookOutboxRow, BotWebhookV2Row, MAX_BOT_AUTOMATION_PROMPT_BYTES,
+    MAX_BOT_AUTOMATIONS as CORE_MAX_BOT_AUTOMATIONS, OfflineBotNode,
 };
-use pika_core::traits::MetaRead;
+use pika_core::policy::{BotPreset, SOUL_MD_MAX_BYTES, validate_soul_md};
+use pika_core::util::format_iso_ms;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 pub use crud::{
-    CreateAutomationRequest, CreateBotRequest, MoveBotRequest, PatchAutomationRequest,
-    PatchBotRequest, ResolveNeedRequest, create_bot, create_bot_automation, delete_bot,
-    delete_bot_automation, get_bot_detail, list_bot_automations, list_bot_needs, list_bot_runs,
-    list_bots, move_bot, patch_bot, patch_bot_automation, resolve_bot_need, undo_bot_memory,
+    BotProjectGrantRequest, CreateAutomationRequest, CreateBotRequest, MoveBotRequest,
+    PatchAutomationRequest, PatchBotRequest, RecordBotUsageRequest, ResolveNeedRequest,
+    check_bot_budget_for_admission, claim_due_schedule_slot, create_bot, create_bot_automation,
+    delete_bot, delete_bot_automation, dispatch_schedule_claim, get_bot_detail,
+    get_bot_pause_status, grant_bot_project_access, list_bot_automations, list_bot_needs,
+    list_bot_projects, list_bot_runs, list_bots, move_bot, patch_bot, patch_bot_automation,
+    record_bot_usage, resolve_bot_need, resume_bot, revoke_bot_project_access,
+    settle_schedule_claim, stop_bot, undo_bot_memory,
 };
 pub use node_sync::{
     AckDeliveryRequest, NodeBotMemoryRequest, NodeCreateNeedRequest, NodeCreateRunRequest,
@@ -39,45 +52,37 @@ pub use webhooks::{
 
 /// Maximum accepted raw request body size for `POST /api/public/webhooks/:hookId` (`256 KiB`).
 pub const MAX_WEBHOOK_BODY_BYTES: usize = 256 * 1024;
-/// Offline webhook delivery retention window (`7 days`).
-pub const WEBHOOK_BUFFER_TTL_MS: i64 = 7 * 86_400_000;
-/// Maximum `soulMd` or `memoryMd` payload length (`256 KiB`).
-pub const MAX_BOT_DOC_BYTES: usize = 256 * 1024;
+/// Transient webhook outbox retry TTL (`60 min`, `RFC-016` §3.4).
+pub const WEBHOOK_OUTBOX_TTL_MS: i64 = 60 * 60 * 1000;
+/// Hard serialized queued-item envelope cap (`512 KiB`, `RFC-016` §3.4 / `Conv/types.ts`).
+pub const MAX_WEBHOOK_QUEUED_ITEM_BYTES: usize = 512 * 1024;
+/// Save-time `SOUL.md` UTF-8 byte cap (`8,192` bytes, `RFC-014` §4.1).
+pub const MAX_BOT_SOUL_BYTES: usize = SOUL_MD_MAX_BYTES;
 /// Maximum automation prompt length (`64 KiB`).
-pub const MAX_BOT_PROMPT_BYTES: usize = 64 * 1024;
-/// Maximum need body length (`64 KiB`).
-pub const MAX_BOT_NEED_BODY_BYTES: usize = 64 * 1024;
-/// Maximum need metadata JSON payload length (`32 KiB`, matching `@pika/protocol`).
-pub const MAX_BOT_NEED_METADATA_BYTES: usize = 32 * 1024;
+pub const MAX_BOT_PROMPT_BYTES: usize = MAX_BOT_AUTOMATION_PROMPT_BYTES;
 /// Maximum structured JSON config object length (`32 KiB`).
 pub const MAX_BOT_CONFIG_JSON_BYTES: usize = 32 * 1024;
-/// Maximum path length in UTF-8 bytes (`4 KiB`, matching `LIMITS.maxPathBytes`).
-pub const MAX_BOT_PATH_BYTES: usize = 4 * 1024;
-/// Maximum automations per bot (`128`, matching `LIMITS.maxBotAutomations`).
-pub const MAX_BOT_AUTOMATIONS: usize = 128;
+/// Maximum automations per bot (`128`).
+pub const MAX_BOT_AUTOMATIONS: usize = CORE_MAX_BOT_AUTOMATIONS;
+/// Soft serialized JSON payload cap for `list_bots` (`8 MiB`).
+pub const MAX_BOT_BUNDLE_BYTES: usize = 8 * 1024 * 1024;
 
-pub const PERMISSION_MODES: &[&str] = &["read-only", "propose-only", "full-access"];
+/// Reserved slugs that MUST never be claimed by a Bot (`RFC-016` §2.1 & §5.1).
+pub const RESERVED_BOT_SLUGS: &[&str] = &["all", "everyone"];
+pub const BOT_PRESETS: &[&str] = &["reader", "proposer", "operator"];
 pub const THINKING_LEVELS: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
-pub const TRIGGER_KINDS: &[&str] = &[
-    "chat",
-    "cron",
-    "interval",
-    "once",
-    "webhook",
-    "chatroom",
-    "look_around",
-    "memory_upkeep",
-];
-pub const RUN_STATUSES: &[&str] = &["queued", "running", "succeeded", "failed", "stopped"];
-pub const NEED_KINDS: &[&str] = &["approval", "proposal", "suggestion", "question"];
-pub const NEED_STATUSES: &[&str] = &["open", "resolved", "dismissed"];
+pub const AUTOMATION_TRIGGER_KINDS: &[&str] = &["cron", "interval", "once", "look_around"];
+pub const CONVERSATION_MODES: &[&str] = &["persistent", "fresh"];
+pub const OVERLAP_POLICIES: &[&str] = &["skip", "queue_one"];
+pub const BUDGET_PERIODS: &[&str] = &["daily", "monthly"];
 pub const WEBHOOK_PROVIDERS: &[&str] = &["generic", "github"];
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BotError {
     pub status: u16,
     pub code: &'static str,
     pub message: Option<String>,
+    pub details: Option<Value>,
 }
 
 impl BotError {
@@ -86,6 +91,7 @@ impl BotError {
             status,
             code,
             message: None,
+            details: None,
         }
     }
 
@@ -94,7 +100,13 @@ impl BotError {
             status,
             code,
             message: Some(message.into()),
+            details: None,
         }
+    }
+
+    pub fn with_details(mut self, details: Value) -> Self {
+        self.details = Some(details);
+        self
     }
 
     pub fn internal(_err: anyhow::Error) -> Self {
@@ -123,8 +135,10 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for PatchField<T> {
     }
 }
 
+/// Validates a Bot slug (`1..=64` chars of `[a-z0-9_-]`, starting with `[a-z0-9]`),
+/// explicitly reserving `"all"` and `"everyone"` (`RFC-016` §2.1).
 pub fn valid_bot_slug(slug: &str) -> bool {
-    if slug.is_empty() || slug.len() > 64 {
+    if slug.is_empty() || slug.len() > 64 || RESERVED_BOT_SLUGS.contains(&slug) {
         return false;
     }
     let bytes = slug.as_bytes();
@@ -157,55 +171,91 @@ pub fn normalize_bot_slug(raw: &str) -> String {
     }
 }
 
-pub(crate) fn validate_permission_mode(raw: &str) -> Result<&'static str, BotError> {
+/// Computes the canonical UTC budget period key (`YYYY-MM-DD` for `"daily"`, `YYYY-MM` for
+/// `"monthly"`).
+pub fn bot_budget_period_key(budget_period: &str, now_ms: i64) -> String {
+    let iso = format_iso_ms(now_ms);
+    match budget_period {
+        "daily" => iso.get(..10).unwrap_or("1970-01-01").to_owned(),
+        _ => iso.get(..7).unwrap_or("1970-01").to_owned(),
+    }
+}
+
+pub(crate) fn validate_soul_md_bytes(soul_md: &str) -> Result<(), BotError> {
+    validate_soul_md(soul_md).map_err(|err| BotError::with_msg(400, "soul_too_large", err.to_string()))
+}
+
+pub(crate) fn validate_preset(raw: &str) -> Result<&'static str, BotError> {
     let trimmed = raw.trim();
-    PERMISSION_MODES
+    BotPreset::parse(trimmed)
+        .map(BotPreset::as_str)
+        .ok_or_else(|| {
+            BotError::with_msg(
+                400,
+                "invalid_preset",
+                "preset must be one of reader, proposer, or operator",
+            )
+        })
+}
+
+pub(crate) fn validate_automation_trigger_kind(raw: &str) -> Result<&'static str, BotError> {
+    let trimmed = raw.trim();
+    AUTOMATION_TRIGGER_KINDS
+        .iter()
+        .copied()
+        .find(|&k| k == trimmed)
+        .ok_or_else(|| {
+            BotError::with_msg(
+                400,
+                "invalid_trigger_kind",
+                "triggerKind must be one of cron, interval, once, or look_around",
+            )
+        })
+}
+
+pub(crate) fn validate_conversation_mode(raw: &str) -> Result<&'static str, BotError> {
+    let trimmed = raw.trim();
+    CONVERSATION_MODES
         .iter()
         .copied()
         .find(|&m| m == trimmed)
         .ok_or_else(|| {
             BotError::with_msg(
                 400,
-                "invalid_permission_mode",
-                "permissionMode must be one of read-only, propose-only, or full-access",
+                "invalid_conversation_mode",
+                "conversationMode must be persistent or fresh",
             )
         })
 }
 
-pub(crate) fn validate_trigger_kind(raw: &str) -> Result<&'static str, BotError> {
+pub(crate) fn validate_overlap_policy(raw: &str) -> Result<&'static str, BotError> {
     let trimmed = raw.trim();
-    TRIGGER_KINDS
+    OVERLAP_POLICIES
         .iter()
         .copied()
-        .find(|&k| k == trimmed)
-        .ok_or_else(|| BotError::new(400, "invalid_trigger_kind"))
+        .find(|&p| p == trimmed)
+        .ok_or_else(|| {
+            BotError::with_msg(
+                400,
+                "invalid_overlap_policy",
+                "overlapPolicy must be skip or queue_one",
+            )
+        })
 }
 
-pub(crate) fn validate_run_status(raw: &str) -> Result<&'static str, BotError> {
+pub(crate) fn validate_budget_period(raw: &str) -> Result<&'static str, BotError> {
     let trimmed = raw.trim();
-    RUN_STATUSES
+    BUDGET_PERIODS
         .iter()
         .copied()
-        .find(|&s| s == trimmed)
-        .ok_or_else(|| BotError::new(400, "invalid_run_status"))
-}
-
-pub(crate) fn validate_need_kind(raw: &str) -> Result<&'static str, BotError> {
-    let trimmed = raw.trim();
-    NEED_KINDS
-        .iter()
-        .copied()
-        .find(|&k| k == trimmed)
-        .ok_or_else(|| BotError::new(400, "invalid_need_kind"))
-}
-
-pub(crate) fn validate_need_status(raw: &str) -> Result<&'static str, BotError> {
-    let trimmed = raw.trim();
-    NEED_STATUSES
-        .iter()
-        .copied()
-        .find(|&s| s == trimmed)
-        .ok_or_else(|| BotError::new(400, "invalid_need_status"))
+        .find(|&p| p == trimmed)
+        .ok_or_else(|| {
+            BotError::with_msg(
+                400,
+                "invalid_budget_period",
+                "budgetPeriod must be daily or monthly",
+            )
+        })
 }
 
 pub(crate) fn validate_webhook_provider(raw: &str) -> Result<&'static str, BotError> {
@@ -287,39 +337,15 @@ pub(crate) fn validate_safe_id_opt(
     Ok(Some(trimmed.to_owned()))
 }
 
-pub(crate) fn validate_unix_ms_opt(
+pub(crate) fn validate_non_neg_i64_opt(
     raw: Option<i64>,
     code: &'static str,
 ) -> Result<Option<i64>, BotError> {
     match raw {
         None => Ok(None),
-        Some(ms) if ms >= 0 => Ok(Some(ms)),
+        Some(v) if v >= 0 => Ok(Some(v)),
         Some(_) => Err(BotError::new(400, code)),
     }
-}
-
-pub(crate) fn validate_abs_path_opt(
-    raw: Option<String>,
-    code: &'static str,
-) -> Result<Option<String>, BotError> {
-    let Some(s) = raw else {
-        return Ok(None);
-    };
-    let trimmed = s.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    if !trimmed.starts_with('/')
-        || trimmed.len() > MAX_BOT_PATH_BYTES
-        || trimmed.chars().any(char::is_control)
-    {
-        return Err(BotError::with_msg(
-            400,
-            code,
-            "path must be an absolute path starting with '/'",
-        ));
-    }
-    Ok(Some(trimmed.to_owned()))
 }
 
 pub(crate) fn validate_default_model_opt(raw: Option<String>) -> Result<Option<String>, BotError> {
@@ -372,27 +398,6 @@ pub(crate) fn validate_default_thinking_opt(
         })
 }
 
-pub(crate) fn validate_safe_branch_opt(raw: Option<String>) -> Result<Option<String>, BotError> {
-    let Some(s) = raw else {
-        return Ok(None);
-    };
-    let trimmed = s.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    if trimmed.starts_with('-')
-        || trimmed.chars().count() > 255
-        || trimmed.chars().any(char::is_control)
-    {
-        return Err(BotError::with_msg(
-            400,
-            "invalid_worker_branch",
-            "workerBranch must be a non-empty branch name not starting with '-'",
-        ));
-    }
-    Ok(Some(trimmed.to_owned()))
-}
-
 fn validate_json_object_bounded(
     val: &Value,
     max_bytes: usize,
@@ -408,10 +413,6 @@ fn validate_json_object_bounded(
     Ok(raw)
 }
 
-pub(crate) fn validate_need_metadata(val: &Value) -> Result<String, BotError> {
-    validate_json_object_bounded(val, MAX_BOT_NEED_METADATA_BYTES, "invalid_metadata")
-}
-
 fn check_label_str(val: &Value, max_chars: usize) -> bool {
     let Some(s) = val.as_str() else {
         return false;
@@ -419,32 +420,11 @@ fn check_label_str(val: &Value, max_chars: usize) -> bool {
     !s.trim().is_empty() && s.chars().count() <= max_chars && !s.chars().any(char::is_control)
 }
 
-fn check_single_line_str(val: &Value, max_chars: usize) -> bool {
-    let Some(s) = val.as_str() else {
-        return false;
-    };
-    s.chars().count() <= max_chars && !s.chars().any(char::is_control)
-}
-
 fn check_label_array(val: &Value, max_items: usize, max_chars: usize) -> bool {
     let Some(arr) = val.as_array() else {
         return false;
     };
     arr.len() <= max_items && arr.iter().all(|item| check_label_str(item, max_chars))
-}
-
-pub(crate) fn validate_bot_tools(val: &Value) -> Result<String, BotError> {
-    let Some(obj) = val.as_object() else {
-        return Err(BotError::new(400, "invalid_tools"));
-    };
-    for key in ["browser", "desktop", "mcp", "memory", "web"] {
-        if let Some(v) = obj.get(key)
-            && !v.is_boolean()
-        {
-            return Err(BotError::new(400, "invalid_tools"));
-        }
-    }
-    validate_json_object_bounded(val, MAX_BOT_CONFIG_JSON_BYTES, "invalid_tools")
 }
 
 pub(crate) fn validate_bot_event_filter(val: &Value) -> Result<String, BotError> {
@@ -466,144 +446,6 @@ pub(crate) fn validate_bot_event_filter(val: &Value) -> Result<String, BotError>
     validate_json_object_bounded(val, MAX_BOT_CONFIG_JSON_BYTES, "invalid_event_filter")
 }
 
-pub(crate) fn validate_bot_look_around(val: &Value) -> Result<String, BotError> {
-    let Some(obj) = val.as_object() else {
-        return Err(BotError::new(400, "invalid_look_around"));
-    };
-    if let Some(v) = obj.get("enabled")
-        && !v.is_boolean()
-    {
-        return Err(BotError::new(400, "invalid_look_around"));
-    }
-    if let Some(v) = obj.get("intervalMinutes")
-        && !v.as_i64().is_some_and(|n| (1..=43_200).contains(&n))
-    {
-        return Err(BotError::new(400, "invalid_look_around"));
-    }
-    if let Some(v) = obj.get("scheduleSpec")
-        && !check_single_line_str(v, 256)
-    {
-        return Err(BotError::new(400, "invalid_look_around"));
-    }
-    if let Some(v) = obj.get("timezone")
-        && !check_label_str(v, 128)
-    {
-        return Err(BotError::new(400, "invalid_look_around"));
-    }
-    if let Some(v) = obj.get("prompt")
-        && !v.as_str().is_some_and(|s| s.len() <= 16 * 1024)
-    {
-        return Err(BotError::new(400, "invalid_look_around"));
-    }
-    if let Some(v) = obj.get("targets") {
-        let ok = v.as_array().is_some_and(|arr| {
-            arr.len() <= 64
-                && arr
-                    .iter()
-                    .all(|item| item.as_str().is_some_and(|s| !s.trim().is_empty() && s.len() <= 512))
-        });
-        if !ok {
-            return Err(BotError::new(400, "invalid_look_around"));
-        }
-    }
-    if let Some(v) = obj.get("maxProposalsPerDay")
-        && !v.as_i64().is_some_and(|n| (0..=100).contains(&n))
-    {
-        return Err(BotError::new(400, "invalid_look_around"));
-    }
-    if let Some(v) = obj.get("permissionMode")
-        && !v.is_null()
-        && !v
-            .as_str()
-            .is_some_and(|s| PERMISSION_MODES.contains(&s))
-    {
-        return Err(BotError::new(400, "invalid_look_around"));
-    }
-    if let Some(v) = obj.get("lastRunAt")
-        && !v.is_null()
-        && !v.as_i64().is_some_and(|n| n >= 0)
-    {
-        return Err(BotError::new(400, "invalid_look_around"));
-    }
-    validate_json_object_bounded(val, MAX_BOT_CONFIG_JSON_BYTES, "invalid_look_around")
-}
-
-pub(crate) fn validate_bot_memory_upkeep(val: &Value) -> Result<String, BotError> {
-    let Some(obj) = val.as_object() else {
-        return Err(BotError::new(400, "invalid_memory_upkeep"));
-    };
-    if let Some(v) = obj.get("enabled")
-        && !v.is_boolean()
-    {
-        return Err(BotError::new(400, "invalid_memory_upkeep"));
-    }
-    if let Some(v) = obj.get("scheduleSpec")
-        && !check_single_line_str(v, 256)
-    {
-        return Err(BotError::new(400, "invalid_memory_upkeep"));
-    }
-    if let Some(v) = obj.get("timezone")
-        && !check_label_str(v, 128)
-    {
-        return Err(BotError::new(400, "invalid_memory_upkeep"));
-    }
-    if let Some(v) = obj.get("hourUtc")
-        && !v.as_i64().is_some_and(|n| (0..=23).contains(&n))
-    {
-        return Err(BotError::new(400, "invalid_memory_upkeep"));
-    }
-    if let Some(v) = obj.get("maxMemoryBytes")
-        && !v
-            .as_i64()
-            .is_some_and(|n| (1_024..=MAX_BOT_DOC_BYTES as i64).contains(&n))
-    {
-        return Err(BotError::new(400, "invalid_memory_upkeep"));
-    }
-    if let Some(v) = obj.get("prompt")
-        && !v.as_str().is_some_and(|s| s.len() <= 16 * 1024)
-    {
-        return Err(BotError::new(400, "invalid_memory_upkeep"));
-    }
-    if let Some(v) = obj.get("lastRunAt")
-        && !v.is_null()
-        && !v.as_i64().is_some_and(|n| n >= 0)
-    {
-        return Err(BotError::new(400, "invalid_memory_upkeep"));
-    }
-    validate_json_object_bounded(val, MAX_BOT_CONFIG_JSON_BYTES, "invalid_memory_upkeep")
-}
-
-pub(crate) fn validate_chatrooms(rooms: &[String]) -> Result<String, BotError> {
-    if rooms.len() > 64 {
-        return Err(BotError::new(400, "invalid_chatrooms"));
-    }
-    let mut cleaned = Vec::with_capacity(rooms.len());
-    for room in rooms {
-        let name = room.trim().strip_prefix('#').unwrap_or(room.trim());
-        if name.is_empty() || name.len() > 64 || name.chars().any(char::is_control) {
-            return Err(BotError::new(400, "invalid_chatrooms"));
-        }
-        if !cleaned.iter().any(|existing| existing == name) {
-            cleaned.push(name.to_owned());
-        }
-    }
-    serde_json::to_string(&cleaned).map_err(|_| BotError::new(400, "invalid_chatrooms"))
-}
-
-pub(crate) fn load_node_names_map(r: &dyn MetaRead) -> anyhow::Result<BTreeMap<String, String>> {
-    let mut out = BTreeMap::new();
-    for row in r.query("SELECT id, name FROM nodes LIMIT 500", &[])? {
-        let id = row.get_str(0)?.to_owned();
-        let name = row.get_str(1)?.to_owned();
-        out.insert(id, name);
-    }
-    Ok(out)
-}
-
-/// Soft serialized JSON payload cap for `list_bots` / `get_node_bots_bundle` (`8 MiB`) to prevent
-/// unbounded memory spikes while preserving full response schemas.
-pub const MAX_BOT_BUNDLE_BYTES: usize = 8 * 1024 * 1024;
-
 fn raw_json_or_obj(raw: &str) -> Box<serde_json::value::RawValue> {
     let trimmed = raw.trim();
     if trimmed.starts_with('{')
@@ -615,63 +457,39 @@ fn raw_json_or_obj(raw: &str) -> Box<serde_json::value::RawValue> {
     serde_json::value::RawValue::from_string("{}".to_owned()).expect("valid empty json object")
 }
 
-fn raw_json_or_arr(raw: &str) -> Box<serde_json::value::RawValue> {
-    let trimmed = raw.trim();
-    if trimmed.starts_with('[')
-        && serde_json::from_str::<serde::de::IgnoredAny>(trimmed).is_ok()
-        && let Ok(rv) = serde_json::value::RawValue::from_string(trimmed.to_owned())
-    {
-        return rv;
-    }
-    serde_json::value::RawValue::from_string("[]".to_owned()).expect("valid empty json array")
-}
-
-fn raw_json_obj_or_quoted_str(raw: &str) -> Box<serde_json::value::RawValue> {
-    let trimmed = raw.trim();
-    if trimmed.starts_with('{')
-        && serde_json::from_str::<serde::de::IgnoredAny>(trimmed).is_ok()
-        && let Ok(rv) = serde_json::value::RawValue::from_string(trimmed.to_owned())
-    {
-        return rv;
-    }
-    let quoted = serde_json::to_string(raw).unwrap_or_else(|_| "\"\"".to_owned());
-    serde_json::value::RawValue::from_string(quoted).expect("valid quoted json string")
-}
-
 pub(crate) fn webhook_ingest_url(ingest_base: &str, hook_id: &str) -> String {
     let base = ingest_base.trim_end_matches('/');
     format!("{base}/api/public/webhooks/{hook_id}")
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BotCounts {
+    pub open_needs: u64,
+    pub automations: u64,
+    pub webhooks: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BotView {
     pub id: String,
+    pub bot_id: String,
     pub slug: String,
     pub name: String,
     pub description: String,
     pub avatar: String,
-    pub host_node_id: Option<String>,
-    pub host_node_name: Option<String>,
-    pub host_generation: i64,
-    pub previous_host_node_id: Option<String>,
-    pub previous_host_node_name: Option<String>,
-    pub host_moved_at: Option<i64>,
     pub soul_md: String,
-    pub memory_md: String,
-    pub has_undo: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub prev_memory_md: Option<String>,
-    pub permission_mode: String,
+    pub preset: String,
+    pub enabled: bool,
+    pub paused: bool,
+    pub bot_epoch: i64,
     pub default_model: Option<String>,
     pub default_thinking: Option<String>,
-    pub default_cwd: Option<String>,
-    pub tools: Box<serde_json::value::RawValue>,
-    pub chatrooms: Box<serde_json::value::RawValue>,
-    pub look_around: Box<serde_json::value::RawValue>,
-    pub memory_upkeep: Box<serde_json::value::RawValue>,
-    pub enabled: bool,
-    pub revision: i64,
+    pub budget_cap_usd_micros: Option<i64>,
+    pub budget_cap_tokens: Option<i64>,
+    pub budget_period: String,
+    pub block_unpriced_models: bool,
+    pub project_ids: Vec<String>,
     pub created_at: i64,
     pub updated_at: i64,
     pub open_needs_count: u64,
@@ -680,48 +498,26 @@ pub struct BotView {
 }
 
 impl BotView {
-    pub fn from_row(
-        row: &BotRow,
-        counts: BotCounts,
-        node_names: &BTreeMap<String, String>,
-        include_prev_memory: bool,
-    ) -> Self {
+    pub fn from_row(row: &BotV2Row, counts: BotCounts, project_ids: Vec<String>) -> Self {
         Self {
-            id: row.id.clone(),
+            id: row.bot_id.clone(),
+            bot_id: row.bot_id.clone(),
             slug: row.slug.clone(),
             name: row.name.clone(),
             description: row.description.clone(),
             avatar: row.avatar.clone(),
-            host_node_id: row.host_node_id.clone(),
-            host_node_name: row
-                .host_node_id
-                .as_deref()
-                .and_then(|id| node_names.get(id))
-                .cloned(),
-            host_generation: row.host_generation,
-            previous_host_node_id: row.previous_host_node_id.clone(),
-            previous_host_node_name: row
-                .previous_host_node_id
-                .as_deref()
-                .and_then(|id| node_names.get(id))
-                .cloned(),
-            host_moved_at: row.host_moved_at,
             soul_md: row.soul_md.clone(),
-            memory_md: row.memory_md.clone(),
-            has_undo: row.prev_memory_md.is_some(),
-            prev_memory_md: include_prev_memory
-                .then(|| row.prev_memory_md.clone())
-                .flatten(),
-            permission_mode: row.permission_mode.clone(),
+            preset: row.preset.clone(),
+            enabled: row.enabled,
+            paused: row.paused,
+            bot_epoch: row.bot_epoch,
             default_model: row.default_model.clone(),
             default_thinking: row.default_thinking.clone(),
-            default_cwd: row.default_cwd.clone(),
-            tools: raw_json_or_obj(&row.tools_json),
-            chatrooms: raw_json_or_arr(&row.chatrooms_json),
-            look_around: raw_json_or_obj(&row.look_around_json),
-            memory_upkeep: raw_json_or_obj(&row.memory_upkeep_json),
-            enabled: row.enabled,
-            revision: row.revision,
+            budget_cap_usd_micros: row.budget_cap_usd_micros,
+            budget_cap_tokens: row.budget_cap_tokens,
+            budget_period: row.budget_period.clone(),
+            block_unpriced_models: row.block_unpriced_models,
+            project_ids,
             created_at: row.created_at,
             updated_at: row.updated_at,
             open_needs_count: counts.open_needs,
@@ -734,12 +530,70 @@ impl BotView {
         512 + self.name.len()
             + self.description.len()
             + self.soul_md.len()
-            + self.memory_md.len()
-            + self.prev_memory_md.as_deref().map_or(0, str::len)
-            + self.tools.get().len()
-            + self.chatrooms.get().len()
-            + self.look_around.get().len()
-            + self.memory_upkeep.get().len()
+            + self.project_ids.iter().map(|p| p.len() + 4).sum::<usize>()
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotSlugView {
+    pub slug: String,
+    pub bot_id: String,
+    pub status: String,
+    pub slug_rev: i64,
+    pub updated_at: i64,
+}
+
+impl From<&BotSlugRow> for BotSlugView {
+    fn from(row: &BotSlugRow) -> Self {
+        Self {
+            slug: row.slug.clone(),
+            bot_id: row.bot_id.clone(),
+            status: row.status.clone(),
+            slug_rev: row.slug_rev,
+            updated_at: row.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotPauseDrainStatusView {
+    pub status: &'static str,
+    pub bot_id: String,
+    pub paused: bool,
+    pub bot_epoch: i64,
+    pub pause_committed: bool,
+    pub cascade_drained: bool,
+    pub cloud_drained: bool,
+    pub pending_cloud_aborts: Vec<String>,
+    pub connected_control_nodes_acked: bool,
+    pub pending_connected_nodes: Vec<String>,
+    pub offline_nodes: Vec<OfflineBotNode>,
+}
+
+impl From<BotPauseDrainStatus> for BotPauseDrainStatusView {
+    fn from(st: BotPauseDrainStatus) -> Self {
+        let status = if !st.paused {
+            "running"
+        } else if st.cascade_drained {
+            "cascade_drained"
+        } else {
+            "pause_committed"
+        };
+        Self {
+            status,
+            bot_id: st.bot_id,
+            paused: st.paused,
+            bot_epoch: st.bot_epoch,
+            pause_committed: st.pause_committed,
+            cascade_drained: st.cascade_drained,
+            cloud_drained: st.cloud_drained,
+            pending_cloud_aborts: st.pending_cloud_conv_ids,
+            connected_control_nodes_acked: st.connected_nodes_drained,
+            pending_connected_nodes: st.pending_connected_nodes,
+            offline_nodes: st.offline_nodes,
+        }
     }
 }
 
@@ -753,20 +607,23 @@ pub struct BotAutomationView {
     pub trigger_kind: String,
     pub schedule_spec: String,
     pub timezone: String,
-    pub event_filter: Box<serde_json::value::RawValue>,
-    pub permission_mode: Option<String>,
-    pub cwd: Option<String>,
-    pub enabled: bool,
-    pub missed_run_grace_min: i64,
+    pub project_id: Option<String>,
+    pub conversation_mode: String,
+    pub overlap_policy: String,
     pub max_turns: i64,
-    pub last_run_at: Option<i64>,
+    pub enabled: bool,
+    pub revoked: bool,
+    pub missed_run_grace_min: i64,
+    pub schedule_rev: i64,
+    pub next_run_at: Option<i64>,
+    pub last_conv_id: Option<String>,
     pub last_status: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }
 
-impl From<&BotAutomationRow> for BotAutomationView {
-    fn from(row: &BotAutomationRow) -> Self {
+impl From<&BotAutomationV2Row> for BotAutomationView {
+    fn from(row: &BotAutomationV2Row) -> Self {
         Self {
             id: row.id.clone(),
             bot_id: row.bot_id.clone(),
@@ -775,23 +632,20 @@ impl From<&BotAutomationRow> for BotAutomationView {
             trigger_kind: row.trigger_kind.clone(),
             schedule_spec: row.schedule_spec.clone(),
             timezone: row.timezone.clone(),
-            event_filter: raw_json_or_obj(&row.event_filter_json),
-            permission_mode: row.permission_mode.clone(),
-            cwd: row.cwd.clone(),
-            enabled: row.enabled,
-            missed_run_grace_min: row.missed_run_grace_min,
+            project_id: row.project_id.clone(),
+            conversation_mode: row.conversation_mode.clone(),
+            overlap_policy: row.overlap_policy.clone(),
             max_turns: row.max_turns,
-            last_run_at: row.last_run_at,
+            enabled: row.enabled,
+            revoked: row.revoked,
+            missed_run_grace_min: row.missed_run_grace_min,
+            schedule_rev: row.schedule_rev,
+            next_run_at: row.next_run_at,
+            last_conv_id: row.last_conv_id.clone(),
             last_status: row.last_status.clone(),
             created_at: row.created_at,
             updated_at: row.updated_at,
         }
-    }
-}
-
-impl BotAutomationView {
-    pub(crate) fn approx_bytes(&self) -> usize {
-        256 + self.name.len() + self.prompt.len() + self.event_filter.get().len()
     }
 }
 
@@ -805,6 +659,7 @@ pub struct BotWebhookView {
     pub provider: String,
     pub secret_preview: String,
     pub event_filter: Box<serde_json::value::RawValue>,
+    pub project_id: Option<String>,
     pub enabled: bool,
     pub ingest_url: String,
     pub created_at: i64,
@@ -813,7 +668,7 @@ pub struct BotWebhookView {
 }
 
 impl BotWebhookView {
-    pub fn from_row(row: &BotWebhookRow, ingest_base: &str) -> Self {
+    pub fn from_row(row: &BotWebhookV2Row, ingest_base: &str) -> Self {
         Self {
             id: row.id.clone(),
             bot_id: row.bot_id.clone(),
@@ -822,6 +677,7 @@ impl BotWebhookView {
             provider: row.provider.clone(),
             secret_preview: row.secret_preview.clone(),
             event_filter: raw_json_or_obj(&row.event_filter_json),
+            project_id: row.project_id.clone(),
             enabled: row.enabled,
             ingest_url: webhook_ingest_url(ingest_base, &row.id),
             created_at: row.created_at,
@@ -835,57 +691,45 @@ impl BotWebhookView {
 #[serde(rename_all = "camelCase")]
 pub struct BotWebhookDeliveryView {
     pub id: String,
+    pub receipt_id: String,
     pub webhook_id: String,
     pub bot_id: String,
-    pub automation_id: Option<String>,
-    pub target_node_id: Option<String>,
-    pub provider: String,
-    pub event_name: String,
-    pub delivery_id: String,
-    pub headers: Box<serde_json::value::RawValue>,
-    pub payload: Box<serde_json::value::RawValue>,
+    pub dedup_key: String,
+    pub conv_id: String,
+    pub frozen_admission_id: String,
+    pub content_digest: String,
     pub status: String,
-    pub error: Option<String>,
-    pub received_at: i64,
     pub expires_at: i64,
-    pub dispatched_at: Option<i64>,
-    pub acked_at: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
 }
 
-impl From<&BotWebhookDeliveryRow> for BotWebhookDeliveryView {
-    fn from(row: &BotWebhookDeliveryRow) -> Self {
+impl From<&BotWebhookOutboxRow> for BotWebhookDeliveryView {
+    fn from(row: &BotWebhookOutboxRow) -> Self {
         Self {
-            id: row.id.clone(),
+            id: row.receipt_id.clone(),
+            receipt_id: row.receipt_id.clone(),
             webhook_id: row.webhook_id.clone(),
             bot_id: row.bot_id.clone(),
-            automation_id: row.automation_id.clone(),
-            target_node_id: row.target_node_id.clone(),
-            provider: row.provider.clone(),
-            event_name: row.event_name.clone(),
-            delivery_id: row.delivery_id.clone(),
-            headers: raw_json_or_obj(&row.headers_json),
-            payload: raw_json_obj_or_quoted_str(&row.payload_json),
+            dedup_key: row.dedup_key.clone(),
+            conv_id: row.conv_id.clone(),
+            frozen_admission_id: row.frozen_admission_id.clone(),
+            content_digest: row.content_digest.clone(),
             status: row.status.clone(),
-            error: row.error.clone(),
-            received_at: row.received_at,
             expires_at: row.expires_at,
-            dispatched_at: row.dispatched_at,
-            acked_at: row.acked_at,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
         }
     }
 }
 
 impl BotWebhookDeliveryView {
-    pub fn from_row_at(row: &BotWebhookDeliveryRow, now_ms: i64) -> Self {
+    pub fn from_row_at(row: &BotWebhookOutboxRow, now_ms: i64) -> Self {
         let mut view = Self::from(row);
-        if matches!(view.status.as_str(), "buffered" | "dispatched") && view.expires_at < now_ms {
+        if matches!(view.status.as_str(), "pending" | "dispatched") && view.expires_at <= now_ms {
             view.status = "expired".to_owned();
         }
         view
-    }
-
-    pub(crate) fn approx_bytes(&self) -> usize {
-        256 + self.headers.get().len() + self.payload.get().len()
     }
 }
 
@@ -897,83 +741,44 @@ pub struct BotWebhookDeliveriesResponse {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct BotRunView {
+pub struct BotAttentionView {
     pub id: String,
-    pub bot_id: String,
-    pub automation_id: Option<String>,
-    pub host_node_id: Option<String>,
-    pub trigger_kind: String,
-    pub trigger_ref: Option<String>,
-    pub permission_mode: String,
-    pub status: String,
-    pub session_id: Option<String>,
-    pub worker_branch: Option<String>,
-    pub summary: Option<String>,
-    pub error: Option<String>,
-    pub started_at: i64,
-    pub finished_at: Option<i64>,
-}
-
-impl From<&BotRunRow> for BotRunView {
-    fn from(row: &BotRunRow) -> Self {
-        Self {
-            id: row.id.clone(),
-            bot_id: row.bot_id.clone(),
-            automation_id: row.automation_id.clone(),
-            host_node_id: row.host_node_id.clone(),
-            trigger_kind: row.trigger_kind.clone(),
-            trigger_ref: row.trigger_ref.clone(),
-            permission_mode: row.permission_mode.clone(),
-            status: row.status.clone(),
-            session_id: row.session_id.clone(),
-            worker_branch: row.worker_branch.clone(),
-            summary: row.summary.clone(),
-            error: row.error.clone(),
-            started_at: row.started_at,
-            finished_at: row.finished_at,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BotNeedView {
-    pub id: String,
-    pub bot_id: String,
-    pub run_id: Option<String>,
-    pub host_node_id: Option<String>,
+    pub item_id: String,
     pub kind: String,
-    pub title: String,
-    pub body: String,
-    pub metadata: Box<serde_json::value::RawValue>,
+    pub conv_id: Option<String>,
+    pub bot_id: Option<String>,
+    pub state: String,
     pub status: String,
-    pub resolution: Option<String>,
+    pub tool_name: Option<String>,
+    pub frozen_policy_target: Option<Box<serde_json::value::RawValue>>,
+    pub target_summary: Option<String>,
+    pub expires_at: Option<i64>,
+    pub proj_rev: i64,
     pub created_at: i64,
-    pub resolved_at: Option<i64>,
+    pub updated_at: i64,
 }
 
-impl From<&BotNeedRow> for BotNeedView {
-    fn from(row: &BotNeedRow) -> Self {
+impl From<&AttentionItemRow> for BotAttentionView {
+    fn from(row: &AttentionItemRow) -> Self {
         Self {
-            id: row.id.clone(),
-            bot_id: row.bot_id.clone(),
-            run_id: row.run_id.clone(),
-            host_node_id: row.host_node_id.clone(),
+            id: row.item_id.clone(),
+            item_id: row.item_id.clone(),
             kind: row.kind.clone(),
-            title: row.title.clone(),
-            body: row.body.clone(),
-            metadata: raw_json_or_obj(&row.metadata_json),
-            status: row.status.clone(),
-            resolution: row.resolution.clone(),
+            conv_id: row.conv_id.clone(),
+            bot_id: row.bot_id.clone(),
+            state: row.state.clone(),
+            status: row.state.clone(),
+            tool_name: row.tool_name.clone(),
+            frozen_policy_target: row
+                .frozen_policy_target_json
+                .as_deref()
+                .map(raw_json_or_obj),
+            target_summary: row.target_summary.clone(),
+            expires_at: row.expires_at,
+            proj_rev: row.proj_rev,
             created_at: row.created_at,
-            resolved_at: row.resolved_at,
+            updated_at: row.updated_at,
         }
-    }
-}
-
-impl BotNeedView {
-    pub(crate) fn approx_bytes(&self) -> usize {
-        256 + self.title.len() + self.body.len() + self.metadata.get().len()
     }
 }
 
@@ -989,37 +794,79 @@ pub struct NodeBotsBundleResponse {
     pub bots: Vec<BotView>,
     pub automations: Vec<BotAutomationView>,
     pub deliveries: Vec<BotWebhookDeliveryView>,
-    pub needs: Vec<BotNeedView>,
+    pub needs: Vec<BotAttentionView>,
 }
 
 pub(crate) fn to_view_value<T: Serialize>(view: T) -> Value {
     serde_json::to_value(view).expect("bot DTO serializes")
 }
 
-pub(crate) fn bot_row_to_json(
-    row: &BotRow,
-    counts: BotCounts,
-    node_names: &BTreeMap<String, String>,
-) -> Value {
-    to_view_value(BotView::from_row(row, counts, node_names, false))
+pub(crate) fn bot_row_to_json(row: &BotV2Row, counts: BotCounts, project_ids: Vec<String>) -> Value {
+    to_view_value(BotView::from_row(row, counts, project_ids))
 }
 
-pub(crate) fn automation_row_to_json(row: &BotAutomationRow) -> Value {
+pub(crate) fn automation_row_to_json(row: &BotAutomationV2Row) -> Value {
     to_view_value(BotAutomationView::from(row))
 }
 
-pub(crate) fn webhook_row_to_json(row: &BotWebhookRow, ingest_base: &str) -> Value {
+pub(crate) fn webhook_row_to_json(row: &BotWebhookV2Row, ingest_base: &str) -> Value {
     to_view_value(BotWebhookView::from_row(row, ingest_base))
 }
 
-pub(crate) fn delivery_row_to_json(row: &BotWebhookDeliveryRow) -> Value {
-    to_view_value(BotWebhookDeliveryView::from(row))
+pub(crate) fn attention_row_to_json(row: &AttentionItemRow) -> Value {
+    to_view_value(BotAttentionView::from(row))
 }
 
-pub(crate) fn run_row_to_json(row: &BotRunRow) -> Value {
-    to_view_value(BotRunView::from(row))
+pub(crate) fn load_bot_counts_map(
+    r: &dyn pika_core::traits::MetaRead,
+) -> anyhow::Result<BTreeMap<String, BotCounts>> {
+    let mut map: BTreeMap<String, BotCounts> = BTreeMap::new();
+    for row in r.query(
+        "SELECT bot_id, COUNT(*) FROM bot_automations GROUP BY bot_id",
+        &[],
+    )? {
+        map.entry(row.get_str(0)?.to_owned()).or_default().automations =
+            u64::try_from(row.get_i64(1)?.max(0)).unwrap_or(0);
+    }
+    for row in r.query(
+        "SELECT bot_id, COUNT(*) FROM bot_webhooks GROUP BY bot_id",
+        &[],
+    )? {
+        map.entry(row.get_str(0)?.to_owned()).or_default().webhooks =
+            u64::try_from(row.get_i64(1)?.max(0)).unwrap_or(0);
+    }
+    for row in r.query(
+        "SELECT bot_id, COUNT(*) FROM attention_items \
+         WHERE bot_id IS NOT NULL AND state = 'open' GROUP BY bot_id",
+        &[],
+    )? {
+        map.entry(row.get_str(0)?.to_owned()).or_default().open_needs =
+            u64::try_from(row.get_i64(1)?.max(0)).unwrap_or(0);
+    }
+    Ok(map)
 }
 
-pub(crate) fn need_row_to_json(row: &BotNeedRow) -> Value {
-    to_view_value(BotNeedView::from(row))
+pub(crate) fn load_bot_counts_for_id(
+    r: &dyn pika_core::traits::MetaRead,
+    bot_id: &str,
+) -> anyhow::Result<BotCounts> {
+    use pika_core::sql_params;
+    use pika_core::traits::MetaReadExt;
+    let automations = r.query_count(
+        "SELECT COUNT(*) FROM bot_automations WHERE bot_id = ?1",
+        sql_params!(bot_id),
+    )?;
+    let webhooks = r.query_count(
+        "SELECT COUNT(*) FROM bot_webhooks WHERE bot_id = ?1",
+        sql_params!(bot_id),
+    )?;
+    let open_needs = r.query_count(
+        "SELECT COUNT(*) FROM attention_items WHERE bot_id = ?1 AND state = 'open'",
+        sql_params!(bot_id),
+    )?;
+    Ok(BotCounts {
+        open_needs: u64::try_from(open_needs.max(0)).unwrap_or(0),
+        automations: u64::try_from(automations.max(0)).unwrap_or(0),
+        webhooks: u64::try_from(webhooks.max(0)).unwrap_or(0),
+    })
 }
