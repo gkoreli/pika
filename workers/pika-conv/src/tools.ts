@@ -18,7 +18,12 @@ import {
 } from "@earendil-works/pi-durable";
 import { estimateActiveContextBytes } from "./admission.ts";
 import { buildEdgeInternalUrl, signCloudConvHeaders, utf8ByteLength } from "./auth.ts";
-import { CLOUD_NODE_TOOL_NAMES, CLOUD_WAIT_TOOL_NAMES, createCloudAgentTools } from "./cloud-agents.ts";
+import {
+	CLOUD_NODE_TOOL_NAMES,
+	CLOUD_WAIT_TOOL_NAMES,
+	type CloudAgentToolHost,
+	createCloudAgentTools,
+} from "./cloud-agents.ts";
 import { createDocumentTools, DOCUMENT_TOOL_NAMES } from "./documents.ts";
 import {
 	ControlPlaneConfigUnavailableError,
@@ -1310,7 +1315,7 @@ export function createRemoteMcpTool(host: CloudToolHost): ToolRegistration<any, 
  * - `GenerationTask.beforeRequest` hook enforcing the `4 MiB` active context byte ceiling before EVERY LLM request
  * - Strictly gated tools (`memory_read`, `memory_save`, `mcp__magpie_web_search__web_search`, `cloud_mcp_list_tools`, `cloud_mcp_call`)
  */
-export function createPikaCloudExtension(host: CloudToolHost): Extension {
+export function createPikaCloudExtension(host: CloudAgentToolHost): Extension {
 	return defineExtension({
 		name: "pika-cloud",
 		tools: [

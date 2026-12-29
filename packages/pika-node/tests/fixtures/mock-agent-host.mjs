@@ -356,6 +356,13 @@ process.on("message", (msg) => {
 			handlePrompt(String(cmd.message || ""), reqId);
 			return;
 		}
+		if (cmd.type === "steer") {
+			if (process.env.PIKA_MOCK_PROMPT_LOG) {
+				appendFileSync(process.env.PIKA_MOCK_PROMPT_LOG, `${JSON.stringify({ kind: "steer", message: String(cmd.message || ""), cloudTurn: msg.cloudTurn ?? null })}\n`);
+			}
+			send({ type: "command_reply", reqId, ok: true, data: { command: "steer", leafId } });
+			return;
+		}
 		if (cmd.type === "abort") {
 			send({ type: "status", runState: "idle", leafId });
 			send({ type: "command_reply", reqId, ok: true });

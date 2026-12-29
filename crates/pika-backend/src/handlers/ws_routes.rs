@@ -3,6 +3,7 @@ use pika_core::traits::{Meta, Objects, ZstdCodec};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::api_error::ApiError;
 use crate::auth::{
     AuthMode, CreateJoinTicketRequest, JoinNodeRequest, NodePrincipal, OwnerPrincipal,
     RTC_ICE_TTL_SECS, TurnHttpClient, build_coturn_ice_servers, build_stun_only_ice_servers,
@@ -13,20 +14,21 @@ use crate::query::{
     parse_relay_rooms_include_archived,
 };
 use crate::ws_hub::{
-    AssignAgentWorkspaceInput, CreateRelayRoomInput, PostRelayMessageInput, ProjectCreateInput,
+    AssignAgentWorkspaceInput, CloudAgentDispatchReq, CreateRelayRoomInput,
+    OwnerNodeAssignRequest, OwnerNodeTakeOverRequest, PostRelayMessageInput, ProjectCreateInput,
     ProjectRepoLinkInput, RoomMemberActionInput, WS_CLOSE_UNAUTHORIZED, WS_HELLO_TIMEOUT_MS,
     WorkspaceCreateInput, WorkspacePatchInput, WsAttachment, WsKind, backfill_relay_handles,
     broadcast_nodes_to_browsers, build_cloud_browser_initial_frames,
-    build_node_browser_initial_frames, close_conns_by_tag, http_agents_list, http_node_create,
-    http_node_delete_for_tenant_at, http_nodes_list, http_project_create, http_project_delete,
-    http_project_get, http_project_patch, http_project_repo_link, http_project_repo_unlink,
-    http_project_repos_list, http_projects_list, http_relay_board_detail, http_relay_events,
-    http_relay_post_message, http_relay_remembered, http_relay_room_boards,
-    http_relay_room_create, http_relay_room_delete, http_relay_room_detail,
-    http_relay_room_member_apply, http_relay_room_members_list,
+    build_node_browser_initial_frames, close_conns_by_tag, http_agents_list,
+    http_node_cloud_control_presence, http_node_create, http_node_delete_for_tenant_at,
+    http_nodes_list, http_project_create, http_project_delete, http_project_get,
+    http_project_patch, http_project_repo_link, http_project_repo_unlink, http_project_repos_list,
+    http_projects_list, http_relay_board_detail, http_relay_events, http_relay_post_message,
+    http_relay_remembered, http_relay_room_boards, http_relay_room_create, http_relay_room_delete,
+    http_relay_room_detail, http_relay_room_member_apply, http_relay_room_members_list,
     http_relay_rooms_list_with_options, http_relay_sessions, http_workspace_assign_agent,
     http_workspace_create, http_workspace_delete, http_workspace_patch,
-    http_workspace_project_keys, http_workspaces_list,
+    http_workspace_project_keys, http_workspaces_list, prepare_cloud_agent_dispatch,
 };
 
 use super::DispatchEnv;
@@ -214,6 +216,115 @@ where
                 .map_or_else(map_auth_err, |v| HttpResponse::json(201, &v))
                 .with_no_store(),
         );
+    }
+    // Read-only Cloud control status query (`GET /api/v1/nodes/:id/cloud-control`; never mutates
+    // `cloudControl.mode` over `/api/node/ws`, per RFC-014:255).
+    if let Some(rest) = subpath.strip_prefix("/nodes/") {
+        let segs: Vec<&str> = rest.split('/').collect();
+        if req.method == "GET" && segs.len() == 2 && !segs[0].is_empty() && segs[1] == "cloud-control" {
+            let nid = pct_decode(segs[0]);
+            return Some(
+                match http_node_cloud_control_presence(env.meta, env.ws_transport, &nid) {
+                    Ok(view) => ok_json(&view).with_no_store(),
+                    Err(api) => api.with_no_store().into_http_response(),
+                },
+            );
+        }
+        if req.method == "POST"
+            && segs.len() == 4
+            && segs[1] == "agents"
+            && matches!(segs[3], "assign" | "take-over")
+        {
+            let nid = pct_decode(segs[0]);
+            let agent_id = pct_decode(segs[2]);
+            let dispatch_req = if segs[3] == "assign" {
+                let body: OwnerNodeAssignRequest = or_ret_some!(parse_json_body(req));
+                let mut params = json!({
+                    "agentId": agent_id,
+                    "botId": body.bot_id,
+                });
+                if let Some(sid) = body.session_id.filter(|s| !s.trim().is_empty()) {
+                    params["sessionId"] = Value::String(sid);
+                }
+                if let Some(floor) = body.exec_floor.filter(|s| !s.trim().is_empty()) {
+                    params["execFloor"] = Value::String(floor);
+                }
+                if let Some(mt) = body.max_turns {
+                    params["maxTurns"] = Value::from(mt);
+                }
+                if let Some(ctrl_gen) = body.expected_controller_generation {
+                    params["expectedControllerGeneration"] = Value::from(ctrl_gen);
+                }
+                CloudAgentDispatchReq {
+                    op: "agent.assign".to_owned(),
+                    node_id: nid,
+                    conversation_id: body.conversation_id,
+                    bot_id: Some(body.bot_id),
+                    bot_epoch: None,
+                    admission_id: None,
+                    approval_id: None,
+                    run_epoch: 0,
+                    task_id: String::new(),
+                    expires_at: None,
+                    trigger_kind: Some("owner_chat".to_owned()),
+                    trust_class: Some("owner_trusted".to_owned()),
+                    project_id: body.project_id,
+                    target_doc_id: None,
+                    target_room: None,
+                    hops: None,
+                    params,
+                    owner_http: true,
+                }
+            } else {
+                let body: OwnerNodeTakeOverRequest = or_ret_some!(parse_json_or_default(req));
+                let mut params = json!({
+                    "agentId": agent_id,
+                });
+                if let Some(sid) = body.session_id.filter(|s| !s.trim().is_empty()) {
+                    params["sessionId"] = Value::String(sid);
+                }
+                if let Some(ctrl_gen) = body.controller_generation {
+                    params["controllerGeneration"] = Value::from(ctrl_gen);
+                }
+                CloudAgentDispatchReq {
+                    op: "agent.take_over".to_owned(),
+                    node_id: nid,
+                    conversation_id: None,
+                    bot_id: None,
+                    bot_epoch: None,
+                    admission_id: None,
+                    approval_id: None,
+                    run_epoch: 0,
+                    task_id: String::new(),
+                    expires_at: None,
+                    trigger_kind: Some("owner_chat".to_owned()),
+                    trust_class: Some("owner_trusted".to_owned()),
+                    project_id: None,
+                    target_doc_id: None,
+                    target_room: None,
+                    hops: None,
+                    params,
+                    owner_http: true,
+                }
+            };
+            return Some(
+                match prepare_cloud_agent_dispatch(
+                    env.meta,
+                    env.ws_transport,
+                    env.clock,
+                    env.id_gen,
+                    &dispatch_req,
+                ) {
+                    Ok(_) => ApiError::new(501, "cloud_agent_live_rpc_requires_edge")
+                        .with_message(
+                            "synchronous cloud_agent WS dispatch requires the Cloudflare PikaDO transport",
+                        )
+                        .with_no_store()
+                        .into_http_response(),
+                    Err(api) => api.with_no_store().into_http_response(),
+                },
+            );
+        }
     }
     if req.method == "PATCH" && subpath.starts_with("/nodes/") {
         let nid = pct_decode(subpath.strip_prefix("/nodes/").unwrap_or(""));

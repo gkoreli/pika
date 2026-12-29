@@ -71,7 +71,10 @@ export const AGENT_STATUS_RPC_TIMEOUT_MS = 5_000;
 export const AGENT_CONTROL_RPC_TIMEOUT_MS = 10_000;
 export const WORKTREE_CREATE_RPC_TIMEOUT_MS = 30_000;
 export const WAIT_RPC_TIMEOUT_MS = 10_000;
+export const CLOUD_AGENT_MUTATING_OP_EXPIRES_MS = 60_000;
+export const CLOUD_AGENT_READ_OP_EXPIRES_MS = 15_000;
 
+export type AgentExecFloor = "read-only" | "propose-only" | "full";
 export type CloudOwnerKind = "human" | "bot_persistent" | "bot_automated";
 export type TrustClass = "owner_trusted" | "untrusted_external";
 export type AdmissionKind =
@@ -260,6 +263,7 @@ export interface InternalAdmitRequestBody {
 	allowedMemoryScopes?: string[] | null;
 	targetDocId?: string;
 	targetRoom?: string;
+	humanHinted?: boolean;
 }
 
 export interface PauseCutoffRequestBody {

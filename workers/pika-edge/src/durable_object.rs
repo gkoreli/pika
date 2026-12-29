@@ -48,6 +48,189 @@ pub fn prepare_wait_fired_admit_body(
     )))
 }
 
+/// Host-testable preparation result for draining a pending `cloud_agent_inbox` wake (`RFC-015` §4.4).
+#[derive(Clone, Debug, PartialEq)]
+pub enum CloudAgentWakePrep {
+    Ready {
+        conv_id: String,
+        body: serde_json::Value,
+    },
+    SkipStaleOrPaused,
+    DeadLetter,
+}
+
+/// Prepares the `ConversationDO POST /__internal/admit` payload for a pending `cloud_agent_inbox`
+/// wake inside a read TX, re-checking Bot pause/epoch freshness and attaching per-turn
+/// `(toolEffects, allowedMemoryScopes)` from the originating turn binding.
+pub fn prepare_cloud_agent_wake_admit_body(
+    r: &dyn pika_core::traits::MetaRead,
+    row: &pika_core::catalog::CloudAgentInboxRow,
+) -> anyhow::Result<CloudAgentWakePrep> {
+    use pika_core::catalog;
+    let Some(conv_id) = row
+        .conversation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(CloudAgentWakePrep::DeadLetter);
+    };
+    let Some(conv) = catalog::get_cloud_conversation(r, conv_id)? else {
+        return Ok(CloudAgentWakePrep::DeadLetter);
+    };
+    if conv.lifecycle_state != catalog::CloudLifecycleState::Active {
+        return Ok(CloudAgentWakePrep::DeadLetter);
+    }
+    let exact_binding = catalog::get_cloud_agent_turn_binding(
+        r,
+        &row.node_id,
+        &row.session_id,
+        row.controller_gen,
+    )?;
+    let binding = match exact_binding {
+        Some(b) => Some(b),
+        None => catalog::get_latest_cloud_agent_turn_binding(
+            r,
+            &row.node_id,
+            &row.session_id,
+            row.controller_gen,
+        )?,
+    };
+    if let Some(bid) = conv.bot_id.as_deref() {
+        let Some(bot) = catalog::get_bot_by_id(r, bid)? else {
+            return Ok(CloudAgentWakePrep::DeadLetter);
+        };
+        if !bot.enabled {
+            return Ok(CloudAgentWakePrep::DeadLetter);
+        }
+        let event_epoch = row
+            .bot_epoch
+            .or_else(|| binding.as_ref().and_then(|b| b.bot_epoch))
+            .unwrap_or(0);
+        if bot.paused || event_epoch < bot.bot_epoch {
+            return Ok(CloudAgentWakePrep::SkipStaleOrPaused);
+        }
+    }
+    let trigger_kind = crate::cloud_edge::resolve_cloud_agent_wake_trigger_kind(
+        binding.as_ref(),
+        &conv,
+    );
+    let turn_policy = pika_backend::split_rpc::resolve_bot_turn_policy_for_trigger(
+        r,
+        &conv,
+        trigger_kind,
+        binding.as_ref().and_then(|b| b.target_doc_id.as_deref()),
+        binding.as_ref().and_then(|b| b.target_room.as_deref()),
+    )?;
+    Ok(CloudAgentWakePrep::Ready {
+        conv_id: conv.id.clone(),
+        body: crate::cloud_edge::build_cloud_agent_wake_admit_body(
+            row,
+            &conv,
+            binding.as_ref(),
+            turn_policy.as_ref(),
+        ),
+    })
+}
+
+/// Settles a `cloud_agent_inbox` wake after a `ConversationDO POST /__internal/admit` attempt:
+/// `Delivered` -> `"delivered"`, `PermanentReject` -> `"dead_letter"`, `TransientRetry` -> `"pending"`.
+pub fn settle_cloud_agent_wake_after_admit_tx<M: pika_core::traits::Meta>(
+    meta: &M,
+    row: &pika_core::catalog::CloudAgentInboxRow,
+    outcome: crate::cloud_edge::InternalAdmitSendOutcome,
+    now_ms: i64,
+) -> anyhow::Result<bool> {
+    let next_status = match outcome {
+        crate::cloud_edge::InternalAdmitSendOutcome::Delivered => "delivered",
+        crate::cloud_edge::InternalAdmitSendOutcome::PermanentReject => "dead_letter",
+        crate::cloud_edge::InternalAdmitSendOutcome::TransientRetry => {
+            let _ = meta.tx(|tx| {
+                pika_core::catalog::settle_cloud_agent_wake_tx(
+                    tx,
+                    &row.node_id,
+                    &row.session_id,
+                    row.controller_gen,
+                    row.event_seq,
+                    "pending",
+                    now_ms,
+                )
+            })?;
+            return Ok(false);
+        }
+    };
+    meta.tx(|tx| {
+        pika_core::catalog::settle_cloud_agent_wake_tx(
+            tx,
+            &row.node_id,
+            &row.session_id,
+            row.controller_gen,
+            row.event_seq,
+            next_status,
+            now_ms,
+        )
+    })
+}
+
+/// Formats a node daemon `cloud_agent.res` frame into an RPC response value or mapped `ApiError`.
+pub fn format_cloud_agent_res_for_rpc(
+    daemon_res: &serde_json::Value,
+) -> std::result::Result<serde_json::Value, pika_backend::ApiError> {
+    if daemon_res.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
+        return Ok(daemon_res
+            .get("result")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({ "ok": true })));
+    }
+    let err_obj = daemon_res.get("error").and_then(serde_json::Value::as_object);
+    let code = err_obj
+        .and_then(|o| o.get("code"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("node_rpc_error");
+    let msg = err_obj
+        .and_then(|o| o.get("message"))
+        .and_then(serde_json::Value::as_str);
+    Err(pika_backend::ws_hub::map_daemon_cloud_agent_error(
+        code, msg,
+    ))
+}
+
+/// Formats a node daemon `cloud_agent.res` for owner `POST /api/v1/nodes/:id/agents/:agentId/assign`,
+/// merging the authoritative Cloud `conversationId`, `execFloor`, and `scratchRestricted` metadata.
+pub fn format_owner_assign_response(
+    prepared: &pika_backend::ws_hub::PreparedCloudAgentDispatch,
+    daemon_res: &serde_json::Value,
+) -> std::result::Result<serde_json::Value, pika_backend::ApiError> {
+    let mut val = format_cloud_agent_res_for_rpc(daemon_res)?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "conversationId".to_owned(),
+            serde_json::Value::String(prepared.conversation_id.clone()),
+        );
+        if !obj.contains_key("execFloor") {
+            obj.insert(
+                "execFloor".to_owned(),
+                serde_json::Value::String(prepared.bounds.exec_floor.as_str().to_owned()),
+            );
+        }
+        if !obj.contains_key("scratchRestricted") {
+            let floor = obj
+                .get("execFloor")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(prepared.bounds.exec_floor.as_str());
+            obj.insert(
+                "scratchRestricted".to_owned(),
+                serde_json::Value::Bool(floor == "propose-only"),
+            );
+        }
+    }
+    Ok(val)
+}
+
+pub use pika_backend::ws_hub::{
+    commit_late_or_pending_cloud_agent_res_tx, prepare_cloud_agent_dispatch,
+};
+
 /// Narrows a Bot's resolved `OwnerDocBatch` tool-effect map to the document-batch tool subset
 /// (`document_*`, `memory_read`, `memory_save`, `bot_report_need`, `bot_propose_memory`) so that
 /// first-turn document comment batches stay safely inside `ConversationDO`'s `4,096`-token fixed
@@ -85,7 +268,6 @@ fn scope_doc_batch_turn_policy(
 )> {
     turn_policy.map(|(effects, scopes)| (scope_doc_batch_tool_effects(effects), scopes))
 }
-
 /// Resolves the target conversation, optional Bot policy metadata, optional `needs_init` info,
 /// and `ConversationDO POST /__internal/admit` payload for `POST /__internal/doc-batch-admit`.
 ///
@@ -884,16 +1066,25 @@ pub fn compute_alarm_next_ms(
 
 #[cfg(target_arch = "wasm32")]
 mod wasm_do {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::future::Future;
+    use std::pin::{Pin, pin};
+    use std::rc::Rc;
     use std::sync::{Arc, OnceLock};
+    use std::task::{Context, Poll, Waker};
+    use std::time::Duration;
 
+    use futures_util::future::{Either, select};
     use pika_backend::ApiError;
     use pika_backend::auth::{
         AuthError, IceServersResponse, TurnHttpClient, cloudflare_turn_url,
         parse_cloudflare_turn_response,
     };
     use pika_backend::handlers::{
-        DispatchEffects, HandlerContext, PreflightOutcome, PreflightRequest,
-        handle_http_request_preflighted, ingest_core_err_api, preflight_http_request,
+        DispatchEffects, HandlerContext, HttpResponse, PreflightOutcome, PreflightRequest,
+        finalize_http_response, handle_http_request_preflighted, ingest_core_err_api,
+        preflight_http_request,
     };
     use pika_backend::jobs::JobMessage;
     use pika_backend::platform::{
@@ -911,14 +1102,14 @@ mod wasm_do {
         CloudConvMetaRpcReq, CloudConvPatchRpcReq, CloudConvPauseCutoffAckRpcReq,
         CloudConvPolicyDecisionRpcReq, CloudConvReleaseRpcReq, CloudConvRepairBeginRpcReq,
         CloudConvRepairCompleteRpcReq, CloudConvSealRpcReq, CloudConvSyncPurgeDoneRpcReq,
-        CloudConvWaitAction, CloudConvWaitSettleRpcReq, CloudConvWaitsRpcReq, CloudMaintBeginRpcReq,
-        CloudMaintCommitRpcReq, CloudMemoryCreateRpcReq, CloudMemoryReadRpcReq,
-        CompactTombstonesPageReq, HerderRunDocReq, HerderRunPageReq, HerderRunPlanReq,
-        IngestHeadsReq, IngestHeadsRpcOutcome, JobCommitRpcReq, NoObjects, PreflightRpcReq,
-        ReadPinPageOutcome, ReadPinPageReq, ReadPinRpcReq, ReadSealedFallbackReq, ReadTailChunkReq,
-        RegisterIntentsReq, SearchPlanRpcOutcome, SearchPlanRpcReq, SearchResolveRpcReq,
-        SessionReadPlanReq, StreamDeletedReq, do_acquire_read_pin, do_auth_node, do_auth_owner,
-        do_cloud_conv_activate, do_cloud_conv_approval_projection,
+        CloudConvWaitAction, CloudConvWaitSettleRpcReq, CloudConvWaitsRpcReq, CloudDoRpcError,
+        CloudDoRpcResult, CloudMaintBeginRpcReq, CloudMaintCommitRpcReq, CloudMemoryCreateRpcReq,
+        CloudMemoryReadRpcReq, CompactTombstonesPageReq, HerderRunDocReq, HerderRunPageReq,
+        HerderRunPlanReq, IngestHeadsReq, IngestHeadsRpcOutcome, JobCommitRpcReq, NoObjects,
+        PreflightRpcReq, ReadPinPageOutcome, ReadPinPageReq, ReadPinRpcReq, ReadSealedFallbackReq,
+        ReadTailChunkReq, RegisterIntentsReq, SearchPlanRpcOutcome, SearchPlanRpcReq,
+        SearchResolveRpcReq, SessionReadPlanReq, StreamDeletedReq, do_acquire_read_pin,
+        do_auth_node, do_auth_owner, do_cloud_conv_activate, do_cloud_conv_approval_projection,
         do_cloud_conv_approval_snapshot, do_cloud_conv_begin_release, do_cloud_conv_begin_seal,
         do_cloud_conv_bot_budget_check, do_cloud_conv_bot_budget_record,
         do_cloud_conv_clear_seal_barrier, do_cloud_conv_config, do_cloud_conv_create,
@@ -937,8 +1128,11 @@ mod wasm_do {
     };
     use pika_backend::telemetry_api::TelemetryState;
     use pika_backend::ws_hub::{
-        NODE_MAX_FRAME_BYTES, WS_CLOSE_ATTACHMENT_LOST, WS_CLOSE_BAD_FRAME, WsAttachment, WsKind,
-        WsTransport, has_pending_hello_sockets,
+        CloudAgentDispatchReq, NODE_MAX_FRAME_BYTES, OwnerNodeAssignRequest,
+        OwnerNodeTakeOverRequest, PreparedCloudAgentDispatch, WS_CLOSE_ATTACHMENT_LOST,
+        WS_CLOSE_BAD_FRAME, WsAttachment, WsKind, WsTransport,
+        commit_late_or_pending_cloud_agent_res_tx, has_pending_hello_sockets,
+        http_node_cloud_control_presence, prepare_cloud_agent_dispatch,
     };
     use pika_core::catalog;
     use pika_core::mem_cap::IsolateRole;
@@ -948,17 +1142,19 @@ mod wasm_do {
     use pika_core::{DEFAULT_UID, EngineConfig, validate_uid};
     use wasm_bindgen::JsValue;
     use worker::{
-        DurableObject, Env, Fetch, Headers, Method, Request, RequestInit, Response, Result,
+        Delay, DurableObject, Env, Fetch, Headers, Method, Request, RequestInit, Response, Result,
         ScheduledTime, State, WebSocket, WebSocketIncomingMessage, WebSocketRequestResponsePair,
         console_warn, durable_object,
     };
 
     use super::{
-        CONTROL_PLANE_ALARM_RETRY_MS, SETTING_WORKER_UID, compute_alarm_next_ms,
-        compute_next_automation_run_at, do_cloud_agent_nodes, do_doc_batch_admit_resolve,
-        plan_alarm_jobs, prepare_wait_fired_admit_body, request_search_busy_flush,
-        retry_lagging_bot_epoch_syncs, settle_schedule_after_admit_tx, settle_wait_after_admit_tx,
-        validate_js_date_ms,
+        CONTROL_PLANE_ALARM_RETRY_MS, CloudAgentWakePrep, SETTING_WORKER_UID,
+        compute_alarm_next_ms, compute_next_automation_run_at, do_cloud_agent_nodes,
+        do_doc_batch_admit_resolve, format_cloud_agent_res_for_rpc, format_owner_assign_response,
+        plan_alarm_jobs, prepare_cloud_agent_wake_admit_body, prepare_wait_fired_admit_body,
+        request_search_busy_flush, retry_lagging_bot_epoch_syncs,
+        settle_cloud_agent_wake_after_admit_tx, settle_schedule_after_admit_tx,
+        settle_wait_after_admit_tx, validate_js_date_ms,
     };
     use crate::do_meta::DoMeta;
     use crate::platform::{
@@ -1066,6 +1262,60 @@ mod wasm_do {
         };
     }
 
+    /// Zero-dependency single-threaded oneshot waiter used inside `PikaDO` to await
+    /// `cloud_agent.res` frames matching an in-flight `opId` (`RFC-015` Phase 3).
+    struct LocalOneshotState<T> {
+        value: Option<T>,
+        waker: Option<Waker>,
+        dropped: bool,
+    }
+
+    struct PendingCloudOpWaiter {
+        conn_id: String,
+        node_id: String,
+        state: Rc<RefCell<LocalOneshotState<serde_json::Value>>>,
+        turn_binding_template: Option<catalog::CloudAgentTurnBindingRow>,
+    }
+
+    impl PendingCloudOpWaiter {
+        fn resolve(self, value: serde_json::Value) {
+            let mut st = self.state.borrow_mut();
+            if st.dropped || st.value.is_some() {
+                return;
+            }
+            st.value = Some(value);
+            if let Some(waker) = st.waker.take() {
+                waker.wake();
+            }
+        }
+    }
+
+    struct PendingCloudOpRx {
+        op_id: String,
+        state: Rc<RefCell<LocalOneshotState<serde_json::Value>>>,
+        registry: Rc<RefCell<HashMap<String, PendingCloudOpWaiter>>>,
+    }
+
+    impl Future for PendingCloudOpRx {
+        type Output = serde_json::Value;
+
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            let mut st = self.state.borrow_mut();
+            if let Some(val) = st.value.take() {
+                return Poll::Ready(val);
+            }
+            st.waker = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+
+    impl Drop for PendingCloudOpRx {
+        fn drop(&mut self) {
+            self.state.borrow_mut().dropped = true;
+            let _ = self.registry.borrow_mut().remove(&self.op_id);
+        }
+    }
+
     #[durable_object]
     pub struct PikaDO {
         state: State,
@@ -1073,7 +1323,8 @@ mod wasm_do {
         meta: DoMeta,
         caps: IsolateCaps,
         telemetry: TelemetryState,
-        resolved_uid: std::cell::RefCell<Option<String>>,
+        resolved_uid: RefCell<Option<String>>,
+        pending_cloud_ops: Rc<RefCell<HashMap<String, PendingCloudOpWaiter>>>,
     }
 
     impl PikaDO {
@@ -1139,8 +1390,203 @@ mod wasm_do {
 
         fn close_ws(&self, ws: &WebSocket) {
             if let Ok(Some(att)) = ws.deserialize_attachment::<WsAttachment>() {
+                // Immediately fail any in-flight `cloud_agent.req` waiters on this disconnecting socket.
+                let orphaned: Vec<PendingCloudOpWaiter> = {
+                    let mut reg = self.pending_cloud_ops.borrow_mut();
+                    let keys: Vec<String> = reg
+                        .iter()
+                        .filter(|(_, w)| w.conn_id == att.conn_id)
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    keys.into_iter().filter_map(|k| reg.remove(&k)).collect()
+                };
+                for waiter in orphaned {
+                    waiter.resolve(serde_json::json!({
+                        "ok": false,
+                        "error": {
+                            "code": "node_unavailable",
+                            "message": "node disconnected while cloud_agent operation was in flight",
+                            "retryable": true
+                        }
+                    }));
+                }
                 let ws_transport = WasmWsTransport { state: &self.state };
                 let _ = crate::ws_hub::on_ws_close(&self.meta, &ws_transport, &att.conn_id);
+            }
+        }
+
+        async fn dispatch_prepared_cloud_agent_op(
+            &self,
+            prepared: &PreparedCloudAgentDispatch,
+        ) -> std::result::Result<serde_json::Value, ApiError> {
+            let state = Rc::new(RefCell::new(LocalOneshotState {
+                value: None,
+                waker: None,
+                dropped: false,
+            }));
+            let rx = PendingCloudOpRx {
+                op_id: prepared.op_id.clone(),
+                state: Rc::clone(&state),
+                registry: Rc::clone(&self.pending_cloud_ops),
+            };
+            self.pending_cloud_ops.borrow_mut().insert(
+                prepared.op_id.clone(),
+                PendingCloudOpWaiter {
+                    conn_id: prepared.conn_id.clone(),
+                    node_id: prepared.node_id.clone(),
+                    state,
+                    turn_binding_template: prepared.turn_binding.clone(),
+                },
+            );
+
+            let ws_transport = WasmWsTransport { state: &self.state };
+            if !ws_transport.send_text(&prepared.conn_id, &prepared.frame_json) {
+                drop(rx);
+                return Err(ApiError::new(503, "node_unavailable")
+                    .with_message("failed to send cloud_agent.req to target node socket"));
+            }
+
+            let timeout = Delay::from(Duration::from_millis(prepared.timeout_ms));
+            match select(pin!(rx), pin!(timeout)).await {
+                Either::Left((res_val, _)) => Ok(res_val),
+                Either::Right(_) => Err(ApiError::new(504, "node_rpc_timeout").with_message(format!(
+                    "cloud_agent op {} timed out after {}ms",
+                    prepared.op, prepared.timeout_ms
+                ))),
+            }
+        }
+
+        /// Resolves or initializes an active `owner_trusted` BotPersistent conversation (`direct:<botId>`)
+        /// for owner `POST /api/v1/nodes/:id/agents/:agentId/assign` when `conversationId` was omitted.
+        async fn maybe_ensure_owner_assign_conversation(
+            &self,
+            meta: &CountedMeta<'_, DoMeta>,
+            worker_cfg: &pika_backend::auth::WorkerConfig,
+            engine_cfg: &EngineConfig,
+            uid: &str,
+            bot_id: &str,
+            project_id: Option<&str>,
+        ) -> Option<String> {
+            let logical_key = match project_id {
+                Some(pid) => format!("direct:{bot_id}:{pid}"),
+                None => format!("direct:{bot_id}"),
+            };
+            // Pre-check Bot enabled/unpaused and `bot_projects` before creating a conversation.
+            let precheck = meta
+                .read(|r| -> anyhow::Result<Option<Option<String>>> {
+                    let Some(bot) = catalog::get_bot_by_id(r, bot_id)? else {
+                        return Ok(None);
+                    };
+                    if !bot.enabled || bot.paused {
+                        return Ok(None);
+                    }
+                    if let Some(pid) = project_id
+                        && !catalog::bot_has_project(r, bot_id, pid)?
+                    {
+                        return Ok(None);
+                    }
+                    if let Some(existing) = catalog::get_active_bot_conversation_by_logical_key(
+                        r,
+                        bot_id,
+                        &logical_key,
+                    )? && existing.lifecycle_state == catalog::CloudLifecycleState::Active
+                    {
+                        return Ok(Some(Some(existing.id)));
+                    }
+                    Ok(Some(None))
+                })
+                .ok()?;
+            if let Some(existing_id) = precheck? {
+                return Some(existing_id);
+            }
+            if !worker_cfg.cloud_conv_any_active() || self.env.service("PIKA_CONV").is_err() {
+                return None;
+            }
+            let clock = WasmClock;
+            let id_gen = WasmIdGen::default();
+            let bot = meta
+                .read(|r| catalog::get_bot_by_id(r, bot_id))
+                .ok()
+                .flatten()?;
+            let _ = self
+                .schedule_alarm_at(clock.now_ms().saturating_add(PRE_TX_ALARM_LEAD_MS))
+                .await;
+            let create_req = CloudConvCreateRpcReq {
+                uid: uid.to_owned(),
+                project_id: project_id.map(str::to_owned),
+                owner_kind: Some(catalog::CloudOwnerKind::BotPersistent),
+                bot_id: Some(bot.bot_id),
+                trust_class: Some(catalog::CloudTrustClass::OwnerTrusted),
+                logical_key: Some(logical_key),
+                model: bot.default_model,
+                thinking: bot.default_thinking,
+                ..Default::default()
+            };
+            let created = do_cloud_conv_create(
+                meta,
+                worker_cfg,
+                &clock,
+                &id_gen,
+                Some(cached_default_model_catalog()),
+                &create_req,
+            )
+            .into_result()
+            .ok()?;
+            match created {
+                CloudConvCreateRpcResp::Existing { conversation } => Some(conversation.id),
+                CloudConvCreateRpcResp::NeedsInit {
+                    conversation,
+                    init_nonce,
+                    init_deadline_ms,
+                    mut init_body,
+                } => {
+                    let _ = self.schedule_alarm_at(init_deadline_ms).await;
+                    if let Ok(cfg_val) = do_cloud_conv_config(
+                        meta,
+                        worker_cfg,
+                        Some(cached_default_model_catalog()),
+                        &CloudConvConfigRpcReq {
+                            uid: uid.to_owned(),
+                            conversation_id: conversation.id.clone(),
+                            trigger_kind: Some(pika_core::policy::TriggerKind::OwnerChat),
+                            target_doc_id: None,
+                            target_room: None,
+                        },
+                    )
+                    .into_result()
+                    {
+                        crate::cloud_edge::merge_bot_config_into_init_body(&mut init_body, &cfg_val);
+                    }
+                    if crate::cloud_edge::wasm::send_init_to_conv(
+                        &self.env,
+                        worker_cfg,
+                        uid,
+                        &conversation.id,
+                        &init_nonce,
+                        &init_body,
+                        "owner_assign_init",
+                    )
+                    .await
+                        && matches!(
+                            do_cloud_conv_activate(
+                                meta,
+                                engine_cfg,
+                                &clock,
+                                &CloudConvActivateRpcReq {
+                                    uid: uid.to_owned(),
+                                    id: conversation.id.clone(),
+                                    init_nonce,
+                                },
+                            )
+                            .into_result(),
+                            Ok(CloudConvActivateRpcResp::Activated { .. })
+                        )
+                    {
+                        Some(conversation.id)
+                    } else {
+                        None
+                    }
+                }
             }
         }
 
@@ -1666,6 +2112,36 @@ mod wasm_do {
                     let resp = do_cloud_agent_nodes(meta, &ws_transport, &parsed);
                     json_response(200, &resp)
                 }
+                "/__internal/cloud-agent-dispatch" => {
+                    let parsed: CloudAgentDispatchReq = parse_rpc!(&body);
+                    let ws_transport = WasmWsTransport { state: &self.state };
+                    let id_gen = WasmIdGen::default();
+                    let prepared = match prepare_cloud_agent_dispatch(
+                        meta,
+                        &ws_transport,
+                        &clock,
+                        &id_gen,
+                        &parsed,
+                    ) {
+                        Ok(p) => p,
+                        Err(api) => {
+                            return json_response(
+                                200,
+                                &CloudDoRpcResult::<serde_json::Value>::err(
+                                    CloudDoRpcError::from_api(api),
+                                ),
+                            );
+                        }
+                    };
+                    let res = match self.dispatch_prepared_cloud_agent_op(&prepared).await {
+                        Ok(daemon_res) => match format_cloud_agent_res_for_rpc(&daemon_res) {
+                            Ok(val) => CloudDoRpcResult::ok(val),
+                            Err(api) => CloudDoRpcResult::err(CloudDoRpcError::from_api(api)),
+                        },
+                        Err(api) => CloudDoRpcResult::err(CloudDoRpcError::from_api(api)),
+                    };
+                    json_response(200, &res)
+                }
                 "/__internal/doc-batch-admit" => {
                     let mut parsed: crate::cloud_edge::DocBatchAdmitReq = parse_rpc!(&body);
                     if parsed.uid.trim().is_empty() {
@@ -1809,7 +2285,8 @@ mod wasm_do {
                 meta,
                 caps: IsolateCaps::for_role(IsolateRole::PikaDo),
                 telemetry: TelemetryState::new(),
-                resolved_uid: std::cell::RefCell::new(None),
+                resolved_uid: RefCell::new(None),
+                pending_cloud_ops: Rc::new(RefCell::new(HashMap::new())),
             }
         }
 
@@ -1943,6 +2420,263 @@ mod wasm_do {
                 sql_dur_ms: None,
                 model_catalog: None,
             };
+
+            // Handle RFC-015 Phase 3 owner-authenticated Cloud↔Node collaboration routes directly
+            // inside `PikaDO` so they can execute real async `/api/node/ws` `cloud_agent.req` RPCs
+            // after Stage 1–3 preflight (`OwnerNodeCloudControl`, `OwnerNodeAgentAssign`,
+            // `OwnerNodeAgentTakeOver`).
+            if let PreflightOutcome::Proceed(ref passed) = preflight
+                && matches!(
+                    passed.route.id,
+                    RouteId::OwnerNodeCloudControl
+                        | RouteId::OwnerNodeAgentAssign
+                        | RouteId::OwnerNodeAgentTakeOver
+                )
+            {
+                let raw_resp: HttpResponse = match passed.route.id {
+                    RouteId::OwnerNodeCloudControl => {
+                        let node_id = passed.route.param_decoded("id");
+                        match http_node_cloud_control_presence(&counted_meta, &ws_transport, &node_id) {
+                            Ok(mut view) => {
+                                if view.online && view.cloud_agent_v1 {
+                                    let cap_req = CloudAgentDispatchReq {
+                                        op: "node.capabilities".to_owned(),
+                                        node_id: node_id.clone(),
+                                        conversation_id: None,
+                                        bot_id: None,
+                                        bot_epoch: None,
+                                        admission_id: None,
+                                        approval_id: None,
+                                        run_epoch: 0,
+                                        task_id: String::new(),
+                                        expires_at: None,
+                                        trigger_kind: Some("owner_chat".to_owned()),
+                                        trust_class: Some("owner_trusted".to_owned()),
+                                        project_id: None,
+                                        target_doc_id: None,
+                                        target_room: None,
+                                        hops: None,
+                                        params: serde_json::json!({}),
+                                        owner_http: true,
+                                    };
+                                    if let Ok(prepared) = prepare_cloud_agent_dispatch(
+                                        &counted_meta,
+                                        &ws_transport,
+                                        &clock,
+                                        &id_gen,
+                                        &cap_req,
+                                    ) && let Ok(daemon_res) =
+                                        self.dispatch_prepared_cloud_agent_op(&prepared).await
+                                        && let Ok(val) = format_cloud_agent_res_for_rpc(&daemon_res)
+                                    {
+                                        view.mode = val
+                                            .get("mode")
+                                            .and_then(serde_json::Value::as_str)
+                                            .map(str::to_owned);
+                                        view.checkouts = val
+                                            .get("checkouts")
+                                            .and_then(serde_json::Value::as_array)
+                                            .cloned();
+                                        view.truncated = val
+                                            .get("truncated")
+                                            .and_then(serde_json::Value::as_bool);
+                                    }
+                                }
+                                HttpResponse::json(200, &view).with_no_store()
+                            }
+                            Err(api) => api.with_no_store().into_http_response(),
+                        }
+                    }
+                    RouteId::OwnerNodeAgentAssign => {
+                        let node_id = passed.route.param_decoded("id");
+                        let agent_id = passed.route.param_decoded("agentId");
+                        match serde_json::from_slice::<OwnerNodeAssignRequest>(&http_req.body) {
+                            Err(_) => ApiError::bad_request("invalid JSON body")
+                                .with_no_store()
+                                .into_http_response(),
+                            Ok(body) => {
+                                let resolved_conv_id = match body
+                                    .conversation_id
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    Some(cid) => Some(cid.to_owned()),
+                                    None => {
+                                        self.maybe_ensure_owner_assign_conversation(
+                                            &counted_meta,
+                                            &worker_cfg,
+                                            &engine_cfg,
+                                            &uid,
+                                            body.bot_id.trim(),
+                                            body.project_id
+                                                .as_deref()
+                                                .map(str::trim)
+                                                .filter(|s| !s.is_empty()),
+                                        )
+                                        .await
+                                    }
+                                };
+                                let mut params = serde_json::json!({
+                                    "agentId": agent_id,
+                                    "botId": body.bot_id,
+                                });
+                                if let Some(sid) =
+                                    body.session_id.filter(|s| !s.trim().is_empty())
+                                {
+                                    params["sessionId"] = serde_json::Value::String(sid);
+                                }
+                                if let Some(floor) =
+                                    body.exec_floor.filter(|s| !s.trim().is_empty())
+                                {
+                                    params["execFloor"] = serde_json::Value::String(floor);
+                                }
+                                if let Some(mt) = body.max_turns {
+                                    params["maxTurns"] = serde_json::Value::from(mt);
+                                }
+                                if let Some(ctrl_gen) = body.expected_controller_generation {
+                                    params["expectedControllerGeneration"] =
+                                        serde_json::Value::from(ctrl_gen);
+                                }
+                                let dispatch_req = CloudAgentDispatchReq {
+                                    op: "agent.assign".to_owned(),
+                                    node_id,
+                                    conversation_id: resolved_conv_id,
+                                    bot_id: Some(body.bot_id),
+                                    bot_epoch: None,
+                                    admission_id: None,
+                                    approval_id: None,
+                                    run_epoch: 0,
+                                    task_id: String::new(),
+                                    expires_at: None,
+                                    trigger_kind: Some("owner_chat".to_owned()),
+                                    trust_class: Some("owner_trusted".to_owned()),
+                                    project_id: body.project_id,
+                                    target_doc_id: None,
+                                    target_room: None,
+                                    hops: None,
+                                    params,
+                                    owner_http: true,
+                                };
+                                match prepare_cloud_agent_dispatch(
+                                    &counted_meta,
+                                    &ws_transport,
+                                    &clock,
+                                    &id_gen,
+                                    &dispatch_req,
+                                ) {
+                                    Err(api) => api.with_no_store().into_http_response(),
+                                    Ok(prepared) => {
+                                        match self.dispatch_prepared_cloud_agent_op(&prepared).await
+                                        {
+                                            Err(api) => api.with_no_store().into_http_response(),
+                                            Ok(daemon_res) => {
+                                                match format_owner_assign_response(
+                                                    &prepared,
+                                                    &daemon_res,
+                                                ) {
+                                                    Ok(val) => HttpResponse::json(200, &val)
+                                                        .with_no_store(),
+                                                    Err(api) => {
+                                                        api.with_no_store().into_http_response()
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    RouteId::OwnerNodeAgentTakeOver => {
+                        let node_id = passed.route.param_decoded("id");
+                        let agent_id = passed.route.param_decoded("agentId");
+                        let parsed_body: std::result::Result<OwnerNodeTakeOverRequest, _> =
+                            if http_req.body.is_empty() {
+                                Ok(OwnerNodeTakeOverRequest::default())
+                            } else {
+                                serde_json::from_slice(&http_req.body)
+                            };
+                        match parsed_body {
+                            Err(_) => ApiError::bad_request("invalid JSON body")
+                                .with_no_store()
+                                .into_http_response(),
+                            Ok(body) => {
+                                let mut params = serde_json::json!({
+                                    "agentId": agent_id,
+                                });
+                                if let Some(sid) =
+                                    body.session_id.filter(|s| !s.trim().is_empty())
+                                {
+                                    params["sessionId"] = serde_json::Value::String(sid);
+                                }
+                                if let Some(ctrl_gen) = body.controller_generation {
+                                    params["controllerGeneration"] = serde_json::Value::from(ctrl_gen);
+                                }
+                                let dispatch_req = CloudAgentDispatchReq {
+                                    op: "agent.take_over".to_owned(),
+                                    node_id,
+                                    conversation_id: None,
+                                    bot_id: None,
+                                    bot_epoch: None,
+                                    admission_id: None,
+                                    approval_id: None,
+                                    run_epoch: 0,
+                                    task_id: String::new(),
+                                    expires_at: None,
+                                    trigger_kind: Some("owner_chat".to_owned()),
+                                    trust_class: Some("owner_trusted".to_owned()),
+                                    project_id: None,
+                                    target_doc_id: None,
+                                    target_room: None,
+                                    hops: None,
+                                    params,
+                                    owner_http: true,
+                                };
+                                match prepare_cloud_agent_dispatch(
+                                    &counted_meta,
+                                    &ws_transport,
+                                    &clock,
+                                    &id_gen,
+                                    &dispatch_req,
+                                ) {
+                                    Err(api) => api.with_no_store().into_http_response(),
+                                    Ok(prepared) => {
+                                        match self.dispatch_prepared_cloud_agent_op(&prepared).await
+                                        {
+                                            Err(api) => api.with_no_store().into_http_response(),
+                                            Ok(daemon_res) => {
+                                                match format_cloud_agent_res_for_rpc(&daemon_res) {
+                                                    Ok(val) => HttpResponse::json(200, &val)
+                                                        .with_no_store(),
+                                                    Err(api) => {
+                                                        api.with_no_store().into_http_response()
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                let (resp, effects) = finalize_http_response(
+                    &counted_meta,
+                    &codec,
+                    &clock,
+                    &id_gen,
+                    &ctx,
+                    &http_req.headers,
+                    &http_req.rel_path,
+                    raw_resp,
+                    DispatchEffects::default(),
+                );
+                self.flush_effects(effects).await;
+                self.finish_do_event(start_ms, "control", Some(counters.as_ref()));
+                return streamed_response(resp.status, resp.headers, resp.body);
+            }
 
             let (resp, effects) = handle_http_request_preflighted(
                 &worker_cfg,
@@ -2501,6 +3235,80 @@ mod wasm_do {
                     .unwrap_or(true);
             }
 
+            // Drain pending `cloud_agent_inbox` wakes (`kind: "agent_event"`, `producer: "cloud_agent"`)
+            // into `ConversationDO POST /__internal/admit` (`RFC-015` §4.4, `InternalAdmissionInbox.tla`).
+            let mut remaining_cloud_agent_wakes_due = counted_meta
+                .read(|r| Ok(!catalog::list_pending_cloud_agent_wakes(r, 1)?.is_empty()))
+                .unwrap_or(false);
+            if remaining_cloud_agent_wakes_due && cloud_conv_dispatch_available {
+                let pending_wakes = counted_meta
+                    .read(|r| catalog::list_pending_cloud_agent_wakes(r, 16))
+                    .unwrap_or_default();
+                for wake_row in pending_wakes {
+                    let prep = counted_meta
+                        .read(|r| prepare_cloud_agent_wake_admit_body(r, &wake_row))
+                        .unwrap_or(CloudAgentWakePrep::DeadLetter);
+                    match prep {
+                        CloudAgentWakePrep::SkipStaleOrPaused => {
+                            let _ = counted_meta.tx(|tx| {
+                                catalog::settle_cloud_agent_wake_tx(
+                                    tx,
+                                    &wake_row.node_id,
+                                    &wake_row.session_id,
+                                    wake_row.controller_gen,
+                                    wake_row.event_seq,
+                                    "skipped",
+                                    clock.now_ms(),
+                                )
+                            });
+                        }
+                        CloudAgentWakePrep::DeadLetter => {
+                            let _ = counted_meta.tx(|tx| {
+                                catalog::settle_cloud_agent_wake_tx(
+                                    tx,
+                                    &wake_row.node_id,
+                                    &wake_row.session_id,
+                                    wake_row.controller_gen,
+                                    wake_row.event_seq,
+                                    "dead_letter",
+                                    clock.now_ms(),
+                                )
+                            });
+                        }
+                        CloudAgentWakePrep::Ready { conv_id, body } => {
+                            let _ = counted_meta.tx(|tx| {
+                                catalog::mark_cloud_agent_wake_in_flight_tx(
+                                    tx,
+                                    &wake_row.node_id,
+                                    &wake_row.session_id,
+                                    wake_row.controller_gen,
+                                    wake_row.event_seq,
+                                    clock.now_ms(),
+                                )
+                            });
+                            let outcome = crate::cloud_edge::wasm::send_internal_admit_to_conv(
+                                &self.env,
+                                &worker_cfg,
+                                &uid,
+                                &conv_id,
+                                &body,
+                                "alarm_agent_event",
+                            )
+                            .await;
+                            let _ = settle_cloud_agent_wake_after_admit_tx(
+                                &counted_meta,
+                                &wake_row,
+                                outcome,
+                                clock.now_ms(),
+                            );
+                        }
+                    }
+                }
+                remaining_cloud_agent_wakes_due = counted_meta
+                    .read(|r| Ok(!catalog::list_pending_cloud_agent_wakes(r, 1)?.is_empty()))
+                    .unwrap_or(true);
+            }
+
             let next_combined = compute_alarm_next_ms(
                 &plan,
                 next_ws_ms,
@@ -2508,7 +3316,7 @@ mod wasm_do {
                 queue_send_failed,
                 lagging_epoch_syncs,
                 remaining_cloud_aborts_due,
-                remaining_waking_waits_due,
+                remaining_waking_waits_due || remaining_cloud_agent_wakes_due,
                 remaining_bot_automations_due,
                 cloud_conv_dispatch_available,
                 now_ms,
@@ -2528,6 +3336,7 @@ mod wasm_do {
                     "retriedBotEpochSyncs": lagging_epoch_syncs,
                     "cloudAbortsDue": remaining_cloud_aborts_due,
                     "wakingWaitsDue": remaining_waking_waits_due,
+                    "cloudAgentWakesDue": remaining_cloud_agent_wakes_due,
                     "botAutomationsDue": remaining_bot_automations_due,
                 }),
             )
@@ -2568,6 +3377,54 @@ mod wasm_do {
             let clock = WasmClock;
             let id_gen = WasmIdGen::default();
             let ws_transport = WasmWsTransport { state: &self.state };
+
+            // Resolve pending in-DO `cloud_agent.res` waiters before `on_ws_message`, committing
+            // final `(node_id, result.sessionId, result.controllerGeneration)` turn bindings
+            // synchronously so a subsequent `cloud_agent.event` never races ahead of binding commit.
+            let is_cloud_agent_res = att.kind == WsKind::Node
+                && att.hello_done
+                && att.has_cloud_agent_v1()
+                && text.len() <= pika_backend::ws_hub::CLOUD_AGENT_MAX_FRAME_BYTES
+                && text.contains("\"cloud_agent.res\"");
+            if is_cloud_agent_res
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
+                && val.get("type").and_then(serde_json::Value::as_str) == Some("cloud_agent.res")
+                && let Some(op_id) = val.get("opId").and_then(serde_json::Value::as_str)
+                && let Some(ref authed_nid) = att.node_id
+            {
+                let matching_waiter = {
+                    let mut reg = self.pending_cloud_ops.borrow_mut();
+                    if reg
+                        .get(op_id)
+                        .is_some_and(|w| w.node_id == *authed_nid)
+                    {
+                        reg.remove(op_id)
+                    } else {
+                        None
+                    }
+                };
+                let explicit_tpl = matching_waiter
+                    .as_ref()
+                    .and_then(|w| w.turn_binding_template.as_ref());
+                let _ = commit_late_or_pending_cloud_agent_res_tx(
+                    &counted_meta,
+                    authed_nid,
+                    op_id,
+                    explicit_tpl,
+                    &val,
+                    clock.now_ms(),
+                );
+                if let Some(waiter) = matching_waiter {
+                    waiter.resolve(val);
+                }
+            }
+
+            let is_cloud_agent_event = att.kind == WsKind::Node
+                && att.hello_done
+                && att.has_cloud_agent_v1()
+                && text.contains("\"cloud_agent.event\"");
+            let is_node_hello = att.kind == WsKind::Node && text.contains("\"hello\"");
+
             let _ = crate::ws_hub::on_ws_message(
                 &counted_meta,
                 &ws_transport,
@@ -2576,6 +3433,21 @@ mod wasm_do {
                 &att.conn_id,
                 &text,
             );
+
+            // Arm immediate alarm when `cloud_agent.event` commits a pending wake or when `hello`
+            // wakes a `node_online` Wait.
+            let should_arm_alarm = (is_cloud_agent_event
+                && counted_meta
+                    .read(|r| Ok(!catalog::list_pending_cloud_agent_wakes(r, 1)?.is_empty()))
+                    .unwrap_or(false))
+                || (is_node_hello
+                    && counted_meta
+                        .read(|r| Ok(!catalog::list_waking_waits(r, 1)?.is_empty()))
+                        .unwrap_or(false));
+            if should_arm_alarm {
+                let _ = self.schedule_alarm_at(clock.now_ms()).await;
+            }
+
             self.finish_do_event(start_ms, trigger, Some(counters.as_ref()));
             Ok(())
         }

@@ -190,6 +190,7 @@ function compactAgentInfo(info: AgentInfo, maxBytes: number): AgentInfo {
 		pendingRequests: [],
 		...(info.kind ? { kind: info.kind } : {}),
 		...(info.interruptedByRestart ? { interruptedByRestart: info.interruptedByRestart } : {}),
+		...(info.controller ? { controller: info.controller } : {}),
 	};
 }
 
@@ -1834,6 +1835,23 @@ export class AgentManager {
 			...(isBot && r.botTriggerKind ? { botTriggerKind: r.botTriggerKind } : {}),
 			activeDescendants,
 			...(() => { const s = this.#sandboxStateFor(session); return s ? { sandbox: s } : {}; })(),
+			...(session.cloud
+				? {
+						controller: {
+							actor: session.cloud.controllerActor,
+							actorKind:
+								session.cloud.controllerActor.startsWith("actor:bot:") || Boolean(session.cloud.botId)
+									? ("bot" as const)
+									: ("human" as const),
+							...(session.cloud.botId ? { botId: session.cloud.botId } : {}),
+							...(session.cloud.conversationId ? { conversationId: session.cloud.conversationId } : {}),
+							controllerGeneration: session.cloud.controllerGeneration,
+							...(session.cloud.botEpoch !== undefined ? { botEpoch: session.cloud.botEpoch } : {}),
+							execFloor: session.cloud.execFloor,
+							scratchRestricted: session.cloud.execFloor === "propose-only",
+						},
+					}
+				: {}),
 		};
 	}
 
@@ -3999,6 +4017,23 @@ export class AgentManager {
 		return this.#sessions.get(agentId)?.cloud;
 	}
 
+	findByAgentId(agentId: string): { agentId: string; sessionId: string; runState: AgentRunState; cloud?: CloudAgentSessionBinding } | undefined {
+		const session = this.#sessions.get(agentId);
+		if (!session) return undefined;
+		return {
+			agentId: session.record.agentId,
+			sessionId: session.record.sessionId,
+			runState: session.record.runState,
+			...(session.cloud ? { cloud: session.cloud } : {}),
+		};
+	}
+
+	broadcastAgentStatus(agentId: string): void {
+		const session = this.#sessions.get(agentId);
+		if (!session) return;
+		this.#broadcastStatus(session);
+	}
+
 	findBySessionId(sessionId: string): { agentId: string; sessionId: string; runState: AgentRunState; cloud?: CloudAgentSessionBinding } | undefined {
 		const session = this.#bySessionId.get(sessionId) ?? [...this.#sessions.values()].find((s) => s.record.sessionId === sessionId);
 		if (!session) return undefined;
@@ -4783,8 +4818,24 @@ export class AgentManager {
 	): Promise<{ response: AgentCommandResponse; agent?: AgentInfo }> {
 		const botControlled = session.cloud?.controllerActor?.startsWith("actor:bot:") === true;
 		if (botControlled) {
-			if (command.type === "prompt") {
-				if (this.#onOwnerHint) return await this.#onOwnerHint(agentId, command);
+			if (command.type === "prompt" || command.type === "steer") {
+				if (this.#onOwnerHint) {
+					const hintCommand: AgentCommand =
+						command.type === "steer"
+							? {
+									type: "prompt",
+									message: command.message,
+									...(command.images ? { images: command.images } : {}),
+									...(command.messageId ? { messageId: command.messageId } : {}),
+								}
+							: command;
+					const res = await this.#onOwnerHint(agentId, hintCommand);
+					if (messageId) {
+						this.#rememberMessage(session, { id: messageId, response: res.response });
+						this.#persistSessionNow(session);
+					}
+					return res.agent ? res : this.#commandReply(session, res.response);
+				}
 				throw new NodeError("controller_active_takeover_required", "Bot-controlled agent requires explicit Take over");
 			}
 			const refused = new Set([

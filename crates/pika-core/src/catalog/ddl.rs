@@ -49,6 +49,9 @@ pub const NON_DERIVED_TABLES: &[&str] = &[
     "waits",
     "revoked_node_tokens",
     "attention_items",
+    "cloud_agent_turn_bindings",
+    "cloud_agent_session_watermarks",
+    "cloud_agent_inbox",
     "cloud_conversations",
     "deleted_cloud_conversations",
     "withdrawn_cloud_sessions",
@@ -1103,6 +1106,63 @@ CREATE INDEX IF NOT EXISTS idx_attention_items_bot_state
     ON attention_items(bot_id, state) WHERE bot_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_attention_items_conv
     ON attention_items(conv_id) WHERE conv_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS cloud_agent_turn_bindings (
+    node_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    controller_gen INTEGER NOT NULL,
+    issuing_admission_id TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    bot_id TEXT,
+    bot_epoch INTEGER,
+    trigger_kind TEXT NOT NULL,
+    trust_class TEXT NOT NULL CHECK (trust_class IN ('owner_trusted', 'untrusted_external')),
+    project_id TEXT,
+    target_doc_id TEXT,
+    target_room TEXT,
+    parent_hops INTEGER NOT NULL DEFAULT 0,
+    allowed_memory_scopes_json TEXT NOT NULL DEFAULT '[]',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (node_id, session_id, controller_gen)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_cloud_agent_turn_bindings_admission
+    ON cloud_agent_turn_bindings(issuing_admission_id);
+
+CREATE TABLE IF NOT EXISTS cloud_agent_session_watermarks (
+    node_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    max_seen_gen INTEGER NOT NULL DEFAULT 0,
+    max_seen_seq INTEGER NOT NULL DEFAULT 0,
+    catalog_gen INTEGER NOT NULL DEFAULT 0,
+    catalog_seq INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (node_id, session_id)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS cloud_agent_inbox (
+    node_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    controller_gen INTEGER NOT NULL,
+    event_seq INTEGER NOT NULL,
+    conversation_id TEXT,
+    bot_id TEXT,
+    bot_epoch INTEGER,
+    human_hinted INTEGER NOT NULL DEFAULT 0 CHECK (human_hinted IN (0, 1)),
+    handed_off INTEGER NOT NULL DEFAULT 0 CHECK (handed_off IN (0, 1)),
+    summary TEXT,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    catalog_status TEXT NOT NULL DEFAULT 'applied' CHECK (catalog_status IN ('applied', 'skipped')),
+    wake_status TEXT NOT NULL CHECK (wake_status IN ('pending', 'wake_in_flight', 'delivered', 'skipped', 'dead_letter')),
+    occurrence_id TEXT,
+    usage_recorded INTEGER NOT NULL DEFAULT 0 CHECK (usage_recorded IN (0, 1)),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (node_id, session_id, controller_gen, event_seq)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_cloud_agent_inbox_wake_pending
+    ON cloud_agent_inbox(wake_status, created_at ASC)
+    WHERE wake_status IN ('pending', 'wake_in_flight');
 "#;
 
 /// Migration 2 (`migration:projects_mn_backfill`): logical `projects` + M:N `project_repos`.

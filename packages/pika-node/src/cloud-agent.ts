@@ -9,17 +9,16 @@ import { existsSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
-import type { Checkout } from "@pika/protocol/protocol";
+import { CLOUD_AGENT_CAPABILITY, type AgentExecFloor, type Checkout } from "@pika/protocol/protocol";
 import { commitNodeDbV2, openNodeDb, readNodeDbUserVersion, runInTransaction } from "./node-db.ts";
 import { BUILD_NUMBER, type Paths, writeAtomic } from "./paths.ts";
 import { loadConfig, saveConfig, type Config } from "./store.ts";
 
-export const CLOUD_AGENT_CAPABILITY = "cloud_agent_v1";
+export { CLOUD_AGENT_CAPABILITY, type AgentExecFloor };
 export const CLOUD_AGENT_MAX_FRAME_BYTES = 524_288;
 /** Unused retryable close code for DO attachment loss (`4503` is nodes_disabled, never `4401`). */
 export const CLOUD_AGENT_ATTACHMENT_RETRY_CLOSE_CODE = 4504;
 
-export type AgentExecFloor = "read-only" | "propose-only" | "full";
 export type CloudAgentTrustClass = "owner_trusted" | "untrusted_external";
 export type CloudAgentOp =
 	| "node.capabilities"
@@ -650,11 +649,32 @@ export interface CloudAgentEventFrame {
 	nodeId: string;
 	sessionId: string;
 	controllerGen: number;
+	pairingGen?: number;
+	eventType?: string;
 	botEpoch?: number;
 	eventSeq: number;
 	handedOff?: boolean;
 	humanHinted?: boolean;
 	summary?: string;
+	admissionId?: string;
+	opId?: string;
+}
+
+export interface SourceTransitionRow {
+	session_id: string;
+	controller_generation: number;
+	event_seq: number;
+	pairing_gen: number;
+	payload_json: string;
+	acked: number;
+	created_at: number;
+}
+
+export interface CloudAgentEventAckFrame {
+	type: "cloud_agent.event_ack";
+	sessionId: string;
+	controllerGen: number;
+	eventSeq: number;
 }
 
 export interface InsertCloudAgentOpInput {
@@ -765,6 +785,110 @@ export function appendSourceTransition(
 		) VALUES (?, ?, ?, ?, ?, 0, ?)`,
 	).run(sessionId, controllerGeneration, nextSeq, pairingGen, JSON.stringify(payload), Date.now());
 	return nextSeq;
+}
+
+/** Marks a durable `source_transitions` row as acknowledged by `PikaDO` (RFC-015 §4.4). */
+export function ackSourceTransition(
+	db: DatabaseSync,
+	sessionId: string,
+	controllerGeneration: number,
+	eventSeq: number,
+): number {
+	const result = db
+		.prepare(
+			"UPDATE source_transitions SET acked = 1 WHERE session_id = ? AND controller_generation = ? AND event_seq = ?",
+		)
+		.run(sessionId, controllerGeneration, eventSeq);
+	return Number(result.changes ?? 0);
+}
+
+/** Reads a single `source_transitions` row by its primary key. */
+export function readSourceTransition(
+	db: DatabaseSync,
+	sessionId: string,
+	controllerGeneration: number,
+	eventSeq: number,
+): SourceTransitionRow | undefined {
+	const row = db
+		.prepare(
+			`SELECT session_id, controller_generation, event_seq, pairing_gen, payload_json, acked, created_at
+			 FROM source_transitions
+			 WHERE session_id = ? AND controller_generation = ? AND event_seq = ?`,
+		)
+		.get(sessionId, controllerGeneration, eventSeq) as SourceTransitionRow | undefined;
+	return row ?? undefined;
+}
+
+/** Lists unacknowledged `source_transitions` rows for `pairingGen` in oldest-first delivery order. */
+export function listUnackedSourceTransitions(
+	db: DatabaseSync,
+	pairingGen: number,
+	limit = 64,
+): SourceTransitionRow[] {
+	const safeLimit = Math.max(1, Math.min(512, Math.floor(limit)));
+	return db
+		.prepare(
+			`SELECT session_id, controller_generation, event_seq, pairing_gen, payload_json, acked, created_at
+			 FROM source_transitions
+			 WHERE pairing_gen = ? AND acked = 0
+			 ORDER BY created_at ASC, controller_generation ASC, event_seq ASC
+			 LIMIT ?`,
+		)
+		.all(pairingGen, safeLimit) as unknown as SourceTransitionRow[];
+}
+
+/** Returns whether any unacknowledged `source_transitions` rows remain for `pairingGen`. */
+export function hasUnackedSourceTransitions(db: DatabaseSync, pairingGen: number): boolean {
+	const row = db
+		.prepare("SELECT 1 AS ok FROM source_transitions WHERE pairing_gen = ? AND acked = 0 LIMIT 1")
+		.get(pairingGen) as { ok?: number } | undefined;
+	return row?.ok === 1;
+}
+
+/**
+ * Pure serializer from a persisted `source_transitions` row to its exact `cloud_agent.event` wire
+ * frame so initial emission and reconnect/retry resends produce identical payloads.
+ */
+export function buildCloudAgentEventFrameFromTransition(
+	row: SourceTransitionRow,
+	nodeId = "local",
+): CloudAgentEventFrame {
+	let payload: Record<string, unknown> = {};
+	try {
+		const parsed = JSON.parse(row.payload_json) as unknown;
+		if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+			payload = parsed as Record<string, unknown>;
+		}
+	} catch {
+		payload = {};
+	}
+	const eventType = typeof payload.type === "string" && payload.type.length > 0 ? payload.type : undefined;
+	const botEpoch =
+		typeof payload.botEpoch === "number" && Number.isSafeInteger(payload.botEpoch) && payload.botEpoch >= 0
+			? payload.botEpoch
+			: undefined;
+	const handedOff = payload.handedOff === true || eventType === "handed_off";
+	const humanHinted = typeof payload.humanHinted === "boolean" ? payload.humanHinted : undefined;
+	const summary = typeof payload.summary === "string" && payload.summary.length > 0 ? payload.summary : undefined;
+	const admissionId =
+		typeof payload.admissionId === "string" && payload.admissionId.length > 0 ? payload.admissionId : undefined;
+	const opId = typeof payload.opId === "string" && payload.opId.length > 0 ? payload.opId : undefined;
+
+	return {
+		type: "cloud_agent.event",
+		nodeId,
+		sessionId: row.session_id,
+		controllerGen: row.controller_generation,
+		pairingGen: row.pairing_gen,
+		...(eventType ? { eventType } : {}),
+		...(botEpoch !== undefined ? { botEpoch } : {}),
+		eventSeq: row.event_seq,
+		...(handedOff ? { handedOff: true } : {}),
+		...(humanHinted !== undefined ? { humanHinted } : {}),
+		...(summary ? { summary } : {}),
+		...(admissionId ? { admissionId } : {}),
+		...(opId ? { opId } : {}),
+	};
 }
 
 export function nodeCapabilitiesCheckoutFilter(

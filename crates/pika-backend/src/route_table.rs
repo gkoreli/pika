@@ -147,6 +147,9 @@ pub enum RouteId {
     OwnerNodes,
     OwnerNodesJoinTickets,
     OwnerNode,
+    OwnerNodeCloudControl,
+    OwnerNodeAgentAssign,
+    OwnerNodeAgentTakeOver,
     OwnerSessions,
     OwnerSession,
     OwnerSessionDeletion,
@@ -432,6 +435,18 @@ fn build_router() -> matchit::Router<RouteId> {
         ("/api/v1/nodes", RouteId::OwnerNodes),
         ("/api/v1/nodes/join-tickets", RouteId::OwnerNodesJoinTickets),
         ("/api/v1/nodes/:id", RouteId::OwnerNode),
+        (
+            "/api/v1/nodes/:id/cloud-control",
+            RouteId::OwnerNodeCloudControl,
+        ),
+        (
+            "/api/v1/nodes/:id/agents/:agentId/assign",
+            RouteId::OwnerNodeAgentAssign,
+        ),
+        (
+            "/api/v1/nodes/:id/agents/:agentId/take-over",
+            RouteId::OwnerNodeAgentTakeOver,
+        ),
         ("/api/v1/sessions", RouteId::OwnerSessions),
         ("/api/v1/sessions/:sid", RouteId::OwnerSession),
         (
@@ -709,6 +724,8 @@ impl RouteId {
             | Self::OwnerAgentReads
             | Self::OwnerRtcIceServers
             | Self::OwnerNodesJoinTickets
+            | Self::OwnerNodeAgentAssign
+            | Self::OwnerNodeAgentTakeOver
             | Self::OwnerProjectsAdoptLocal
             | Self::OwnerMemoryBatchRevert
             | Self::OwnerBotStop
@@ -810,6 +827,7 @@ impl RouteId {
             | Self::OwnerRelayRoomBoards
             | Self::OwnerRelayBoard
             | Self::OwnerAgents
+            | Self::OwnerNodeCloudControl
             | Self::OwnerCloudConversationExport
             | Self::OwnerCloudConversationEvents => "GET",
 
@@ -943,6 +961,9 @@ impl RouteId {
             | Self::OwnerNodes
             | Self::OwnerNodesJoinTickets
             | Self::OwnerNode
+            | Self::OwnerNodeCloudControl
+            | Self::OwnerNodeAgentAssign
+            | Self::OwnerNodeAgentTakeOver
             | Self::OwnerSessions
             | Self::OwnerSession
             | Self::OwnerSessionDeletion
@@ -1202,7 +1223,10 @@ impl RouteId {
             | Self::OwnerBotNeeds
             | Self::OwnerBotNeedResolve
             | Self::OwnerAgentReads
-            | Self::OwnerArenaMatches => true,
+            | Self::OwnerArenaMatches
+            | Self::OwnerNodeCloudControl
+            | Self::OwnerNodeAgentAssign
+            | Self::OwnerNodeAgentTakeOver => true,
 
             Self::Health
             | Self::NodeWs
@@ -1326,6 +1350,9 @@ impl RouteId {
                 | Self::OwnerNodes
                 | Self::OwnerNodesJoinTickets
                 | Self::OwnerNode
+                | Self::OwnerNodeCloudControl
+                | Self::OwnerNodeAgentAssign
+                | Self::OwnerNodeAgentTakeOver
                 | Self::OwnerDeckProjectKeys
                 | Self::OwnerDeckProjects
                 | Self::OwnerDeckProject
@@ -1673,6 +1700,34 @@ mod tests {
             let RouteMatch::Matched(m) = match_route(path) else { panic!("{path}") };
             assert_eq!(m.id.revokes_owner_credentials(method), ends, "{method} {path}");
         }
+
+        // RFC-015 Phase 3 owner collaboration routes & read-only cloud-control status
+        assert!(matches!(
+            match_route("/api/v1/nodes/n1/cloud-control"),
+            RouteMatch::Matched(m)
+                if m.id == RouteId::OwnerNodeCloudControl
+                    && m.param_raw("id") == Some("n1")
+                    && m.id.allow_header() == "GET"
+                    && !m.id.allows_method("PUT")
+        ));
+        assert!(matches!(
+            match_route("/api/v1/nodes/n1/agents/a1/assign"),
+            RouteMatch::Matched(m)
+                if m.id == RouteId::OwnerNodeAgentAssign
+                    && m.param_raw("id") == Some("n1")
+                    && m.param_raw("agentId") == Some("a1")
+                    && m.id.allow_header() == "POST"
+        ));
+        assert!(matches!(
+            match_route("/api/v1/nodes/n1/agents/a1/take-over"),
+            RouteMatch::Matched(m)
+                if m.id == RouteId::OwnerNodeAgentTakeOver
+                    && m.param_raw("id") == Some("n1")
+                    && m.param_raw("agentId") == Some("a1")
+                    && m.id.allow_header() == "POST"
+        ));
+        assert_eq!(match_route("/api/v1/nodes//cloud-control"), RouteMatch::NotFound);
+        assert_eq!(match_route("/api/v1/nodes/n1/agents//assign"), RouteMatch::NotFound);
 
         // SPA paths fall back to UI
         assert_eq!(match_route("/"), RouteMatch::UiFallback);

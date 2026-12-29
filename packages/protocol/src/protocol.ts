@@ -133,6 +133,8 @@ export const ERROR_CODES = [
 	"invalid", "unsupported", "not_found", "exists", "conflict", "too_large", "permission_denied", "forbidden",
 	"is_a_directory", "not_a_directory", "outside_roots", "exited", "busy", "busy_queued", "origin_unavailable",
 	"limit", "io", "magpie_unconfigured", "quota_unavailable",
+	"upgrade_activation_pending", "controller_active_takeover_required", "cloud_control_disabled",
+	"stale_controller", "model_unavailable",
 ] as const;
 export type ErrorCode = typeof ERROR_CODES[number];
 
@@ -159,14 +161,17 @@ export type ErrorCode = typeof ERROR_CODES[number];
  * `documents`: agents on this node have the document tools (`document_read`, `document_edit`, `document_script`, `document_create`) and can answer document comments.
  *
  * `message-id`: `agent.command` (`prompt`, `steer`, `follow_up`) and `agent.spawn` (`initialPrompt`) accept an optional ASCII `messageId` (1..64 printable ASCII chars) for at-most-once execution, reserving in-flight IDs and persisting the last 64 answers per agent.
+ *
+ * `cloud_agent_v1`: the node supports RFC-015 Cloud-to-Node core `Agent` control (`node.cloud_control_status`, `node.cloud_control_set`, `agent.take_over`, and `AgentInfo.controller`).
  */
 export const DOCUMENTS_CAPABILITY = "documents";
 export const MESSAGE_ID_CAPABILITY = "message-id";
 export const FS_READ_BYTES_CAPABILITY = "fs-read-bytes";
 export const REVIEW_FOLDER_CAPABILITY = "review-folder";
 export const WEB_PAGE_READ_CAPABILITY = "web-page-read";
+export const CLOUD_AGENT_CAPABILITY = "cloud_agent_v1";
 export const CAPABILITIES = [
-	"terminal", "files", "agent", "bots", "browser", "desktop", "rtc", "lsp", "search", "magpie-quota", "safe-write", "dismiss-interruption", "webhook-run-again", "file-review", FS_READ_BYTES_CAPABILITY, REVIEW_FOLDER_CAPABILITY, WEB_PAGE_READ_CAPABILITY, "pair-v2", DOCUMENTS_CAPABILITY, MESSAGE_ID_CAPABILITY, "sandbox",
+	"terminal", "files", "agent", "bots", "browser", "desktop", "rtc", "lsp", "search", "magpie-quota", "safe-write", "dismiss-interruption", "webhook-run-again", "file-review", FS_READ_BYTES_CAPABILITY, REVIEW_FOLDER_CAPABILITY, WEB_PAGE_READ_CAPABILITY, "pair-v2", DOCUMENTS_CAPABILITY, MESSAGE_ID_CAPABILITY, "sandbox", CLOUD_AGENT_CAPABILITY,
 ] as const;
 export type Capability = typeof CAPABILITIES[number];
 
@@ -1557,6 +1562,51 @@ const nodeSandboxStatusResultSchema = s.obj({
 });
 export const isNodeSandboxStatusResult = s.guard(nodeSandboxStatusResultSchema);
 
+export const NODE_CLOUD_CONTROL_MODES = ["off", "propose-only", "full"] as const;
+const nodeCloudControlModeSchema = s.lit(...NODE_CLOUD_CONTROL_MODES);
+export type NodeCloudControlMode = Infer<typeof nodeCloudControlModeSchema>;
+export const isNodeCloudControlMode = s.guard(nodeCloudControlModeSchema);
+
+export type NodeCloudControlSource = "config" | "default";
+export interface NodeCloudControlStatusResult {
+	mode: NodeCloudControlMode;
+	source: NodeCloudControlSource;
+}
+export interface NodeCloudControlSetResult {
+	mode: NodeCloudControlMode;
+	source: "config";
+}
+
+export const AGENT_EXEC_FLOORS = ["read-only", "propose-only", "full"] as const;
+const agentExecFloorSchema = s.lit(...AGENT_EXEC_FLOORS);
+export type AgentExecFloor = Infer<typeof agentExecFloorSchema>;
+export const isAgentExecFloor = s.guard(agentExecFloorSchema);
+
+const agentControllerActorKindSchema = s.lit("human", "bot");
+export type AgentControllerActorKind = Infer<typeof agentControllerActorKindSchema>;
+
+const agentControllerConversationId = s.str(v => label(256).check(v) && !/\s/.test(v as string));
+const agentControllerInfoSchema = s.obj({
+	actor: label(256),
+	actorKind: agentControllerActorKindSchema,
+	botId: s.opt(safeId),
+	conversationId: s.opt(agentControllerConversationId),
+	controllerGeneration: int(0),
+	botEpoch: s.opt(int(0)),
+	execFloor: s.opt(agentExecFloorSchema),
+	scratchRestricted: s.opt(s.bool),
+});
+export type AgentControllerInfo = Infer<typeof agentControllerInfoSchema>;
+export const isAgentControllerInfo = s.guard(agentControllerInfoSchema);
+
+export interface AgentTakeOverResult {
+	agentId: string;
+	sessionId: string;
+	controllerGeneration: number;
+	controllerActor: "actor:human:owner";
+	handedOff: true;
+}
+
 const agentInfoSchema = s.obj(
 	{
 		agentId: id, sessionId: safeId, rootSessionId: safeId, cwd: absPath, name: s.opt(label(LIMITS.maxAgentName)),
@@ -1572,6 +1622,7 @@ const agentInfoSchema = s.obj(
 		conversationTools: s.opt(conversationToolsSchema), activeDescendants: s.opt(int(0)),
 		botId: s.opt(safeId), botPermissionMode: s.opt(botPermissionModeSchema), botTriggerKind: s.opt(botTriggerKindSchema),
 		interruptedByRestart: s.opt(interruptedByRestartSchema), failedTurn: s.opt(failedTurnSchema), sandbox: s.opt(agentSandboxStateSchema),
+		controller: s.opt(agentControllerInfoSchema),
 	},
 	{
 		refine: info => {
@@ -2414,6 +2465,10 @@ const requestSchemas = {
 	"agent.resume": bySessionId,
 	"agent.delete": bySessionId,
 	"agent.stop": s.obj({ agentId: id, signal: s.opt(agentSignal) }),
+	"agent.take_over": s.obj(
+		{ agentId: s.opt(id), sessionId: s.opt(safeId) },
+		{ refine: m => m.agentId !== undefined || m.sessionId !== undefined },
+	),
 	"agent.models": s.empty,
 	"conversation.updateTools": s.obj({ agentId: id, conversationTools: conversationToolsSchema }),
 	"bot.list": s.empty,
@@ -2460,6 +2515,8 @@ const requestSchemas = {
 	"node.diagnostics": s.obj({ includeLogs: s.opt(s.bool) }),
 	"node.sandbox_status": s.obj({ refreshProbe: s.opt(s.bool) }),
 	"node.sandbox_config": s.obj({ enabled: s.opt(s.nullable(s.bool)), clearOverrideFile: s.opt(s.bool) }),
+	"node.cloud_control_status": s.empty,
+	"node.cloud_control_set": s.obj({ mode: nodeCloudControlModeSchema }),
 	"browser.attach": s.obj({ agentId: id, maxWidth: s.opt(int(64, 4_096)), maxHeight: s.opt(int(64, 4_096)), quality: s.opt(int(1, 100)) }),
 	"browser.detach": byAgentId,
 	"browser.control": s.obj({ agentId: id, mode: controlMode, pauseRun: s.opt(s.bool) }),
@@ -2768,6 +2825,7 @@ export interface Results {
 	"agent.resume": { agent: AgentInfo };
 	"agent.delete": { sessionId: string; deleted: boolean; deletedFiles?: number };
 	"agent.stop": Empty;
+	"agent.take_over": AgentTakeOverResult;
 	"agent.models": Infer<typeof agentModelsResultSchema>;
 	"conversation.updateTools": { agent: AgentInfo };
 	"bot.list": { bots: BotRecord[]; truncated?: boolean };
@@ -2794,6 +2852,8 @@ export interface Results {
 	"node.diagnostics": NodeDiagnosticsResult;
 	"node.sandbox_status": NodeSandboxStatusResult;
 	"node.sandbox_config": NodeSandboxStatusResult;
+	"node.cloud_control_status": NodeCloudControlStatusResult;
+	"node.cloud_control_set": NodeCloudControlSetResult;
 	"browser.attach": {
 		agentId: string; attached: boolean; mode: ControlMode; width?: number; height?: number;
 		url?: string; title?: string; leaseActive?: boolean; leaseHeldBySelf?: boolean;

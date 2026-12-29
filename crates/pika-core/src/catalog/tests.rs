@@ -32,7 +32,7 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         .unwrap();
 
     let expected = [
-        // 54 non-derived state tables
+        // 57 non-derived state tables
         "settings",
         "auth_sessions",
         "pkce_codes",
@@ -81,6 +81,9 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "waits",
         "revoked_node_tokens",
         "attention_items",
+        "cloud_agent_turn_bindings",
+        "cloud_agent_session_watermarks",
+        "cloud_agent_inbox",
         "cloud_conversations",
         "deleted_cloud_conversations",
         "withdrawn_cloud_sessions",
@@ -116,8 +119,8 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "object_intents",
         "retired_objects",
     ];
-    assert_eq!(expected.len(), 81);
-    assert_eq!(NON_DERIVED_TABLES.len(), 54);
+    assert_eq!(expected.len(), 84);
+    assert_eq!(NON_DERIVED_TABLES.len(), 57);
     for name in expected {
         assert!(tables.contains(name), "missing table {name}");
     }
@@ -143,7 +146,7 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
     ] {
         assert!(!tables.contains(removed), "legacy table {removed} must be removed");
     }
-    assert_eq!(tables.len(), 81);
+    assert_eq!(tables.len(), 84);
     // Non-derived and reindex-clear manifests must be strictly disjoint.
     let non_derived_set: BTreeSet<&str> = NON_DERIVED_TABLES.iter().copied().collect();
     for derived in REINDEX_CLEAR_TABLES {
@@ -176,6 +179,9 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "waits",
         "revoked_node_tokens",
         "attention_items",
+        "cloud_agent_turn_bindings",
+        "cloud_agent_session_watermarks",
+        "cloud_agent_inbox",
         "cloud_conversations",
         "deleted_cloud_conversations",
         "withdrawn_cloud_sessions",
@@ -1324,6 +1330,350 @@ fn step2_immutable_on_conflict_columns_and_bot_join_cols_as_parity() {
         };
         upsert_stream_tool_call_assistant(tx, &stc)?;
         assert_eq!(get_stream_tool_call(tx, 99, "call_1")?, Some(stc));
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn cloud_agent_turn_bindings_and_three_sink_inbox_invariants() {
+    let meta = RusqliteMeta::in_memory().unwrap();
+    meta.tx(|tx| {
+        init_schema(tx)?;
+        let bot = BotV2Row {
+            bot_id: "bot_ev1".into(),
+            slug: "ev-bot".into(),
+            name: "Event Bot".into(),
+            description: String::new(),
+            avatar: String::new(),
+            soul_md: String::new(),
+            preset: "proposer".into(),
+            enabled: true,
+            paused: false,
+            bot_epoch: 2,
+            default_model: None,
+            default_thinking: None,
+            budget_cap_usd_micros: None,
+            budget_cap_tokens: None,
+            budget_period: "monthly".into(),
+            block_unpriced_models: false,
+            created_at: 100,
+            updated_at: 100,
+        };
+        insert_bot(tx, &bot)?;
+
+        let binding = CloudAgentTurnBindingRow {
+            node_id: "node_auth".into(),
+            session_id: "sess_1".into(),
+            controller_gen: 1,
+            issuing_admission_id: "adm_1".into(),
+            conversation_id: "cc_bot1".into(),
+            bot_id: Some("bot_ev1".into()),
+            bot_epoch: Some(2),
+            trigger_kind: "owner_chat".into(),
+            trust_class: "owner_trusted".into(),
+            project_id: Some("proj_a".into()),
+            target_doc_id: None,
+            target_room: None,
+            parent_hops: 1,
+            allowed_memory_scopes_json: r#"["bot:bot_ev1","project:proj_a"]"#.into(),
+            created_at: 1_000,
+            updated_at: 1_000,
+        };
+        record_cloud_agent_turn_binding_tx(tx, &binding)?;
+        assert_eq!(
+            get_cloud_agent_turn_binding(tx, "node_auth", "sess_1", 1)?,
+            Some(binding.clone())
+        );
+        assert_eq!(
+            get_cloud_agent_turn_binding_by_admission(tx, "adm_1")?,
+            Some(binding)
+        );
+
+        // 1. Out-of-order seq=2 arrives first: applies catalog, enqueues wake, records usage.
+        let ev2 = ingest_cloud_agent_event_tx(
+            tx,
+            &IngestCloudAgentEventParams {
+                authenticated_node_id: "node_auth".into(),
+                session_id: "sess_1".into(),
+                controller_gen: 1,
+                event_seq: 2,
+                conversation_id: None,
+                bot_id: None,
+                bot_epoch: Some(2),
+                admission_id: None,
+                op_id: None,
+                human_hinted: true,
+                handed_off: false,
+                summary: Some("seq 2 done".into()),
+                payload_json: r#"{"seq":2}"#.into(),
+                usage: Some(CloudAgentEventUsageInput {
+                    turn_uuid: "turn_2".into(),
+                    usd_micros: 1500,
+                    tokens: 400,
+                    pricing_status: BotUsagePricingStatus::Priced,
+                    price_source_version: "v1".into(),
+                    period_key: Some("2026-12".into()),
+                }),
+            },
+            2_000,
+        )?;
+        assert!(!ev2.already_seen);
+        assert!(ev2.catalog_applied);
+        assert!(ev2.wake_enqueued);
+        assert!(ev2.usage_recorded);
+        assert_eq!(
+            ev2.row.occurrence_id.as_deref(),
+            Some("agent_ev:node_auth:sess_1:1:2")
+        );
+        assert!(ev2.row.human_hinted);
+
+        // 2. Duplicate seq=2 is idempotent and does NOT double-bill usage.
+        let dup2 = ingest_cloud_agent_event_tx(
+            tx,
+            &IngestCloudAgentEventParams {
+                authenticated_node_id: "node_auth".into(),
+                session_id: "sess_1".into(),
+                controller_gen: 1,
+                event_seq: 2,
+                conversation_id: None,
+                bot_id: None,
+                bot_epoch: Some(2),
+                admission_id: None,
+                op_id: None,
+                human_hinted: true,
+                handed_off: false,
+                summary: Some("seq 2 done".into()),
+                payload_json: r#"{"seq":2}"#.into(),
+                usage: Some(CloudAgentEventUsageInput {
+                    turn_uuid: "turn_2".into(),
+                    usd_micros: 1500,
+                    tokens: 400,
+                    pricing_status: BotUsagePricingStatus::Priced,
+                    price_source_version: "v1".into(),
+                    period_key: Some("2026-12".into()),
+                }),
+            },
+            2_100,
+        )?;
+        assert!(dup2.already_seen);
+        assert!(!dup2.usage_recorded);
+
+        // 3. Delayed stale-epoch (bot_epoch=1 < bot.bot_epoch=2) out-of-order seq=1 arrives:
+        //    catalog is skipped (seq 1 < max_seen 2), wake is skipped (stale epoch),
+        //    YET Sink 3 usage STILL records into append-only ledger!
+        let ev1 = ingest_cloud_agent_event_tx(
+            tx,
+            &IngestCloudAgentEventParams {
+                authenticated_node_id: "node_auth".into(),
+                session_id: "sess_1".into(),
+                controller_gen: 1,
+                event_seq: 1,
+                conversation_id: None,
+                bot_id: None,
+                bot_epoch: Some(1),
+                admission_id: None,
+                op_id: None,
+                human_hinted: false,
+                handed_off: false,
+                summary: Some("stale seq 1".into()),
+                payload_json: r#"{"seq":1}"#.into(),
+                usage: Some(CloudAgentEventUsageInput {
+                    turn_uuid: "turn_1".into(),
+                    usd_micros: 500,
+                    tokens: 100,
+                    pricing_status: BotUsagePricingStatus::Priced,
+                    price_source_version: "v1".into(),
+                    period_key: Some("2026-12".into()),
+                }),
+            },
+            2_200,
+        )?;
+        assert!(!ev1.already_seen);
+        assert!(!ev1.catalog_applied);
+        assert_eq!(ev1.row.catalog_status, "skipped");
+        assert!(!ev1.wake_enqueued);
+        assert_eq!(ev1.row.wake_status, "skipped");
+        assert!(ev1.usage_recorded);
+
+        let wm = get_cloud_agent_session_watermark(tx, "node_auth", "sess_1")?.unwrap();
+        assert_eq!((wm.max_seen_gen, wm.max_seen_seq), (1, 2));
+        assert_eq!((wm.catalog_gen, wm.catalog_seq), (1, 2));
+
+        let ledger = get_bot_budget_ledger(tx, "bot_ev1", "2026-12")?.unwrap();
+        assert_eq!(ledger.usd_micros, 2000);
+        assert_eq!(ledger.tokens, 500);
+
+        // 4. Wake lifecycle transitions: pending -> wake_in_flight -> delivered
+        let pending = list_pending_cloud_agent_wakes(tx, 10)?;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].event_seq, 2);
+        assert!(mark_cloud_agent_wake_in_flight_tx(tx, "node_auth", "sess_1", 1, 2, 2_300)?);
+        assert!(settle_cloud_agent_wake_tx(tx, "node_auth", "sess_1", 1, 2, "delivered", 2_400)?);
+        assert!(list_pending_cloud_agent_wakes(tx, 10)?.is_empty());
+
+        // 5. Pause drain status additively exposes acked_node_ids & known_node_ids
+        tx.execute(
+            "INSERT INTO nodes (id, name, token_hash, created_at) VALUES ('n1', 'One', 'h1', 100), ('n2', 'Two', 'h2', 100)",
+            &[],
+        )?;
+        let _ = pause_bot_tx(tx, "bot_ev1", 2_500)?;
+        record_node_bot_epoch_ack_tx(tx, "n1", "bot_ev1", 3, 2_600)?;
+        let status = compute_bot_pause_drain_status(tx, "bot_ev1", &["n1"])?.unwrap();
+        assert_eq!(status.acked_node_ids, vec!["n1".to_owned()]);
+        assert_eq!(status.known_node_ids, vec!["n1".to_owned(), "n2".to_owned()]);
+        assert_eq!(status.offline_nodes.len(), 1);
+        assert_eq!(status.offline_nodes[0].node_id, "n2");
+        assert!(status.cascade_drained);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn cloud_agent_event_fallback_promotes_pending_binding_and_blocks_cross_node_spoofing() {
+    let meta = RusqliteMeta::in_memory().unwrap();
+    meta.tx(|tx| {
+        init_schema(tx)?;
+        let bot = BotV2Row {
+            bot_id: "bot_fb".into(),
+            slug: "fb-bot".into(),
+            name: "Fallback Bot".into(),
+            description: String::new(),
+            avatar: String::new(),
+            soul_md: String::new(),
+            preset: "proposer".into(),
+            enabled: true,
+            paused: false,
+            bot_epoch: 1,
+            default_model: None,
+            default_thinking: None,
+            budget_cap_usd_micros: None,
+            budget_cap_tokens: None,
+            budget_period: "monthly".into(),
+            block_unpriced_models: false,
+            created_at: 100,
+            updated_at: 100,
+        };
+        insert_bot(tx, &bot)?;
+
+        let pending_op = CloudAgentTurnBindingRow {
+            node_id: "node_good".into(),
+            session_id: "pending:op_spawn_1".into(),
+            controller_gen: 1,
+            issuing_admission_id: "adm_fb_1".into(),
+            conversation_id: "cc_fb_1".into(),
+            bot_id: Some("bot_fb".into()),
+            bot_epoch: Some(1),
+            trigger_kind: "owner_chat".into(),
+            trust_class: "owner_trusted".into(),
+            project_id: Some("proj_fb".into()),
+            target_doc_id: None,
+            target_room: None,
+            parent_hops: 0,
+            allowed_memory_scopes_json: r#"["bot:bot_fb"]"#.into(),
+            created_at: 1_000,
+            updated_at: 1_000,
+        };
+        let pending_adm = CloudAgentTurnBindingRow {
+            session_id: "pending:op_spawn_2".into(),
+            issuing_admission_id: "adm_fb_2".into(),
+            conversation_id: "cc_fb_2".into(),
+            ..pending_op.clone()
+        };
+        record_cloud_agent_turn_binding_tx(tx, &pending_op)?;
+        record_cloud_agent_turn_binding_tx(tx, &pending_adm)?;
+
+        // Cross-node spoofing: node_evil guesses BOTH op_id and admission_id of node_good ->
+        // MUST NOT steal or delete node_good's pending binding.
+        let spoof = ingest_cloud_agent_event_tx(
+            tx,
+            &IngestCloudAgentEventParams {
+                authenticated_node_id: "node_evil".into(),
+                session_id: "sess_stolen".into(),
+                controller_gen: 1,
+                event_seq: 1,
+                conversation_id: None,
+                bot_id: None,
+                bot_epoch: Some(1),
+                admission_id: Some("adm_fb_1".into()),
+                op_id: Some("op_spawn_1".into()),
+                human_hinted: false,
+                handed_off: false,
+                summary: Some("spoofed".into()),
+                payload_json: "{}".into(),
+                usage: None,
+            },
+            2_000,
+        )?;
+        assert!(!spoof.wake_enqueued);
+        assert_eq!(spoof.row.wake_status, "skipped");
+        assert!(spoof.row.conversation_id.is_none());
+        assert!(get_pending_cloud_agent_turn_binding(tx, "node_good", "pending:op_spawn_1")?.is_some());
+        assert!(get_cloud_agent_turn_binding_by_node_and_admission(tx, "node_evil", "adm_fb_1")?.is_none());
+
+        // Fallback via op_id on authenticated node_good promotes pending:op_spawn_1 and deletes placeholder.
+        let by_op = ingest_cloud_agent_event_tx(
+            tx,
+            &IngestCloudAgentEventParams {
+                authenticated_node_id: "node_good".into(),
+                session_id: "sess_promoted_op".into(),
+                controller_gen: 1,
+                event_seq: 1,
+                conversation_id: None,
+                bot_id: None,
+                bot_epoch: None,
+                admission_id: None,
+                op_id: Some("op_spawn_1".into()),
+                human_hinted: false,
+                handed_off: false,
+                summary: Some("done via op fallback".into()),
+                payload_json: "{}".into(),
+                usage: None,
+            },
+            2_100,
+        )?;
+        assert!(by_op.wake_enqueued);
+        assert_eq!(by_op.row.wake_status, "pending");
+        assert_eq!(by_op.row.conversation_id.as_deref(), Some("cc_fb_1"));
+        assert_eq!(by_op.row.bot_id.as_deref(), Some("bot_fb"));
+        assert_eq!(by_op.row.bot_epoch, Some(1));
+        assert!(get_pending_cloud_agent_turn_binding(tx, "node_good", "pending:op_spawn_1")?.is_none());
+        assert!(get_cloud_agent_turn_binding(tx, "node_good", "sess_promoted_op", 1)?.is_some());
+
+        // delete_pending_cloud_agent_turn_binding_tx refuses to delete non-pending bindings.
+        assert_eq!(
+            delete_pending_cloud_agent_turn_binding_tx(tx, "node_good", "sess_promoted_op")?,
+            0
+        );
+        assert!(get_cloud_agent_turn_binding(tx, "node_good", "sess_promoted_op", 1)?.is_some());
+
+        // Fallback via admission_id on authenticated node_good promotes pending:op_spawn_2 and deletes placeholder.
+        let by_adm = ingest_cloud_agent_event_tx(
+            tx,
+            &IngestCloudAgentEventParams {
+                authenticated_node_id: "node_good".into(),
+                session_id: "sess_promoted_adm".into(),
+                controller_gen: 1,
+                event_seq: 1,
+                conversation_id: None,
+                bot_id: None,
+                bot_epoch: Some(1),
+                admission_id: Some("adm_fb_2".into()),
+                op_id: None,
+                human_hinted: false,
+                handed_off: false,
+                summary: Some("done via admission fallback".into()),
+                payload_json: "{}".into(),
+                usage: None,
+            },
+            2_200,
+        )?;
+        assert!(by_adm.wake_enqueued);
+        assert_eq!(by_adm.row.wake_status, "pending");
+        assert_eq!(by_adm.row.conversation_id.as_deref(), Some("cc_fb_2"));
+        assert!(get_pending_cloud_agent_turn_binding(tx, "node_good", "pending:op_spawn_2")?.is_none());
+        assert!(get_cloud_agent_turn_binding(tx, "node_good", "sess_promoted_adm", 1)?.is_some());
         Ok(())
     })
     .unwrap();

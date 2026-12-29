@@ -235,9 +235,15 @@ pub fn delete_bot_cascade(tx: &mut dyn MetaTx, bot_id: &str, now_ms: i64) -> Res
         "DELETE FROM cloud_abort_outbox WHERE bot_id = ?1",
         "DELETE FROM bot_node_epoch_acks WHERE bot_id = ?1",
         "DELETE FROM attention_items WHERE bot_id = ?1",
+        "DELETE FROM cloud_agent_turn_bindings WHERE bot_id = ?1",
     ] {
         tx.execute(sql, p)?;
     }
+    tx.execute(
+        "UPDATE cloud_agent_inbox SET wake_status = 'skipped', updated_at = ?2 \
+         WHERE bot_id = ?1 AND wake_status IN ('pending', 'wake_in_flight')",
+        sql_params!(bot_id, now_ms),
+    )?;
     Ok(tx.execute("DELETE FROM bots WHERE bot_id = ?1", p)? > 0)
 }
 
@@ -655,6 +661,8 @@ pub struct BotPauseDrainStatus {
     pub pending_cloud_conv_ids: Vec<String>,
     pub connected_nodes_drained: bool,
     pub pending_connected_nodes: Vec<String>,
+    pub acked_node_ids: Vec<String>,
+    pub known_node_ids: Vec<String>,
     pub offline_nodes: Vec<OfflineBotNode>,
     pub cascade_drained: bool,
 }
@@ -710,6 +718,17 @@ pub fn compute_bot_pause_drain_status(
             .or_insert_with(|| node_id.clone());
     }
 
+    let mut known_set: BTreeSet<String> = node_names.keys().cloned().collect();
+    for &node_id in &connected_set {
+        known_set.insert(node_id.to_owned());
+    }
+    let known_node_ids: Vec<String> = known_set.into_iter().collect();
+    let acked_node_ids: Vec<String> = acks
+        .iter()
+        .filter(|(_, acked)| **acked >= bot.bot_epoch)
+        .map(|(node_id, _)| node_id.clone())
+        .collect();
+
     let mut offline_nodes = Vec::new();
     for (node_id, name) in node_names {
         if connected_set.contains(node_id.as_str()) {
@@ -733,6 +752,8 @@ pub fn compute_bot_pause_drain_status(
         pending_cloud_conv_ids,
         connected_nodes_drained,
         pending_connected_nodes,
+        acked_node_ids,
+        known_node_ids,
         offline_nodes,
         cascade_drained,
     }))
@@ -2431,4 +2452,643 @@ pub fn upsert_attention_item_monotone_tx(
         ),
     )?;
     Ok(AttentionUpsertOutcome::Updated)
+}
+
+// ============================================================================
+// 9. Cloud-Agent Turn Bindings & 3-Sink Inbox (`RFC-015` §4.3, §4.4, Phase 3)
+// ============================================================================
+
+sql_table_row! {
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct CloudAgentTurnBindingRow => "cloud_agent_turn_bindings" {
+        pub node_id: String,
+        pub session_id: String,
+        pub controller_gen: i64,
+        pub issuing_admission_id: String,
+        pub conversation_id: String,
+        pub bot_id: Option<String>,
+        pub bot_epoch: Option<i64>,
+        pub trigger_kind: String,
+        pub trust_class: String,
+        pub project_id: Option<String>,
+        pub target_doc_id: Option<String>,
+        pub target_room: Option<String>,
+        pub parent_hops: i64,
+        pub allowed_memory_scopes_json: String,
+        pub created_at: i64,
+        pub updated_at: i64,
+    }
+}
+
+sql_table_row! {
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct CloudAgentSessionWatermarkRow => "cloud_agent_session_watermarks" {
+        pub node_id: String,
+        pub session_id: String,
+        pub max_seen_gen: i64,
+        pub max_seen_seq: i64,
+        pub catalog_gen: i64,
+        pub catalog_seq: i64,
+        pub updated_at: i64,
+    }
+}
+
+sql_table_row! {
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct CloudAgentInboxRow => "cloud_agent_inbox" (insert) {
+        pub node_id: String,
+        pub session_id: String,
+        pub controller_gen: i64,
+        pub event_seq: i64,
+        pub conversation_id: Option<String>,
+        pub bot_id: Option<String>,
+        pub bot_epoch: Option<i64>,
+        pub human_hinted: bool,
+        pub handed_off: bool,
+        pub summary: Option<String>,
+        pub payload_json: String,
+        pub catalog_status: String,
+        pub wake_status: String,
+        pub occurrence_id: Option<String>,
+        pub usage_recorded: bool,
+        pub created_at: i64,
+        pub updated_at: i64,
+    }
+}
+
+/// Upserts an authoritative turn binding in `cloud_agent_turn_bindings` keyed by
+/// `(node_id, session_id, controller_gen)` (`RFC-015` §4.3).
+pub fn record_cloud_agent_turn_binding_tx(
+    tx: &mut dyn MetaTx,
+    row: &CloudAgentTurnBindingRow,
+) -> Result<()> {
+    if row.node_id.is_empty() || row.session_id.is_empty() || row.issuing_admission_id.is_empty() {
+        bail!("cloud_agent_turn_bindings requires non-empty node_id, session_id, and issuing_admission_id");
+    }
+    assert_row_bound(
+        "cloud_agent_turn_bindings",
+        row.allowed_memory_scopes_json.len() + 512,
+    )?;
+    tx.execute(
+        "INSERT INTO cloud_agent_turn_bindings ( \
+            node_id, session_id, controller_gen, issuing_admission_id, conversation_id, \
+            bot_id, bot_epoch, trigger_kind, trust_class, project_id, target_doc_id, \
+            target_room, parent_hops, allowed_memory_scopes_json, created_at, updated_at \
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16) \
+         ON CONFLICT(node_id, session_id, controller_gen) DO UPDATE SET \
+            issuing_admission_id = excluded.issuing_admission_id, \
+            conversation_id = excluded.conversation_id, \
+            bot_id = excluded.bot_id, \
+            bot_epoch = excluded.bot_epoch, \
+            trigger_kind = excluded.trigger_kind, \
+            trust_class = excluded.trust_class, \
+            project_id = excluded.project_id, \
+            target_doc_id = excluded.target_doc_id, \
+            target_room = excluded.target_room, \
+            parent_hops = excluded.parent_hops, \
+            allowed_memory_scopes_json = excluded.allowed_memory_scopes_json, \
+            updated_at = excluded.updated_at",
+        sql_params!(
+            &row.node_id,
+            &row.session_id,
+            row.controller_gen,
+            &row.issuing_admission_id,
+            &row.conversation_id,
+            row.bot_id.as_deref(),
+            row.bot_epoch,
+            &row.trigger_kind,
+            &row.trust_class,
+            row.project_id.as_deref(),
+            row.target_doc_id.as_deref(),
+            row.target_room.as_deref(),
+            row.parent_hops,
+            &row.allowed_memory_scopes_json,
+            row.created_at,
+            row.updated_at,
+        ),
+    )?;
+    Ok(())
+}
+
+pub fn get_cloud_agent_turn_binding(
+    r: &dyn MetaRead,
+    node_id: &str,
+    session_id: &str,
+    controller_gen: i64,
+) -> Result<Option<CloudAgentTurnBindingRow>> {
+    r.query_opt_map(
+        &format!(
+            "SELECT {} FROM {} \
+             WHERE node_id = ?1 AND session_id = ?2 AND controller_gen = ?3 LIMIT 1",
+            CloudAgentTurnBindingRow::COLS,
+            CloudAgentTurnBindingRow::TABLE,
+        ),
+        sql_params!(node_id, session_id, controller_gen),
+        CloudAgentTurnBindingRow::from_row,
+    )
+}
+
+pub fn get_pending_cloud_agent_turn_binding(
+    r: &dyn MetaRead,
+    node_id: &str,
+    pending_session_id: &str,
+) -> Result<Option<CloudAgentTurnBindingRow>> {
+    r.query_opt_map(
+        &format!(
+            "SELECT {} FROM {} \
+             WHERE node_id = ?1 AND session_id = ?2 \
+             ORDER BY controller_gen DESC LIMIT 1",
+            CloudAgentTurnBindingRow::COLS,
+            CloudAgentTurnBindingRow::TABLE,
+        ),
+        sql_params!(node_id, pending_session_id),
+        CloudAgentTurnBindingRow::from_row,
+    )
+}
+
+/// Removes a `pending:<op_id>` placeholder row in `cloud_agent_turn_bindings` once promoted to
+/// the concrete `(node_id, session_id, controller_gen)` binding.
+pub fn delete_pending_cloud_agent_turn_binding_tx(
+    tx: &mut dyn MetaTx,
+    node_id: &str,
+    pending_session_id: &str,
+) -> Result<usize> {
+    if !pending_session_id.starts_with("pending:") {
+        return Ok(0);
+    }
+    tx.execute(
+        "DELETE FROM cloud_agent_turn_bindings WHERE node_id = ?1 AND session_id = ?2",
+        sql_params!(node_id, pending_session_id),
+    )
+}
+
+pub fn get_cloud_agent_turn_binding_by_admission(
+    r: &dyn MetaRead,
+    issuing_admission_id: &str,
+) -> Result<Option<CloudAgentTurnBindingRow>> {
+    r.query_opt_map(
+        &format!(
+            "SELECT {} FROM {} \
+             WHERE issuing_admission_id = ?1 \
+             ORDER BY updated_at DESC, controller_gen DESC LIMIT 1",
+            CloudAgentTurnBindingRow::COLS,
+            CloudAgentTurnBindingRow::TABLE,
+        ),
+        sql_params!(issuing_admission_id),
+        CloudAgentTurnBindingRow::from_row,
+    )
+}
+
+pub fn get_cloud_agent_turn_binding_by_node_and_admission(
+    r: &dyn MetaRead,
+    node_id: &str,
+    issuing_admission_id: &str,
+) -> Result<Option<CloudAgentTurnBindingRow>> {
+    r.query_opt_map(
+        &format!(
+            "SELECT {} FROM {} \
+             WHERE issuing_admission_id = ?1 AND node_id = ?2 LIMIT 1",
+            CloudAgentTurnBindingRow::COLS,
+            CloudAgentTurnBindingRow::TABLE,
+        ),
+        sql_params!(issuing_admission_id, node_id),
+        CloudAgentTurnBindingRow::from_row,
+    )
+}
+
+pub fn get_latest_cloud_agent_turn_binding(
+    r: &dyn MetaRead,
+    node_id: &str,
+    session_id: &str,
+    max_controller_gen: i64,
+) -> Result<Option<CloudAgentTurnBindingRow>> {
+    r.query_opt_map(
+        &format!(
+            "SELECT {} FROM {} \
+             WHERE node_id = ?1 AND session_id = ?2 AND controller_gen <= ?3 \
+             ORDER BY controller_gen DESC LIMIT 1",
+            CloudAgentTurnBindingRow::COLS,
+            CloudAgentTurnBindingRow::TABLE,
+        ),
+        sql_params!(node_id, session_id, max_controller_gen),
+        CloudAgentTurnBindingRow::from_row,
+    )
+}
+
+pub fn get_cloud_agent_session_watermark(
+    r: &dyn MetaRead,
+    node_id: &str,
+    session_id: &str,
+) -> Result<Option<CloudAgentSessionWatermarkRow>> {
+    r.query_opt_map(
+        &format!(
+            "SELECT {} FROM {} WHERE node_id = ?1 AND session_id = ?2 LIMIT 1",
+            CloudAgentSessionWatermarkRow::COLS,
+            CloudAgentSessionWatermarkRow::TABLE,
+        ),
+        sql_params!(node_id, session_id),
+        CloudAgentSessionWatermarkRow::from_row,
+    )
+}
+
+pub fn get_cloud_agent_inbox_row(
+    r: &dyn MetaRead,
+    node_id: &str,
+    session_id: &str,
+    controller_gen: i64,
+    event_seq: i64,
+) -> Result<Option<CloudAgentInboxRow>> {
+    r.query_opt_map(
+        &format!(
+            "SELECT {} FROM {} \
+             WHERE node_id = ?1 AND session_id = ?2 AND controller_gen = ?3 AND event_seq = ?4 LIMIT 1",
+            CloudAgentInboxRow::COLS,
+            CloudAgentInboxRow::TABLE,
+        ),
+        sql_params!(node_id, session_id, controller_gen, event_seq),
+        CloudAgentInboxRow::from_row,
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudAgentEventUsageInput {
+    pub turn_uuid: String,
+    pub usd_micros: i64,
+    pub tokens: i64,
+    pub pricing_status: BotUsagePricingStatus,
+    pub price_source_version: String,
+    pub period_key: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IngestCloudAgentEventParams {
+    pub authenticated_node_id: String,
+    pub session_id: String,
+    pub controller_gen: i64,
+    pub event_seq: i64,
+    pub conversation_id: Option<String>,
+    pub bot_id: Option<String>,
+    pub bot_epoch: Option<i64>,
+    pub admission_id: Option<String>,
+    pub op_id: Option<String>,
+    pub human_hinted: bool,
+    pub handed_off: bool,
+    pub summary: Option<String>,
+    pub payload_json: String,
+    pub usage: Option<CloudAgentEventUsageInput>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IngestCloudAgentEventOutcome {
+    pub already_seen: bool,
+    pub row: CloudAgentInboxRow,
+    pub catalog_applied: bool,
+    pub wake_enqueued: bool,
+    pub usage_recorded: bool,
+}
+
+fn default_budget_period_key_for_bot(budget_period: &str, now_ms: i64) -> String {
+    let iso = crate::util::format_iso_ms(now_ms);
+    match budget_period {
+        "daily" => iso.get(..10).unwrap_or("1970-01-01").to_owned(),
+        _ => iso.get(..7).unwrap_or("1970-01").to_owned(),
+    }
+}
+
+/// Atomic single-TX 3-sink `cloud_agent.event` ingestion (`RFC-015` §4.4, `InternalAdmissionInbox.tla`):
+/// - Strictly keyed by authenticated `(authenticated_node_id, session_id, controller_gen, event_seq)`
+///   (NEVER trusting body `nodeId`!).
+/// - Idempotent on duplicate key: returns `already_seen = true` so transport ACK is STILL sent.
+/// - Updates generation-ordered `(node_id, session_id)` `max_seen` watermark.
+/// - **Sink 1 (`catalog`):** applies ONLY when `(gen, seq) >= max_seen` AND `(gen, seq) >= catalog`,
+///   else marks `catalog_status = 'skipped'`.
+/// - **Sink 2 (`wake`):** resolves owning `conversation_id` / `bot_id`; skips stale Bot events
+///   (`bot_epoch < bot.bot_epoch`, or paused/disabled/missing Bot) while STILL sending ACK & usage;
+///   otherwise enqueues `wake_status = 'pending'` with deterministic
+///   `occurrence_id = "agent_ev:{node_id}:{session_id}:{controller_gen}:{event_seq}"`.
+/// - **Sink 3 (`usage`):** runs append-only `record_bot_usage_tx` keyed by
+///   `"node:{node_id}:{session_id}:{turn_uuid}"` EVEN when `catalog` or `wake` is skipped.
+pub fn ingest_cloud_agent_event_tx(
+    tx: &mut dyn MetaTx,
+    params: &IngestCloudAgentEventParams,
+    now_ms: i64,
+) -> Result<IngestCloudAgentEventOutcome> {
+    let node_id = params.authenticated_node_id.trim();
+    let session_id = params.session_id.trim();
+    if node_id.is_empty() || session_id.is_empty() {
+        bail!("cloud_agent.event requires non-empty authenticated node_id and session_id");
+    }
+    if params.controller_gen < 0 || params.event_seq < 1 {
+        bail!(
+            "invalid cloud_agent.event coordinates controller_gen={} event_seq={}",
+            params.controller_gen,
+            params.event_seq
+        );
+    }
+    assert_row_bound(
+        "cloud_agent_inbox",
+        params.payload_json.len() + params.summary.as_ref().map_or(0, String::len) + 512,
+    )?;
+
+    if let Some(existing) =
+        get_cloud_agent_inbox_row(tx, node_id, session_id, params.controller_gen, params.event_seq)?
+    {
+        let catalog_applied = existing.catalog_status == "applied";
+        return Ok(IngestCloudAgentEventOutcome {
+            already_seen: true,
+            row: existing,
+            catalog_applied,
+            wake_enqueued: false,
+            usage_recorded: false,
+        });
+    }
+
+    // Resolve authoritative owning conversation/bot from `cloud_agent_turn_bindings`:
+    // 1. Exact `(node_id, session_id, controller_gen)` lookup.
+    // 2. Latest `<= controller_gen` for `(node_id, session_id)` (so local `Take over`
+    //    `handedOff: true` events emitted at `prev + 1` still reach their owner).
+    // 3. Belt-and-suspenders recovery when `cloud_agent.res` never committed a `pending:<op_id>`
+    //    spawn binding: look up by `(node_id, pending:<op_id>)` or `(node_id, admission_id)` and
+    //    promote it to `(node_id, session_id, controller_gen)` in this same TX.
+    let exact_binding =
+        get_cloud_agent_turn_binding(tx, node_id, session_id, params.controller_gen)?;
+    let latest_binding = if exact_binding.is_none() {
+        get_latest_cloud_agent_turn_binding(tx, node_id, session_id, params.controller_gen)?
+    } else {
+        None
+    };
+    let promoted_binding = if exact_binding.is_none() && latest_binding.is_none() {
+        let mut matched: Option<CloudAgentTurnBindingRow> = None;
+        if let Some(op_id) = params
+            .op_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let pending_sid = format!("pending:{op_id}");
+            matched = get_pending_cloud_agent_turn_binding(tx, node_id, &pending_sid)?;
+        }
+        if matched.is_none()
+            && let Some(adm_id) = params
+                .admission_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            matched = get_cloud_agent_turn_binding_by_node_and_admission(tx, node_id, adm_id)?;
+        }
+        if let Some(mut pending) = matched {
+            let prev_sid = pending.session_id.clone();
+            pending.session_id = session_id.to_owned();
+            pending.controller_gen = params.controller_gen;
+            pending.updated_at = now_ms;
+            record_cloud_agent_turn_binding_tx(tx, &pending)?;
+            if prev_sid.starts_with("pending:") && prev_sid != session_id {
+                delete_pending_cloud_agent_turn_binding_tx(tx, node_id, &prev_sid)?;
+            }
+            Some(pending)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let binding = exact_binding
+        .as_ref()
+        .or(latest_binding.as_ref())
+        .or(promoted_binding.as_ref());
+
+    let resolved_conv_id = binding
+        .map(|b| b.conversation_id.clone())
+        .or_else(|| {
+            params
+                .conversation_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
+    let mut resolved_bot_id = binding.and_then(|b| b.bot_id.clone()).or_else(|| {
+        params
+            .bot_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    });
+    if resolved_bot_id.is_none()
+        && let Some(ref cid) = resolved_conv_id
+        && let Some(conv) = get_cloud_conversation(tx, cid)?
+    {
+        resolved_bot_id = conv.bot_id;
+    }
+    let resolved_bot_epoch = params
+        .bot_epoch
+        .or_else(|| binding.and_then(|b| b.bot_epoch));
+
+    // Sink 1 (`catalog`): update `(node_id, session_id)` generation-ordered watermarks.
+    let prev_wm = get_cloud_agent_session_watermark(tx, node_id, session_id)?;
+    let prev_max_seen = prev_wm
+        .as_ref()
+        .map_or((0i64, 0i64), |w| (w.max_seen_gen, w.max_seen_seq));
+    let prev_catalog = prev_wm
+        .as_ref()
+        .map_or((0i64, 0i64), |w| (w.catalog_gen, w.catalog_seq));
+    let incoming = (params.controller_gen, params.event_seq);
+    let next_max_seen = prev_max_seen.max(incoming);
+    let catalog_applied = incoming >= next_max_seen && incoming >= prev_catalog;
+    let next_catalog = if catalog_applied {
+        incoming
+    } else {
+        prev_catalog
+    };
+    let catalog_status = if catalog_applied { "applied" } else { "skipped" };
+
+    tx.execute(
+        "INSERT INTO cloud_agent_session_watermarks ( \
+            node_id, session_id, max_seen_gen, max_seen_seq, catalog_gen, catalog_seq, updated_at \
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+         ON CONFLICT(node_id, session_id) DO UPDATE SET \
+            max_seen_gen = excluded.max_seen_gen, \
+            max_seen_seq = excluded.max_seen_seq, \
+            catalog_gen = excluded.catalog_gen, \
+            catalog_seq = excluded.catalog_seq, \
+            updated_at = excluded.updated_at",
+        sql_params!(
+            node_id,
+            session_id,
+            next_max_seen.0,
+            next_max_seen.1,
+            next_catalog.0,
+            next_catalog.1,
+            now_ms,
+        ),
+    )?;
+
+    // Sink 2 (`wake`): check owning conversation & Bot epoch freshness.
+    let bot_row = match resolved_bot_id.as_deref() {
+        Some(bid) => get_bot_by_id(tx, bid)?,
+        None => None,
+    };
+    let (wake_status, occurrence_id) = match resolved_conv_id.as_deref() {
+        None => ("skipped", None),
+        Some(_) => {
+            let occ = format!(
+                "agent_ev:{node_id}:{session_id}:{}:{}",
+                params.controller_gen, params.event_seq
+            );
+            let skip_wake = if let Some(ref bid) = resolved_bot_id {
+                match bot_row.as_ref() {
+                    None => true,
+                    Some(bot) => {
+                        let _ = bid;
+                        !bot.enabled
+                            || bot.paused
+                            || resolved_bot_epoch.unwrap_or(0) < bot.bot_epoch
+                    }
+                }
+            } else {
+                false
+            };
+            if skip_wake {
+                ("skipped", Some(occ))
+            } else {
+                ("pending", Some(occ))
+            }
+        }
+    };
+
+    // Sink 3 (`usage`): append-only billing ledger runs EVEN when catalog or wake is skipped!
+    let mut usage_recorded = false;
+    if let Some(ref usage) = params.usage
+        && let Some(ref bid) = resolved_bot_id
+    {
+        let turn_uuid = usage.turn_uuid.trim();
+        if !turn_uuid.is_empty() {
+            let source_key = format!("node:{node_id}:{session_id}:{turn_uuid}");
+            let period_key = usage
+                .period_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    let period = bot_row
+                        .as_ref()
+                        .map_or("monthly", |b| b.budget_period.as_str());
+                    default_budget_period_key_for_bot(period, now_ms)
+                });
+            let inserted = record_bot_usage_tx(
+                tx,
+                &source_key,
+                bid,
+                &period_key,
+                usage.usd_micros,
+                usage.tokens,
+                usage.pricing_status,
+                &usage.price_source_version,
+                now_ms,
+            )?;
+            usage_recorded = inserted;
+        }
+    }
+
+    let row = CloudAgentInboxRow {
+        node_id: node_id.to_owned(),
+        session_id: session_id.to_owned(),
+        controller_gen: params.controller_gen,
+        event_seq: params.event_seq,
+        conversation_id: resolved_conv_id,
+        bot_id: resolved_bot_id,
+        bot_epoch: resolved_bot_epoch,
+        human_hinted: params.human_hinted,
+        handed_off: params.handed_off,
+        summary: params.summary.clone(),
+        payload_json: params.payload_json.clone(),
+        catalog_status: catalog_status.to_owned(),
+        wake_status: wake_status.to_owned(),
+        occurrence_id,
+        usage_recorded,
+        created_at: now_ms,
+        updated_at: now_ms,
+    };
+    row.insert(tx)?;
+
+    Ok(IngestCloudAgentEventOutcome {
+        already_seen: false,
+        wake_enqueued: wake_status == "pending",
+        row,
+        catalog_applied,
+        usage_recorded,
+    })
+}
+
+pub fn list_pending_cloud_agent_wakes(
+    r: &dyn MetaRead,
+    limit: usize,
+) -> Result<Vec<CloudAgentInboxRow>> {
+    r.query_map(
+        &format!(
+            "SELECT {} FROM {} \
+             WHERE wake_status IN ('pending', 'wake_in_flight') \
+             ORDER BY created_at ASC, node_id ASC, session_id ASC, controller_gen ASC, event_seq ASC \
+             LIMIT ?1",
+            CloudAgentInboxRow::COLS,
+            CloudAgentInboxRow::TABLE,
+        ),
+        sql_params!(limit.clamp(1, 128) as i64),
+        CloudAgentInboxRow::from_row,
+    )
+}
+
+pub fn mark_cloud_agent_wake_in_flight_tx(
+    tx: &mut dyn MetaTx,
+    node_id: &str,
+    session_id: &str,
+    controller_gen: i64,
+    event_seq: i64,
+    now_ms: i64,
+) -> Result<bool> {
+    Ok(tx.execute(
+        "UPDATE cloud_agent_inbox \
+         SET wake_status = 'wake_in_flight', updated_at = ?5 \
+         WHERE node_id = ?1 AND session_id = ?2 AND controller_gen = ?3 AND event_seq = ?4 \
+           AND wake_status IN ('pending', 'wake_in_flight')",
+        sql_params!(node_id, session_id, controller_gen, event_seq, now_ms),
+    )? > 0)
+}
+
+pub fn settle_cloud_agent_wake_tx(
+    tx: &mut dyn MetaTx,
+    node_id: &str,
+    session_id: &str,
+    controller_gen: i64,
+    event_seq: i64,
+    next_status: &str,
+    now_ms: i64,
+) -> Result<bool> {
+    if !matches!(
+        next_status,
+        "pending" | "delivered" | "skipped" | "dead_letter"
+    ) {
+        bail!("invalid cloud_agent_inbox wake settlement status {next_status:?}");
+    }
+    Ok(tx.execute(
+        "UPDATE cloud_agent_inbox \
+         SET wake_status = ?5, updated_at = ?6 \
+         WHERE node_id = ?1 AND session_id = ?2 AND controller_gen = ?3 AND event_seq = ?4 \
+           AND wake_status IN ('pending', 'wake_in_flight')",
+        sql_params!(
+            node_id,
+            session_id,
+            controller_gen,
+            event_seq,
+            next_status,
+            now_ms,
+        ),
+    )? > 0)
 }

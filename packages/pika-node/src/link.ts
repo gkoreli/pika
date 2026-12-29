@@ -216,6 +216,9 @@ export class Link {
 	get bufferedAmount(): number {
 		return this.#ws?.bufferedAmount ?? 0;
 	}
+	get connected(): boolean {
+		return this.#ws?.readyState === WebSocket.OPEN;
+	}
 
 	/** Forces an immediate allowlist reload + channel eviction for removed clients (called on `clients.remove` or DB mutation). */
 	syncAllowlistNow(removedFingerprint?: string): void {
@@ -432,10 +435,11 @@ export class Link {
 		return true;
 	}
 
-	async #handleWelcomeCloudState(raw: Record<string, unknown>): Promise<void> {
+	async #handleWelcomeCloudState(ws: WebSocket, raw: Record<string, unknown>): Promise<void> {
 		this.#cloudControlReady = false;
 		this.#legacyServer = false;
 		const res = await this.#daemon.handleCloudWelcome(raw);
+		if (this.#ws !== ws || ws.readyState !== WebSocket.OPEN) return;
 		if (res.legacyServer) {
 			this.#legacyServer = true;
 			this.#log("server link: 0.10.0 legacy server welcome (no tenantId/pairingGen); keeping E2E relay with zero cloud-agent sync");
@@ -451,6 +455,7 @@ export class Link {
 		const pairingGen = res.pairingGen ?? 1;
 		const snapshotRev = res.snapshotRev ?? 0;
 		const synced = await this.#syncProviders(snapshotRev, tenantId, pairingGen, true);
+		if (this.#ws !== ws || ws.readyState !== WebSocket.OPEN) return;
 		// P1-7: control-ready requires a committed provider snapshot for THIS pairingGen.
 		// A failed rev-0 sync must not silently pass; only an explicitly committed rev-0
 		// snapshot (loaded=true at the welcome rev) counts.
@@ -674,6 +679,14 @@ export class Link {
 			void this.#handleCloudAgentRequest(raw as Record<string, unknown>);
 			return;
 		}
+		if (rawType === "cloud_agent.event_ack") {
+			if (text.length > CLOUD_AGENT_MAX_FRAME_BYTES) {
+				this.#log("server link: dropped oversized cloud_agent.event_ack frame");
+				return;
+			}
+			this.#daemon.handleCloudAgentEventAck(raw as Record<string, unknown>);
+			return;
+		}
 		if (rawType === "bot_epoch_sync") {
 			this.#daemon.handleBotEpochSync(raw as Record<string, unknown>);
 			return;
@@ -699,7 +712,7 @@ export class Link {
 				});
 				// P1-1: validate tenant & pairingGen FIRST (daemon-owned), then open Relay.
 				// Opening on raw welcome leaked the previous account's catalog on re-pair/mismatch.
-				void this.#handleWelcomeCloudState(raw as Record<string, unknown>);
+				void this.#handleWelcomeCloudState(ws, raw as Record<string, unknown>);
 				return;
 			}
 			case "pong":

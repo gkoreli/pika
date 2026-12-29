@@ -8,15 +8,142 @@ import type { CloudToolHost } from "./tools.ts";
 import {
 	AGENT_CONTROL_RPC_TIMEOUT_MS,
 	AGENT_STATUS_RPC_TIMEOUT_MS,
+	type AgentExecFloor,
+	CLOUD_AGENT_MUTATING_OP_EXPIRES_MS,
+	CLOUD_AGENT_READ_OP_EXPIRES_MS,
 	type Env,
 	MAX_TOOL_OUTPUT_BYTES,
 	NODE_LIST_MAX_OUTPUT_BYTES,
 	NODE_LIST_RPC_TIMEOUT_MS,
+	type TriggerKind,
+	type TrustClass,
 	WAIT_DEFAULT_TTL_MS,
 	WAIT_MAX_TTL_MS,
 	WAIT_RPC_TIMEOUT_MS,
 	WORKTREE_CREATE_RPC_TIMEOUT_MS,
 } from "./types.ts";
+
+export interface CloudAgentTurnContext {
+	botEpoch: number;
+	triggerKind: TriggerKind;
+	targetDocId: string | null;
+	targetRoom: string | null;
+	projectId?: string | null;
+	trustClass?: TrustClass;
+	admissionId?: string | null;
+}
+
+export interface CloudAgentToolHost extends CloudToolHost {
+	getProjectId?: () => string | null;
+	getTrustClass?: () => TrustClass | null;
+	getAdmissionId?: () => string | null;
+	resolveActiveTurnContext?: () => Promise<CloudAgentTurnContext>;
+	resolveFrozenCloudOpExpiresAt?: (opKey: string, defaultExpiresAt: number, nowMs: number) => Promise<number>;
+}
+
+export class CloudAgentOpExpiredError extends Error {
+	readonly code = "op_expired" as const;
+	readonly opId: string;
+	readonly expiresAt: number;
+	readonly nowMs: number;
+
+	constructor(opId: string, expiresAt: number, nowMs: number) {
+		super(`op_expired: operation ${opId} expired at ${expiresAt} (now=${nowMs})`);
+		this.name = "CloudAgentOpExpiredError";
+		this.opId = opId;
+		this.expiresAt = expiresAt;
+		this.nowMs = nowMs;
+	}
+}
+
+const fallbackCloudOpDeadlines = new WeakMap<CloudAgentToolHost, Map<string, number>>();
+const fallbackApprovedCloudOpDeadlines = new WeakMap<Env, Map<string, number>>();
+
+function resolveFallbackDeadline(
+	store: WeakMap<object, Map<string, number>>,
+	keyObj: object,
+	opKey: string,
+	defaultExpiresAt: number,
+): number {
+	let map = store.get(keyObj);
+	if (!map) {
+		map = new Map<string, number>();
+		store.set(keyObj, map);
+	}
+	const existing = map.get(opKey);
+	if (existing !== undefined) {
+		return existing;
+	}
+	const frozen = Math.trunc(defaultExpiresAt);
+	map.set(opKey, frozen);
+	return frozen;
+}
+
+async function resolveFrozenExpiresAtForHost(
+	host: CloudAgentToolHost,
+	opKey: string,
+	defaultExpiresAt: number,
+	nowMs: number,
+): Promise<number> {
+	if (host.resolveFrozenCloudOpExpiresAt) {
+		return host.resolveFrozenCloudOpExpiresAt(opKey, defaultExpiresAt, nowMs);
+	}
+	return resolveFallbackDeadline(fallbackCloudOpDeadlines, host, opKey, defaultExpiresAt);
+}
+
+/**
+ * Normalizes `execFloor` accepting both canonical RFC-013/014/015 hyphenated values
+ * (`"read-only" | "propose-only" | "full"`) and legacy underscore aliases (`"read_only" | "propose_only"`),
+ * returning canonical hyphenated `AgentExecFloor` for `POST /__internal/cloud-agent` dispatch.
+ */
+export function normalizeExecFloor(raw: unknown): AgentExecFloor | undefined {
+	if (typeof raw !== "string") return undefined;
+	const trimmed = raw.trim();
+	if (trimmed === "read-only" || trimmed === "read_only") return "read-only";
+	if (trimmed === "propose-only" || trimmed === "propose_only") return "propose-only";
+	if (trimmed === "full") return "full";
+	return undefined;
+}
+
+function parseExecFloorArg(raw: unknown): {
+	ok: true;
+	canonical?: AgentExecFloor;
+	rawValid?: string;
+} | {
+	ok: false;
+	error: string;
+} {
+	if (raw === undefined || raw === null) {
+		return { ok: true };
+	}
+	const canonical = normalizeExecFloor(raw);
+	if (!canonical) {
+		return {
+			ok: false,
+			error: `invalid_args: unsupported execFloor "${String(raw)}" (expected "read-only", "propose-only", or "full").`,
+		};
+	}
+	return { ok: true, canonical, rawValid: typeof raw === "string" ? raw.trim() : canonical };
+}
+
+export const STRUCTURED_CLOUD_AGENT_ERROR_CODES: ReadonlySet<string> = new Set([
+	"node_unavailable",
+	"node_ambiguous",
+	"node_upgrade_required",
+	"cloud_control_disabled",
+	"upgrade_activation_pending",
+	"model_unavailable",
+	"stale_controller",
+	"stale_bot_epoch",
+	"busy",
+	"op_expired",
+	"op_digest_mismatch",
+	"bot_paused",
+	"control_not_ready",
+	"fenced",
+	"conversation_sealed",
+	"conversation_released",
+]);
 
 export const CLOUD_NODE_TOOL_NAMES = [
 	"node_list",
@@ -75,32 +202,83 @@ function fitsNodeListBudget(serialized: string, maxBytes: number): boolean {
 	return utf8ByteLength(serialized) <= maxBytes && measureToolResultJsonBytes(serialized) <= maxBytes;
 }
 
+function isNodeOffMode(record: Record<string, unknown>): boolean {
+	if (record.mode === "off" || record.cloudControlMode === "off") return true;
+	const cc = record.cloudControl;
+	if (cc && typeof cc === "object" && !Array.isArray(cc)) {
+		return (cc as Record<string, unknown>).mode === "off";
+	}
+	return false;
+}
+
+function stripOffModeCheckouts(clean: Record<string, unknown>): Record<string, unknown> {
+	const out: Record<string, unknown> = { ...clean };
+	if (isNodeOffMode(out)) {
+		if ("checkouts" in out) {
+			out.checkouts = [];
+		}
+	}
+
+	const offNodeIds = new Set<string>();
+	if (Array.isArray(out.nodes)) {
+		out.nodes = out.nodes.map((entry) => {
+			if (!entry || typeof entry !== "object" || Array.isArray(entry)) return entry;
+			const nodeObj = entry as Record<string, unknown>;
+			if (!isNodeOffMode(nodeObj)) return entry;
+			if (typeof nodeObj.id === "string" && nodeObj.id) offNodeIds.add(nodeObj.id);
+			if (typeof nodeObj.nodeId === "string" && nodeObj.nodeId) offNodeIds.add(nodeObj.nodeId);
+			if (!("checkouts" in nodeObj)) return entry;
+			const { checkouts: _omit, ...rest } = nodeObj;
+			return rest;
+		});
+	}
+
+	if (offNodeIds.size > 0 && Array.isArray(out.checkouts)) {
+		out.checkouts = out.checkouts.filter((ck) => {
+			if (!ck || typeof ck !== "object" || Array.isArray(ck)) return true;
+			const nid = (ck as Record<string, unknown>).nodeId;
+			return typeof nid !== "string" || !offNodeIds.has(nid);
+		});
+	}
+
+	return out;
+}
+
 /**
  * Formats a `node_list` payload strictly within `<= 256 KiB` final UTF-8 bytes (including tool-result JSON
- * framing!), trimming `nodes` or `checkouts` cleanly and stamping `truncated: true` when trimmed (RFC-015 §5).
+ * framing!), omitting checkouts for `mode: "off"` nodes and trimming `checkouts` / `nodes` cleanly while
+ * stamping `truncated: true` when trimmed (RFC-015 §5).
  */
 export function formatNodeListBounded(
 	raw: Record<string, unknown>,
 	maxBytes = NODE_LIST_MAX_OUTPUT_BYTES,
 ): { text: string; truncated: boolean } {
-	const clean = sanitizeWellFormed(raw);
+	const clean = stripOffModeCheckouts(sanitizeWellFormed(raw));
 	const baseText = JSON.stringify(clean);
 	if (fitsNodeListBudget(baseText, maxBytes)) {
 		return { text: baseText, truncated: Boolean(clean.truncated) };
 	}
 
-	// Trim array field (`nodes` or `checkouts`) via binary search while setting `truncated: true`
-	for (const arrayField of ["nodes", "checkouts"] as const) {
-		const list = clean[arrayField];
+	// Trim `checkouts` first so online nodes stay intact, then fall back to trimming `nodes` (clearing
+	// top-level `checkouts` if both arrays are huge) via binary search while setting `truncated: true`.
+	const trimPlans: Array<{ field: "checkouts" | "nodes"; clearCheckouts: boolean }> = [
+		{ field: "checkouts", clearCheckouts: false },
+		{ field: "nodes", clearCheckouts: false },
+		{ field: "nodes", clearCheckouts: true },
+	];
+	for (const plan of trimPlans) {
+		const list = clean[plan.field];
 		if (!Array.isArray(list)) continue;
+		if (plan.clearCheckouts && !Array.isArray(clean.checkouts)) continue;
+		const base: Record<string, unknown> = plan.clearCheckouts ? { ...clean, checkouts: [] } : clean;
 		let lo = 0;
 		let hi = list.length;
 		let bestText: string | null = null;
 		while (lo <= hi) {
 			const mid = Math.floor((lo + hi) / 2);
 			const candidate = {
-				...clean,
-				[arrayField]: list.slice(0, mid),
+				...base,
+				[plan.field]: list.slice(0, mid),
 				truncated: true,
 			};
 			const s = JSON.stringify(candidate);
@@ -135,6 +313,59 @@ export interface CloudAgentRpcResult {
 	body: Record<string, unknown> | null;
 	rawText: string;
 	errorCode?: string;
+	errorMessage?: string;
+}
+
+function extractErrorFromBody(body: Record<string, unknown> | null): {
+	errorCode?: string;
+	errorMessage?: string;
+} {
+	if (!body) return {};
+	if (typeof body.error === "string" && body.error.trim()) {
+		return {
+			errorCode: body.error.trim(),
+			errorMessage: typeof body.message === "string" && body.message.trim() ? body.message.trim() : undefined,
+		};
+	}
+	if (body.error && typeof body.error === "object" && !Array.isArray(body.error)) {
+		const errObj = body.error as Record<string, unknown>;
+		const code = typeof errObj.code === "string" && errObj.code.trim() ? errObj.code.trim() : undefined;
+		const msg =
+			typeof errObj.message === "string" && errObj.message.trim()
+				? errObj.message.trim()
+				: typeof body.message === "string" && body.message.trim()
+					? body.message.trim()
+					: undefined;
+		return { errorCode: code, errorMessage: msg };
+	}
+	if (typeof body.code === "string" && body.code.trim()) {
+		return {
+			errorCode: body.code.trim(),
+			errorMessage: typeof body.message === "string" && body.message.trim() ? body.message.trim() : undefined,
+		};
+	}
+	return {};
+}
+
+function isCloudAgentRpcError(res: CloudAgentRpcResult): boolean {
+	if (!res.ok) return true;
+	if (res.body?.ok === false) return true;
+	if (res.errorCode !== undefined && res.body?.ok !== true) return true;
+	return false;
+}
+
+function unwrapCloudAgentResultBody(body: Record<string, unknown> | null): Record<string, unknown> {
+	if (!body) return { ok: true };
+	const clean = sanitizeWellFormed(body);
+	const inner = clean.result;
+	if (inner && typeof inner === "object" && !Array.isArray(inner)) {
+		const { result: _drop, ...outerRest } = clean;
+		return {
+			...outerRest,
+			...(inner as Record<string, unknown>),
+		};
+	}
+	return clean;
 }
 
 /**
@@ -182,18 +413,14 @@ export async function executeCloudAgentRpc(opts: {
 				// non-JSON
 			}
 		}
-		const errorCode =
-			typeof body?.error === "string"
-				? body.error
-				: typeof body?.code === "string"
-					? body.code
-					: undefined;
+		const { errorCode, errorMessage } = extractErrorFromBody(body);
 		return {
 			ok: resp.ok,
 			status: resp.status,
 			body,
 			rawText,
 			errorCode,
+			errorMessage,
 		};
 	} finally {
 		timed.dispose();
@@ -245,18 +472,14 @@ export async function executeWaitRpc(opts: {
 				// non-JSON
 			}
 		}
-		const errorCode =
-			typeof body?.error === "string"
-				? body.error
-				: typeof body?.code === "string"
-					? body.code
-					: undefined;
+		const { errorCode, errorMessage } = extractErrorFromBody(body);
 		return {
 			ok: resp.ok,
 			status: resp.status,
 			body,
 			rawText,
 			errorCode,
+			errorMessage,
 		};
 	} finally {
 		timed.dispose();
@@ -389,18 +612,97 @@ async function enforceCloudToolGate(opts: {
 	return { kind: "allow" };
 }
 
-function formatRpcError(toolName: string, res: CloudAgentRpcResult): { isError: true; output: Array<{ type: "text"; text: string }> } {
-	if (res.errorCode === "node_unavailable" || res.errorCode === "node_ambiguous") {
-		const msg = typeof res.body?.message === "string" ? res.body.message : res.errorCode;
-		return failed(`${res.errorCode}: ${msg}`);
+export function formatRpcError(
+	toolName: string,
+	res: CloudAgentRpcResult,
+): { isError: true; output: Array<{ type: "text"; text: string }> } {
+	const extracted = extractErrorFromBody(res.body);
+	const errorCode = res.errorCode ?? extracted.errorCode;
+	const errorMessage = res.errorMessage ?? extracted.errorMessage;
+	if (errorCode && STRUCTURED_CLOUD_AGENT_ERROR_CODES.has(errorCode)) {
+		return failed(`${errorCode}: ${errorMessage ?? errorCode}`);
 	}
-	const detail = res.errorCode
-		? `${res.errorCode}${typeof res.body?.message === "string" ? `: ${res.body.message}` : ""}`
+	const detail = errorCode
+		? `${errorCode}${errorMessage ? `: ${errorMessage}` : ""}`
 		: `HTTP ${res.status}: ${res.rawText.slice(0, 1024)}`;
 	return failed(`${toolName} failed: ${detail}`);
 }
 
-export function createCloudAgentTools(host: CloudToolHost, park: Park): ToolRegistration<any, any, any>[] {
+type CloudAgentDispatchOp =
+	| "node.capabilities"
+	| "worktree.create"
+	| "agent.spawn"
+	| "agent.send"
+	| "agent.status"
+	| "agent.stop";
+
+function isMutatingCloudAgentOp(op: CloudAgentDispatchOp): boolean {
+	return op === "worktree.create" || op === "agent.spawn" || op === "agent.send" || op === "agent.stop";
+}
+
+async function buildCloudAgentEnvelope(opts: {
+	host: CloudAgentToolHost;
+	op: CloudAgentDispatchOp;
+	api: { taskId: unknown; conversationId: unknown; snapshot?: (...a: any[]) => Promise<any> };
+	context: unknown;
+	params: Record<string, unknown>;
+}): Promise<{ nowMs: number; payload: Record<string, unknown> }> {
+	const nowMs = Math.trunc(opts.host.now());
+	const taskId = String(opts.api.taskId);
+	const runEpoch = await resolveRunEpoch(opts.api, opts.context);
+	const opId = await computeCloudAgentOpId(opts.host, opts.op, runEpoch, taskId, opts.params);
+
+	const mutating = isMutatingCloudAgentOp(opts.op);
+	const defaultExpiresAt =
+		nowMs + (mutating ? CLOUD_AGENT_MUTATING_OP_EXPIRES_MS : CLOUD_AGENT_READ_OP_EXPIRES_MS);
+	const expiresAt = mutating
+		? await resolveFrozenExpiresAtForHost(opts.host, opId, defaultExpiresAt, nowMs)
+		: defaultExpiresAt;
+	if (mutating && nowMs >= expiresAt) {
+		throw new CloudAgentOpExpiredError(opId, expiresAt, nowMs);
+	}
+
+	const resolvedCtx = opts.host.resolveActiveTurnContext ? await opts.host.resolveActiveTurnContext() : null;
+	const botId = opts.host.getBotId?.() ?? null;
+	const botEpoch =
+		botId !== null ? (resolvedCtx ? resolvedCtx.botEpoch : (opts.host.getBotEpoch?.() ?? null)) : null;
+	const trustClass: TrustClass = resolvedCtx?.trustClass ?? opts.host.getTrustClass?.() ?? "owner_trusted";
+	const defaultTrigger: TriggerKind = trustClass === "untrusted_external" ? "external_webhook" : "owner_chat";
+	const triggerKind: TriggerKind = resolvedCtx?.triggerKind ?? opts.host.getTriggerKind?.() ?? defaultTrigger;
+	const projectId =
+		resolvedCtx?.projectId !== undefined ? resolvedCtx.projectId : (opts.host.getProjectId?.() ?? null);
+	const targetDocId = resolvedCtx !== null ? resolvedCtx.targetDocId : (opts.host.getTargetDocId?.() ?? null);
+	const targetRoom = resolvedCtx !== null ? resolvedCtx.targetRoom : (opts.host.getTargetRoom?.() ?? null);
+	const hostAdmissionId = opts.host.getAdmissionId?.();
+	const rawAdmissionId =
+		(typeof resolvedCtx?.admissionId === "string" && resolvedCtx.admissionId.trim()) ||
+		(typeof hostAdmissionId === "string" && hostAdmissionId.trim()) ||
+		"";
+	const admissionId = rawAdmissionId || `adm_${opts.host.conversationId}_${taskId}`;
+
+	return {
+		nowMs,
+		payload: {
+			op: opts.op,
+			opId,
+			runEpoch,
+			taskId,
+			expiresAt,
+			conversationId: opts.host.conversationId,
+			botId,
+			botEpoch,
+			admissionId,
+			triggerKind,
+			projectId,
+			trustClass,
+			targetDocId,
+			targetRoom,
+			params: opts.params,
+		},
+	};
+}
+
+export function createCloudAgentTools(host: CloudAgentToolHost, park: Park): ToolRegistration<any, any, any>[] {
 	const nodeListTool = defineTool({
 		name: "node_list",
 		description:
@@ -442,29 +744,28 @@ export function createCloudAgentTools(host: CloudToolHost, park: Park): ToolRegi
 			}
 
 			try {
+				const { nowMs, payload } = await buildCloudAgentEnvelope({
+					host,
+					op: "node.capabilities",
+					api,
+					context,
+					params: normalizedArgs,
+				});
 				const res = await executeCloudAgentRpc({
 					env: host.env,
 					uid: host.uid,
 					conversationId: host.conversationId,
-					nowMs: host.now(),
+					nowMs,
 					timeoutMs: NODE_LIST_RPC_TIMEOUT_MS,
-					payload: {
-						op: "node.capabilities",
-						conversationId: host.conversationId,
-						botId: host.getBotId?.() ?? null,
-						botEpoch: host.getBotEpoch?.() ?? null,
-						params: normalizedArgs,
-					},
+					payload,
 					signal: context.abortSignal,
 				});
-				if (!res.ok) return formatRpcError("node_list", res);
-				const payload = res.body ?? { nodes: [], truncated: false };
-				if (payload.error === "node_unavailable" || payload.error === "node_ambiguous") {
-					return formatRpcError("node_list", { ...res, errorCode: String(payload.error) });
-				}
-				const formatted = formatNodeListBounded(payload, NODE_LIST_MAX_OUTPUT_BYTES);
+				if (isCloudAgentRpcError(res)) return formatRpcError("node_list", res);
+				const unwrapped = unwrapCloudAgentResultBody(res.body ?? { nodes: [], truncated: false });
+				const formatted = formatNodeListBounded(unwrapped, NODE_LIST_MAX_OUTPUT_BYTES);
 				return { output: [{ type: "text", text: formatted.text }] };
 			} catch (err) {
+				if (err instanceof CloudAgentOpExpiredError) return failed(err.message);
 				if (context.abortSignal?.aborted) throw err;
 				const msg = err instanceof Error ? err.message : String(err);
 				return failed(`node_unavailable: ${msg}`);
@@ -718,30 +1019,27 @@ export function createCloudAgentTools(host: CloudToolHost, park: Park): ToolRegi
 				return park(host, api);
 			}
 
-			const runEpoch = await resolveRunEpoch(api, context);
-			const opId = await computeCloudAgentOpId(host, "worktree.create", runEpoch, String(api.taskId), normalizedArgs);
 			try {
+				const { nowMs, payload } = await buildCloudAgentEnvelope({
+					host,
+					op: "worktree.create",
+					api,
+					context,
+					params: normalizedArgs,
+				});
 				const res = await executeCloudAgentRpc({
 					env: host.env,
 					uid: host.uid,
 					conversationId: host.conversationId,
-					nowMs: host.now(),
+					nowMs,
 					timeoutMs: WORKTREE_CREATE_RPC_TIMEOUT_MS,
-					payload: {
-						op: "worktree.create",
-						opId,
-						runEpoch,
-						taskId: String(api.taskId),
-						conversationId: host.conversationId,
-						botId: host.getBotId?.() ?? null,
-						botEpoch: host.getBotEpoch?.() ?? null,
-						params: normalizedArgs,
-					},
+					payload,
 					signal: context.abortSignal,
 				});
-				if (!res.ok) return formatRpcError("worktree_create", res);
-				return okText(JSON.stringify(res.body ?? { ok: true }));
+				if (isCloudAgentRpcError(res)) return formatRpcError("worktree_create", res);
+				return okText(JSON.stringify(unwrapCloudAgentResultBody(res.body)));
 			} catch (err) {
+				if (err instanceof CloudAgentOpExpiredError) return failed(err.message);
 				if (context.abortSignal?.aborted) throw err;
 				return failed(`worktree_create failed: ${err instanceof Error ? err.message : String(err)}`);
 			}
@@ -765,8 +1063,9 @@ export function createCloudAgentTools(host: CloudToolHost, park: Park): ToolRegi
 				snapshotRev: { type: "number", description: "Optional frozen provider catalog snapshotRev." },
 				execFloor: {
 					type: "string",
-					enum: ["read_only", "propose_only", "full"],
-					description: "Optional execution floor requested for the spawned local Agent.",
+					enum: ["read-only", "propose-only", "full", "read_only", "propose_only"],
+					description:
+						"Optional execution floor requested for the spawned local Agent ('read-only' | 'propose-only' | 'full').",
 				},
 				maxTurns: { type: "number", description: "Optional max turns per dispatch." },
 			},
@@ -782,6 +1081,11 @@ export function createCloudAgentTools(host: CloudToolHost, park: Park): ToolRegi
 			if (!nodeId || !prompt.trim()) {
 				return failed("invalid_args: nodeId and non-empty prompt are required.");
 			}
+			const parsedFloor = parseExecFloorArg(args.execFloor);
+			if (!parsedFloor.ok) return failed(parsedFloor.error);
+			const execFloor = parsedFloor.canonical;
+			const policyExecFloor = parsedFloor.rawValid;
+
 			const modelDefaults = host.getModelConfig?.() ?? { provider: null, model: null, snapshotRev: undefined };
 			const provider =
 				typeof args.provider === "string" && args.provider.trim() ? args.provider.trim() : modelDefaults.provider ?? undefined;
@@ -791,11 +1095,6 @@ export function createCloudAgentTools(host: CloudToolHost, park: Park): ToolRegi
 				typeof args.snapshotRev === "number" && Number.isSafeInteger(args.snapshotRev) && args.snapshotRev >= 0
 					? args.snapshotRev
 					: modelDefaults.snapshotRev;
-
-			const execFloor =
-				args.execFloor === "read_only" || args.execFloor === "propose_only" || args.execFloor === "full"
-					? args.execFloor
-					: undefined;
 
 			const normalizedArgs: Record<string, unknown> = {
 				nodeId,
@@ -827,7 +1126,7 @@ export function createCloudAgentTools(host: CloudToolHost, park: Park): ToolRegi
 					provider: provider ?? null,
 					model: model ?? null,
 					snapshotRev: snapshotRev ?? null,
-					argsHint: { execFloor: execFloor ?? "read_only" },
+					argsHint: { execFloor: policyExecFloor ?? "read_only" },
 				},
 				targetSummary: `Spawn agent on node ${nodeId} (${provider ?? "default"}/${model ?? "default"})`,
 				requireExternalLatch: true,
@@ -842,30 +1141,27 @@ export function createCloudAgentTools(host: CloudToolHost, park: Park): ToolRegi
 				return park(host, api);
 			}
 
-			const runEpoch = await resolveRunEpoch(api, context);
-			const opId = await computeCloudAgentOpId(host, "agent.spawn", runEpoch, String(api.taskId), normalizedArgs);
 			try {
+				const { nowMs, payload } = await buildCloudAgentEnvelope({
+					host,
+					op: "agent.spawn",
+					api,
+					context,
+					params: normalizedArgs,
+				});
 				const res = await executeCloudAgentRpc({
 					env: host.env,
 					uid: host.uid,
 					conversationId: host.conversationId,
-					nowMs: host.now(),
+					nowMs,
 					timeoutMs: AGENT_CONTROL_RPC_TIMEOUT_MS,
-					payload: {
-						op: "agent.spawn",
-						opId,
-						runEpoch,
-						taskId: String(api.taskId),
-						conversationId: host.conversationId,
-						botId: host.getBotId?.() ?? null,
-						botEpoch: host.getBotEpoch?.() ?? null,
-						params: normalizedArgs,
-					},
+					payload,
 					signal: context.abortSignal,
 				});
-				if (!res.ok) return formatRpcError("agent_spawn", res);
-				return okText(JSON.stringify(res.body ?? { ok: true }));
+				if (isCloudAgentRpcError(res)) return formatRpcError("agent_spawn", res);
+				return okText(JSON.stringify(unwrapCloudAgentResultBody(res.body)));
 			} catch (err) {
+				if (err instanceof CloudAgentOpExpiredError) return failed(err.message);
 				if (context.abortSignal?.aborted) throw err;
 				return failed(`agent_spawn failed: ${err instanceof Error ? err.message : String(err)}`);
 			}
@@ -886,8 +1182,8 @@ export function createCloudAgentTools(host: CloudToolHost, park: Park): ToolRegi
 				prompt: { type: "string", description: "Data-only follow-up prompt." },
 				execFloor: {
 					type: "string",
-					enum: ["read_only", "propose_only", "full"],
-					description: "Optional execution floor hint for policy evaluation.",
+					enum: ["read-only", "propose-only", "full", "read_only", "propose_only"],
+					description: "Optional execution floor hint for policy evaluation ('read-only' | 'propose-only' | 'full').",
 				},
 			},
 			required: ["nodeId", "agentId", "controllerGeneration", "prompt"],
@@ -907,10 +1203,10 @@ export function createCloudAgentTools(host: CloudToolHost, park: Park): ToolRegi
 			if (!nodeId || !agentId || !prompt.trim() || controllerGeneration < 1) {
 				return failed("invalid_args: nodeId, agentId, controllerGeneration >= 1, and non-empty prompt are required.");
 			}
-			const execFloor =
-				args.execFloor === "read_only" || args.execFloor === "propose_only" || args.execFloor === "full"
-					? args.execFloor
-					: undefined;
+			const parsedFloor = parseExecFloorArg(args.execFloor);
+			if (!parsedFloor.ok) return failed(parsedFloor.error);
+			const execFloor = parsedFloor.canonical;
+			const policyExecFloor = parsedFloor.rawValid;
 			const normalizedArgs: Record<string, unknown> = {
 				nodeId,
 				agentId,
@@ -930,7 +1226,7 @@ export function createCloudAgentTools(host: CloudToolHost, park: Park): ToolRegi
 					nodeId,
 					agentId,
 					controllerGeneration,
-					...(execFloor ? { argsHint: { execFloor } } : {}),
+					...(policyExecFloor ? { argsHint: { execFloor: policyExecFloor } } : {}),
 				},
 				targetSummary: `Send follow-up to agent ${agentId} on node ${nodeId}`,
 				requireExternalLatch: true,
@@ -945,30 +1241,27 @@ export function createCloudAgentTools(host: CloudToolHost, park: Park): ToolRegi
 				return park(host, api);
 			}
 
-			const runEpoch = await resolveRunEpoch(api, context);
-			const opId = await computeCloudAgentOpId(host, "agent.send", runEpoch, String(api.taskId), normalizedArgs);
 			try {
+				const { nowMs, payload } = await buildCloudAgentEnvelope({
+					host,
+					op: "agent.send",
+					api,
+					context,
+					params: normalizedArgs,
+				});
 				const res = await executeCloudAgentRpc({
 					env: host.env,
 					uid: host.uid,
 					conversationId: host.conversationId,
-					nowMs: host.now(),
+					nowMs,
 					timeoutMs: AGENT_CONTROL_RPC_TIMEOUT_MS,
-					payload: {
-						op: "agent.send",
-						opId,
-						runEpoch,
-						taskId: String(api.taskId),
-						conversationId: host.conversationId,
-						botId: host.getBotId?.() ?? null,
-						botEpoch: host.getBotEpoch?.() ?? null,
-						params: normalizedArgs,
-					},
+					payload,
 					signal: context.abortSignal,
 				});
-				if (!res.ok) return formatRpcError("agent_send", res);
-				return okText(JSON.stringify(res.body ?? { ok: true }));
+				if (isCloudAgentRpcError(res)) return formatRpcError("agent_send", res);
+				return okText(JSON.stringify(unwrapCloudAgentResultBody(res.body)));
 			} catch (err) {
+				if (err instanceof CloudAgentOpExpiredError) return failed(err.message);
 				if (context.abortSignal?.aborted) throw err;
 				return failed(`agent_send failed: ${err instanceof Error ? err.message : String(err)}`);
 			}
@@ -984,6 +1277,7 @@ export function createCloudAgentTools(host: CloudToolHost, park: Park): ToolRegi
 				nodeId: { type: "string", description: "Target node ID." },
 				agentId: { type: "string", description: "Target Agent ID." },
 				sessionId: { type: "string", description: "Optional Agent session ID." },
+				controllerGeneration: { type: "number", description: "Optional expected controllerGeneration fence." },
 			},
 			required: ["nodeId", "agentId"],
 			additionalProperties: false,
@@ -995,10 +1289,22 @@ export function createCloudAgentTools(host: CloudToolHost, park: Park): ToolRegi
 			const nodeId = typeof args.nodeId === "string" ? args.nodeId.trim() : "";
 			const agentId = typeof args.agentId === "string" ? args.agentId.trim() : "";
 			if (!nodeId || !agentId) return failed("invalid_args: nodeId and agentId are required.");
+			let controllerGeneration: number | undefined;
+			if (args.controllerGeneration !== undefined && args.controllerGeneration !== null) {
+				if (
+					typeof args.controllerGeneration !== "number" ||
+					!Number.isSafeInteger(args.controllerGeneration) ||
+					args.controllerGeneration < 1
+				) {
+					return failed("invalid_args: controllerGeneration must be a positive integer.");
+				}
+				controllerGeneration = args.controllerGeneration;
+			}
 			const normalizedArgs: Record<string, unknown> = {
 				nodeId,
 				agentId,
 				...(typeof args.sessionId === "string" && args.sessionId.trim() ? { sessionId: args.sessionId.trim() } : {}),
+				...(controllerGeneration !== undefined ? { controllerGeneration } : {}),
 			};
 
 			const gate = await enforceCloudToolGate({
@@ -1020,24 +1326,26 @@ export function createCloudAgentTools(host: CloudToolHost, park: Park): ToolRegi
 			}
 
 			try {
+				const { nowMs, payload } = await buildCloudAgentEnvelope({
+					host,
+					op: "agent.status",
+					api,
+					context,
+					params: normalizedArgs,
+				});
 				const res = await executeCloudAgentRpc({
 					env: host.env,
 					uid: host.uid,
 					conversationId: host.conversationId,
-					nowMs: host.now(),
+					nowMs,
 					timeoutMs: AGENT_STATUS_RPC_TIMEOUT_MS,
-					payload: {
-						op: "agent.status",
-						conversationId: host.conversationId,
-						botId: host.getBotId?.() ?? null,
-						botEpoch: host.getBotEpoch?.() ?? null,
-						params: normalizedArgs,
-					},
+					payload,
 					signal: context.abortSignal,
 				});
-				if (!res.ok) return formatRpcError("agent_status", res);
-				return okText(JSON.stringify(res.body ?? { ok: true }));
+				if (isCloudAgentRpcError(res)) return formatRpcError("agent_status", res);
+				return okText(JSON.stringify(unwrapCloudAgentResultBody(res.body)));
 			} catch (err) {
+				if (err instanceof CloudAgentOpExpiredError) return failed(err.message);
 				if (context.abortSignal?.aborted) throw err;
 				return failed(`agent_status failed: ${err instanceof Error ? err.message : String(err)}`);
 			}
@@ -1101,30 +1409,27 @@ export function createCloudAgentTools(host: CloudToolHost, park: Park): ToolRegi
 				return park(host, api);
 			}
 
-			const runEpoch = await resolveRunEpoch(api, context);
-			const opId = await computeCloudAgentOpId(host, "agent.stop", runEpoch, String(api.taskId), normalizedArgs);
 			try {
+				const { nowMs, payload } = await buildCloudAgentEnvelope({
+					host,
+					op: "agent.stop",
+					api,
+					context,
+					params: normalizedArgs,
+				});
 				const res = await executeCloudAgentRpc({
 					env: host.env,
 					uid: host.uid,
 					conversationId: host.conversationId,
-					nowMs: host.now(),
+					nowMs,
 					timeoutMs: AGENT_CONTROL_RPC_TIMEOUT_MS,
-					payload: {
-						op: "agent.stop",
-						opId,
-						runEpoch,
-						taskId: String(api.taskId),
-						conversationId: host.conversationId,
-						botId: host.getBotId?.() ?? null,
-						botEpoch: host.getBotEpoch?.() ?? null,
-						params: normalizedArgs,
-					},
+					payload,
 					signal: context.abortSignal,
 				});
-				if (!res.ok) return formatRpcError("agent_stop", res);
-				return okText(JSON.stringify(res.body ?? { ok: true }));
+				if (isCloudAgentRpcError(res)) return formatRpcError("agent_stop", res);
+				return okText(JSON.stringify(unwrapCloudAgentResultBody(res.body)));
 			} catch (err) {
+				if (err instanceof CloudAgentOpExpiredError) return failed(err.message);
 				if (context.abortSignal?.aborted) throw err;
 				return failed(`agent_stop failed: ${err instanceof Error ? err.message : String(err)}`);
 			}
@@ -1141,4 +1446,78 @@ export function createCloudAgentTools(host: CloudToolHost, park: Park): ToolRegi
 		agentStatusTool,
 		agentStopTool,
 	];
+}
+
+const APPROVED_CLOUD_AGENT_OP_MAP: Record<string, { op: CloudAgentDispatchOp; timeoutMs: number }> = {
+	node_list: { op: "node.capabilities", timeoutMs: NODE_LIST_RPC_TIMEOUT_MS },
+	worktree_create: { op: "worktree.create", timeoutMs: WORKTREE_CREATE_RPC_TIMEOUT_MS },
+	agent_spawn: { op: "agent.spawn", timeoutMs: AGENT_CONTROL_RPC_TIMEOUT_MS },
+	agent_send: { op: "agent.send", timeoutMs: AGENT_CONTROL_RPC_TIMEOUT_MS },
+	agent_status: { op: "agent.status", timeoutMs: AGENT_STATUS_RPC_TIMEOUT_MS },
+	agent_stop: { op: "agent.stop", timeoutMs: AGENT_CONTROL_RPC_TIMEOUT_MS },
+};
+
+export function isCloudAgentApprovalTool(toolName: string): boolean {
+	return toolName in APPROVED_CLOUD_AGENT_OP_MAP;
+}
+
+/**
+ * Executes an already-approved frozen Cloud-to-Node tool call against `PIKA_EDGE`, freezing
+ * mutating operation `expiresAt` under `approval:${approvalId}` so cold-reload retries preserve
+ * identical `expiresAt` / `opId` and fail closed with `CloudAgentOpExpiredError` once expired.
+ */
+export async function executeApprovedCloudAgentTool(opts: {
+	env: Env;
+	uid: string;
+	conversationId: string;
+	approvalId: string;
+	intentKey: string;
+	toolName: string;
+	args: Record<string, unknown>;
+	nowMs: number;
+	botId?: string | null;
+	botEpoch?: number | null;
+	resolveFrozenCloudOpExpiresAt?: (opKey: string, defaultExpiresAt: number, nowMs: number) => Promise<number>;
+}): Promise<{ externalReceipt: boolean; result: unknown }> {
+	const spec = APPROVED_CLOUD_AGENT_OP_MAP[opts.toolName];
+	if (!spec) {
+		throw new Error(`unknown_cloud_agent_tool:${opts.toolName}`);
+	}
+	const nowMs = Math.trunc(opts.nowMs);
+	const opId = `op_${opts.intentKey.slice(0, 48)}`;
+	const mutating = isMutatingCloudAgentOp(spec.op);
+	const defaultExpiresAt =
+		nowMs + (mutating ? CLOUD_AGENT_MUTATING_OP_EXPIRES_MS : CLOUD_AGENT_READ_OP_EXPIRES_MS);
+	const opKey = `approval:${opts.approvalId}`;
+	const expiresAt = mutating
+		? opts.resolveFrozenCloudOpExpiresAt
+			? await opts.resolveFrozenCloudOpExpiresAt(opKey, defaultExpiresAt, nowMs)
+			: resolveFallbackDeadline(fallbackApprovedCloudOpDeadlines, opts.env, opKey, defaultExpiresAt)
+		: defaultExpiresAt;
+
+	if (mutating && nowMs >= expiresAt) {
+		throw new CloudAgentOpExpiredError(opId, expiresAt, nowMs);
+	}
+
+	const res = await executeCloudAgentRpc({
+		env: opts.env,
+		uid: opts.uid,
+		conversationId: opts.conversationId,
+		nowMs,
+		timeoutMs: spec.timeoutMs,
+		payload: {
+			op: spec.op,
+			opId,
+			approvalId: opts.approvalId,
+			expiresAt,
+			conversationId: opts.conversationId,
+			botId: opts.botId ?? null,
+			botEpoch: opts.botEpoch ?? null,
+			params: opts.args,
+		},
+	});
+	if (res.status >= 500 || res.status === 0) {
+		return { externalReceipt: false, result: { status: res.status, error: res.errorCode ?? "rpc_error" } };
+	}
+	return { externalReceipt: true, result: res.body ?? { ok: res.ok, text: res.rawText } };
 }

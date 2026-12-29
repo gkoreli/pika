@@ -3977,4 +3977,179 @@ describe("RFC-016 Phase A & RFC-015 §5: ApprovalToolPark, InternalAdmissionInbo
 		expect(await admitAfter.json()).toMatchObject({ ok: true, admitted: true });
 		await waitForStatus(uid, convPersist, "idle");
 	});
+
+	it("P1-1: first-turn owner_doc_batch narrows unfiltered 22-tool Proposer set to fit 4,096-token budget (Stage 1 & Stage 2) while oversized 8 KiB SOUL.md still fails 400 prompt_budget_exceeded", async () => {
+		const uid = "alice";
+		const fakeDocs = {
+			fetch: async () => Response.json({ items: [] }),
+		} as unknown as Fetcher;
+
+		// All 22 default Proposer × OwnerDocBatch tools registered in pika-conv (9 DOCUMENT_TOOLS + 13 non-doc tools = ~17,007 B > 12,288 B!)
+		const DEFAULT_PROPOSER_22_TOOL_EFFECTS: Record<string, PolicyEffect> = {
+			document_list: "allow",
+			document_create: "allow",
+			document_read: "allow",
+			document_picture: "allow",
+			document_output: "allow",
+			document_comments: "allow",
+			document_reply: "allow",
+			document_edit: "allow",
+			document_script: "allow",
+			memory_read: "allow",
+			memory_save: "allow",
+			mcp__magpie_web_search__web_search: "allow",
+			cloud_mcp_list_tools: "allow",
+			cloud_mcp_call: "ask",
+			node_list: "allow",
+			wait_create: "allow",
+			wait_cancel: "allow",
+			worktree_create: "allow",
+			agent_spawn: "allow",
+			agent_send: "allow",
+			agent_status: "allow",
+			agent_stop: "allow",
+		};
+
+		const seenToolNamesByRun: string[][] = [];
+		const seenUserPrompts: string[] = [];
+		setTestProviderStreamFactory((model, ctx) => {
+			const sysMsgs = ctx.messages.filter((m) => m.role === "system");
+			const addedTools = sysMsgs.flatMap((m) => (m.role === "system" ? (m.toolsAdded ?? []) : []));
+			seenToolNamesByRun.push(addedTools.map((t) => t.name).sort());
+			const firstUser = ctx.messages.find((m) => m.role === "user");
+			if (firstUser?.role === "user") {
+				const text =
+					typeof firstUser.content === "string"
+						? firstUser.content
+						: firstUser.content
+								.filter((b) => b.type === "text")
+								.map((b) => (b.type === "text" ? b.text : ""))
+								.join("\n");
+				seenUserPrompts.push(text);
+			}
+			const s = createAssistantMessageEventStream();
+			queueMicrotask(() => {
+				const msg = makeAssistant(model, [{ type: "text", text: "Reviewed document batch." }]);
+				s.push({ type: "done", reason: "stop", message: msg });
+				s.end(msg);
+			});
+			return s;
+		});
+
+		// Case 1 (Stage 1 narrowing): all 22 Proposer tools + compact SOUL.md + pinnedMemory -> narrows to 9 doc + 2 memory tools
+		const convStage1 = "cc_p1_doc_stg1";
+		await initConv(uid, convStage1, {
+			ownerKind: "bot_persistent",
+			botId: "bot_proposer_1",
+			botEpoch: 1,
+			soulMd: "You are a careful technical editor reviewing document comments.",
+			toolEffects: DEFAULT_PROPOSER_22_TOOL_EFFECTS,
+			docsService: fakeDocs,
+		});
+		const admitStage1 = await signedFetch(uid, convStage1, "POST", "/__internal/admit", {
+			body: {
+				producer: "doc_batch",
+				occurrenceId: "doc-batch-stage1-1",
+				kind: "doc_batch",
+				triggerKind: "owner_doc_batch",
+				trustClass: "owner_trusted",
+				targetDocId: "doc_stage1",
+				botEpoch: 1,
+				pinnedMemory: "Prefer concise bullet summaries.",
+				text: "Please address the 2 new comments on doc_stage1.",
+			},
+		});
+		expect(admitStage1.status).toBe(200);
+		expect(await admitStage1.json()).toMatchObject({ ok: true, admitted: true, deduplicated: false });
+		await waitForStatus(uid, convStage1, "idle");
+
+		expect(seenToolNamesByRun[0]).toEqual(
+			[
+				"document_comments",
+				"document_create",
+				"document_edit",
+				"document_list",
+				"document_output",
+				"document_picture",
+				"document_read",
+				"document_reply",
+				"document_script",
+				"memory_read",
+				"memory_save",
+			].sort(),
+		);
+		expect(seenUserPrompts[0]).toContain("<pinned_memory>");
+		expect(seenUserPrompts[0]).toContain("Prefer concise bullet summaries.");
+
+		// Case 2 (Stage 2 narrowing): all 22 Proposer tools + realistic ~2.5 KiB SOUL.md + pinnedMemory + targetDocId
+		// Stage 1 (9 doc + 2 mem = ~10,426 B + 2,500 B SOUL > 12,288 B) still exceeds budget -> narrows to core 8 single-doc tools!
+		const convStage2 = "cc_p1_doc_stg2";
+		const realisticSoul = `${"Review specs carefully, preserve author voice, and verify every claim against source notes. ".repeat(28)}End.`;
+		expect(utf8ByteLength(realisticSoul)).toBeGreaterThan(2_200);
+		expect(utf8ByteLength(realisticSoul)).toBeLessThan(3_200);
+		await initConv(uid, convStage2, {
+			ownerKind: "bot_persistent",
+			botId: "bot_proposer_2",
+			botEpoch: 1,
+			soulMd: realisticSoul,
+			toolEffects: DEFAULT_PROPOSER_22_TOOL_EFFECTS,
+			docsService: fakeDocs,
+		});
+		const admitStage2 = await signedFetch(uid, convStage2, "POST", "/__internal/admit", {
+			body: {
+				producer: "doc_batch",
+				occurrenceId: "doc-batch-stage2-1",
+				kind: "doc_batch",
+				triggerKind: "owner_doc_batch",
+				trustClass: "owner_trusted",
+				targetDocId: "doc_stage2",
+				botEpoch: 1,
+				pinnedMemory: "Pinned note: keep section 3 terminology intact.",
+				text: "Please respond to the review batch on doc_stage2.",
+			},
+		});
+		expect(admitStage2.status).toBe(200);
+		expect(await admitStage2.json()).toMatchObject({ ok: true, admitted: true, deduplicated: false });
+		await waitForStatus(uid, convStage2, "idle");
+
+		expect(seenToolNamesByRun[1]).toEqual(
+			[
+				"document_comments",
+				"document_edit",
+				"document_output",
+				"document_picture",
+				"document_read",
+				"document_reply",
+				"document_script",
+				"memory_read",
+			].sort(),
+		);
+		expect(seenUserPrompts[1]).toContain("<pinned_memory>");
+		expect(seenUserPrompts[1]).toContain("keep section 3 terminology intact.");
+
+		// Case 3 (Oversized 8 KiB SOUL.md): EVEN after Stage 2 narrowing, 8 KiB SOUL + core doc tools exceeds 4,096 tokens -> 400 prompt_budget_exceeded!
+		const convOversize = "cc_p1_doc_over";
+		await initConv(uid, convOversize, {
+			ownerKind: "bot_persistent",
+			botId: "bot_proposer_3",
+			botEpoch: 1,
+			soulMd: "S".repeat(SOUL_MD_MAX_BYTES),
+			toolEffects: DEFAULT_PROPOSER_22_TOOL_EFFECTS,
+			docsService: fakeDocs,
+		});
+		const admitOversize = await signedFetch(uid, convOversize, "POST", "/__internal/admit", {
+			body: {
+				producer: "doc_batch",
+				occurrenceId: "doc-batch-over-1",
+				kind: "doc_batch",
+				triggerKind: "owner_doc_batch",
+				trustClass: "owner_trusted",
+				targetDocId: "doc_oversize",
+				botEpoch: 1,
+				text: "Should still fail closed when SOUL.md alone blows the budget.",
+			},
+		});
+		expect(admitOversize.status).toBe(400);
+		expect(await admitOversize.json()).toMatchObject({ error: "prompt_budget_exceeded" });
+	});
 });

@@ -30,8 +30,14 @@ fn build_nodes_list_json<M: Meta>(
     transport: &dyn WsTransport,
     exclude_conn: Option<&str>,
 ) -> anyhow::Result<Value> {
+    struct OnlineNodePresence {
+        accepted_at_ms: i64,
+        has_cloud_agent_v1: bool,
+        capabilities: Vec<String>,
+    }
+
     let conns = transport.list_conns_with_tag(WsKind::Node.kind_tag());
-    let mut online_by_node: BTreeMap<String, (i64, bool)> = BTreeMap::new();
+    let mut online_by_node: BTreeMap<String, OnlineNodePresence> = BTreeMap::new();
     for (cid, a) in conns {
         if exclude_conn.is_some_and(|ex| ex == cid) {
             continue;
@@ -41,15 +47,21 @@ fn build_nodes_list_json<M: Meta>(
             && let Some(nid) = a.node_id.clone()
         {
             let has_v1 = a.has_cloud_agent_v1();
+            let caps = a.capabilities.clone();
             online_by_node
                 .entry(nid)
-                .and_modify(|(ts, cap)| {
-                    if a.accepted_at_ms >= *ts {
-                        *ts = a.accepted_at_ms;
-                        *cap = has_v1;
+                .and_modify(|existing| {
+                    if a.accepted_at_ms >= existing.accepted_at_ms {
+                        existing.accepted_at_ms = a.accepted_at_ms;
+                        existing.has_cloud_agent_v1 = has_v1;
+                        existing.capabilities = caps.clone();
                     }
                 })
-                .or_insert((a.accepted_at_ms, has_v1));
+                .or_insert(OnlineNodePresence {
+                    accepted_at_ms: a.accepted_at_ms,
+                    has_cloud_agent_v1: has_v1,
+                    capabilities: caps,
+                });
         }
     }
     let mut items = meta.read(|tx| {
@@ -67,18 +79,27 @@ fn build_nodes_list_json<M: Meta>(
             let last_seen_at = r.get_opt_i64(4)?;
             let read_access = r.get_bool(5)?;
             let document_access = r.get_bool(6)?;
-            let online_info = online_by_node.get(&id).copied();
-            let connected_at = online_info.map(|(ts, _)| ts);
+            let online_info = online_by_node.get(&id);
+            let connected_at = online_info.map(|info| info.accepted_at_ms);
             let online = connected_at.is_some();
-            let cloud_agent_v1 = online_info.is_some_and(|(_, cap)| cap);
+            let cloud_agent_v1 = online_info.is_some_and(|info| info.has_cloud_agent_v1);
+            let cloud_agent_capability = match online_info {
+                None => "unknown",
+                Some(info) if info.has_cloud_agent_v1 => "supported",
+                Some(_) => "unsupported",
+            };
             let mut obj = json!({
                 "id": id,
                 "name": name,
                 "online": online,
                 "cloudAgentV1": cloud_agent_v1,
+                "cloudAgentCapability": cloud_agent_capability,
                 "readAccess": read_access,
                 "documentAccess": document_access,
             });
+            if let Some(info) = online_info {
+                obj["capabilities"] = json!(&info.capabilities);
+            }
             set_opt(&mut obj, "host", host);
             set_opt(&mut obj, "publicKey", public_key);
             set_opt(&mut obj, "connectedAt", connected_at);
