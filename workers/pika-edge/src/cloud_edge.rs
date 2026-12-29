@@ -10,23 +10,33 @@
 use std::collections::BTreeMap;
 
 use pika_backend::ApiError;
+use pika_backend::cloud_auth::{
+    CloudConvSecrets, HEADER_CONV_ID, HmacDirection, VerifiedCloudHmac, validate_conversation_id,
+    verify_cloud_conv_headers,
+};
 use pika_backend::route_table::{MatchedRoute, RouteMatch, match_route};
 use pika_backend::routing::normalize_path;
 use pika_backend::split_rpc::{
     CloudConvApprovalSnapshotRpcReq, CloudConvApprovalSnapshotRpcResp, CloudConvLatchRpcReq,
-    CloudLatchSource,
+    CloudLatchSource, parse_conv_do_upstream_error,
 };
 use pika_core::catalog::{
     BotAutomationV2Row, BotV2Row, CloudConversationRow, CloudDataAccessMode, CloudLifecycleState,
     CloudOwnerKind, CloudTrustClass, WAIT_ONLINE_BODY, WAIT_TIMEOUT_BODY, WaitRow, WaitState,
 };
 use pika_core::policy::{NodeCloudControlMode, PolicyEffect, TriggerKind, TrustClass};
-use pika_core::util::local_project_key;
+use pika_core::util::{constant_time_eq, local_project_key, sha256_hex};
 use pika_backend::serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-/// All `Conv -> Edge` internal HMAC-authenticated routes handled by `EdgeWorker` (`RFC-010` +
-/// `RFC-016` Phase A).
+/// Scope prefix for `Docs -> Edge` HMAC body-digest binding (`workers/pika-docs/src/outbound.ts`).
+pub const DOCS_TO_EDGE_SCOPE_PREFIX: &str = "docs_to_edge:";
+
+/// Maximum raw JSON body accepted on `POST /__internal/doc-batch-admit` (`512 KiB`).
+pub const MAX_DOC_BATCH_ADMIT_BODY_BYTES: usize = 512 * 1024;
+
+/// All `Conv -> Edge` and `Docs -> Edge` internal HMAC-authenticated routes handled by `EdgeWorker`
+/// (`RFC-010` + `RFC-016` Phase A + `doc-batch-admit`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EdgeCloudInternalRoute {
     Backend(MatchedRoute),
@@ -36,6 +46,7 @@ pub enum EdgeCloudInternalRoute {
     PolicyDecision,
     Waits,
     CloudAgent,
+    DocBatchAdmit,
 }
 
 impl EdgeCloudInternalRoute {
@@ -47,7 +58,8 @@ impl EdgeCloudInternalRoute {
             | Self::PauseCutoffAck
             | Self::PolicyDecision
             | Self::Waits
-            | Self::CloudAgent => method == "POST",
+            | Self::CloudAgent
+            | Self::DocBatchAdmit => method == "POST",
         }
     }
 
@@ -59,14 +71,15 @@ impl EdgeCloudInternalRoute {
             | Self::PauseCutoffAck
             | Self::PolicyDecision
             | Self::Waits
-            | Self::CloudAgent => "POST",
+            | Self::CloudAgent
+            | Self::DocBatchAdmit => "POST",
         }
     }
 }
 
-/// Matches both the original `RFC-010` `/__internal/cloud-conv/*` callbacks and the `RFC-016`
-/// Phase A internal callbacks (`latch`, `approval-projection`, `pause-cutoff-ack`,
-/// `policy-decision`, `waits`, and `/__internal/cloud-agent`).
+/// Matches the original `RFC-010` `/__internal/cloud-conv/*` callbacks, the `RFC-016` Phase A
+/// internal callbacks (`latch`, `approval-projection`, `pause-cutoff-ack`, `policy-decision`,
+/// `waits`, `/__internal/cloud-agent`), and `Docs -> Edge` `/__internal/doc-batch-admit`.
 pub fn match_edge_cloud_internal_route(rel_path: &str) -> Option<EdgeCloudInternalRoute> {
     let trimmed = normalize_path(rel_path).trim_start_matches('/');
     match trimmed {
@@ -82,6 +95,7 @@ pub fn match_edge_cloud_internal_route(rel_path: &str) -> Option<EdgeCloudIntern
         }
         "__internal/cloud-conv/waits" => return Some(EdgeCloudInternalRoute::Waits),
         "__internal/cloud-agent" => return Some(EdgeCloudInternalRoute::CloudAgent),
+        "__internal/doc-batch-admit" => return Some(EdgeCloudInternalRoute::DocBatchAdmit),
         _ => {}
     }
     if pika_backend::routing::is_cloud_conv_internal_route(rel_path)
@@ -270,6 +284,288 @@ pub fn format_latch_error_body(api: &ApiError) -> Value {
         }
     }
     Value::Object(obj)
+}
+
+/// Target agent/conversation/bot reference embedded in `DocumentDO`'s frozen `doc-batch-admit`
+/// payload (`workers/pika-docs/src/quick-send.ts`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "pika_backend::serde", rename_all = "camelCase")]
+pub struct DocBatchAdmitTarget {
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
+}
+
+/// Request body sent by `DocumentDO` to `POST /u/<uid>/__internal/doc-batch-admit` and forwarded
+/// to `PikaDO` for target conversation resolution (`workers/pika-docs/src/quick-send.ts`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(crate = "pika_backend::serde", rename_all = "camelCase")]
+pub struct DocBatchAdmitReq {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub uid: String,
+    pub doc_id: String,
+    pub batch_id: String,
+    pub occurrence_id: String,
+    pub to: DocBatchAdmitTarget,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items: Option<Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attribution: Option<Value>,
+}
+
+/// Initialization payload returned by `PikaDO /__internal/doc-batch-admit` when a deterministic
+/// `doc:<docId>` Bot conversation was newly created or still needs `ConversationDO /__internal/init`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(crate = "pika_backend::serde", rename_all = "camelCase")]
+pub struct DocBatchAdmitNeedsInit {
+    pub init_nonce: String,
+    pub init_deadline_ms: i64,
+    pub init_body: Value,
+}
+
+/// Response envelope returned by `PikaDO /__internal/doc-batch-admit` (`do_doc_batch_admit_resolve`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(crate = "pika_backend::serde", rename_all = "camelCase")]
+pub struct DocBatchAdmitResolveResp {
+    pub conversation_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_epoch: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_effects: Option<BTreeMap<String, PolicyEffect>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_memory_scopes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs_init: Option<DocBatchAdmitNeedsInit>,
+    pub admit_body: Value,
+}
+
+fn is_valid_doc_batch_token(raw: &str) -> bool {
+    (1..=128).contains(&raw.len())
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
+}
+
+/// Extracts the target Bot ID from `to.botId` or `to.sessionId.strip_prefix("bot:")`.
+pub fn resolve_doc_batch_target_bot_id(to: &DocBatchAdmitTarget) -> Option<String> {
+    if let Some(bid) = to
+        .bot_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return is_valid_doc_batch_token(bid).then(|| bid.to_owned());
+    }
+    to.session_id
+        .trim()
+        .strip_prefix("bot:")
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && is_valid_doc_batch_token(s))
+        .map(str::to_owned)
+}
+
+/// Verifies `Docs -> Edge` HMAC headers matching `workers/pika-docs/src/outbound.ts` byte-for-byte:
+/// - `method == "POST"` (`405 method_not_allowed` with `Allow: POST`)
+/// - `X-Pika-Cloud-Conv-Proto: 1` (`400 unsupported_protocol_version`)
+/// - `X-Pika-Cloud-Conv-Key-Id: primary`, configured `PIKA_CLOUD_CONV_SECRET`, `±300 s` timestamp,
+///   empty `convId = ""` (`0:` in signing input; non-empty `X-Pika-Cloud-Conv-Id` rejected), and
+///   valid `c2e` HMAC signature (`401 unauthorized`)
+/// - Exact body digest scope binding: `X-Pika-Cloud-Conv-Scope == "docs_to_edge:" + sha256_hex(body)`
+///   (fail-closed `401 unauthorized` on missing/mismatched scope or tampered body).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_docs_to_edge_hmac(
+    headers: &[(String, String)],
+    method: &str,
+    secrets: &CloudConvSecrets,
+    uid: &str,
+    rel_path: &str,
+    body: &[u8],
+    now_ms: i64,
+) -> Result<VerifiedCloudHmac, ApiError> {
+    if method != "POST" {
+        return Err(ApiError::method_not_allowed("POST"));
+    }
+    let verified = verify_cloud_conv_headers(
+        headers,
+        method,
+        secrets,
+        HmacDirection::C2e,
+        uid,
+        "",
+        rel_path,
+        true,
+        now_ms,
+    )?;
+    if headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case(HEADER_CONV_ID) && !v.trim().is_empty())
+    {
+        return Err(ApiError::new(401, "unauthorized")
+            .with_message("unexpected conversation id header on docs_to_edge request")
+            .with_no_store());
+    }
+    let expected_scope = format!("{DOCS_TO_EDGE_SCOPE_PREFIX}{}", sha256_hex(body));
+    if !constant_time_eq(verified.scope_extra.as_bytes(), expected_scope.as_bytes()) {
+        return Err(ApiError::new(401, "unauthorized")
+            .with_message("invalid docs_to_edge scope or body digest mismatch")
+            .with_no_store());
+    }
+    Ok(verified)
+}
+
+/// Parses and validates a `DocumentDO` `POST /__internal/doc-batch-admit` JSON body.
+pub fn parse_doc_batch_admit_request(body: &[u8]) -> Result<DocBatchAdmitReq, ApiError> {
+    let mut req: DocBatchAdmitReq = serde_json::from_slice(body)
+        .map_err(|_| ApiError::bad_request("invalid doc-batch-admit JSON body"))?;
+    req.doc_id = req.doc_id.trim().to_owned();
+    req.batch_id = req.batch_id.trim().to_owned();
+    req.occurrence_id = req.occurrence_id.trim().to_owned();
+    if !is_valid_doc_batch_token(&req.doc_id) {
+        return Err(ApiError::bad_request("docId is invalid or missing"));
+    }
+    if !is_valid_doc_batch_token(&req.batch_id) {
+        return Err(ApiError::bad_request("batchId is invalid or missing"));
+    }
+    if !is_valid_doc_batch_token(&req.occurrence_id) {
+        return Err(ApiError::bad_request("occurrenceId is invalid or missing"));
+    }
+    if req.message.trim().is_empty() {
+        return Err(ApiError::bad_request("message must be non-empty"));
+    }
+    req.to.conversation_id = req
+        .to
+        .conversation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    req.to.bot_id = req
+        .to
+        .bot_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    if let Some(ref cid) = req.to.conversation_id {
+        if !validate_conversation_id(cid) {
+            return Err(ApiError::new(400, "invalid_conversation_id")
+                .with_message("to.conversationId is invalid"));
+        }
+    } else {
+        if let Some(ref bid) = req.to.bot_id
+            && !is_valid_doc_batch_token(bid)
+        {
+            return Err(ApiError::bad_request("to.botId is invalid"));
+        }
+        if resolve_doc_batch_target_bot_id(&req.to).is_none() {
+            return Err(ApiError::bad_request(
+                "to must specify a valid conversationId or botId",
+            ));
+        }
+    }
+    Ok(req)
+}
+
+/// Builds the `ConversationDO POST /__internal/admit` payload for an owner document batch.
+pub fn build_doc_batch_admit_body(
+    req: &DocBatchAdmitReq,
+    conv_id: &str,
+    project_id: Option<&str>,
+    bot_epoch: Option<i64>,
+    turn_policy: Option<&(BTreeMap<String, PolicyEffect>, Vec<String>)>,
+) -> Value {
+    let mut body = json!({
+        "producer": "doc_batch",
+        "occurrenceId": req.occurrence_id,
+        "recipient": conv_id,
+        "admissionId": format!("adm_doc_{}", req.occurrence_id),
+        "kind": "doc_batch",
+        "triggerKind": TriggerKind::OwnerDocBatch.as_str(),
+        "trustClass": CloudTrustClass::OwnerTrusted.as_str(),
+        "targetDocId": req.doc_id,
+        "content": req.message,
+        "whenBusy": "followUp",
+    });
+    if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
+        body["projectId"] = Value::String(pid.to_owned());
+    }
+    if let Some(epoch) = bot_epoch
+        && epoch >= 1
+    {
+        body["botEpoch"] = Value::from(epoch);
+    }
+    if let Some((tool_effects, allowed_memory_scopes)) = turn_policy {
+        body["toolEffects"] = json!(tool_effects);
+        body["allowedMemoryScopes"] = json!(allowed_memory_scopes);
+    }
+    body
+}
+
+/// Validates the upstream `ConversationDO POST /__internal/admit` response and constructs the
+/// exact `200` JSON body expected by `workers/pika-docs/src/document-do.ts:255`:
+/// `{ admitted: true, submissionId, conversationId, docId, batchId, occurrenceId }`.
+pub fn parse_doc_batch_conv_admit_response(
+    admit_status: u16,
+    admit_resp_bytes: &[u8],
+    conv_id: &str,
+    doc_id: &str,
+    batch_id: &str,
+    occurrence_id: &str,
+) -> Result<Value, ApiError> {
+    if !(200..300).contains(&admit_status) {
+        return Err(parse_conv_do_upstream_error(
+            admit_status,
+            admit_resp_bytes,
+            "doc_batch_admit_failed",
+        ));
+    }
+    let parsed: Value = serde_json::from_slice(admit_resp_bytes).map_err(|_| {
+        ApiError::new(502, "invalid_admit_response")
+            .with_message("upstream conversation returned non-JSON admit response")
+            .with_no_store()
+    })?;
+    if parsed.get("discardedStaleEpoch").and_then(Value::as_bool) == Some(true) {
+        return Err(ApiError::new(409, "stale_bot_epoch")
+            .with_message("doc batch admission discarded due to stale bot epoch")
+            .with_no_store());
+    }
+    if parsed.get("admitted").and_then(Value::as_bool) != Some(true) {
+        return Err(ApiError::new(502, "doc_batch_not_admitted")
+            .with_message("upstream conversation did not admit doc batch")
+            .with_no_store());
+    }
+    let submission_id = match parsed.get("submissionId") {
+        Some(Value::String(s)) if !s.trim().is_empty() => Value::String(s.clone()),
+        Some(Value::Number(n)) => Value::Number(n.clone()),
+        _ => {
+            return Err(ApiError::new(502, "invalid_admit_response")
+                .with_message("upstream conversation response missing submissionId")
+                .with_no_store());
+        }
+    };
+    Ok(json!({
+        "admitted": true,
+        "submissionId": submission_id,
+        "conversationId": conv_id,
+        "docId": doc_id,
+        "batchId": batch_id,
+        "occurrenceId": occurrence_id,
+    }))
 }
 
 /// Internal `EdgeWorker -> PikaDO` RPC payload for `POST /__internal/cloud-agent-nodes`.
@@ -615,11 +911,13 @@ pub(crate) mod wasm {
     };
 
     use super::{
-        CloudAgentNodesRpcReq, CloudConvEdgeAction, EdgeCloudInternalRoute,
-        InternalAdmitSendOutcome, build_approval_approve_command,
+        CloudAgentNodesRpcReq, CloudConvEdgeAction, DOCS_TO_EDGE_SCOPE_PREFIX,
+        DocBatchAdmitResolveResp, EdgeCloudInternalRoute, InternalAdmitSendOutcome,
+        MAX_DOC_BATCH_ADMIT_BODY_BYTES, build_approval_approve_command,
         check_cloud_conv_lifecycle_for_action, classify_internal_admit_http_status,
         format_latch_error_body, merge_bot_config_into_init_body, parse_approval_snapshot_rpc_req,
-        parse_cloud_conv_latch_body,
+        parse_cloud_conv_latch_body, parse_doc_batch_admit_request,
+        parse_doc_batch_conv_admit_response, verify_docs_to_edge_hmac,
     };
     use crate::platform::{WasmClock, read_request_bounded, read_response_bounded, streamed_response};
     use crate::{HEADER_INTERNAL_JOB, HEADER_PIKA_UID, HEADER_REQ_ID, INTERNAL_JOB_HEADER_VALUE};
@@ -2693,6 +2991,273 @@ pub(crate) mod wasm {
         };
         let now_ms = WasmClock.now_ms();
 
+        // Dedicated `Docs -> Edge` admission route (`POST /u/<uid>/__internal/doc-batch-admit`):
+        // signed with empty `convId = ""` (`0:`) and `scopeExtra = "docs_to_edge:" + sha256_hex(body)`.
+        if matches!(route, EdgeCloudInternalRoute::DocBatchAdmit) {
+            // Pre-verify protocol + HMAC + scope prefix BEFORE reading body or touching PikaDO!
+            let pre_verified = match verify_cloud_conv_headers(
+                &headers_vec,
+                &method_str,
+                &secrets,
+                HmacDirection::C2e,
+                &resolved.uid,
+                "",
+                &resolved.rel_path,
+                true,
+                now_ms,
+            ) {
+                Ok(v) => v,
+                Err(api) => {
+                    return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                        api, req_id,
+                    )?));
+                }
+            };
+            if headers_vec
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case(HEADER_CONV_ID) && !v.trim().is_empty())
+                || !pre_verified
+                    .scope_extra
+                    .starts_with(DOCS_TO_EDGE_SCOPE_PREFIX)
+            {
+                return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                    ApiError::new(401, "unauthorized")
+                        .with_message("invalid docs_to_edge scope header")
+                        .with_no_store(),
+                    req_id,
+                )?));
+            }
+            let body_bytes = match read_request_bounded(req, MAX_DOC_BATCH_ADMIT_BODY_BYTES).await {
+                Ok(b) => b,
+                Err(413) => {
+                    return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                        ApiError::payload_too_large(),
+                        req_id,
+                    )?));
+                }
+                Err(_) => {
+                    return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                        ApiError::bad_request("invalid body"),
+                        req_id,
+                    )?));
+                }
+            };
+            if let Err(api) = verify_docs_to_edge_hmac(
+                &headers_vec,
+                &method_str,
+                &secrets,
+                &resolved.uid,
+                &resolved.rel_path,
+                &body_bytes,
+                now_ms,
+            ) {
+                return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                    api, req_id,
+                )?));
+            }
+            if let Err(e) = pika_backend::routing::authorize_tenant_route(resolved, cfg, None) {
+                return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                    ApiError::from(e),
+                    req_id,
+                )?));
+            }
+            if !validate_cloud_uid(&resolved.uid) {
+                return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                    ApiError::new(400, "unsupported_cloud_uid"),
+                    req_id,
+                )?));
+            }
+            if cfg.cloud_conv_pause_exec {
+                return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                    ApiError::new(503, "cloud_conv_paused")
+                        .with_message("cloud conversation execution is temporarily paused")
+                        .with_no_store(),
+                    req_id,
+                )?));
+            }
+            if !cfg.cloud_conv_enabled {
+                return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                    ApiError::new(503, "cloud_conv_disabled").with_no_store(),
+                    req_id,
+                )?));
+            }
+            let mut admit_req = match parse_doc_batch_admit_request(&body_bytes) {
+                Ok(r) => r,
+                Err(api) => {
+                    return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                        api, req_id,
+                    )?));
+                }
+            };
+            admit_req.uid = resolved.uid.clone();
+
+            let stub = env.durable_object("PIKA_DO")?.get_by_name(&resolved.uid)?;
+            let resolved_target: DocBatchAdmitResolveResp = match call_do_cloud_rpc(
+                &stub,
+                &resolved.uid,
+                req_id,
+                "/__internal/doc-batch-admit",
+                &admit_req,
+                256 * 1024,
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(api) => {
+                    return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                        api, req_id,
+                    )?));
+                }
+            };
+
+            if let Some(init) = resolved_target.needs_init {
+                match call_pika_conv_json(
+                    env,
+                    cfg,
+                    &resolved.uid,
+                    &resolved_target.conversation_id,
+                    "POST",
+                    "/__internal/init",
+                    &init.init_nonce,
+                    req_id,
+                    Some(&init.init_body),
+                    Some(Duration::from_secs(25)),
+                    64 * 1024,
+                )
+                .await
+                {
+                    Ok((st, _)) if (200..300).contains(&st) => {}
+                    Ok((st, bytes)) => {
+                        return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                            parse_conv_do_upstream_error(st, &bytes, "cloud_conv_init_failed"),
+                            req_id,
+                        )?));
+                    }
+                    Err(api) => {
+                        return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                            api, req_id,
+                        )?));
+                    }
+                }
+
+                let act: CloudConvActivateRpcResp = match call_do_cloud_rpc(
+                    &stub,
+                    &resolved.uid,
+                    req_id,
+                    "/__internal/cloud-conv-activate",
+                    &CloudConvActivateRpcReq {
+                        uid: resolved.uid.clone(),
+                        id: resolved_target.conversation_id.clone(),
+                        init_nonce: init.init_nonce.clone(),
+                    },
+                    64 * 1024,
+                )
+                .await
+                {
+                    Ok(v) => v,
+                    Err(api) => {
+                        return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                            api, req_id,
+                        )?));
+                    }
+                };
+                match act {
+                    CloudConvActivateRpcResp::Activated { .. }
+                    | CloudConvActivateRpcResp::AlreadyActive { .. } => {}
+                    CloudConvActivateRpcResp::RejectedAndPurgeQueued {
+                        conversation_id,
+                        init_nonce,
+                        frozen,
+                        ..
+                    } => {
+                        if let Ok((st, bytes)) = call_pika_conv_json(
+                            env,
+                            cfg,
+                            &resolved.uid,
+                            &conversation_id,
+                            "POST",
+                            "/__internal/purge",
+                            "",
+                            req_id,
+                            Some(&json!({})),
+                            Some(CLOUD_SYNC_PURGE_TIMEOUT),
+                            16 * 1024,
+                        )
+                        .await
+                            && is_cloud_purge_confirmed(st, &bytes)
+                        {
+                            let _ = call_do_cloud_rpc::<_, CloudConvSyncPurgeDoneRpcResp>(
+                                &stub,
+                                &resolved.uid,
+                                req_id,
+                                "/__internal/cloud-conv-sync-purge-done",
+                                &CloudConvSyncPurgeDoneRpcReq {
+                                    id: conversation_id,
+                                    init_nonce,
+                                },
+                                16 * 1024,
+                            )
+                            .await;
+                        }
+                        let code = if frozen {
+                            "cloud_conv_frozen"
+                        } else {
+                            "cloud_conv_init_expired"
+                        };
+                        return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                            ApiError::new(503, code),
+                            req_id,
+                        )?));
+                    }
+                }
+            }
+
+            let (admit_status, admit_resp_bytes) = match call_pika_conv_json(
+                env,
+                cfg,
+                &resolved.uid,
+                &resolved_target.conversation_id,
+                "POST",
+                "/__internal/admit",
+                "",
+                req_id,
+                Some(&resolved_target.admit_body),
+                Some(CLOUD_MAINT_CALL_TIMEOUT),
+                32 * 1024,
+            )
+            .await
+            {
+                Ok(pair) => pair,
+                Err(api) => {
+                    return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                        api, req_id,
+                    )?));
+                }
+            };
+
+            let resp_val = match parse_doc_batch_conv_admit_response(
+                admit_status,
+                &admit_resp_bytes,
+                &resolved_target.conversation_id,
+                &admit_req.doc_id,
+                &admit_req.batch_id,
+                &admit_req.occurrence_id,
+            ) {
+                Ok(v) => v,
+                Err(api) => {
+                    return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                        api, req_id,
+                    )?));
+                }
+            };
+            return Ok(CloudInternalDispatchOutcome::Responded(json_resp(
+                200,
+                req_id,
+                Vec::new(),
+                &resp_val,
+            )?));
+        }
+
         // Best-effort query parse for `convId` fallback when `X-Pika-Cloud-Conv-Id` is absent;
         // NEVER return query parse errors BEFORE verifying protocol header (400) & HMAC (401)!
         let qp_opt = QueryParams::parse_strict(raw_query).ok();
@@ -2750,6 +3315,7 @@ pub(crate) mod wasm {
                     .to_owned();
                 (cid, false)
             }
+            EdgeCloudInternalRoute::DocBatchAdmit => unreachable!(),
         };
 
         // 3 & 4. Protocol header (400) + Dynamic HMAC & ±300 s timestamp (401) — ZERO PikaDO calls!
@@ -3503,7 +4069,9 @@ pub(crate) mod wasm {
                     req_id,
                 )?))
             }
-            EdgeCloudInternalRoute::Backend(_) => unreachable!(),
+            EdgeCloudInternalRoute::Backend(_) | EdgeCloudInternalRoute::DocBatchAdmit => {
+                unreachable!()
+            }
         }
     }
 

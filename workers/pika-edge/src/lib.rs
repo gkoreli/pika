@@ -34,6 +34,49 @@ pub fn is_null_body_response(status: u16, body_len: usize) -> bool {
     matches!(status, 101 | 204 | 205 | 304) || body_len == 0
 }
 
+/// Returns `true` when `rel_path` is one of the health endpoints permitted during
+/// `PIKA_E0_BOOTSTRAP=true` no-write bootstrap mode (`/health` or `/api/health`).
+pub fn is_e0_bootstrap_health_path(rel_path: &str) -> bool {
+    matches!(routing::normalize_path(rel_path), "/health" | "/api/health")
+}
+
+/// Enforces the `PIKA_E0_BOOTSTRAP=true` health-only traffic gate BEFORE normal dispatch or
+/// internal/mutating routes so an E0 bootstrap Edge Worker NEVER triggers `PikaDO`, `R2`,
+/// `PIKA_CONV`, or `PIKA_DOCS` calls.
+pub fn check_e0_bootstrap_gate(
+    e0_bootstrap: bool,
+    method: &str,
+    rel_path: &str,
+) -> std::result::Result<(), pika_backend::ApiError> {
+    if !e0_bootstrap {
+        return Ok(());
+    }
+    if (method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD"))
+        && is_e0_bootstrap_health_path(rel_path)
+    {
+        return Ok(());
+    }
+    Err(pika_backend::ApiError::new(503, "e0_bootstrap_read_only")
+        .with_message("Edge Worker is in E0 no-write bootstrap mode")
+        .with_no_store())
+}
+
+/// Builds the static `200` JSON health response returned directly by `EdgeWorker` during
+/// `PIKA_E0_BOOTSTRAP=true` with zero `PikaDO` / `R2` / `PIKA_CONV` / `PIKA_DOCS` calls.
+pub fn e0_bootstrap_health_body(uid: &str, base_path: &str) -> serde_json::Value {
+    let norm = ui::normalize_base(base_path);
+    let bp = if norm.is_empty() { "/" } else { norm.as_str() };
+    serde_json::json!({
+        "ok": true,
+        "version": env!("CARGO_PKG_VERSION"),
+        "status": "ok",
+        "uid": uid,
+        "basePath": bp,
+        "e0Bootstrap": true,
+        "features": [],
+    })
+}
+
 #[cfg(target_arch = "wasm32")]
 fn env_bool_default_true(env: &worker::Env, name: &str) -> bool {
     env.var(name)
@@ -2616,6 +2659,34 @@ mod entrypoints {
             Err(e) => return api_err_response(ApiError::from(e), &req_id),
         };
 
+        // E0 no-write bootstrap health-only gate: enforce BEFORE internal/mutating routes and
+        // normal dispatch so an E0 shell NEVER touches PikaDO, R2, PIKA_CONV, or PIKA_DOCS.
+        if crate::env_bool_default_false(&env, "PIKA_E0_BOOTSTRAP") {
+            let method_str = req.method().to_string();
+            if let Err(api) = crate::check_e0_bootstrap_gate(true, &method_str, &resolved.rel_path)
+            {
+                return api_err_response(api, &req_id);
+            }
+            if req.method() == Method::Head {
+                return streamed_response(
+                    200,
+                    vec![
+                        ("content-type".to_owned(), "application/json".to_owned()),
+                        ("cache-control".to_owned(), "no-store".to_owned()),
+                        (HEADER_REQ_ID.to_owned(), req_id.clone()),
+                    ],
+                    Vec::new(),
+                );
+            }
+            let mount_base = crate::ui::user_mount_base(
+                &cfg.base_path,
+                &resolved.uid,
+                resolved.explicit_user_mount,
+            );
+            let body = crate::e0_bootstrap_health_body(&resolved.uid, &mount_base);
+            return json_val(200, &req_id, &body);
+        }
+
         if is_internal_route(&resolved.rel_path)
             && !is_tail_ingest_route(&resolved.rel_path)
             && !crate::cloud_edge::is_edge_cloud_internal_route(&resolved.rel_path)
@@ -3233,6 +3304,12 @@ mod entrypoints {
 
     #[event(queue)]
     pub async fn queue(batch: MessageBatch<JobMessage>, env: Env, _ctx: Context) -> Result<()> {
+        if crate::env_bool_default_false(&env, "PIKA_E0_BOOTSTRAP") {
+            for msg in batch.messages()? {
+                msg.retry();
+            }
+            return Ok(());
+        }
         let namespace = env.durable_object("PIKA_DO")?;
         let caps = QUEUE_CAPS.with(Clone::clone);
         let mut r2_objs: Option<R2Objects> = None;
@@ -3513,6 +3590,9 @@ mod entrypoints {
         env: Env,
         _ctx: worker::ScheduleContext,
     ) {
+        if crate::env_bool_default_false(&env, "PIKA_E0_BOOTSTRAP") {
+            return;
+        }
         let _ = crate::cloud_edge::wasm::run_cloud_reconcile_cron(&env).await;
     }
 }
