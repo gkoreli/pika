@@ -5,6 +5,8 @@ Architectural RFCs for Pika are split into two numbering tracks:
 - **Core (`001–500`)** — Storage, auth, search, headless agent runtime, WebRTC media plane, telemetry, and bounded-memory execution.
 - **Addon (`501+`)** — Optional host integration, developer-ergonomics, and workflow layers built atop Core.
 
+> **Historical ADR Notice:** RFCs in `docs/rfcs/` are point-in-time architectural decision records documenting *why* a design was proposed or changed at a specific baseline commit. Living domain nouns, ownership boundaries, and system invariants live exclusively in [`docs/specs/DOMAIN.md`](../specs/DOMAIN.md) and its sibling specifications under [`docs/specs/`](../specs/). Do not treat historical RFCs as overriding `docs/specs/DOMAIN.md`.
+
 ## State values
 
 Every RFC header includes a standardized `State` field (alongside a descriptive `Status` note for superseded subsections or deployment gates):

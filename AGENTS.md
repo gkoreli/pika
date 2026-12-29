@@ -26,7 +26,7 @@ Read [README.md](README.md), [COMPATIBILITY.md](COMPATIBILITY.md), and the targe
 - `scripts/` — `scripts/e2e.sh` (real-stack server + Pi + Chrome + `pika-node` + `apps/desktop/` Playwright E2E) and `scripts/perf.sh` (1-year corpus HTTP latency benchmark).
 - `assets/` — Brand icons (`assets/pika-icon.svg`, `assets/pika-icon.png`).
 - `deploy/` — Deployment templates (Caddy, nginx, and Docker Compose examples).
-- `docs/` — User docs (`docs/installation.md`, `docs/configuration.md`, `docs/development.md`, `docs/guides/`), specs (`docs/specs/`, including `DESIGN_SYSTEM.md`), and RFCs (`docs/rfcs/`).
+- `docs/` — User docs (`docs/installation.md`, `docs/configuration.md`, `docs/development.md`, `docs/guides/`), canonical specs (`docs/specs/`, including `DOMAIN.md`, `DOCUMENTS.md`, `DESIGN_SYSTEM.md`, and `outbox/contract.md`), and historical RFCs (`docs/rfcs/`).
 - `Dockerfile` & `Dockerfile.dockerignore` — Root multi-stage container build (`pnpm` web stage -> Rust workspace -> `debian:bookworm-slim`).
 
 ## Verification commands
@@ -50,6 +50,7 @@ Run from the repository root with Node `>=22.19.0`, `pnpm` `>=10`, and stable Ru
 
 - Use conventional commits with a scope (`feat(server): ...`, `fix(node): ...`, `test(e2e): ...`).
 - Follow [COMPATIBILITY.md](COMPATIBILITY.md) for every HTTP API, WebSocket frame, E2E RPC, SQLite schema, R2 object format, and `$PIKA_NODE_HOME` state change (additive-only Expand & Contract, tolerant readers, capability negotiation). **Never bump SemVer versions or `BUILD_NUMBER` silently** — propose the bump level to the user and wait for explicit confirmation.
+- Canonical domain & ownership: [`docs/specs/DOMAIN.md`](docs/specs/DOMAIN.md) is the single source of truth for Pika's core nouns, cardinalities, forbidden aliases, and authoritative writers (with [`docs/specs/DOCUMENTS.md`](docs/specs/DOCUMENTS.md) for `Document` backings). Any PR that adds or renames a core noun, changes a fact's authoritative writer, or adds a cross-worker binding MUST update `docs/specs/DOMAIN.md` in the same commit.
 - Web UI: `docs/specs/DESIGN_SYSTEM.md` says how it looks and behaves.
   - Use only the closed scales: text `12 / 13 / 15 / 18 / 24px` without letter spacing, icons `14 / 16px` (`uiIcon`), radii `4 / 6 / 12px`, controls `24 / 28px`, bars `44px`.
   - Amber waits for the owner or needs attention; blue is running, a link to a file or a place in the app, a search hit, focus, or selection; green is added or done; red is removed or failed.
