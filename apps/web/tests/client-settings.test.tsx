@@ -2,7 +2,7 @@ import { QueryClient } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { MemoryRouter } from "react-router";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { AppProviders, AppRoutes } from "../src/App";
 import { PikaApi } from "../src/lib/api";
 import {
@@ -15,7 +15,7 @@ import {
 import { ClientSettingsView, type ClientSettingsSection } from "../src/nodes/chrome/ClientSettingsView";
 import { NodeLinkState } from "../src/pages/workspace/WorkspaceSidebars";
 import { loadDefaultLanguage, loadModelPreferences, saveLastSelection } from "../src/nodes/workspace/modelPreferences";
-import { firstRender, renderApp, renderWithApi } from "./support/render";
+import { firstRender, preloadWorkspace, renderApp, renderWithApi } from "./support/render";
 import { createFakeServer } from "./support/server";
 import { jsonResponse, makeNodeView, MULTI_PROVIDER_CATALOG } from "./support/workspace";
 
@@ -77,6 +77,8 @@ function createMockDesktopState(initialStatus?: Partial<DesktopLocalNodeStatus>)
 }
 
 describe("ClientSettingsView", () => {
+	beforeAll(preloadWorkspace, 60_000);
+
 	it("opens full-window Client Settings from Workspace ActivityRail without switching domain to Pika Archive, and closes via Back or Esc", async () => {
 		renderApp("/workspace", createFakeServer({ features: [] }).fetch);
 		await screen.findByText("Nodes are off on this server", {}, firstRender);

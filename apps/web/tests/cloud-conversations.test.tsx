@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { CloudConversationCanvas, resolveCloudDraftModel } from "../src/cloud/CloudConversationCanvas";
 import {
 	availableInputContextWindow,
@@ -70,7 +70,7 @@ import { ConversationsSidebar } from "../src/nodes/workspace/ConversationsView";
 import { saveLastSelection } from "../src/nodes/workspace/modelPreferences";
 import { CloudRuntimeBadge, SessionManageActions } from "../src/session/manage";
 import { makeConversation, makeController } from "./support/cloud";
-import { firstRender, renderApp } from "./support/render";
+import { firstRender, preloadWorkspace, renderApp } from "./support/render";
 import { createFakeServer } from "./support/server";
 
 function jsonResponse(status: number, body: unknown, headers: Record<string, string> = {}): Response {
@@ -438,6 +438,8 @@ describe("Stage 4 client-sized image downscaler", () => {
 // 4. Zero-node Workspace gating, Sidebar, and CloudConversationCanvas UX
 
 describe("Zero-node Workspace & Cloud Conversations UI", () => {
+	beforeAll(preloadWorkspace, 60_000);
+
 	function createZeroNodeCloudFetch(): typeof fetch {
 		const fake = createFakeServer({ features: ["cloud_conversations"] });
 		return async (input, init) => {

@@ -1,6 +1,6 @@
 import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { useState } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { ActivityRail, type ActivityRailProps } from "../src/nodes/chrome/ActivityRail";
 import { WorkspaceTopStrip } from "../src/nodes/chrome/Chrome";
 import { LAYOUT_DEFAULTS, LAYOUT_KEY, loadLayout, saveLayout } from "../src/nodes/layout";
@@ -8,7 +8,7 @@ import { WorkspaceShellStore } from "../src/pages/workspace/store";
 import { WorkspaceFrame } from "../src/pages/workspace/WorkspaceCanvas";
 import { useSidebarColumn, WorkspaceShellProvider } from "../src/pages/workspace/WorkspaceContext";
 import { installMatchMedia } from "./support/media";
-import { firstRender, renderApp } from "./support/render";
+import { firstRender, preloadWorkspace, renderApp } from "./support/render";
 import { createFakeServer } from "./support/server";
 
 const q = <T extends Element = HTMLElement>(sel: string) => document.querySelector<T>(sel);
@@ -186,6 +186,8 @@ describe("The states of the fixed rows", () => {
 });
 
 describe("Before the server has answered", () => {
+	beforeAll(preloadWorkspace, 60_000);
+
 	it("does not show a sidebar the owner has hidden, and the key brings it back for good", async () => {
 		saveLayout({ ...LAYOUT_DEFAULTS, railOpen: false });
 		renderApp("/workspace", createFakeServer({ features: [] }).fetch);

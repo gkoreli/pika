@@ -1,14 +1,14 @@
 /** A message to a cloud conversation that was typed and not sent outlives its composer and its page. */
 import { createMemoryDevice, type Device, isValidEntry, Outbox } from "@pika/outbox";
 import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { CloudConversationCanvas } from "../src/cloud/CloudConversationCanvas";
 import type { DownscaledCloudImage } from "../src/cloud/imageDownscaler";
 import type { CloudConversationsController } from "../src/cloud/useCloudConversations";
 import type { CloudConversationDetail } from "../src/lib/cloud";
 import { MessageDrafts, MessageDraftsContext } from "../src/nodes/message-drafts";
 import { makeController, makeConversation } from "./support/cloud";
-import { firstRender, renderApp } from "./support/render";
+import { firstRender, preloadWorkspace, renderApp } from "./support/render";
 import { createFakeServer } from "./support/server";
 
 const q = <T extends Element = HTMLElement>(selector: string) => document.querySelector<T>(selector);
@@ -35,6 +35,8 @@ afterEach(() => {
 });
 
 describe("a cloud message that was typed and not sent, in the app", () => {
+	beforeAll(preloadWorkspace, 60_000);
+
 	const reply = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 	const [A, B, CREATED] = [
 		makeConversation({ id: "cc_a", name: "Alpha" }),

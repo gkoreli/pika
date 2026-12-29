@@ -7,7 +7,7 @@ import { AppProviders, AppRoutes } from "../src/App";
 import { PikaApi } from "../src/lib/api";
 import { HEALTH_KEY } from "../src/lib/relay";
 import { nodeCrypto } from "./support/fakeNode";
-import { firstRender } from "./support/render";
+import { firstRender, preloadWorkspace } from "./support/render";
 import { createFakeServer } from "./support/server";
 import { jsonResponse } from "./support/workspace";
 import { LocationProbe } from "./support/workspaceMount";
@@ -79,6 +79,7 @@ beforeAll(() => {
 	vi.stubGlobal("crypto", nodeCrypto);
 	Element.prototype.scrollIntoView = () => {};
 });
+beforeAll(preloadWorkspace, 60_000);
 beforeEach(() => {
 	localStorage.clear();
 	vi.stubGlobal("WebSocket", SilentSocket);

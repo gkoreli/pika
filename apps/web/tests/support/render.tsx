@@ -17,6 +17,16 @@ import { SessionViewContext, type SessionViewContextValue } from "../../src/sess
 export const firstRender = { timeout: 20_000 };
 
 /**
+ * Loads the lazy `Workspace` page chunk before a test renders `/workspace` through `AppRoutes`. The first
+ * `import()` in a cold worker makes Vite transform and evaluate the whole Workspace graph; under the sharded
+ * CI suite's parallel workers that can outlast any Testing Library wait budget and leave the route on its
+ * `Loading Workspace` fallback. Await it once in `beforeAll` with a hook timeout of its own instead.
+ */
+export async function preloadWorkspace(): Promise<void> {
+	await import("../../src/pages/Workspace");
+}
+
+/**
  * The test timeout for tests that scroll through a 5,000-entry session, page by page. Run alone they take 0.5-0.7 s;
  * in the full suite at load 76-117 on a 10-core Mac they took 2.3-5.1 s, and under heavy CI contention they sit above
  * the default 30 s test timeout.

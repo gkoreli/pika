@@ -1,11 +1,11 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { Dialog, DialogContent, DialogTitle } from "../src/components/ui-shadcn/dialog";
 import { type MenuEntry, menuBelow, useMenu } from "../src/nodes/chrome/Menu";
 import { tip, WorkspaceTooltips } from "../src/nodes/chrome/Tooltips";
 import { WORKSPACE_ROOT } from "../src/nodes/chrome/tokens";
-import { firstRender, renderApp } from "./support/render";
+import { firstRender, preloadWorkspace, renderApp } from "./support/render";
 import { createFakeServer } from "./support/server";
 
 const q = <T extends Element = HTMLElement>(sel: string) => document.querySelector<T>(sel);
@@ -57,6 +57,8 @@ function DialogMenuHost() {
 afterEach(() => { cleanup(); vi.useRealTimers(); });
 
 describe("Workspace's frame", () => {
+	beforeAll(preloadWorkspace, 60_000);
+
 	it("fills the window with its own v2 recessed shell, embedded Pika Archive, and app menu", async () => {
 		renderApp("/workspace", createFakeServer({ features: [] }).fetch);
 		await screen.findByText("Nodes are off on this server", {}, firstRender);

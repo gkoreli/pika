@@ -1,12 +1,12 @@
 /** What is typed for a room or a session stays with it, and only what was sent goes. */
 import { isValidEntry } from "@pika/outbox";
 import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiContext, PikaApi } from "../src/lib/api";
 import { createMemoryMessageDrafts, MessageDraftsContext } from "../src/nodes/message-drafts";
 import { FloatingHighlightsCard } from "../src/nodes/workspace/FloatingHighlightsCard";
 import { onlineSession, relayEvent } from "./support/fixtures";
-import { firstRender, renderApp } from "./support/render";
+import { firstRender, preloadWorkspace, renderApp } from "./support/render";
 import { createFakeServer } from "./support/server";
 
 const $ = <T extends Element = HTMLElement>(selector: string) => document.querySelector<T>(selector);
@@ -55,6 +55,8 @@ afterEach(() => {
 	vi.useRealTimers();
 	vi.restoreAllMocks();
 });
+
+beforeAll(preloadWorkspace, 60_000);
 
 describe.each(["/chatrooms", "/workspace/chatrooms"])("a message typed in %s", (base) => {
 	const field = () => $<HTMLTextAreaElement>("[data-imessage-input]")!;

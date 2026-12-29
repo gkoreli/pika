@@ -2,7 +2,7 @@ import { QueryClient } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useState } from "react";
 import { Link, MemoryRouter } from "react-router";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { App, AppProviders, AppRoutes } from "../src/App";
 import { PikaApi } from "../src/lib/api";
 import type { DesktopConfig, DesktopState, PikaDesktopBridge } from "../src/lib/desktop";
@@ -11,7 +11,7 @@ import { NodesClient } from "../src/nodes/client";
 import { MemoryKeyStore } from "../src/nodes/identity";
 import { NodesClientFactory } from "../src/nodes/runtime";
 import { nodeSocketUrl, type WebSocketLike } from "../src/nodes/socket";
-import { firstRender, renderWithApi } from "./support/render";
+import { firstRender, preloadWorkspace, renderWithApi } from "./support/render";
 import { createFakeServer } from "./support/server";
 import { createDeferred, jsonResponse } from "./support/workspace";
 import { LocationProbe } from "./support/workspaceMount";
@@ -97,6 +97,8 @@ afterEach(() => {
 });
 
 describe("window.electronAPI desktop integration & Dashboard ⇄ Deck workspace", () => {
+	beforeAll(preloadWorkspace, 60_000);
+
 	it("uses explicit origin and omits credentials on PikaApi in desktop mode and resolves nodeSocketUrl against origin", async () => {
 		const seen: Array<{ url: string; credentials: RequestCredentials | undefined }> = [];
 		const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => (seen.push({ url: String(input), credentials: init?.credentials }), jsonResponse({ ok: true }))) as typeof fetch;

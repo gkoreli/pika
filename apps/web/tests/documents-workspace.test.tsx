@@ -14,7 +14,7 @@ import { WorkspaceShellStore } from "../src/pages/workspace/store";
 import { useDocumentAgents } from "../src/pages/workspace/useDocumentAgents";
 import { WorkspaceShellProvider } from "../src/pages/workspace/WorkspaceContext";
 import { nodeCrypto, settle } from "./support/fakeNode";
-import { firstRender, renderWithApi } from "./support/render";
+import { firstRender, preloadWorkspace, renderWithApi } from "./support/render";
 import { createFakeServer } from "./support/server";
 import { jsonResponse, makeAgent, reply } from "./support/workspace";
 import { LocationProbe, mountWorkspacePage } from "./support/workspaceMount";
@@ -70,6 +70,7 @@ beforeAll(() => {
 	vi.stubGlobal("crypto", nodeCrypto);
 	Element.prototype.scrollIntoView = () => {};
 });
+beforeAll(preloadWorkspace, 60_000);
 beforeEach(() => {
 	sockets = [];
 	vi.stubGlobal("WebSocket", SilentSocket);
