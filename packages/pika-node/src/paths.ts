@@ -14,8 +14,8 @@ export const LSP_ENABLED: boolean = true;
 /** Phase 1 LSP watchdogs and process-group teardown are POSIX-only (macOS & Linux). */
 export const LSP_PLATFORM_SUPPORTED = process.platform === "darwin" || process.platform === "linux";
 
-/** RFC-013 Step 2 prep: compile-time opt-in gate; Wave 2 flips this once OS sandbox backends wire in. */
-export const SANDBOX_ENABLED: boolean = false;
+/** RFC-013 Step 5: default-on release flip; capability advertised only on supported platforms. */
+export const SANDBOX_ENABLED: boolean = true;
 export const SANDBOX_PLATFORM_SUPPORTED = process.platform === "darwin" || process.platform === "linux";
 
 /** The machines the pinned LaTeX engine exists for. Whether it can be confined there, `latex.status` tells. */

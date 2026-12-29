@@ -1129,6 +1129,7 @@ describe("Automatic local pika-node runtime resolution, launchd supervision, and
 			},
 		});
 		expect(hasReload()).toBe(false);
+		ctrl.cancelPostDrainReconcile();
 		// --build-info is cached by path + mtime across repeated probes!
 		expect(buildInfoCalls).toBe(1);
 		await ctrl.getStatus(true);
@@ -1142,6 +1143,185 @@ describe("Automatic local pika-node runtime resolution, launchd supervision, and
 		expect(idleRes.deferredRestart).toBeUndefined();
 		expect(calls.some((c) => c.cmd === "launchctl" && c.args[0] === "unload")).toBe(true);
 		expect(calls.some((c) => c.cmd === "launchctl" && c.args[0] === "load")).toBe(true);
+
+		// 3b. Post-drain retry scheduler (fake timers):
+		//     (a) keeps exactly one pending retry across repeated busy polls (no handle overwrite or exponential timers),
+		//     (b) enforces the 20-attempt cap and honors cancellation (pending & in-flight),
+		//     (c) performs exactly one automatic reload once the daemon drains to idle.
+		vi.useFakeTimers();
+		try {
+			const makeTimerFixture = () => {
+				const timerCalls: Array<{ cmd: string; args: string[] }> = [];
+				let probeCalls = 0;
+				let probeGate: { promise: Promise<void>; resolve: () => void } | undefined;
+				let onProbeHit: (() => void) | undefined;
+				let probe: { reachable: boolean; version?: string; buildNumber?: number; activeRuns?: number } = {
+					reachable: true,
+					version: "0.9.0",
+					buildNumber: 11,
+					activeRuns: 2,
+				};
+				const timerCtrl = new LocalNodeController({
+					userDataDir,
+					nodeHome,
+					homeDir: fakeHome,
+					resourcesPath: resourcesDir,
+					isPackaged: true,
+					platform: "darwin",
+					env: {},
+					pathExists: (p) => p === bundledCli || p === "/opt/homebrew/bin/node" || existsSync(p),
+					isExecutable: (p) => p === "/opt/homebrew/bin/node",
+					isPidAlive: (pid) => pid === runningPid,
+					probeSocket: async () => {
+						probeCalls++;
+						if (onProbeHit) {
+							const cb = onProbeHit;
+							onProbeHit = undefined;
+							cb();
+						}
+						if (probeGate) {
+							const gate = probeGate;
+							probeGate = undefined;
+							await gate.promise;
+						}
+						return probe;
+					},
+					execFn: (cmd, args) => {
+						timerCalls.push({ cmd, args });
+						if (cmd === "/opt/homebrew/bin/node" && args[0] === "-v") return "v22.20.0\n";
+						if (cmd === "/opt/homebrew/bin/node" && args[0] === bundledCli && args[1] === "--build-info") {
+							return `${JSON.stringify({ version: "0.10.0", buildNumber: 12 })}\n`;
+						}
+						if (cmd === "launchctl" && args[0] === "list") return `{\n\t"Label" = "${LAUNCHD_LABEL}";\n\t"PID" = ${runningPid};\n};\n`;
+						return "";
+					},
+				});
+				const reconcileSpy = vi.spyOn(
+					timerCtrl as unknown as { reconcileBundledRuntimeInternal: (opts?: unknown) => Promise<unknown> },
+					"reconcileBundledRuntimeInternal",
+				);
+				const reloadCount = () => timerCalls.filter((c) => c.cmd === "launchctl" && c.args[0] === "load").length;
+				const runOneScheduledTick = async () => {
+					const before = reconcileSpy.mock.calls.length;
+					vi.advanceTimersByTime(30_000);
+					expect(reconcileSpy.mock.calls.length).toBe(before + 1);
+					await reconcileSpy.mock.results[before]!.value;
+					await Promise.resolve();
+					await Promise.resolve();
+				};
+				return {
+					timerCtrl,
+					reconcileSpy,
+					runOneScheduledTick,
+					getProbeCalls: () => probeCalls,
+					reloadCount,
+					setProbe: (next: typeof probe) => {
+						probe = next;
+					},
+					armProbeGate: () => {
+						let resolve!: () => void;
+						const promise = new Promise<void>((r) => {
+							resolve = r;
+						});
+						let resolveHit!: () => void;
+						const hit = new Promise<void>((r) => {
+							resolveHit = r;
+						});
+						onProbeHit = resolveHit;
+						probeGate = { promise, resolve };
+						return { hit, resolve };
+					},
+				};
+			};
+
+			// (a) + (b1) One pending retry across repeated busy polls, capped at 20 attempts even with
+			//            redundant schedulePostDrainReconcile() / ensureRunning() calls mid-retry.
+			const capFixture = makeTimerFixture();
+			const deferred = await capFixture.timerCtrl.ensureRunning({ expectedServerUrl: "https://pika.example" });
+			expect(deferred.deferredRestart).toBe(true);
+			expect(vi.getTimerCount()).toBe(1);
+			capFixture.timerCtrl.schedulePostDrainReconcile(30_000);
+			expect(vi.getTimerCount()).toBe(1);
+
+			for (let attempt = 1; attempt <= 20; attempt++) {
+				await capFixture.runOneScheduledTick();
+				expect(capFixture.reloadCount()).toBe(0);
+				if (attempt === 5) {
+					// Redundant busy ensureRunning + schedule call must NOT reset attempts or add a second timer.
+					const midRes = await capFixture.timerCtrl.ensureRunning({ expectedServerUrl: "https://pika.example" });
+					expect(midRes.deferredRestart).toBe(true);
+					capFixture.timerCtrl.schedulePostDrainReconcile(30_000);
+				}
+				if (attempt < 20) {
+					expect(vi.getTimerCount()).toBe(1);
+				} else {
+					expect(vi.getTimerCount()).toBe(0);
+				}
+			}
+			// Past the 20-attempt cap, further time advances trigger zero retries.
+			const reconcilesAtCap = capFixture.reconcileSpy.mock.calls.length;
+			const probesAtCap = capFixture.getProbeCalls();
+			vi.advanceTimersByTime(30_000 * 10);
+			await Promise.resolve();
+			expect(capFixture.reconcileSpy.mock.calls.length).toBe(reconcilesAtCap);
+			expect(capFixture.getProbeCalls()).toBe(probesAtCap);
+			expect(vi.getTimerCount()).toBe(0);
+
+			// (b2) Cancellation works both while timer is pending AND while a retry is in-flight.
+			const cancelFixture = makeTimerFixture();
+			await cancelFixture.timerCtrl.ensureRunning({ expectedServerUrl: "https://pika.example" });
+			expect(vi.getTimerCount()).toBe(1);
+			cancelFixture.timerCtrl.cancelPostDrainReconcile();
+			expect(vi.getTimerCount()).toBe(0);
+			const reconcilesAfterPendingCancel = cancelFixture.reconcileSpy.mock.calls.length;
+			vi.advanceTimersByTime(30_000 * 3);
+			await Promise.resolve();
+			expect(cancelFixture.reconcileSpy.mock.calls.length).toBe(reconcilesAfterPendingCancel);
+
+			// In-flight cancellation: pause probeSocket mid-retry, cancel, then resume busy -> must NOT re-arm.
+			await cancelFixture.timerCtrl.ensureRunning({ expectedServerUrl: "https://pika.example" });
+			expect(vi.getTimerCount()).toBe(1);
+			const gate = cancelFixture.armProbeGate();
+			const beforeInFlight = cancelFixture.reconcileSpy.mock.calls.length;
+			vi.advanceTimersByTime(30_000);
+			expect(cancelFixture.reconcileSpy.mock.calls.length).toBe(beforeInFlight + 1);
+			await gate.hit;
+			cancelFixture.timerCtrl.cancelPostDrainReconcile();
+			gate.resolve();
+			await cancelFixture.reconcileSpy.mock.results[beforeInFlight]!.value;
+			await Promise.resolve();
+			await Promise.resolve();
+			expect(vi.getTimerCount()).toBe(0);
+			const reconcilesAfterInFlightCancel = cancelFixture.reconcileSpy.mock.calls.length;
+			vi.advanceTimersByTime(30_000 * 3);
+			await Promise.resolve();
+			expect(cancelFixture.reconcileSpy.mock.calls.length).toBe(reconcilesAfterInFlightCancel);
+
+			// (c) Once idle, performs exactly one automatic reload and stops polling.
+			const drainFixture = makeTimerFixture();
+			const busyAgain = await drainFixture.timerCtrl.ensureRunning({ expectedServerUrl: "https://pika.example" });
+			expect(busyAgain.deferredRestart).toBe(true);
+			expect(vi.getTimerCount()).toBe(1);
+			expect(drainFixture.reloadCount()).toBe(0);
+			// Still busy on tick 1 -> stays deferred with 1 pending timer.
+			await drainFixture.runOneScheduledTick();
+			expect(drainFixture.reloadCount()).toBe(0);
+			expect(vi.getTimerCount()).toBe(1);
+			// Daemon drains to idle -> tick 2 reloads once and clears the timer.
+			drainFixture.setProbe({ reachable: true, version: "0.9.0", buildNumber: 11, activeRuns: 0 });
+			await drainFixture.runOneScheduledTick();
+			expect(drainFixture.reloadCount()).toBe(1);
+			expect(vi.getTimerCount()).toBe(0);
+			// Subsequent ticks perform zero additional reloads or reconciles.
+			const reconcilesAfterDrain = drainFixture.reconcileSpy.mock.calls.length;
+			vi.advanceTimersByTime(30_000 * 5);
+			await Promise.resolve();
+			expect(drainFixture.reloadCount()).toBe(1);
+			expect(drainFixture.reconcileSpy.mock.calls.length).toBe(reconcilesAfterDrain);
+			expect(vi.getTimerCount()).toBe(0);
+		} finally {
+			vi.useRealTimers();
+		}
 
 		// 4. Bundled build equal or older than running daemon: strict no-op (zero reloads).
 		for (const liveBuild of [12, 13]) {

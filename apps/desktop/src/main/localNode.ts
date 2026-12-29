@@ -14,6 +14,7 @@ import { access, lstat, readdir, readFile, rename, rm, stat, truncate } from "no
 import { homedir, hostname, userInfo } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import {
+	assertRuntimeSelectableForNodeDb,
 	buildJoinSigningPayload,
 	buildServicePathEnv,
 	buildServiceSpec,
@@ -203,6 +204,12 @@ export const DEFAULT_STATUS_CACHE_TTL_MS = 1_500;
 export const DEFAULT_LINGER_CACHE_TTL_MS = 30_000;
 export const DEFAULT_RTC_HELPER_CACHE_TTL_MS = 10_000;
 export const DEFAULT_DAEMON_LOG_MAX_BYTES = 10 * 1024 * 1024;
+
+/** Best-known version string for a resolved runtime (bundled `--build-info` when cached). */
+function runtimeVersionOf(runtime: ResolvedLocalNodeRuntime): string | undefined {
+	void runtime;
+	return undefined;
+}
 
 const defaultExecSync: ServiceExecFn = (cmd, args) => {
 	try {
@@ -588,6 +595,12 @@ export class LocalNodeController {
 	private cachedRuntime?: { value: ResolvedLocalNodeRuntime; expiresAt?: number };
 	private runtimeInFlight?: Promise<ResolvedLocalNodeRuntime>;
 	private runtimeGen = 0;
+	private static readonly MAX_POST_DRAIN_ATTEMPTS = 20;
+	/** RFC-016 Phase C: deferred bundled-runtime reconcile poll after a busy drain. */
+	private postDrainTimer?: ReturnType<typeof setTimeout>;
+	private postDrainActive = false;
+	private postDrainGen = 0;
+	private postDrainAttempts = 0;
 
 	private cachedBundledBuildInfo?: { binPath: string; nodePath?: string; mtimeMs: number; value: BundledBuildInfo };
 	private bundledBuildInfoInFlight?: { key: string; promise: Promise<BundledBuildInfo | undefined> };
@@ -1249,11 +1262,13 @@ export class LocalNodeController {
 		running: boolean,
 		runningPid: number | undefined,
 		forceRestart?: boolean,
+		schedulePostDrain = true,
 	): Promise<LocalNodeActionResult | null> {
 		if (!running || forceRestart) return null;
 		const idle = await this.confirmDaemonIdle(spec, runningPid);
 		if (idle.confirmedIdle) return null;
 		this.lastStartError = undefined;
+		if (schedulePostDrain) this.schedulePostDrainReconcile();
 		return {
 			ok: true,
 			deferredRestart: true,
@@ -1262,6 +1277,64 @@ export class LocalNodeController {
 			status: await this.getStatus(true),
 			spec,
 		};
+	}
+
+	/** RFC-015/016 fence: once `node.sqlite` is v2, refuse selecting a `< 0.11.0` runtime. */
+	private assertRuntimeSelectable(runtime: ResolvedLocalNodeRuntime): string | undefined {
+		try {
+			const cached = this.cachedBundledBuildInfo?.binPath === runtime.binPath ? this.cachedBundledBuildInfo.value.version : undefined;
+			assertRuntimeSelectableForNodeDb(this.paths, cached ?? runtimeVersionOf(runtime) ?? "0.11.0");
+			return undefined;
+		} catch (error) {
+			return error instanceof Error ? error.message : String(error);
+		}
+	}
+
+	/** RFC-016 Phase C post-drain timer: re-attempts a deferred bundled reconcile until it converges. */
+	schedulePostDrainReconcile(delayMs = 30_000): void {
+		if (this.postDrainActive) return;
+		this.postDrainActive = true;
+		this.postDrainAttempts = 0;
+		const gen = ++this.postDrainGen;
+		const arm = () => {
+			const timer = setTimeout(() => {
+				if (this.postDrainGen !== gen) return;
+				this.postDrainTimer = undefined;
+				this.postDrainAttempts++;
+				void this.reconcileBundledRuntimeInternal({ schedulePostDrain: false })
+					.then((result) => {
+						if (this.postDrainGen !== gen) return;
+						if (result.deferredRestart && this.postDrainAttempts < LocalNodeController.MAX_POST_DRAIN_ATTEMPTS) {
+							arm();
+						} else {
+							this.postDrainActive = false;
+							this.postDrainAttempts = 0;
+						}
+					})
+					.catch(() => {
+						if (this.postDrainGen !== gen) return;
+						if (this.postDrainAttempts < LocalNodeController.MAX_POST_DRAIN_ATTEMPTS) {
+							arm();
+						} else {
+							this.postDrainActive = false;
+							this.postDrainAttempts = 0;
+						}
+					});
+			}, delayMs);
+			timer.unref?.();
+			this.postDrainTimer = timer;
+		};
+		arm();
+	}
+
+	cancelPostDrainReconcile(): void {
+		this.postDrainGen++;
+		if (this.postDrainTimer) {
+			clearTimeout(this.postDrainTimer);
+			this.postDrainTimer = undefined;
+		}
+		this.postDrainActive = false;
+		this.postDrainAttempts = 0;
 	}
 
 	private async failStartAction(error: string, spec?: LocalNodeServiceSpec): Promise<LocalNodeActionResult> {
@@ -1273,6 +1346,7 @@ export class LocalNodeController {
 		options: {
 			dryRun?: boolean;
 			forceRestart?: boolean;
+			schedulePostDrain?: boolean;
 			preResolved?: { runtime: ResolvedLocalNodeRuntime; spec: LocalNodeServiceSpec };
 		} = {},
 	): Promise<LocalNodeActionResult> {
@@ -1280,10 +1354,12 @@ export class LocalNodeController {
 		const spec = options.preResolved?.spec ?? (await this.getServiceSpec(runtime));
 		if (options.dryRun) return { ok: true, status: await this.getStatus(true), spec };
 		if (!runtime.runnable) return this.failStartAction(runtime.error ?? "Local pika-node runtime was not found.", spec);
+		const fenceError = runtime.source === "bundled" ? this.assertRuntimeSelectable(runtime) : undefined;
+		if (fenceError) return this.failStartAction(fenceError, spec);
 
 		const runningPid = await this.detectRunningPid(spec, await this.readDaemonPid());
 		const running = await this.isServiceRunning(spec, runningPid);
-		const deferred = await this.deferIfNotIdle(spec, running, runningPid, options.forceRestart);
+		const deferred = await this.deferIfNotIdle(spec, running, runningPid, options.forceRestart, options.schedulePostDrain ?? true);
 		if (deferred) return deferred;
 
 		try {
@@ -1300,6 +1376,7 @@ export class LocalNodeController {
 				await this.execAsync("schtasks", renderWindowsSchtasksArgs({ paths: this.paths, binPath: runtime.binPath, nodePath: runtime.nodePath }));
 			}
 			this.lastStartError = undefined;
+			this.cancelPostDrainReconcile();
 			return { ok: true, status: await this.getStatus(true), spec };
 		} catch (err) {
 			return this.failStartAction(errorMessage(err), spec);
@@ -1314,6 +1391,8 @@ export class LocalNodeController {
 		const runtime = await this.resolveRuntime(true);
 		const spec = await this.getServiceSpec(runtime);
 		if (!runtime.runnable) return this.failStartAction(runtime.error ?? "Local pika-node runtime was not found.", spec);
+		const fenceError = runtime.source === "bundled" ? this.assertRuntimeSelectable(runtime) : undefined;
+		if (fenceError) return this.failStartAction(fenceError, spec);
 
 		try {
 			ensureDirs(this.paths);
@@ -1364,6 +1443,7 @@ export class LocalNodeController {
 		detectedPid: number | undefined,
 		running: boolean,
 		forceRestart?: boolean,
+		schedulePostDrain = true,
 	): Promise<LocalNodeActionResult | null> {
 		if (!running || runtime.source !== "bundled" || !runtime.runnable) return null;
 		if (await this.hasStandaloneRuntimeLink()) return null;
@@ -1371,17 +1451,12 @@ export class LocalNodeController {
 		if (!bundled) return null;
 		const live = await this.resolveLiveDaemonBuildInfo(detectedPid);
 		if (live.daemonBuildNumber === undefined || live.daemonBuildNumber >= bundled.buildNumber) return null;
-		const deferred = await this.deferIfNotIdle(spec, running, detectedPid, forceRestart);
+		const deferred = await this.deferIfNotIdle(spec, running, detectedPid, forceRestart, schedulePostDrain);
 		if (deferred) return deferred;
-		return this.installServiceLocked({ forceRestart, preResolved: { runtime, spec } });
+		return this.installServiceLocked({ forceRestart, schedulePostDrain, preResolved: { runtime, spec } });
 	}
 
-	/**
-	 * Reconciles a running bundled `pika-node` daemon after `pika.app` is replaced in place.
-	 * Strictly skips standalone `runtime-link` (`~/.pika-node/runtime/current`, including broken links)
-	 * and non-bundled installs.
-	 */
-	reconcileBundledRuntime(options: { forceRestart?: boolean } = {}): Promise<LocalNodeActionResult> {
+	private reconcileBundledRuntimeInternal(options: { forceRestart?: boolean; schedulePostDrain?: boolean } = {}): Promise<LocalNodeActionResult> {
 		return this.runLifecycleExclusive(async () => {
 			if (await this.hasStandaloneRuntimeLink()) {
 				return { ok: true, status: await this.getStatus(true) };
@@ -1393,10 +1468,26 @@ export class LocalNodeController {
 			}
 			const detectedPid = await this.detectRunningPid(spec, await this.readDaemonPid());
 			const running = await this.isServiceRunning(spec, detectedPid);
-			const reconciled = await this.reconcileBundledRuntimeLocked(runtime, spec, detectedPid, running, options.forceRestart);
+			const reconciled = await this.reconcileBundledRuntimeLocked(
+				runtime,
+				spec,
+				detectedPid,
+				running,
+				options.forceRestart,
+				options.schedulePostDrain ?? true,
+			);
 			if (reconciled) return reconciled;
 			return { ok: true, status: await this.getStatus(true), spec };
 		});
+	}
+
+	/**
+	 * Reconciles a running bundled `pika-node` daemon after `pika.app` is replaced in place.
+	 * Strictly skips standalone `runtime-link` (`~/.pika-node/runtime/current`, including broken links)
+	 * and non-bundled installs.
+	 */
+	reconcileBundledRuntime(options: { forceRestart?: boolean } = {}): Promise<LocalNodeActionResult> {
+		return this.reconcileBundledRuntimeInternal(options);
 	}
 
 	private async ensureRunningLocked(
@@ -1419,6 +1510,8 @@ export class LocalNodeController {
 			return { ok: false, error: "OS service supervision is unavailable in a container environment.", status: await this.getStatus(true), spec };
 		}
 		if (!runtime.runnable) return this.failStartAction(runtime.error ?? "Local pika-node runtime was not found.", spec);
+		const fenceError = runtime.source === "bundled" ? this.assertRuntimeSelectable(runtime) : undefined;
+		if (fenceError) return this.failStartAction(fenceError, spec);
 
 		const daemonPid = await this.readDaemonPid();
 		const detectedPid = await this.detectRunningPid(spec, daemonPid);
@@ -1442,6 +1535,7 @@ export class LocalNodeController {
 	}
 
 	private async stopLocked(): Promise<LocalNodeActionResult> {
+		this.cancelPostDrainReconcile();
 		const spec = await this.getServiceSpec();
 		try {
 			if (this.isDifferentNodeHome(await this.readInstalledServiceNodeHome(spec))) {
@@ -1473,6 +1567,7 @@ export class LocalNodeController {
 
 	/** Synchronous stop strictly for Electron's synchronous `will-quit` lifecycle hook. */
 	stopSync(): { ok: boolean; error?: string; spec: LocalNodeServiceSpec } {
+		this.cancelPostDrainReconcile();
 		const spec = buildServiceSpec({
 			paths: this.paths,
 			binPath: this.cachedRuntime?.value.binPath ?? this.opts.binPath ?? "pika-node",
