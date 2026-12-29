@@ -7,7 +7,7 @@ import { createHash, randomBytes, type Hash } from "node:crypto";
 import { constants, existsSync, renameSync, statSync, watch as watchPath, type BigIntStats, type FSWatcher } from "node:fs";
 import { chmod, lstat, mkdir, open, readdir, readFile, readlink, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
-import { execGit, gitEnv } from "./checkouts.ts";
+import { execGit, gitEnv, hardenedGitArgs } from "./checkouts.ts";
 import type { Peer } from "./daemon.ts";
 import { asNodeError, NodeError } from "./errors.ts";
 import type { FffHost } from "./fff-host.ts";
@@ -284,7 +284,7 @@ async function streamGitNul(
     },
 ): Promise<{ code: number | null; stoppedEarly: boolean; exceededMaxBytes: boolean; timedOut: boolean; stderr: string; error?: Error }> {
     return new Promise((resolvePromise) => {
-        const child = spawn("git", args, { env: gitEnv(), stdio: ["ignore", "pipe", "pipe"] });
+        const child = spawn("git", hardenedGitArgs(args), { env: gitEnv(), stdio: ["ignore", "pipe", "pipe"] });
         let tail: Buffer = Buffer.alloc(0);
         let stdoutBytes = 0;
         let stderrBytes = 0;

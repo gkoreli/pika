@@ -554,6 +554,48 @@ const killChild = (child: ChildProcess, signal: NodeJS.Signals = "SIGKILL"): voi
 	}
 };
 
+/**
+ * Graceful worker termination (RFC-013 Step 1): sends `shutdown` IPC / SIGTERM, waits up to
+ * `timeoutMs` for a clean exit (flushing entries and disposing the runtime), then escalates to SIGKILL.
+ */
+const stopWorkerGracefully = (worker: LiveWorker, log?: (line: string) => void, timeoutMs = 3_000): Promise<void> =>
+	new Promise<void>((resolve) => {
+		const child = worker.child;
+		if (child.exitCode !== null || child.signalCode !== null) {
+			resolve();
+			return;
+		}
+		let settled = false;
+		const finish = () => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(termTimer);
+			clearTimeout(killTimer);
+			child.off("exit", finish);
+			resolve();
+		};
+		child.once("exit", finish);
+		try {
+			if (child.connected) child.send({ type: "shutdown" });
+		} catch {
+			/* IPC closed */
+		}
+		const termTimer = setTimeout(() => {
+			try {
+				if (child.exitCode === null) child.kill("SIGTERM");
+			} catch {
+				/* gone */
+			}
+		}, Math.floor(timeoutMs / 2));
+		const killTimer = setTimeout(() => {
+			log?.(`worker pid ${worker.pid} did not exit within ${timeoutMs}ms; sending SIGKILL`);
+			killChild(child, "SIGKILL");
+			finish();
+		}, timeoutMs);
+		termTimer.unref?.();
+		killTimer.unref?.();
+	});
+
 const errMsg = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
 const newId = (): string => `a${randomBytes(8).toString("hex")}`;
@@ -1443,15 +1485,68 @@ export class AgentManager {
 		const worker = session?.worker;
 		return {
 			hostPid: worker?.pid,
-			background: !!session?.servicePids.size ||
-				(!!worker && (worker.activeDescendants > 0 || worker.activeOneShotProcesses > 0 || worker.activeServiceProcesses > 0)),
+			background: !!session?.servicePids.size || (!!worker && worker.activeDescendants > 0),
 		};
 	}
 
 	usesDirectory(tree: string, agentId?: string): boolean {
 		const agent = agentId ? this.#sessions.get(agentId) : undefined;
-		if (agent?.worker && (agent.record.runState !== "idle" || agent.worker.activeDescendants > 0 || agent.worker.activeOneShotProcesses > 0)) return true;
+		if (agent?.worker && (agent.record.runState !== "idle" || agent.worker.activeDescendants > 0 || agent.servicePids.size > 0)) return true;
+		if (agent && (agent.hydrating || agent.record.runState === "queued")) return true;
 		return this.residentConversation(tree) !== undefined;
+	}
+
+	/**
+	 * Reports live and hydrating agents whose root or child cwd lies inside `tree` (RFC-013 Step 1
+	 * `#releaseWorktree` busy check: live + hydrating + child-cwd).
+	 */
+	worktreeUsage(tree: string): { live: number; hydrating: number } {
+		let live = 0;
+		let hydrating = 0;
+		const inTree = (session: ManagedSession) =>
+			inside(session.record.cwd, tree) || inside(session.record.realCwd, tree);
+		for (const session of this.#sessions.values()) {
+			if (!inTree(session)) continue;
+			if (session.worker && !session.worker.hibernating && !session.worker.evicting) live++;
+			else if (session.hydrating || session.record.runState === "queued") hydrating++;
+		}
+		for (const queued of this.#hydrationQueue) {
+			const session = this.#sessions.get(queued.agentId);
+			if (session && inTree(session)) hydrating++;
+		}
+		return { live, hydrating };
+	}
+
+	/**
+	 * Stops every live or hydrating agent inside `tree` gracefully (shutdown IPC/SIGTERM, then SIGKILL
+	 * after `timeoutMs`) so `worktree.remove({ force: true })` and `agent.delete` never SIGKILL a worker
+	 * mid-write before it has a chance to flush. Returns remaining live/hydrating counts.
+	 */
+	async releaseDirectory(tree: string, timeoutMs = 5_000): Promise<{ live: number; hydrating: number }> {
+		const matching: ManagedSession[] = [];
+		for (const session of this.#sessions.values()) {
+			if (inside(session.record.cwd, tree) || inside(session.record.realCwd, tree)) matching.push(session);
+		}
+		for (const queued of [...this.#hydrationQueue]) {
+			const session = this.#sessions.get(queued.agentId);
+			if (!session) continue;
+			if (!inside(session.record.cwd, tree) && !inside(session.record.realCwd, tree)) continue;
+			const idx = this.#hydrationQueue.indexOf(queued);
+			if (idx >= 0) this.#hydrationQueue.splice(idx, 1);
+			queued.reject(new NodeError("exited", `agent ${queued.agentId} stopped while queued for worktree removal`));
+		}
+		for (const session of matching) {
+			if (session.hydrating) {
+				await Promise.race([
+					session.hydrating.catch(() => {}),
+					new Promise<void>((resolve) => setTimeout(resolve, timeoutMs).unref?.()),
+				]);
+			}
+			if (session.worker) {
+				await this.#evictWorker(session, { force: true });
+			}
+		}
+		return this.worktreeUsage(tree);
 	}
 
 	catalogRecords(): CatalogAgentRecord[] {
@@ -1863,7 +1958,6 @@ export class AgentManager {
 			if (session.record.runState !== "idle") continue;
 			if (session.pendingRequests.size > 0) continue;
 			if (!isWorkerActive(session.worker)) continue;
-			if (session.worker.activeOneShotProcesses > 0) continue;
 			if (session.worker.activeDescendants > 0) continue;
 			if (!oldest || session.worker.lastIdleAt < oldest.worker!.lastIdleAt) {
 				oldest = session;
@@ -1875,7 +1969,7 @@ export class AgentManager {
 	async #evictWorker(session: ManagedSession, options: { force?: boolean } = {}): Promise<boolean> {
 		const worker = session.worker;
 		if (!worker || worker.hibernating || worker.evicting) return false;
-		if (!options.force && (worker.activeDescendants > 0 || worker.activeOneShotProcesses > 0)) {
+		if (!options.force && worker.activeDescendants > 0) {
 			return false;
 		}
 		worker.evicting = true;
@@ -2876,7 +2970,7 @@ export class AgentManager {
 			}
 			case "status": {
 				const prev = session.record.runState;
-				const busy = worker.activeDescendants > 0 || worker.activeOneShotProcesses > 0;
+				const busy = worker.activeDescendants > 0;
 				// A worker that is told to stop reports idle on its way out: it did not finish.
 				const next = this.#cutOffNow(session) ? prev : (msg.runState as AgentRunState);
 				// Count completions even with no browser attached. Repeated idle
@@ -2897,7 +2991,7 @@ export class AgentManager {
 					this.#notifyRunWaitersRunning(session.record.agentId);
 				} else if (next === "idle") {
 					worker.lastIdleAt = Date.now();
-					if ((prev !== "idle" || busy) && !worker.activeDescendants && !worker.activeOneShotProcesses) {
+					if ((prev !== "idle" || busy) && !worker.activeDescendants) {
 						this.#options.review?.release(session.record.agentId);
 					}
 					if (prev === "running" || prev === "waiting_input" || prev === "waiting_approval") {
@@ -4542,7 +4636,7 @@ export class AgentManager {
 				}
 				if (session.worker) {
 					session.worker.deleting = true;
-					killChild(session.worker.child);
+					await stopWorkerGracefully(session.worker, this.#options.log, 3_000);
 					session.worker = undefined;
 				}
 				for (const pid of session.servicePids) {

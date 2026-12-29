@@ -1216,13 +1216,13 @@ export function createBotMaxTurnsGuardExtension(maxTurns: number, onLimitReached
 
 /**
  * Computes total live active descendants for an `agent-host` worker directly from `AgentHostContext`:
- * `Math.max(host.activeDescendants.read(), host.orchestrationBridge?.countActive() ?? 0)`
- * + `activeOneShotProcesses` + active autonomous modes (`goal`).
+ * `Math.max(host.activeDescendants.readTotal(), host.orchestrationBridge?.countActive() ?? 0)`
+ * + active autonomous modes (`goal`). Managed processes register once through
+ * `host.activeDescendants.register("processes", () => liveCount)` (RFC-013 §6.4; no double count).
  */
 export function computeTotalActiveDescendants(
 	host: AgentHostContext,
 	sessionId: string | undefined,
-	activeOneShotProcesses: number,
 ): number {
 	const registryCount = host.activeDescendants.readTotal();
 	let bridgeCount = 0;
@@ -1235,7 +1235,7 @@ export function computeTotalActiveDescendants(
 		bridgeCount = 0;
 	}
 	const blockingModes = host.sessionModes.read(sessionId).filter((m) => m === "goal").length;
-	return Math.max(registryCount, bridgeCount) + Math.max(0, Math.floor(activeOneShotProcesses)) + blockingModes;
+	return Math.max(registryCount, bridgeCount) + blockingModes;
 }
 
 function toOrchestrationStopTarget(target: StopTaskTarget): { targetId: string; orchTarget: OrchestrationStopTarget } {
@@ -1941,8 +1941,6 @@ async function runWorkerMain(): Promise<void> {
 	let idleHibernateMs = IDLE_HIBERNATE_MS;
 	let promotedFromPrewarm = true;
 	let idleTimer: NodeJS.Timeout | undefined;
-	const activeOneShotProcesses = 0;
-	const activeServiceProcesses = 0;
 	let isBusy = false;
 	let isReady = false;
 	let hibernating = false;
@@ -1962,7 +1960,7 @@ async function runWorkerMain(): Promise<void> {
 	const promptUiListeners = new Set<() => void>();
 
 	const computeActiveDescendants = (): number =>
-		computeTotalActiveDescendants(host, runtime?.session.sessionId, activeOneShotProcesses);
+		computeTotalActiveDescendants(host, runtime?.session.sessionId);
 
 	const applyBotToolFilter = (session: AgentSession): void => {
 		if (sessionKind !== "bot" || currentBotIsMemoryUpkeep) return;
@@ -1990,7 +1988,7 @@ async function runWorkerMain(): Promise<void> {
 	const sessionSnapshotFields = (session?: AgentSession) => {
 		const contextUsage = extractContextUsage(session);
 		const telemetry = telemetryTracker?.snapshot();
-		const activeDescendants = computeTotalActiveDescendants(host, session?.sessionId ?? runtime?.session.sessionId, activeOneShotProcesses);
+		const activeDescendants = computeTotalActiveDescendants(host, session?.sessionId ?? runtime?.session.sessionId);
 		lastReportedActiveDescendants = activeDescendants;
 		return {
 			leafId: session?.sessionManager.getLeafId() ?? null,
@@ -3568,8 +3566,8 @@ async function runWorkerMain(): Promise<void> {
 					heapUsedBytes: mem.heapUsed,
 					rawSdkDeltas: coalescer?.rawSdkDeltas ?? 0,
 					coalescedWsFrames: coalescer?.coalescedWsFrames ?? 0,
-					activeOneShotProcesses,
-					activeServiceProcesses,
+					activeOneShotProcesses: 0,
+					activeServiceProcesses: 0,
 					activeDescendants: computeActiveDescendants(),
 				});
 				return;

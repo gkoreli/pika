@@ -39,11 +39,22 @@ const GIT_CONCURRENCY = 8;
 interface GitResult { code: number | null; stdout: string; stderr: string }
 export interface GitBytesResult { code: number | null; errorCode?: string; message?: string; stdout: Buffer; stderr: Buffer }
 
+/** Host-Git hardening flags applied to every git invocation (RFC-013 §6.2): no hooks, no fsmonitor, no LFS smudge. */
+export const HARDENED_GIT_CONFIG_ARGS: readonly string[] = [
+    "-c", "core.fsmonitor=false",
+    "-c", "core.hooksPath=/dev/null",
+    "-c", "filter.lfs.smudge=",
+    "-c", "filter.lfs.clean=",
+    "-c", "filter.lfs.process=",
+    "-c", "filter.lfs.required=false",
+];
+
 /** The environment for git: no prompts, and nothing that points it at another repository than the cwd's. */
 export function gitEnv(): NodeJS.ProcessEnv {
     const env: NodeJS.ProcessEnv = {};
     for (const [name, value] of Object.entries(process.env)) if (!name.startsWith("GIT_")) env[name] = value;
     env.GIT_TERMINAL_PROMPT = "0";
+    env.GIT_LFS_SKIP_SMUDGE = "1";
     return env;
 }
 
@@ -57,10 +68,16 @@ export function cloneGitEnv(): NodeJS.ProcessEnv {
     };
 }
 
+/** Prepends host-Git hardening flags unless the caller already supplied them. */
+export function hardenedGitArgs(args: readonly string[]): string[] {
+    const hasHardening = args.includes("core.hooksPath=/dev/null") && args.includes("core.fsmonitor=false");
+    return hasHardening ? [...args] : [...HARDENED_GIT_CONFIG_ARGS, ...args];
+}
+
 /** Runs git with `gitEnv()`, returning raw stdout/stderr without rejecting. `code` is null when git could not run, timed out, or exceeded `maxBuffer`. */
 export function execGit(args: string[], options: { timeout?: number; maxBuffer?: number; env?: NodeJS.ProcessEnv } = {}): Promise<GitBytesResult> {
     return new Promise(resolvePromise => {
-        execFile("git", args, { env: options.env ?? gitEnv(), timeout: options.timeout ?? 10_000, maxBuffer: options.maxBuffer ?? 16 * 1024 * 1024, encoding: "buffer" }, (error, stdout, stderr) => {
+        execFile("git", hardenedGitArgs(args), { env: options.env ?? gitEnv(), timeout: options.timeout ?? 10_000, maxBuffer: options.maxBuffer ?? 16 * 1024 * 1024, encoding: "buffer" }, (error, stdout, stderr) => {
             const code = error ? typeof error.code === "number" ? error.code : null : 0;
             const errorCode = error && typeof error.code === "string" ? error.code : undefined;
             resolvePromise({ code, ...(errorCode ? { errorCode } : {}), ...(error ? { message: error.message } : {}), stdout, stderr });
@@ -78,6 +95,18 @@ async function git(cwd: string, args: string[], timeout = 10_000): Promise<GitRe
 
 /** What git said when it failed, for an error message. */
 const gitMessage = (result: GitResult): string => result.stderr.trim() || (result.code === null ? "git did not run or timed out" : `git exited with ${result.code}`);
+
+/** Reads configured smudge/clean/process filters so a checkout cannot execute host code (RFC-013 §6.2). */
+async function configuredFilterArgs(cwd: string): Promise<string[]> {
+    const config = await execGit(["-C", cwd, "config", "-z", "--name-only", "--get-regexp", "^filter\\..+\\.(smudge|clean|process|required)$"]);
+    if (config.code !== 0 && config.code !== 1) return [];
+    const keys = config.stdout.toString("utf8").split("\0").filter(Boolean);
+    const args: string[] = [];
+    for (const key of new Set(keys)) {
+        args.push("-c", `${key}=${key.endsWith(".required") ? "false" : ""}`);
+    }
+    return args;
+}
 
 // ---------------------------------------------------------------------------------------------------------------
 // Pure helpers
@@ -490,6 +519,8 @@ export class Checkouts {
     #next: Promise<CheckoutList> | undefined;
     /** Edits one after another, so two requests cannot drop each other's change. */
     #edits: Promise<unknown> = Promise.resolve();
+    /** Per-`<git-common-dir>` locks serializing worktree create/remove/prune and cloud allocations (RFC-013 §6.4 M10). */
+    #repoLocks = new Map<string, Promise<unknown>>();
     #watchers = new Map<string, { watcher: FSWatcher; filter: WatchFilter }>();
     #debounce: NodeJS.Timeout | undefined;
     #rescan: NodeJS.Timeout;
@@ -650,6 +681,18 @@ export class Checkouts {
 
     /** The number of directories watched (tests). */
     get watched(): number { return this.#watchers.size; }
+
+    /** Serializes `worktree.create` / `worktree.remove` / `git worktree prune` per git common dir. */
+    withRepoLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+        const previous = this.#repoLocks.get(key) ?? Promise.resolve();
+        const run = previous.catch(() => {}).then(fn);
+        const tail = run.catch(() => {});
+        this.#repoLocks.set(key, tail);
+        void tail.finally(() => {
+            if (this.#repoLocks.get(key) === tail) this.#repoLocks.delete(key);
+        });
+        return run;
+    }
 
     dispose(): void {
         this.#disposed = true;
@@ -883,7 +926,12 @@ export class Checkouts {
             if (from.startsWith("-")) throw new NodeError("invalid", `${JSON.stringify(from)} is not a commit`);
             const commit = await git(main.path, ["rev-parse", "--verify", "--quiet", `${from}^{commit}`]);
             if (commit.code !== 0) throw new NodeError("not_found", `no commit ${from} in ${main.path}`);
-            const added = await git(main.path, ["worktree", "add", "-b", name, target, from], 120_000);
+            const pinnedSha = commit.stdout.trim();
+            if (!/^[0-9a-f]{40,64}$/.test(pinnedSha)) throw new NodeError("io", `git rev-parse returned an invalid commit id for ${from}`);
+            const filterArgs = await configuredFilterArgs(main.path);
+            const added = await this.withRepoLock(checkout.commonDir ?? checkout.path, () =>
+                git(main.path, [...filterArgs, "worktree", "add", "-b", name, target, pinnedSha], 120_000),
+            );
             if (added.code !== 0) throw new NodeError("io", `git worktree add failed: ${gitMessage(added)}`);
             const real = await realpath(target);
             await this.scan();
@@ -907,13 +955,15 @@ export class Checkouts {
             if (!worktree) throw new NodeError("not_found", `${path} is no worktree of ${checkout.path}`);
             if (worktree.isMain) throw new NodeError("invalid", `${path} is the main worktree`);
             await options.ready(checkout, worktree);
-            if (worktree.prunable) {
-                const pruned = await git(checkout.path, ["worktree", "prune"]);
-                if (pruned.code !== 0) throw new NodeError("io", `git worktree prune failed: ${gitMessage(pruned)}`);
-            } else {
-                const removed = await git(checkout.path, ["worktree", "remove", worktree.path], 60_000);
-                if (removed.code !== 0) throw new NodeError("conflict", gitMessage(removed));
-            }
+            await this.withRepoLock(checkout.commonDir ?? checkout.path, async () => {
+                if (worktree.prunable) {
+                    const pruned = await git(checkout.path, ["worktree", "prune"]);
+                    if (pruned.code !== 0) throw new NodeError("io", `git worktree prune failed: ${gitMessage(pruned)}`);
+                } else {
+                    const removed = await git(checkout.path, ["worktree", "remove", worktree.path], 60_000);
+                    if (removed.code !== 0) throw new NodeError("conflict", gitMessage(removed));
+                }
+            });
             let branch: BranchRemoval | undefined;
             if (options.deleteBranch && worktree.branch) {
                 const deleted = await git(checkout.path, ["branch", "-d", worktree.branch]);

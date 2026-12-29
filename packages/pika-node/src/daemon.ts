@@ -1761,21 +1761,41 @@ export class Daemon {
 
 	async #releaseWorktree(checkout: Checkout, worktree: Worktree, force: boolean): Promise<void> {
 		await this.#pollCwds();
-		await this.lsp?.onWorktreeRemoved(worktree.path);
 		const using = () =>
 			[...this.#terminals.values()].filter(
 				(pty) => !pty.terminal.exited && pty.placed?.checkoutId === checkout.id && pty.placed.worktreePath === worktree.path,
 			);
+		// RFC-013 Step 1: busy check (live terminals + live/hydrating agents + child cwds) runs BEFORE LSP teardown.
+		const describe = (terminals: number, agents: { live: number; hydrating: number }) => {
+			const parts: string[] = [];
+			if (terminals > 0) parts.push(`${terminals} live terminal${terminals === 1 ? "" : "s"}`);
+			if (agents.live > 0) parts.push(`${agents.live} live agent${agents.live === 1 ? "" : "s"}`);
+			if (agents.hydrating > 0) parts.push(`${agents.hydrating} hydrating agent${agents.hydrating === 1 ? "" : "s"}`);
+			return parts.join(" and ");
+		};
 		const busy = using();
-		if (busy.length === 0) return;
-		const count = (n: number) => `${n} live terminal${n === 1 ? "" : "s"}`;
-		const use = (n: number) => (n === 1 ? "uses" : "use");
-		if (!force) throw new NodeError("busy", `${count(busy.length)} ${use(busy.length)} ${worktree.path}`);
+		const agentUsage = this.agents.worktreeUsage(worktree.path);
+		const hasAgents = agentUsage.live > 0 || agentUsage.hydrating > 0;
+		if (busy.length === 0 && !hasAgents) {
+			await this.lsp?.onWorktreeRemoved(worktree.path);
+			return;
+		}
+		const verb = (n: number) => (n === 1 ? "uses" : "use");
+		const total = busy.length + agentUsage.live + agentUsage.hydrating;
+		if (!force) throw new NodeError("busy", `${describe(busy.length, agentUsage)} ${verb(total)} ${worktree.path}`);
+		// Graceful shutdown before SIGKILL: terminals get SIGHUP, agents get shutdown IPC/SIGTERM, both awaited.
 		for (const pty of busy) pty.terminal.kill("SIGHUP");
+		const remainingAgents = await this.agents.releaseDirectory(worktree.path, FORCE_EXIT_MS);
 		for (let waited = 0; waited < FORCE_EXIT_MS && busy.some((pty) => !pty.terminal.exited); waited += 50)
 			await new Promise((resolve) => setTimeout(resolve, 50));
-		const left = busy.filter((pty) => !pty.terminal.exited).length;
-		if (left) throw new NodeError("busy", `${count(left)} did not exit after SIGHUP and still ${use(left)} ${worktree.path}`);
+		const leftTerminals = busy.filter((pty) => !pty.terminal.exited).length;
+		if (leftTerminals > 0 || remainingAgents.live > 0 || remainingAgents.hydrating > 0) {
+			throw new NodeError(
+				"busy",
+				`${describe(leftTerminals, remainingAgents)} did not exit gracefully and still ${verb(leftTerminals + remainingAgents.live + remainingAgents.hydrating)} ${worktree.path}`,
+			);
+		}
+		await this.lsp?.onWorktreeRemoved(worktree.path);
 	}
 
 	async shutdown(): Promise<void> {

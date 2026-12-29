@@ -638,13 +638,14 @@ describe("RFC-008: Grandchild Stop regression, idle timer guard, and typed agent
 				/not found/i,
 			);
 
-			// Descendant-aware hibernation guard uses max(activeDescendants, bridge.countActive()) + oneShot.
-			expect(computeTotalActiveDescendants(host, "sess-1", 1)).toBe(3);
+			// Descendant-aware hibernation guard uses max(activeDescendants, bridge.countActive()); processes
+			// register once through host.activeDescendants (RFC-013 §6.4, no activeOneShotProcesses double count).
+			expect(computeTotalActiveDescendants(host, "sess-1")).toBe(2);
 			const disposeContrib = host.activeDescendants.register("orchestration", () => 2);
 			try {
-				expect(computeTotalActiveDescendants(host, "sess-1", 1)).toBe(3); // no double-counting
+				expect(computeTotalActiveDescendants(host, "sess-1")).toBe(2); // no double-counting
 				activeCount = 4;
-				expect(computeTotalActiveDescendants(host, "sess-1", 1)).toBe(5);
+				expect(computeTotalActiveDescendants(host, "sess-1")).toBe(4);
 			} finally {
 				disposeContrib();
 			}

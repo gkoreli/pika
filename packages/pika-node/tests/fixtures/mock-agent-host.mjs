@@ -458,6 +458,11 @@ process.on("message", (msg) => {
 	}
 
 	if (msg.type === "shutdown") {
+		try {
+			if (process.env.PIKA_MOCK_SHUTDOWN_MARKER) {
+				writeFileSync(process.env.PIKA_MOCK_SHUTDOWN_MARKER, String(process.pid));
+			}
+		} catch {}
 		if (!skipHibernatingFrame) {
 			send({ type: "hibernating" });
 		}
