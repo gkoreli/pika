@@ -8,7 +8,7 @@ WORKDIR /src
 RUN corepack enable && corepack prepare pnpm@10.16.0 --activate
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml tsconfig.base.json ./
 # Every packages/* member, so that a new one needs no line here. Dockerfile.dockerignore reduces
-# pika-node to its package.json and agent-modules to package.json and */README.md (read by the docs build).
+# pika-node to its package.json and agent-modules to package.json, */README.md (docs build), and shared/*.ts (web tests).
 COPY packages/ packages/
 COPY workers/pika-docs/package.json workers/pika-docs/package.json
 COPY workers/pika-raster/package.json workers/pika-raster/package.json

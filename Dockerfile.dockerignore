@@ -27,6 +27,7 @@ e2e/*
 !e2e/package.json
 packages/agent-modules/*/*
 !packages/agent-modules/*/README.md
+!packages/agent-modules/shared/*.ts
 packages/agent-modules/*.ts
 packages/agent-modules/*.json
 !packages/agent-modules/package.json

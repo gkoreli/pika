@@ -26,10 +26,12 @@ on:
       - packages/protocol/**
       - packages/documents/**
       - packages/docs-*/**
+      - packages/outbox/**
       - packages/*/package.json
       - workers/pika-docs/package.json
       - workers/pika-raster/package.json
       - packages/agent-modules/**/README.md
+      - packages/agent-modules/shared/**
       - assets/**
       - README.md
       - docs/**
