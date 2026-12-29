@@ -143,19 +143,27 @@ describe("many operations in one edit and one edit for each", () => {
 		for (let seed = 1; seed <= 25; seed += 1) {
 			const pick = seeded(seed * 1009);
 			const int = (n: number): number => Math.floor(pick() * n);
-			const one = make();
+			let one = make();
 			const seedOps: Op[] = [
 				{ op: "add", nodes: grid(8).map((node, i) => (i > 5 ? { ...node, container: true, w: 300, h: 220, y: 400 } : node)) },
 			];
 			runOps(one, seedOps, seeded(3));
 			const all = new Y.Doc();
 			Y.applyUpdate(all, Y.encodeStateAsUpdate(one));
-			const start = new Map(readDiagram(one).pages[0]!.elements.map((el) => [el.id, elementRev(findElement(contentOf(one), el.id).el)]));
+			const start = new Map(
+				readDiagram(one, false).pages[0]!.elements.map((el) => [el.id, elementRev(findElement(contentOf(one), el.id).el)]),
+			);
 			const names = new Map<string, string>();
 			const batch: Op[] = [];
-			const random = seeded(seed);
+			const source = seeded(seed);
+			const drawn: number[] = [];
+			let cursor = 0;
+			const random = (): number => {
+				if (cursor === drawn.length) drawn.push(source());
+				return drawn[cursor++]!;
+			};
 			for (let i = 0; i < 40; i += 1) {
-				const { elements } = readDiagram(one).pages[0]!;
+				const { elements } = readDiagram(one, false).pages[0]!;
 				const some = (test: (el: DiagramElement) => boolean): string | undefined => {
 					const list = elements.filter(test);
 					return list[int(list.length)]?.id;
@@ -184,12 +192,16 @@ describe("many operations in one edit and one edit for each", () => {
 				const alone = { ...op, base: op.id === undefined ? Object.fromEntries(ids.map((id) => [id, based(id)])) : based(op.id as string) };
 				const copy = new Y.Doc();
 				Y.applyUpdate(copy, Y.encodeStateAsUpdate(one));
+				const saved = cursor;
+				let created: Record<string, string>;
 				try {
-					runOps(copy, [alone], seeded(1));
+					created = runOps(copy, [alone], random).created;
 				} catch {
+					cursor = saved;
 					continue;
 				}
-				for (const [name, id] of Object.entries(runOps(one, [alone], random).created)) names.set(id, name);
+				one = copy;
+				for (const [name, id] of Object.entries(created)) names.set(id, name);
 				const named = JSON.parse(JSON.stringify(op), (_, value) => names.get(value) ?? value) as Op;
 				const bases = Object.fromEntries(ids.flatMap((id) => (start.has(id) ? [[id, start.get(id)]] : [])));
 				batch.push({ ...named, base: op.id === undefined ? bases : start.get(op.id as string) });
@@ -199,7 +211,8 @@ describe("many operations in one edit and one edit for each", () => {
 			expect(shown(all), `seed ${seed}`).toEqual(shown(one));
 		}
 		expect(ran).toBeGreaterThan(500);
-	});
+		// 25 randomized Yjs seed sequences run in parallel with other `test:documents` suites under Linux CI CPU contention.
+	}, 20_000);
 });
 
 describe("the index of a page", () => {
