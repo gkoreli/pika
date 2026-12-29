@@ -44,3 +44,6 @@ workers/pika-edge/.wrangler/
 .DS_Store
 *.swp
 *.swo
+
+# local pnpm store created by pnpm install in this worktree
+.pnpm-store/

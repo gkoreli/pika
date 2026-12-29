@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import { rm } from "node:fs/promises";
 import * as path from "node:path";
 import { promisify } from "node:util";
+import { holdRetentionState, readSandboxState } from "./holds.ts";
 import { resolveCanonicalPath, scratchDir } from "./policy.ts";
 import {
 	computeDirectorySizeBytes,
@@ -109,6 +110,17 @@ export async function runScratchGc(options: GcOptions): Promise<GcResult> {
 				checkPid: options.checkPid,
 				includeSize: options.includeSize === true,
 			});
+			// Process-group holds fence GC: live holds keep the directory ACTIVE,
+			// unknown holds force REVIEW with removal blocked.
+			const retention = holdRetentionState(readSandboxState(projectCwd).entries[entry.name]);
+			if (retention === "live" && report.status !== "PINNED") {
+				kept.push({ ...report, status: "ACTIVE", reasons: [...report.reasons, "has a live process-group hold"] });
+				continue;
+			}
+			if (retention === "unknown" && report.status !== "PINNED") {
+				kept.push({ ...report, status: "REVIEW", reasons: [...report.reasons, "has an unresolved process-group hold (removal blocked)"] });
+				continue;
+			}
 
 			if (!isRemovableScratchPath(projectCwd, entry.path)) {
 				kept.push(report);

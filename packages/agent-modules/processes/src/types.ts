@@ -15,6 +15,7 @@ export interface StartOptions {
 	name?: string;
 	command: string;
 	cwd: string;
+	kind?: "service" | "task";
 	env?: Record<string, string>;
 	ready?: ReadinessSpec | false;
 	errorPattern?: string;
@@ -22,6 +23,8 @@ export interface StartOptions {
 	reuse?: boolean;
 	attached?: boolean;
 	onOutput?: (chunk: Buffer) => void;
+	/** Canonical sandbox policy key; reuse/restart must match it exactly. */
+	sandboxKey?: string;
 }
 
 export interface ProcessInfo {
@@ -42,6 +45,9 @@ export interface ProcessInfo {
 	logBytes: number;
 	restarts: number;
 	attached: boolean;
+	kind: "service" | "task";
+	/** Canonical sandbox policy key the process was launched under, when sandboxed. */
+	sandboxKey?: string;
 }
 
 export type WaitUntil = "ready" | "exit" | "match";
@@ -60,12 +66,19 @@ export interface LogQuery { cursor?: number; tail?: number; filter?: string; max
 export interface StopResult { process: ProcessInfo; outcome: "terminated" | "killed" | "already" | "stuck" }
 
 export interface ProcessManager {
-	start(options: StartOptions): Promise<{ process: ProcessInfo; reused: boolean }>;
+	/** Sandbox substrate version; the sandbox adapter fails closed on mismatch. */
+	readonly sandboxVersion: 1;
+	start(options: StartOptions): Promise<{ process: ProcessInfo; reused: boolean }>; 
 	list(): ProcessInfo[];
 	get(idOrName: string): ProcessInfo;
 	logs(idOrName: string, query?: LogQuery): Promise<LogRead>;
 	stop(idOrName: string, graceMs?: number): Promise<StopResult>;
-	restart(idOrName: string): Promise<ProcessInfo>;
+	/**
+	 * Restart after `prepare` authorizes the replacement launch. The prepare
+	 * callback runs BEFORE the running process is stopped, so a refused
+	 * authorization leaves the live service untouched.
+	 */
+	restart(idOrName: string, prepare?: () => Promise<void> | void): Promise<ProcessInfo>;
 	wait(idOrName: string, options: WaitOptions): string;
 	cancelWait(waitId: string): boolean;
 	detach(idOrName: string): ProcessInfo;

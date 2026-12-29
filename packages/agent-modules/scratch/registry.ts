@@ -6,6 +6,7 @@ import { lstat, mkdir, readdir, readFile } from "node:fs/promises";
 import * as path from "node:path";
 import { promisify } from "node:util";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { createLockFile, judgeLockStale, readLockFile, tryRecoverStaleLock } from "../shared/lock-file.ts";
 import {
 	ensureScratchClosure,
 	isSubpath,
@@ -147,14 +148,6 @@ const inProcessRegistryQueues = new Map<string, Promise<void>>();
 
 const errnoCode = (error: unknown): string | undefined => (error as NodeJS.ErrnoException)?.code;
 
-function tryUnlink(filePath: string): void {
-	try {
-		fs.unlinkSync(filePath);
-	} catch {
-		// Ignore cleanup error.
-	}
-}
-
 async function safeReaddir(dirPath: string): Promise<fs.Dirent[]> {
 	try {
 		return await readdir(dirPath, { withFileTypes: true });
@@ -181,84 +174,30 @@ function parseRegistryLockContent(raw: string): RegistryLockPayload | null {
 	}
 }
 
-function readLockFileSnapshot(lockPath: string): { raw: string; mtimeMs: number } | undefined {
-	let fd: number;
-	try {
-		fd = fs.openSync(lockPath, "r");
-	} catch (error) {
-		if (errnoCode(error) === "ENOENT") return undefined;
-		throw error;
-	}
-	try {
-		return { raw: fs.readFileSync(fd, "utf8"), mtimeMs: fs.fstatSync(fd).mtimeMs };
-	} finally {
-		fs.closeSync(fd);
-	}
+function readLockFileSnapshot(lockPath: string): { raw: string; mtimeMs: number; payload: RegistryLockPayload | null } | undefined {
+	const snapshot = readLockFile(lockPath);
+	if (!snapshot) return undefined;
+	return { raw: snapshot.raw, mtimeMs: snapshot.mtimeMs, payload: parseRegistryLockContent(snapshot.raw) };
 }
 
 function isRegistryLockStale(parsed: RegistryLockPayload | null, mtimeMs: number, staleMs: number, nowMs: number): boolean {
-	if (!parsed) return nowMs - mtimeMs >= staleMs;
-	if (parsed.token && activeRegistryLockTokens.has(parsed.token)) return false;
-	if (parsed.pid === process.pid || !isPidAlive(parsed.pid)) return true;
-	return nowMs - (parsed.ts ?? mtimeMs) >= staleMs;
+	return judgeLockStale(
+		{ raw: "", mtimeMs, payload: parsed ? { pid: parsed.pid, host: "", token: parsed.token ?? "", ts: parsed.ts ?? 0 } : null },
+		{ staleMs, nowMs, isPidAlive, activeTokens: activeRegistryLockTokens },
+	);
 }
 
 function createLockFileExclusive(lockPath: string, token: string): void {
-	const fd = fs.openSync(lockPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_RDWR, 0o600);
-	try {
-		fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, token, ts: Date.now() }), "utf8");
-	} catch (error) {
-		try {
-			fs.closeSync(fd);
-		} catch {
-			// Ignore close error.
-		}
-		tryUnlink(lockPath);
+	const created = createLockFile(lockPath, { pid: process.pid, host: "", token, ts: Date.now() });
+	if (!created) {
+		const error = new Error(`Lock already exists: ${lockPath}`) as NodeJS.ErrnoException;
+		error.code = "EEXIST";
 		throw error;
 	}
-	fs.closeSync(fd);
 }
 
 function tryRecoverStaleRegistryLock(lockPath: string, staleMs: number): boolean {
-	const claimPath = `${lockPath}.stale.${process.pid}.${randomUUID()}`;
-	try {
-		fs.renameSync(lockPath, claimPath);
-	} catch (error) {
-		if (errnoCode(error) === "ENOENT") return true;
-		throw error;
-	}
-
-	try {
-		const snapshot = readLockFileSnapshot(claimPath);
-		if (!snapshot) return true;
-		if (isRegistryLockStale(parseRegistryLockContent(snapshot.raw), snapshot.mtimeMs, staleMs, Date.now())) {
-			try {
-				fs.unlinkSync(claimPath);
-			} catch (error) {
-				if (errnoCode(error) !== "ENOENT") throw error;
-			}
-			return true;
-		}
-		// A live contender replaced lockPath right before our rename — restore without overwriting a newer lock.
-		try {
-			fs.linkSync(claimPath, lockPath);
-		} catch (error) {
-			if (errnoCode(error) !== "EEXIST") {
-				try {
-					fs.renameSync(claimPath, lockPath);
-					return false;
-				} catch {
-					// Best-effort restore failed; fall through to remove claimPath.
-				}
-			}
-		}
-		tryUnlink(claimPath);
-		return false;
-	} catch (error) {
-		tryUnlink(claimPath);
-		if (errnoCode(error) === "ENOENT") return true;
-		throw error;
-	}
+	return tryRecoverStaleLock(lockPath, { staleMs, isPidAlive, activeTokens: activeRegistryLockTokens });
 }
 
 async function acquireRegistryLockFile(lockPath: string, options?: RegistryLockOptions): Promise<string> {
@@ -354,6 +293,7 @@ export function validateScratchName(name: string): string {
 		!trimmed ||
 		trimmed.startsWith(".") ||
 		trimmed === "policy.json" ||
+		trimmed === "sandbox-grants.json" ||
 		/[\\/]/.test(trimmed) ||
 		trimmed.includes("..") ||
 		/[\x00-\x1f\x7f]/.test(trimmed) ||
@@ -569,7 +509,7 @@ async function syncScratchDirsUnlocked(cwd: string, now?: Date, agentDir?: strin
 	let changed = false;
 
 	for (const dirent of await readdir(canonicalRoot, { withFileTypes: true })) {
-		if (dirent.name.startsWith(".") || dirent.name === "policy.json" || !dirent.isDirectory()) continue;
+		if (dirent.name.startsWith(".") || dirent.name === "policy.json" || dirent.name === "sandbox-grants.json" || !dirent.isDirectory()) continue;
 		const fullPath = path.join(canonicalRoot, dirent.name);
 		const canonicalFull = resolveCanonicalPath(fullPath);
 		onDiskPaths.add(canonicalFull);

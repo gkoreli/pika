@@ -379,7 +379,10 @@ function createManagerCore(options: ManagerOptions) {
 		return run.stopping;
 	}
 
-	async function restartRecord(record: ProcessRecord): Promise<ProcessInfo> {
+	async function restartRecord(record: ProcessRecord, prepare?: () => Promise<void> | void): Promise<ProcessInfo> {
+		assertNotShuttingDown();
+		// Authorization first: a refused replacement must never kill the live service.
+		if (prepare) await prepare();
 		assertNotShuttingDown();
 		return trackInFlight(async () => {
 			const next = (record.restarting ?? Promise.resolve()).then(async () => {
@@ -388,6 +391,8 @@ function createManagerCore(options: ManagerOptions) {
 				const result = await stop(record, DEFAULTS.graceMs);
 				assertNotShuttingDown();
 				if (result.outcome === "stuck") throw new Error(`Process "${record.info.name}" survived SIGKILL; not restarting.`);
+				const oldPid = record.info.pid;
+				if (oldPid !== undefined && groupAlive(oldPid)) throw new Error(`Process "${record.info.name}" process group ${oldPid} is still alive; not restarting.`);
 				const clash = live().find((other) => other !== record && other.info.name === record.info.name);
 				if (clash) throw new Error(`Another live process (${clash.info.id}) is named "${record.info.name}".`);
 				checkCapacity();
@@ -409,6 +414,7 @@ function createManagerCore(options: ManagerOptions) {
 	}
 
 	const manager: ProcessManager = {
+		sandboxVersion: 1,
 		async start(start) {
 			assertNotShuttingDown();
 			return trackInFlight(async () => {
@@ -420,7 +426,7 @@ function createManagerCore(options: ManagerOptions) {
 					!r.info.attached && (start.name === undefined ? r.options.command === start.command && r.options.cwd === start.cwd : r.info.name === start.name),
 				);
 				if (twin) {
-					if (twin.options.command !== start.command || twin.options.cwd !== start.cwd) {
+					if (twin.options.command !== start.command || twin.options.cwd !== start.cwd || twin.options.owner !== start.owner || (twin.options.sandboxKey ?? "") !== (start.sandboxKey ?? "")) {
 						throw new Error(`Process "${twin.info.name}" is already running "${twin.options.command}" in ${twin.options.cwd}; stop it or pick another name.`);
 					}
 					return { process: snapshot(twin), reused: true };
@@ -434,7 +440,7 @@ function createManagerCore(options: ManagerOptions) {
 				const logPath = path.join(runDir, `${id}.log`);
 				const initialFd = openPrivateAppend(logPath);
 				const record: ProcessRecord = {
-					info: { id, name, command: start.command, cwd: start.cwd, owner: start.owner, pid: undefined, status: "starting", startedAt: Date.now(), urls: [], logPath, logBytes: 0, restarts: 0, attached: start.attached ?? false },
+					info: { id, name, command: start.command, cwd: start.cwd, owner: start.owner, pid: undefined, status: "starting", startedAt: Date.now(), urls: [], logPath, logBytes: 0, restarts: 0, attached: start.attached ?? false, kind: start.kind ?? "service", ...(start.sandboxKey !== undefined ? { sandboxKey: start.sandboxKey } : {}) },
 					options: { ...start, env: start.env && { ...start.env } },
 					plan,
 					log: new LogFile(logPath, maxLogBytes, initialFd),
@@ -460,7 +466,7 @@ function createManagerCore(options: ManagerOptions) {
 			return record.log.read(query, !isLiveStatus(record.info.status));
 		},
 		stop: (idOrName, graceMs = DEFAULTS.graceMs) => stop(find(idOrName), graceMs),
-		async restart(idOrName) { assertNotShuttingDown(); return restartRecord(find(idOrName)); },
+		async restart(idOrName, prepare) { assertNotShuttingDown(); return restartRecord(find(idOrName), prepare); },
 		wait(idOrName, waitOptions) {
 			const record = find(idOrName);
 			const { until } = waitOptions;

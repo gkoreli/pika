@@ -302,7 +302,7 @@ export function extractScratchNameFromPath(targetPath: string, cwd: string, lite
 	const resolved = literal ? resolveLiteralPath(targetPath, cwd) : resolveCanonicalPath(targetPath, cwd);
 	if (resolved === root || !containsPath(root, resolved)) return undefined;
 	const firstSegment = path.relative(root, resolved).split(/[\\/]/)[0];
-	return !firstSegment || firstSegment.startsWith(".") || firstSegment === "policy.json" ? undefined : firstSegment;
+	return !firstSegment || firstSegment.startsWith(".") || firstSegment === "policy.json" || firstSegment === "sandbox-grants.json" ? undefined : firstSegment;
 }
 
 const WRITE_REDIRECTS = new Set([">", ">>", ">|", "&>", "&>>", "<>", ">&"]);

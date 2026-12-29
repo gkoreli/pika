@@ -48,8 +48,11 @@ export function registerProcesses(pi: ExtensionAPI, create: CreateManager, host?
 		const notifier = createNotifier(pi, ctx, ctx.sessionManager.getSessionId(), state);
 		const unsub = state.manager!.subscribe((ev) => (ev.type === "changed" ? announceChange(pi.events) : notifier.handle(ev)));
 		const stopFooter = serveFooter(pi.events, () => state.manager);
+		// Single activeDescendants registration: live managed processes (services,
+		// tasks, promoted foreground bash) count once toward idle hibernation.
+		const disposeDescendants = host?.activeDescendants.register("processes", () => (state.manager ? state.manager.list().filter((p) => p.status === "starting" || p.status === "running" || p.status === "ready" || p.status === "stopping").length : 0));
 		announceChange(pi.events);
-		close = () => { unsub(); stopFooter(); notifier.dispose(); };
+		close = () => { unsub(); stopFooter(); disposeDescendants?.(); notifier.dispose(); };
 	});
 
 	pi.on("session_shutdown", async (event, ctx) => {

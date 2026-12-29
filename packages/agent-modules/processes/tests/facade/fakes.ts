@@ -53,10 +53,11 @@ export function useCleanups() {
 
 export const info = (overrides: Partial<ProcessInfo> = {}): ProcessInfo => ({
 	id: "p_1", name: "dev", command: "npm run dev", cwd: "/tmp", owner: "session-a", pid: 4242,
-	status: "starting", startedAt: 1_000, urls: [], logPath: "/logs/p_1.log", logBytes: 0, restarts: 0, attached: false, ...overrides,
+	status: "starting", startedAt: 1_000, urls: [], logPath: "/logs/p_1.log", logBytes: 0, restarts: 0, attached: false, kind: "service", ...overrides,
 });
 
 export class FakeManager implements ProcessManager {
+	readonly sandboxVersion = 1 as const;
 	readonly listeners = new Set<(event: ProcessEvent) => void>();
 	readonly starts: StartOptions[] = [];
 	readonly reads: { idOrName: string; query?: LogQuery }[] = [];
@@ -86,7 +87,7 @@ export class FakeManager implements ProcessManager {
 		this.emit({ type: "exit", process: stopped, requested: true, tail: [] });
 		return { process: stopped, outcome: "terminated" as const };
 	}
-	async restart(q: string) { const { process } = await this.stop(q); return { ...process, status: "starting" as const, restarts: process.restarts + 1 }; }
+	async restart(q: string, prepare?: () => Promise<void> | void) { if (prepare) await prepare(); const { process } = await this.stop(q); return { ...process, status: "starting" as const, restarts: process.restarts + 1 }; }
 	wait(idOrName: string, options: WaitOptions) { this.waits.push({ idOrName, options }); return `w_${++this.nextWait}`; }
 	detach(q: string) { const p = this.get(q); p.attached = false; return p; }
 	discard(q: string) { const t = this.get(q); this.processes = this.processes.filter((p) => p !== t); }
