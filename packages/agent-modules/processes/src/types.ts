@@ -25,6 +25,12 @@ export interface StartOptions {
 	onOutput?: (chunk: Buffer) => void;
 	/** Canonical sandbox policy key; reuse/restart must match it exactly. */
 	sandboxKey?: string;
+	/**
+	 * Unified sandbox launch gate (RFC-013 §7.1): when present, EVERY launch
+	 * (start/restart) routes through prepare -> locked revalidation -> spawn
+	 * of the prepared executable/argv. No parallel ad-hoc spawn path exists.
+	 */
+	launchGate?: import("../../sandbox-contract.ts").LaunchGate;
 }
 
 export interface ProcessInfo {
@@ -91,6 +97,10 @@ export interface ProcessManager {
 
 export interface ManagerOptions {
 	stateDir: string;
+	/** Default unified launch gate for authority-required sessions (fail-closed when required but missing). */
+	launchGate?: import("../../sandbox-contract.ts").LaunchGate;
+	/** True when the session owner requires an OS sandbox (missing gate then fails closed). */
+	sandboxRequired?: boolean;
 	shell: { shell: string; args: string[] };
 	maxLive?: number;
 	maxExited?: number;

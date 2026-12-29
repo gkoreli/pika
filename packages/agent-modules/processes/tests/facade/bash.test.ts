@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { registerBash, type BashTiming } from "../../src/bash.ts";
+import { SANDBOX_BASH_MARKER } from "../../../sandbox-contract.ts";
 import type { ProcessEvent, ProcessInfo, ProcessManager } from "../../src/types.ts";
 import { createCtx, createPi, FakeManager, NODE, sleep, useCleanups } from "./fakes.ts";
 
@@ -23,6 +24,15 @@ function removeOnExit(manager: ProcessManager, mode: "clear" | "discard") {
 	manager.subscribe((e) => { if (e.type === "exit") count += mode === "clear" ? manager.clear() : (manager.discard(e.process.id), 1); });
 	return () => count;
 }
+
+describe("SANDBOX_BASH_MARKER on final registered tool", () => {
+	it("marks the exact object passed to registerTool (spread must not drop it)", () => {
+		const { pi } = setupFake();
+		const tool = pi.tools.get("bash") as unknown as Record<symbol, unknown> | undefined;
+		expect(tool).toBeDefined();
+		expect(tool![SANDBOX_BASH_MARKER]).toBe(true);
+	});
+});
 
 describe("bash override", () => {
 	it.each([

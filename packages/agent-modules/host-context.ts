@@ -97,6 +97,65 @@ export interface RuntimeHostRelayConfig {
 	sideAnswerSeconds?: number;
 }
 
+export interface RuntimeHostSandboxConfig {
+	/** Node-level default from `$PIKA_NODE_HOME/config.json` (`undefined` = platform default). */
+	nodeDefaultEnabled?: boolean;
+	/** Pending toggle made while hibernated; committed once to JSONL on wake and cleared in SQLite. */
+	pendingSessionOverride?: boolean;
+	/** Explicit invalid node-config error propagated so policy fails closed without crashing boot. */
+	configError?: string;
+	/** Protected node/agent state roots (`$PIKA_NODE_HOME`, `~/.pi/agent`) always placed in `readOnly` + `fixed`. */
+	deniedRoots?: readonly string[];
+	/**
+	 * Execution floor derived from RFC-014 effective policy.
+	 * Absent for interactive human-owned coding agents (equivalent to `"full"` with user-toggleable sandbox).
+	 */
+	execFloor?: "read-only" | "propose-only" | "full";
+	/**
+	 * Verified node-owned allocation record (`node_allocations` in `node.sqlite`) granting
+	 * writable access strictly to the exact allocated worktree or `$PIKA_NODE_HOME/agent-scratch/<agentId>`
+	 * plus private per-session temp dir `$PIKA_NODE_HOME/agent-tmp/<agentId>` (verified by `dev:ino:birthtimeNs`).
+	 */
+	verifiedAllocation?: {
+		allocationId: string;
+		kind: "agent_scratch" | "worktree";
+		canonicalDest: string;
+		dirIdentity: string;
+		sessionTmpDir?: string;
+		sessionTmpIdentity?: string;
+	};
+}
+
+export interface SandboxHostStatus {
+	enabled: boolean;
+	source: "default" | "config" | "sandbox_json" | "user" | "fork" | "exec_floor" | "legacy";
+	backend: "seatbelt" | "bubblewrap" | "unsupported";
+	lockedByExecFloor?: "read-only" | "propose-only";
+	blocked?: boolean;
+	reason?: string;
+	runningProcesses?: string[];
+	committedPendingOverride?: boolean;
+}
+
+export interface SandboxHostBridge {
+	getStatus(sessionId: string): SandboxHostStatus | undefined;
+	subscribe(listener: (sessionId: string, status: SandboxHostStatus) => void): () => void;
+	setEnabled(sessionId: string, enabled: boolean): Promise<SandboxHostStatus>;
+	allowPath(
+		sessionId: string,
+		input: { path: string; scope: "project" | "session"; kind?: "file" | "directory"; createIfMissing?: boolean },
+	): Promise<{ path: string; kind: "file" | "directory" }>;
+	denyPath(sessionId: string, rawPath: string): Promise<{ removed: boolean }>;
+	listGrants(sessionId: string): Promise<{
+		projectGrants: Array<{ path: string; kind: "file" | "directory" }>;
+		sessionGrants: Array<{ path: string; kind: "file" | "directory" }>;
+		legacyPaths: string[];
+	}>;
+	/** Records a child/foreground process group that survived SIGKILL so worktree finalization keeps the worktree. */
+	reportStuckProcessGroup(cwd: string, pgid: number): void;
+	hasStuckProcessGroups(cwd: string): boolean;
+}
+
 export interface AgentHostConfig {
 	/** Optional non-secret display URL of the connected Pika server (for `/pika status` display only). */
 	serverUrl?: string;
@@ -108,6 +167,7 @@ export interface AgentHostConfig {
 	sessionKind?: AgentKind;
 	botId?: string;
 	botPermissionMode?: BotPermissionMode;
+	sandbox?: RuntimeHostSandboxConfig;
 	memory?: RuntimeHostMemoryConfig;
 	relay?: RuntimeHostRelayConfig;
 	/** Optional client-selected default response language for brand-new sessions (overrides `<agentDir>/language.json` until `/language default ...` changes it). */
@@ -599,6 +659,7 @@ export interface AgentHostContext {
 	desktopHumanLease?: unknown;
 	fffBackend?: unknown;
 	botBridge?: BotHostBridge;
+	sandboxBridge?: SandboxHostBridge;
 	orchestrationBridge?: OrchestrationHostBridge;
 	foremanQuota?: ForemanQuotaBridge;
 	daemon?: DaemonIpcBridge;
@@ -616,6 +677,7 @@ export interface CreateAgentHostContextOptions {
 	desktopHumanLease?: unknown;
 	fffBackend?: unknown;
 	botBridge?: BotHostBridge;
+	sandboxBridge?: SandboxHostBridge;
 	orchestrationBridge?: OrchestrationHostBridge;
 	foremanQuota?: ForemanQuotaBridge;
 	daemon?: DaemonIpcBridge;
@@ -635,6 +697,7 @@ export function createAgentHostContext(options: CreateAgentHostContextOptions = 
 		...(options.desktopHumanLease !== undefined ? { desktopHumanLease: options.desktopHumanLease } : {}),
 		...(options.fffBackend !== undefined ? { fffBackend: options.fffBackend } : {}),
 		...(options.botBridge ? { botBridge: options.botBridge } : {}),
+		...(options.sandboxBridge ? { sandboxBridge: options.sandboxBridge } : {}),
 		...(options.orchestrationBridge ? { orchestrationBridge: options.orchestrationBridge } : {}),
 		...(options.foremanQuota ? { foremanQuota: options.foremanQuota } : {}),
 		...(options.daemon ? { daemon: options.daemon } : {}),

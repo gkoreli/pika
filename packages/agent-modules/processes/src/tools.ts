@@ -1,11 +1,13 @@
 import { realpathSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { systemTemporaryRoots } from "../../shared/sandbox/temp-roots.ts";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { type Static, type TSchema, Type } from "typebox";
 import { exitDescription, processTable } from "./format.ts";
 import { readyKey } from "./notify.ts";
 import { sharedState, type SharedState } from "./state.ts";
+import type { LaunchGate } from "../../sandbox-contract.ts";
 import type { ProcessInfo, ProcessManager, StartOptions } from "./types.ts";
 
 const NOTIFIED = "You will be notified when it becomes ready, prints errors, or exits. Do not sleep or poll; continue other work or end your turn (in a child session, only once your work is done).";
@@ -63,7 +65,18 @@ function prepareStart(args: unknown): Static<typeof StartParameters> {
 	return Object.keys(ready).length > 0 ? { ...rest, ready } : rest;
 }
 
-export function resolveProcessCwd(cwd: string, raw: string | undefined): string {
+export interface ResolveProcessCwdOptions {
+	/** Restricted (execFloor != "full"): session temp instead of validated system temp. */
+	sessionTmpDir?: string;
+	restricted?: boolean;
+}
+
+/**
+ * Resolves a process_start cwd: inside the session directory, inside validated
+ * system temp (`temporaryRoots()`), or inside the restricted session temp dir.
+ * Never trusts unvalidated `os.tmpdir()` spellings.
+ */
+export function resolveProcessCwd(cwd: string, raw: string | undefined, options: ResolveProcessCwdOptions = {}): string {
 	const target = resolve(cwd, (raw ?? ".").replace(/^@/, ""));
 	let real: string;
 	try {
@@ -72,12 +85,26 @@ export function resolveProcessCwd(cwd: string, raw: string | undefined): string 
 		throw new Error(`cwd ${target} does not exist: ${(error as Error).message}`);
 	}
 	const inside = (root: string) => {
-		const rel = relative(realpathSync.native(root), real);
-		return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+		try {
+			const rel = relative(realpathSync.native(root), real);
+			return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+		} catch {
+			return false;
+		}
 	};
-	if (!inside(cwd) && !inside(tmpdir())) throw new Error(`cwd ${real} is outside the session directory ${cwd} and the system temp dir.`);
+	const roots = [cwd, ...(options.restricted && options.sessionTmpDir ? [options.sessionTmpDir] : []), ...temporaryRootsForResolve(options)];
+	if (!roots.some((root) => inside(root))) throw new Error(`cwd ${real} is outside the session directory ${cwd} and the system temp dir.`);
 	if (!statSync(real).isDirectory()) throw new Error(`cwd ${real} is not a directory.`);
 	return real;
+}
+
+function temporaryRootsForResolve(options: ResolveProcessCwdOptions): string[] {
+	if (options.restricted) return options.sessionTmpDir ? [options.sessionTmpDir] : [];
+	try {
+		return systemTemporaryRoots();
+	} catch {
+		return [tmpdir()];
+	}
 }
 
 const text = (value: string) => [{ type: "text" as const, text: value }];
@@ -88,7 +115,7 @@ function describe(p: ProcessInfo): string {
 		.join("\n");
 }
 
-export function registerTools(pi: ExtensionAPI, manager: () => ProcessManager, state: SharedState = sharedState()): void {
+export function registerTools(pi: ExtensionAPI, manager: () => ProcessManager, state: SharedState = sharedState(), gateForSession?: (sessionObject: object) => Promise<LaunchGate | undefined>): void {
 	const reported = (process: ProcessInfo): ProcessInfo => {
 		if (process.status === "ready") state.reportedReady.add(readyKey(process));
 		return process;
@@ -108,8 +135,10 @@ export function registerTools(pi: ExtensionAPI, manager: () => ProcessManager, s
 			const { pattern, port, url } = params.ready ?? {};
 			// A timeout alone asks for no readiness check, so a task ignores it.
 			if (kind === "task" && (pattern ?? port ?? url) !== undefined) throw new Error('ready applies only to kind "service".');
+			const gate = gateForSession ? await gateForSession((ctx as unknown as { sessionManager?: object }).sessionManager ?? ctx) : undefined;
 			const options: StartOptions = {
-				command: params.command, cwd: resolveProcessCwd(ctx.cwd, params.cwd), owner: session(ctx),
+				command: params.command, cwd: resolveProcessCwd(ctx.cwd, params.cwd), kind, owner: session(ctx),
+				...(gate ? { launchGate: gate } : {}),
 				...(params.name ? { name: params.name } : {}),
 				...(params.errorPattern ? { errorPattern: params.errorPattern } : {}),
 				...(kind === "task" ? { ready: false as const } : params.ready ? { ready: params.ready } : {}),

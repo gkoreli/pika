@@ -1,6 +1,8 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import type { ProposeOnlyPolicyStore } from "../../../host-context.ts";
+import { wrapSandboxLaunch } from "../../../shared/sandbox/backend.ts";
+type ExecFloor = "read-only" | "propose-only" | "full";
 import type { Vcs } from "../vcs.ts";
 import { worktreePath } from "../worktree.ts";
 import { CHECK_ERROR_LINES, CHECK_TAIL_LINES, type CheckPurpose, type CheckResult, type CheckSpec, type OutputStore } from "./config.ts";
@@ -19,6 +21,8 @@ export interface CheckRunOptions {
 	outputLimits?: OutputLimits;
 	onCheck?: (id: string) => void;
 	proposeOnly?: ProposeOnlyPolicyStore;
+	/** When set, the check runs inside the unified OS sandbox (RFC-013 §7.1). */
+	sandbox?: { execFloor: ExecFloor; deniedRoots?: readonly string[]; sessionTmpDir?: string };
 }
 
 export interface WorktreeCheckRunOptions {
@@ -133,10 +137,50 @@ export async function runCheck(spec: CheckSpec, options: CheckRunOptions): Promi
 	};
 }
 
-function execute(spec: CheckSpec, { cwd, signal }: CheckRunOptions, output: OutputCapture): Promise<Outcome> {
-	return new Promise((resolvePromise) => {
-		const child = spawn("/bin/sh", ["-c", spec.command], {
+async function execute(spec: CheckSpec, options: CheckRunOptions, output: OutputCapture): Promise<Outcome> {
+	const { cwd, signal } = options;
+	return new Promise<Outcome>((resolvePromise) => {
+		void (async () => {
+		let launchFile = "/bin/sh";
+		let launchArgs = ["-c", spec.command];
+		let launchEnv: NodeJS.ProcessEnv | undefined;
+		const sandbox = (options as CheckRunOptions).sandbox;
+		if (sandbox) {
+			// Unified launch path (RFC-013 §7.1): compileLaunchPolicy -> locked
+			// revalidation -> spawn prepared argv. The compiler module lands in
+			// Step 3, so it is loaded lazily here to keep Step 2 buildable; when
+			// the sandbox is required but the compiler is unavailable, fail closed.
+			const tempRoots = sandbox.execFloor === "propose-only" ? (sandbox.sessionTmpDir ? [sandbox.sessionTmpDir] : []) : sandbox.execFloor === "full" ? [] : [];
+			let compiledPolicy: import("../../../sandbox-contract.ts").SandboxPolicy | undefined;
+			try {
+				// @ts-expect-error launch-policy lands in Step 3; Step 2 fails closed until then.
+				const mod = (await import("../../../shared/sandbox/launch-policy.ts")) as {
+					compileLaunchPolicy: (layout: never, deniedRoots: readonly string[]) => { policy: import("../../../sandbox-contract.ts").SandboxPolicy; revalidate: () => void };
+				};
+				const compiled = mod.compileLaunchPolicy(
+					{ kind: "ordinary_checkout", execFloor: sandbox.execFloor, cwd, ownedScratchDirs: [], approvedGrants: [], tempRoots } as never,
+					sandbox.deniedRoots ?? [],
+				);
+				compiled.revalidate();
+				compiledPolicy = compiled.policy;
+			} catch (error) {
+				resolvePromise({ exitCode: 126, timedOut: false, aborted: false });
+				output.push(Buffer.from(`sandboxed check unavailable: ${error instanceof Error ? error.message : String(error)}\n`));
+				return;
+			}
+			if (!compiledPolicy) {
+				resolvePromise({ exitCode: 126, timedOut: false, aborted: false });
+				return;
+			}
+			const wrapped = wrapSandboxLaunch(compiledPolicy, { file: "/bin/sh", args: ["-c", spec.command], env: { ...process.env } });
+			wrapped.revalidate?.();
+			launchFile = wrapped.file;
+			launchArgs = wrapped.args;
+			launchEnv = wrapped.env;
+		}
+		const child = spawn(launchFile, launchArgs, {
 			cwd,
+			env: launchEnv,
 			detached: true,
 			stdio: ["ignore", "pipe", "pipe"],
 		});
@@ -207,6 +251,7 @@ function execute(spec: CheckSpec, { cwd, signal }: CheckRunOptions, output: Outp
 		child.on("close", () => {
 			if (exited) finish();
 		});
+		})();
 	});
 }
 

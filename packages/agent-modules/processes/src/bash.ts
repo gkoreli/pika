@@ -1,6 +1,8 @@
 import { constants } from "node:os";
 import { createBashToolDefinition, type BashOperations, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { assertTimerLimit } from "./core/timeout.ts";
+import { SANDBOX_BASH_MARKER } from "../../sandbox-contract.ts";
+import type { LaunchGate } from "../../sandbox-contract.ts";
 import type { ProcessInfo, ProcessManager } from "./types.ts";
 
 export interface BashTiming { promoteAfterMs: number; urlSettleMs: number; inputMinRunMs: number }
@@ -27,7 +29,7 @@ function ignoreUnknown<T>(id: string, fn: () => T): T | undefined {
 	}
 }
 
-function operations(manager: () => ProcessManager, ctx: ExtensionContext, child: boolean, timing: BashTiming, calls: Set<Foreground>, call: { promoted?: Promotion }): BashOperations {
+function operations(manager: () => ProcessManager, ctx: ExtensionContext, child: boolean, timing: BashTiming, calls: Set<Foreground>, call: { promoted?: Promotion }, gateForSession?: (sessionObject: object) => Promise<LaunchGate | undefined>): BashOperations {
 	return {
 		exec: (command, cwd, { onData, signal, timeout, env }) =>
 			new Promise((resolve, reject) => {
@@ -104,16 +106,20 @@ function operations(manager: () => ProcessManager, ctx: ExtensionContext, child:
 					else if (id === undefined) exits.set(event.process.id, event.process);
 				});
 
-				processes
-					.start({
+				const startPromise = (async () => {
+					const gate = gateForSession ? await gateForSession((ctx as unknown as { sessionManager?: object }).sessionManager ?? ctx) : undefined;
+					return processes.start({
 						command, cwd, ready: false, reuse: false, attached: true,
+						...(gate ? { launchGate: gate } : {}),
 						env: Object.fromEntries(Object.entries(env ?? {}).filter((entry): entry is [string, string] => entry[1] !== undefined)),
 						owner: ctx.sessionManager.getSessionId(),
 						onOutput(chunk) {
 							onData(chunk);
 							if (!urlScheduled && !settled && id !== undefined && chunk.includes("://")) checkUrlFromManager();
 						},
-					})
+					});
+				})();
+				startPromise
 					.then(({ process }) => {
 						id = process.id;
 						const early = exits.get(process.id);
@@ -135,16 +141,16 @@ function backgroundNotice({ process, reason }: Promotion): string {
 	return `Command still running; moved to the background as process ${process.name} (${process.id}) because ${reason}.${urls} You will be notified when it exits. Use process_logs to read its output and process_stop to end it.`;
 }
 
-export function registerBash(pi: ExtensionAPI, manager: () => ProcessManager, isChild: () => boolean, timing: BashTiming = DEFAULT_TIMING): void {
+export function registerBash(pi: ExtensionAPI, manager: () => ProcessManager, isChild: () => boolean, timing: BashTiming = DEFAULT_TIMING, gateForSession?: (sessionObject: object) => Promise<LaunchGate | undefined>): void {
 	const calls = new Set<Foreground>();
 	const base = createBashToolDefinition(".");
 
-	pi.registerTool({
+	const toolDef: typeof base = {
 		...base,
 		description: `${base.description} A command that keeps running (the user sends a message, it prints a local URL and stays up, or, in a top-level session, it passes ${Math.round(timing.promoteAfterMs / 1000)}s without a timeout) moves to the background as a managed process; the result says so and you are notified when it exits. An explicit timeout still kills the command. In a child session (a subagent), elapsed time never moves a command: set \`timeout\` for one that could hang.`,
 		async execute(toolCallId, params, signal, onUpdate, ctx) {
 			const call: { promoted?: Promotion } = {};
-			const result = await createBashToolDefinition(ctx.cwd, { operations: operations(manager, ctx, isChild(), timing, calls, call) }).execute(toolCallId, params, signal, onUpdate, ctx);
+			const result = await createBashToolDefinition(ctx.cwd, { operations: operations(manager, ctx, isChild(), timing, calls, call, gateForSession) }).execute(toolCallId, params, signal, onUpdate, ctx);
 			if (!call.promoted) return result;
 			const first = result.content[0];
 			const output = first?.type === "text" && first.text !== "(no output)" ? first.text : "";
@@ -156,7 +162,11 @@ export function registerBash(pi: ExtensionAPI, manager: () => ProcessManager, is
 				isError: false,
 			};
 		},
-	});
+	};
+	// Mark the FINAL registered tool object: spreading a copy would drop the
+	// non-enumerable symbol, so define it on the exact object passed to Pi.
+	Object.defineProperty(toolDef, SANDBOX_BASH_MARKER, { value: true, enumerable: false });
+	pi.registerTool(toolDef);
 
 	pi.on("input", (event) => {
 		if (event.streamingBehavior === undefined || event.source === "extension") return { action: "continue" as const };

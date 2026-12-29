@@ -6,7 +6,7 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { type RoleDefinition, THINKING_LEVELS } from "./types.ts";
 
 export const BUILTIN_AGENTS_DIR = fileURLToPath(new URL("../agents/", import.meta.url));
-export const READ_ONLY_TOOLS = ["read", "grep", "find", "ls", "bash"] as const;
+export const READ_ONLY_TOOLS = ["read", "grep", "find", "ls"] as const;
 export const WRITE_TOOLS = ["read", "edit", "write", "bash", "grep", "find", "ls"] as const;
 const VALID_TOOLS = new Set<string>(WRITE_TOOLS);
 const COUNCIL_ROLE_NAMES = new Set<string>(["council-caspar", "council-melchior", "council-balthasar"]);

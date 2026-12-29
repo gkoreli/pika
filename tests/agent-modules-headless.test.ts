@@ -239,7 +239,7 @@ describe("agent-modules headless Stage-1 & Wave 2 direct-factory boundary gates"
 
 	it("enforces isolation between top-level agent modules while allowing host-context.ts and shared/ helpers", () => {
 		const violations: string[] = [];
-		const allowedRootFiles = new Set(["manifest.ts", "host-context.ts", "orchestration-contract.ts"]);
+		const allowedRootFiles = new Set(["manifest.ts", "host-context.ts", "orchestration-contract.ts", "sandbox-contract.ts", "sandbox-backend.ts"]);
 		for (const filePath of collectProductionFiles(modulesRoot)) {
 			const rel = path.relative(modulesRoot, filePath).replaceAll("\\", "/");
 			const segments = rel.split("/");

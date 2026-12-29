@@ -32,6 +32,7 @@ import {
 import { Type } from "typebox";
 import { type AgentHostContext, resolveHostAgentDir } from "../../host-context.ts";
 import { isOrchestrationWorkerActive } from "../../orchestration-contract.ts";
+import { SANDBOX_BASH_MARKER, SANDBOX_PARENT_REFRESH_EVENT } from "../../sandbox-contract.ts";
 import { omitBlankOptionals } from "./optional-args.ts";
 import { CompletionOutbox, type OutboxMessage } from "./outbox.ts";
 import { allowedToolsForRole, isCouncilRoleName, loadRoles, readModelOverrides, resolveRole } from "./roles.ts";
@@ -81,7 +82,7 @@ import {
 type Model = NonNullable<CreateAgentSessionOptions["model"]>;
 type Settings = ReturnType<SettingsManager["getGlobalSettings"]>;
 
-const SHUTDOWN_TIMEOUT_MS = 3_000;
+const SHUTDOWN_TIMEOUT_MS = 5_500;
 const ABORT_GRACE_MS = 5_000;
 const DEFAULT_MAX_DEPTH = 2;
 const DEFAULT_MAX_CONCURRENT_WORKERS = 8;
@@ -1233,11 +1234,15 @@ export class WorkerRuntime {
 			if (arenaLease) {
 				arenaWorktreeResult = await this.finalizeArenaWorktreeFn(arenaLease);
 			} else if (worktreeLease) {
-				worktreeResult = await this.finalizeWorktreeFn(worktreeLease, {
-					succeeded: finalStatus === "done",
-					proposeOnly: this.host?.proposeOnly,
-				});
-				record.worker.worktree = worktreeResult;
+				if (this.host?.sandboxBridge?.hasStuckProcessGroups(worktreeLease.path)) {
+					record.worker.worktree = { ...worktreeResult, status: "kept" } as OrchestrationWorkerWorktree;
+				} else {
+					worktreeResult = await this.finalizeWorktreeFn(worktreeLease, {
+						succeeded: finalStatus === "done",
+						proposeOnly: this.host?.proposeOnly,
+					});
+					record.worker.worktree = worktreeResult;
+				}
 			}
 
 			const finishedAt = Date.now();
@@ -1385,6 +1390,7 @@ export class WorkerRuntime {
 		const watch = createWatchdog(signal, request.timeoutMs, request.stallMs);
 
 		let session = ctx.resumeSession;
+		const childLoaderHolder: { loader?: { getExtensions?: () => { errors?: Array<{ path: string; error: string }> } } } = {};
 		let createdFresh = false;
 		let unsubscribe: (() => void) | undefined;
 		let turnRejected = false;
@@ -1446,6 +1452,7 @@ export class WorkerRuntime {
 							appendSystemPromptOverride: (base) => (role.prompt ? [...base, role.prompt] : base),
 						});
 						await loader.reload();
+						childLoaderHolder.loader = loader as unknown as { getExtensions?: () => { errors?: Array<{ path: string; error: string }> } };
 
 						const effectiveSessionDir =
 							request.sessionDir ?? (request.ownerSessionFile ? dirname(request.ownerSessionFile) : undefined);
@@ -1509,7 +1516,40 @@ export class WorkerRuntime {
 
 				if (hooks.length > 0) {
 					const preBindToolNames = new Set(session.getAllTools().map((t) => t.name));
-					await watch.race(session.bindExtensions({}));
+					const bindErrors: string[] = [];
+					await watch.race(
+						session.bindExtensions({
+							onError: (error: unknown) => {
+								bindErrors.push(error instanceof Error ? error.message : String(error));
+							},
+						}),
+					);
+					if (bindErrors.length > 0) {
+						throw new WorkerExecutionError("fatal", `Child extension binding failed: ${bindErrors.join("; ")}`);
+					}
+					// Loader errors fail closed as well (never fall back to unsandboxed bash).
+					try {
+						const loaderErrors = childLoaderHolder.loader?.getExtensions?.().errors ?? [];
+						if (loaderErrors.length > 0) {
+							throw new WorkerExecutionError("fatal", `Child extension load failed: ${loaderErrors.map((e) => `${e.path}: ${e.error}`).join("; ")}`);
+						}
+					} catch (error) {
+						if (error instanceof WorkerExecutionError) throw error;
+						// getExtensions unavailable on this SDK build: bindErrors above already cover binding.
+					}
+					// Positive sandbox bind check (RFC-013 §12.1): when the parent
+					// sandbox is active (gate wired through processes-sandbox), the
+					// callable bash handler must carry the marker; otherwise the
+					// child would run unsandboxed and startup fails closed. When
+					// no sandbox authority is paired, the SDK default bash is the
+					// parent's own (unrequired) handler and no check applies.
+					const sandboxRequired = (this.host?.config?.sandbox?.execFloor !== undefined && this.host.config.sandbox.execFloor !== "full") || this.host?.sandboxBridge !== undefined;
+					if (sandboxRequired && baseTools.includes("bash")) {
+						const bashTool = session.getToolDefinition("bash") as unknown as Record<symbol, unknown> | undefined;
+						if (!bashTool || bashTool[SANDBOX_BASH_MARKER] !== true) {
+							throw new WorkerExecutionError("fatal", "Child bash tool is missing the sandbox marker; refusing unsandboxed execution.");
+						}
+					}
 					const registered = new Set(session.getAllTools().map((t) => t.name));
 					const allowedSet = new Set(sessionTools);
 					if (request.kind !== "herder" && request.kind !== "council") {
@@ -1526,6 +1566,30 @@ export class WorkerRuntime {
 					const nextActive = [...allowedSet].filter((name) => registered.has(name));
 					session.setActiveToolsByName(nextActive);
 				}
+			}
+			// Retained-session reuse: REPEAT the positive marker binding check and
+			// parent refresh (fresh-creation checks above are skipped on reuse).
+			if (!createdFresh) {
+				const sandboxRequired = (this.host?.config?.sandbox?.execFloor !== undefined && this.host.config.sandbox.execFloor !== "full") || this.host?.sandboxBridge !== undefined;
+				const roleTools = allowedToolsForRole(role.write, role.tools);
+				if (sandboxRequired && roleTools.includes("bash")) {
+					const bashTool = session.getToolDefinition("bash") as unknown as Record<symbol, unknown> | undefined;
+					if (!bashTool || bashTool[SANDBOX_BASH_MARKER] !== true) {
+						throw new WorkerExecutionError("fatal", "Retained child bash tool is missing the sandbox marker; refusing unsandboxed execution.");
+					}
+				}
+				try {
+					(session as unknown as { sessionManager?: { appendCustomEntry?: (type: string, data?: unknown) => void } }).sessionManager?.appendCustomEntry?.(SANDBOX_PARENT_REFRESH_EVENT, { parentSessionId: request.ownerSessionId });
+				} catch {
+					// Refresh is best-effort telemetry; the marker check above already failed closed.
+				}
+			}
+			// Retained-session refresh runs on BOTH fresh creation and reuse.
+			try {
+				this.host?.childSessionHooks.list();
+				(session as unknown as { sessionManager?: { appendCustomEntry?: (type: string, data?: unknown) => void } }).sessionManager?.appendCustomEntry?.(SANDBOX_PARENT_REFRESH_EVENT, { parentSessionId: request.ownerSessionId });
+			} catch {
+				// Refresh is best-effort telemetry; the marker check above already failed closed on binding.
 			}
 
 			const live = session;

@@ -2,6 +2,8 @@ import { join } from "node:path";
 import { getAgentDir, getShellConfig, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { resolveHostAgentDir, type AgentHostContext } from "../../host-context.ts";
 import { registerBash } from "./bash.ts";
+import { SandboxProcessAdapter, bindSandboxExecutor, resolveLaunchGateForSession } from "./sandbox/adapter.ts";
+import type { LaunchGate } from "../../sandbox-contract.ts";
 import { registerPsCommand } from "./commands.ts";
 import { announceChange, serveFooter } from "./footer.ts";
 import { registerBashGuard } from "./guard.ts";
@@ -15,9 +17,11 @@ export type CreateManager = (options: ManagerOptions) => ProcessManager;
 function startManager(create: CreateManager, state: SharedState, host?: AgentHostContext): ProcessManager {
 	const shell = getShellConfig();
 	if (shell.commandTransport === "stdin") throw new Error(`processes: shell ${shell.shell} takes commands on stdin, which process_start does not support.`);
+	const sandboxRequired = host?.config?.sandbox?.execFloor !== undefined && host.config.sandbox.execFloor !== "full";
 	state.manager = create({
 		stateDir: join(resolveHostAgentDir(host) ?? getAgentDir(), "processes"),
 		shell: { shell: shell.shell, args: shell.args },
+		...(sandboxRequired ? { sandboxRequired: true } : {}),
 	});
 	if (!state.exitHookInstalled) {
 		state.exitHookInstalled = true;
@@ -32,10 +36,19 @@ export function registerProcesses(pi: ExtensionAPI, create: CreateManager, host?
 	const instance = Symbol("processes instance");
 	let close: (() => void) | undefined;
 
-	registerTools(pi, getManager, state);
+	const sandboxAdapter = new SandboxProcessAdapter(() => state.manager);
+	const sandboxRequired = host?.config?.sandbox?.execFloor !== undefined && host.config.sandbox.execFloor !== "full";
+	const gateForSession = async (sessionObject: object): Promise<LaunchGate | undefined> =>
+		resolveLaunchGateForSession(
+			pi.events as unknown as Parameters<typeof resolveLaunchGateForSession>[0],
+			sessionObject,
+			sandboxAdapter,
+			sandboxRequired,
+		);
+	registerTools(pi, getManager, state, gateForSession);
 	registerPsCommand(pi, getManager, state);
 	// Every session but the root is a child (see SharedState.root).
-	registerBash(pi, getManager, () => state.root !== instance);
+	registerBash(pi, getManager, () => state.root !== instance, undefined, gateForSession);
 	registerBashGuard(pi);
 
 	pi.on("session_start", (event, ctx) => {
@@ -52,7 +65,13 @@ export function registerProcesses(pi: ExtensionAPI, create: CreateManager, host?
 		// tasks, promoted foreground bash) count once toward idle hibernation.
 		const disposeDescendants = host?.activeDescendants.register("processes", () => (state.manager ? state.manager.list().filter((p) => p.status === "starting" || p.status === "running" || p.status === "ready" || p.status === "stopping").length : 0));
 		announceChange(pi.events);
-		close = () => { unsub(); stopFooter(); disposeDescendants?.(); notifier.dispose(); };
+		const sessionObject = (ctx as unknown as { sessionManager?: object }).sessionManager ?? ctx;
+		const unbindSandbox = bindSandboxExecutor(
+			pi.events as unknown as Parameters<typeof bindSandboxExecutor>[0],
+			sessionObject,
+			sandboxAdapter,
+		);
+		close = () => { unsub(); stopFooter(); disposeDescendants?.(); unbindSandbox(); notifier.dispose(); };
 	});
 
 	pi.on("session_shutdown", async (event, ctx) => {

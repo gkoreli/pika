@@ -59,7 +59,7 @@ describe("resolveProcessCwd", () => {
 describe("process_start", () => {
 	it("passes the owner, the resolved cwd, and service readiness", async () => {
 		const text = (await run("process_start", { command: "npm run dev", cwd: "app", ready: { port: 5173 }, errorPattern: "ERROR" })).content[0].text;
-		expect(manager.starts).toEqual([{ command: "npm run dev", cwd: realpathSync(join(project, "app")), owner: "session-a", errorPattern: "ERROR", ready: { port: 5173 } }]);
+		expect(manager.starts).toEqual([{ command: "npm run dev", cwd: realpathSync(join(project, "app")), kind: "service", owner: "session-a", errorPattern: "ERROR", ready: { port: 5173 } }]);
 		for (const s of ["Started dev.", "Log: /logs/p_1.log", "Do not sleep or poll"]) expect(text).toContain(s);
 	});
 	it('starts kind "task" with readiness disabled and rejects ready for it', async () => {
@@ -85,11 +85,11 @@ describe("optional arguments a model left blank", () => {
 	const blank = { name: "", cwd: " ", errorPattern: "\t", ready: { pattern: "", port: 0, url: " ", timeoutSeconds: 0 } };
 
 	it("starts a service or a task as if they were omitted", async () => {
-		const start = { command: "vite", cwd: realpathSync(project), owner: "session-a" };
+		const start = { command: "vite", cwd: realpathSync(project), kind: "service", owner: "session-a" };
 		await call("process_start", { ...blank, command: "vite", kind: "" });
 		await call("process_start", { ...blank, command: "vite", kind: "service", ready: { port: "", timeoutSeconds: " " } });
 		await call("process_start", { ...blank, command: "vite", kind: "task" });
-		expect(manager.starts).toEqual([start, start, { ...start, ready: false }]);
+		expect(manager.starts).toEqual([start, start, { ...start, kind: "task", ready: false }]);
 	});
 
 	it("keeps the filled fields of ready", async () => {
