@@ -15,15 +15,28 @@ use crate::{CoreResult, EngineConfig, sql_params};
 
 use super::{
     BoundedSweepResult, chunk_params, dedup_strs, delete_setting, get_blob_setting, placeholders,
-    set_blob_setting,
+    set_blob_setting, set_u64_setting,
 };
 
 /// Reserved `node_id` for Cloud-hosted durable conversations (`RFC-010` §4.1.2).
 /// Never inserted into `nodes` or `node_agents`.
 pub const CLOUD_NODE_ID: &str = "__cloud__";
 
-/// Maximum non-deleted cloud conversations per tenant (`<= DO_MAX_SQL_LIMIT`).
+/// Maximum non-deleted human cloud conversations per tenant (`<= DO_MAX_SQL_LIMIT`).
 pub const MAX_CLOUD_CONVERSATIONS: usize = 500;
+
+/// Maximum active (`initializing | active`) persistent Bot conversations per tenant (`RFC-016` §4.2).
+pub const MAX_BOT_PERSISTENT_CONVERSATIONS: usize = 250;
+
+/// Maximum active (`initializing | active`) isolated/automated Bot conversations per tenant
+/// (`RFC-016` §4.2; `'released'` rows are excluded from active quota).
+pub const MAX_BOT_AUTOMATED_CONVERSATIONS: usize = 128;
+
+/// Default retention TTL for `'released'` isolated Bot conversation R2 archives (`30 days`).
+pub const DEFAULT_RELEASED_ARCHIVE_RETENTION_MS: i64 = 30 * 86_400 * 1000;
+
+/// Default bounded sweep limit for expired `'released'` conversation archives.
+pub const CLOUD_RELEASED_EXPIRE_SWEEP_LIMIT: usize = 64;
 
 /// Maximum live archival memory notes originating from cloud conversations (tracked via
 /// `cloud_memory_saves.note_id`, immune to owner edits overwriting `provenance`/`node_id`).
@@ -35,6 +48,28 @@ pub const MAX_CLOUD_LIST_LIMIT: usize = 100;
 /// `settings` key prefix for optional per-conversation validated model metadata hints
 /// (`cloud:model_meta:<convId>`, zero schema change / zero `ALTER TABLE`; `Astra P1-10`).
 pub const CLOUD_MODEL_META_SETTING_PREFIX: &str = "cloud:model_meta:";
+
+/// `settings` key prefix for the atomic `PikaBeginSeal` / `PikaBeginRelease` barrier
+/// (`cloud:sealing:<convId>`, zero schema change; `WaitLifecycle.tla` `~convSealed`).
+pub const CLOUD_SEALING_BARRIER_PREFIX: &str = "cloud:sealing:";
+
+pub fn cloud_sealing_barrier_setting_key(conv_id: &str) -> String {
+    format!("{CLOUD_SEALING_BARRIER_PREFIX}{conv_id}")
+}
+
+/// Returns `true` iff the atomic `PikaBeginSeal` / `PikaBeginRelease` barrier is set for
+/// `conv_id`.
+pub fn is_cloud_conv_sealing_or_releasing(r: &dyn MetaRead, conv_id: &str) -> Result<bool> {
+    let key = cloud_sealing_barrier_setting_key(conv_id);
+    Ok(get_blob_setting(r, &key)?.is_some())
+}
+
+/// Clears the atomic `PikaBeginSeal` / `PikaBeginRelease` barrier for `conv_id` (on rollback
+/// when `ConversationDO` rejects, or automatically on commit/delete).
+pub fn clear_cloud_conv_sealing_barrier_tx(tx: &mut dyn MetaTx, conv_id: &str) -> Result<()> {
+    let key = cloud_sealing_barrier_setting_key(conv_id);
+    delete_setting(tx, &key)
+}
 
 /// Persisted optional per-conversation model metadata hints stored in `settings` under
 /// `cloud:model_meta:<convId>` so subsequent `GET /__internal/cloud-conv/config` convergences and
@@ -155,6 +190,7 @@ pub enum CloudLifecycleState {
     Initializing,
     Active,
     Sealed,
+    Released,
     Deleting,
 }
 
@@ -164,6 +200,7 @@ impl CloudLifecycleState {
             Self::Initializing => "initializing",
             Self::Active => "active",
             Self::Sealed => "sealed",
+            Self::Released => "released",
             Self::Deleting => "deleting",
         }
     }
@@ -173,15 +210,80 @@ impl CloudLifecycleState {
             "initializing" => Ok(Self::Initializing),
             "active" => Ok(Self::Active),
             "sealed" => Ok(Self::Sealed),
+            "released" => Ok(Self::Released),
             "deleting" => Ok(Self::Deleting),
             other => bail!("invalid cloud lifecycle_state {other:?}"),
         }
     }
 
     /// Returns `true` for lifecycle states protected against regular session/project deletes
-    /// and orphan GC (`initializing`, `active`, `sealed`).
+    /// and orphan GC (`initializing`, `active`, `sealed`, `released`).
     pub const fn is_protected(self) -> bool {
-        matches!(self, Self::Initializing | Self::Active | Self::Sealed)
+        matches!(
+            self,
+            Self::Initializing | Self::Active | Self::Sealed | Self::Released
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudOwnerKind {
+    #[default]
+    Human,
+    BotPersistent,
+    BotAutomated,
+}
+
+impl CloudOwnerKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Human => "human",
+            Self::BotPersistent => "bot_persistent",
+            Self::BotAutomated => "bot_automated",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "human" => Ok(Self::Human),
+            "bot_persistent" => Ok(Self::BotPersistent),
+            "bot_automated" => Ok(Self::BotAutomated),
+            other => bail!("invalid cloud owner_kind {other:?}"),
+        }
+    }
+
+    pub const fn quota_limit(self) -> usize {
+        match self {
+            Self::Human => MAX_CLOUD_CONVERSATIONS,
+            Self::BotPersistent => MAX_BOT_PERSISTENT_CONVERSATIONS,
+            Self::BotAutomated => MAX_BOT_AUTOMATED_CONVERSATIONS,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudTrustClass {
+    #[default]
+    OwnerTrusted,
+    UntrustedExternal,
+}
+
+impl CloudTrustClass {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OwnerTrusted => "owner_trusted",
+            Self::UntrustedExternal => "untrusted_external",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "owner_trusted" => Ok(Self::OwnerTrusted),
+            "untrusted_external" => Ok(Self::UntrustedExternal),
+            other => bail!("invalid cloud trust_class {other:?}"),
+        }
     }
 }
 
@@ -535,6 +637,19 @@ sql_table_row! {
         pub created_at: i64,
         pub updated_at: i64,
         pub last_turn_at: Option<i64>,
+        pub project_id: Option<String>,
+        pub owner_kind: CloudOwnerKind {
+            decode = |c| CloudOwnerKind::parse(c.str()?),
+            encode = |v| Ok(SqlVal::Text(v.as_str().to_owned())),
+        },
+        pub bot_id: Option<String>,
+        pub trust_class: CloudTrustClass {
+            decode = |c| CloudTrustClass::parse(c.str()?),
+            encode = |v| Ok(SqlVal::Text(v.as_str().to_owned())),
+        },
+        pub logical_key: Option<String>,
+        pub release_after_ms: Option<i64>,
+        pub archive_expires_at_ms: Option<i64>,
     }
 }
 
@@ -690,13 +805,84 @@ pub fn get_withdrawn_cloud_session(
     )
 }
 
-/// Counts non-deleted rows (`initializing`, `active`, `sealed`) toward `MAX_CLOUD_CONVERSATIONS`.
+/// Counts non-deleted, non-released rows (`initializing`, `active`, `sealed`).
 pub fn count_cloud_conversations(r: &dyn MetaRead) -> Result<usize> {
     let n = r.query_count(
-        "SELECT COUNT(*) FROM cloud_conversations WHERE lifecycle_state != 'deleting'",
+        "SELECT COUNT(*) FROM cloud_conversations \
+         WHERE lifecycle_state NOT IN ('deleting', 'released')",
         &[],
     )?;
     Ok(usize::try_from(n).unwrap_or(0))
+}
+
+/// Counts active quota rows (`initializing | active`, excluding `released`, `sealed`, `deleting`)
+/// strictly for `owner_kind` (`RFC-016` §4.2: human=500, bot_persistent=250, bot_automated=128).
+pub fn count_active_cloud_conversations_by_owner(
+    r: &dyn MetaRead,
+    owner_kind: CloudOwnerKind,
+) -> Result<usize> {
+    let n = r.query_count(
+        "SELECT COUNT(*) FROM cloud_conversations \
+         WHERE owner_kind = ?1 AND lifecycle_state IN ('initializing', 'active')",
+        sql_params!(owner_kind.as_str()),
+    )?;
+    Ok(usize::try_from(n).unwrap_or(0))
+}
+
+/// Authoritative list of EVERY Bot Conversation with `lifecycle_state = 'active'` (including
+/// idle ones) for `S1` Pause cutoff (`BotPauseFence.tla`, `RFC-016` §2.2).
+pub fn list_active_bot_conversation_ids(r: &dyn MetaRead, bot_id: &str) -> Result<Vec<String>> {
+    r.query_col(
+        "SELECT id FROM cloud_conversations \
+         WHERE bot_id = ?1 AND lifecycle_state = 'active' \
+         ORDER BY id ASC",
+        sql_params!(bot_id),
+    )
+}
+
+/// Looks up an active or initializing Bot Conversation by `(bot_id, logical_key)`.
+pub fn get_active_bot_conversation_by_logical_key(
+    r: &dyn MetaRead,
+    bot_id: &str,
+    logical_key: &str,
+) -> Result<Option<CloudConversationRow>> {
+    r.query_opt_map(
+        &format!(
+            "SELECT {} FROM {} \
+             WHERE bot_id = ?1 AND logical_key = ?2 \
+               AND lifecycle_state IN ('initializing', 'active') \
+             LIMIT 1",
+            CloudConversationRow::COLS,
+            CloudConversationRow::TABLE,
+        ),
+        sql_params!(bot_id, logical_key),
+        CloudConversationRow::from_row,
+    )
+}
+
+/// Lists conversations belonging to `bot_id` (optionally including `'released'` rows).
+pub fn list_bot_conversations(
+    r: &dyn MetaRead,
+    bot_id: &str,
+    include_released: bool,
+    limit: usize,
+) -> Result<Vec<CloudConversationRow>> {
+    let state_filter = if include_released {
+        "lifecycle_state IN ('initializing', 'active', 'sealed', 'released')"
+    } else {
+        "lifecycle_state IN ('initializing', 'active', 'sealed')"
+    };
+    r.query_map(
+        &format!(
+            "SELECT {} FROM {} \
+             WHERE bot_id = ?1 AND {state_filter} \
+             ORDER BY updated_at DESC, id DESC LIMIT ?2",
+            CloudConversationRow::COLS,
+            CloudConversationRow::TABLE,
+        ),
+        sql_params!(bot_id, limit.clamp(1, MAX_CLOUD_LIST_LIMIT) as i64),
+        CloudConversationRow::from_row,
+    )
 }
 
 /// Counts ALL rows in `cloud_conversations` (including `'deleting'`).
@@ -721,8 +907,9 @@ pub fn is_tenant_cloud_empty(r: &dyn MetaRead) -> Result<bool> {
         && !r.exists("SELECT 1 FROM object_intents LIMIT 1", &[])?)
 }
 
-/// Batch lookup mapping `session_id -> cloud_conversation_id` for non-deleting cloud conversations,
-/// strictly chunked within `MAX_BIND_PARAMS = 90` via [`super::chunk_params`].
+/// Batch lookup mapping `session_id -> cloud_conversation_id` for non-deleting cloud conversations
+/// (including `'released'` rows whose R2 archives remain readable until TTL), strictly chunked
+/// within `MAX_BIND_PARAMS = 90` via [`super::chunk_params`].
 pub fn lookup_cloud_conversation_ids_by_sessions(
     r: &dyn MetaRead,
     session_ids: &[String],
@@ -735,7 +922,7 @@ pub fn lookup_cloud_conversation_ids_by_sessions(
     for chunk in chunk_params(&unique, 0, 1) {
         let sql = format!(
             "SELECT session_id, id FROM cloud_conversations \
-             WHERE lifecycle_state IN ('initializing', 'active', 'sealed') \
+             WHERE lifecycle_state IN ('initializing', 'active', 'sealed', 'released') \
                AND session_id IN ({})",
             placeholders(1, chunk.len())
         );
@@ -749,7 +936,8 @@ pub fn lookup_cloud_conversation_ids_by_sessions(
 }
 
 /// Returns `Some((session_id, conversation_id))` if ANY `session_id` in `session_ids` belongs to
-/// a protected (`initializing`, `active`, `sealed`) cloud conversation, chunked via `chunk_params`.
+/// a protected (`initializing`, `active`, `sealed`, `released`) cloud conversation, chunked via
+/// `chunk_params`.
 pub fn find_protected_cloud_session(
     r: &dyn MetaRead,
     session_ids: &[String],
@@ -762,7 +950,7 @@ pub fn find_protected_cloud_session(
     for chunk in chunk_params(&unique, 0, 1) {
         let sql = format!(
             "SELECT session_id, id FROM cloud_conversations \
-             WHERE lifecycle_state IN ('initializing', 'active', 'sealed') \
+             WHERE lifecycle_state IN ('initializing', 'active', 'sealed', 'released') \
                AND session_id IN ({}) \
              ORDER BY id ASC LIMIT 1",
             placeholders(1, chunk.len())
@@ -818,7 +1006,7 @@ pub fn is_cloud_owned_session(r: &dyn MetaRead, session_id: &str) -> Result<bool
 // Create (`initializing`) + Idempotency + Quota + Freeze Gate
 // ============================================================================
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CreateCloudConversationParams {
     pub id: String,
     pub init_nonce: String,
@@ -835,6 +1023,12 @@ pub struct CreateCloudConversationParams {
     pub tools_json: String,
     pub idempotency_key: Option<String>,
     pub req_hash: Option<String>,
+    pub project_id: Option<String>,
+    pub owner_kind: CloudOwnerKind,
+    pub bot_id: Option<String>,
+    pub trust_class: CloudTrustClass,
+    pub logical_key: Option<String>,
+    pub release_after_ms: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -847,6 +1041,8 @@ pub enum CreateCloudConversationOutcome {
     IdempotentInitializing(Box<CloudConversationRow>),
     /// Live idempotency key matched an already-`sealed` conversation.
     IdempotentSealed(Box<CloudConversationRow>),
+    /// Live idempotency key matched an already-`released` conversation.
+    IdempotentReleased(Box<CloudConversationRow>),
     /// Live idempotency key matched an expired `initializing` or `deleting` conversation.
     IdempotentExpired {
         conversation_id: String,
@@ -859,7 +1055,8 @@ pub enum CreateCloudConversationOutcome {
     },
     /// Live idempotency key exists with a differing canonical `req_hash` (`409`).
     IdempotencyConflict,
-    /// Tenant reached `MAX_CLOUD_CONVERSATIONS` (`500`) non-deleted rows (`429`).
+    /// Tenant reached the per-`owner_kind` active quota (`500` human / `250` bot_persistent /
+    /// `128` bot_automated, counting `'initializing' | 'active'` and excluding `'released'`).
     QuotaExceeded,
 }
 
@@ -908,6 +1105,9 @@ pub fn create_cloud_conversation(
                     CloudLifecycleState::Sealed => {
                         CreateCloudConversationOutcome::IdempotentSealed(Box::new(conv))
                     }
+                    CloudLifecycleState::Released => {
+                        CreateCloudConversationOutcome::IdempotentReleased(Box::new(conv))
+                    }
                     CloudLifecycleState::Initializing | CloudLifecycleState::Deleting => {
                         CreateCloudConversationOutcome::IdempotentExpired {
                             conversation_id: conv.id,
@@ -924,7 +1124,9 @@ pub fn create_cloud_conversation(
         // Expired key (`expires_at <= now_ms`) falls through and is replaced cleanly below.
     }
 
-    if count_cloud_conversations(tx)? >= MAX_CLOUD_CONVERSATIONS {
+    if count_active_cloud_conversations_by_owner(tx, params.owner_kind)?
+        >= params.owner_kind.quota_limit()
+    {
         return Ok(CreateCloudConversationOutcome::QuotaExceeded);
     }
 
@@ -968,6 +1170,13 @@ pub fn create_cloud_conversation(
         created_at: now_ms,
         updated_at: now_ms,
         last_turn_at: None,
+        project_id: params.project_id.clone(),
+        owner_kind: params.owner_kind,
+        bot_id: params.bot_id.clone(),
+        trust_class: params.trust_class,
+        logical_key: params.logical_key.clone(),
+        release_after_ms: params.release_after_ms,
+        archive_expires_at_ms: None,
     };
     row.insert(tx)?;
 
@@ -1035,6 +1244,7 @@ fn transition_row_to_deleting_tx(
              sealed_entry_count = NULL, \
              sealed_inbox_count = NULL, \
              sealed_sha256 = NULL, \
+             archive_expires_at_ms = NULL, \
              updated_at = ?2 \
          WHERE id = ?1",
         sql_params!(&row.id, now_ms),
@@ -1047,6 +1257,7 @@ fn transition_row_to_deleting_tx(
     withdraw_cloud_archive_stream_tx(tx, cfg, uid, &row.session_id, now_ms)?;
     upsert_pending_cloud_purge(tx, &row.id, &row.init_nonce, now_ms)?;
     delete_cloud_model_meta_hints(tx, &row.id)?;
+    clear_cloud_conv_sealing_barrier_tx(tx, &row.id)?;
     Ok(())
 }
 
@@ -1056,9 +1267,9 @@ pub enum ActivateCloudConversationOutcome {
     Activated(Box<CloudConversationRow>),
     /// Row was already `active` with matching `init_nonce` (idempotent `200`).
     AlreadyActive(Box<CloudConversationRow>),
-    /// Expired (`init_deadline_ms <= now_ms`), frozen (`cloud:freeze_gen > 0`), or already
-    /// deleting/deleted: folded into `deleting` (if still `initializing`) and queued for purge via
-    /// atomic UPSERT (`claim_token = NULL`).
+    /// Expired (`init_deadline_ms <= now_ms`), frozen (`bots.paused == 1` or Bot missing), or
+    /// already deleting/deleted: folded into `deleting` (if still `initializing`) and queued for
+    /// purge via atomic UPSERT (`claim_token = NULL`).
     RejectedAndPurgeQueued {
         conversation_id: String,
         init_nonce: String,
@@ -1068,7 +1279,12 @@ pub enum ActivateCloudConversationOutcome {
     NotFoundOrNonceMismatch,
 }
 
-/// Activation CAS enforcing `init_deadline_ms > now_ms` (`RFC-010` §4.1.1 & §4.2.5).
+/// Activation CAS enforcing `init_deadline_ms > now_ms` (`RFC-010` §4.1.1 & §4.2.5) AND Bot Pause
+/// serialization (`BotPauseFence.tla`, `RFC-016` §2.2).
+///
+/// For Bot conversations (`row.bot_id.is_some()`), checks `bots` in the SAME SQLite TX BEFORE
+/// promoting `initializing -> active`: if the Bot does not exist or `paused == 1`, atomically folds
+/// the row into `'deleting'` and returns `RejectedAndPurgeQueued { frozen: true }`.
 /// On expiry or prior deletion with matching `init_nonce`, atomically folds an expired
 /// `initializing` row into `deleting` and executes the late-init atomic purge UPSERT
 /// (`claim_token = NULL`).
@@ -1080,23 +1296,6 @@ pub fn activate_cloud_conversation_tx(
     init_nonce: &str,
     now_ms: i64,
 ) -> CoreResult<ActivateCloudConversationOutcome> {
-    let updated = tx.execute(
-        "UPDATE cloud_conversations \
-         SET lifecycle_state = 'active', \
-             init_deadline_ms = NULL, \
-             updated_at = ?4 \
-         WHERE id = ?1 \
-           AND init_nonce = ?2 \
-           AND lifecycle_state = 'initializing' \
-           AND init_deadline_ms > ?3",
-        sql_params!(id, init_nonce, now_ms, now_ms),
-    )?;
-    if updated == 1 {
-        let row = get_cloud_conversation(tx, id)?
-            .ok_or_else(|| anyhow::anyhow!("activated cloud conversation {id} vanished"))?;
-        return Ok(ActivateCloudConversationOutcome::Activated(Box::new(row)));
-    }
-
     if let Some(row) = get_cloud_conversation(tx, id)? {
         if row.init_nonce != init_nonce {
             return Ok(ActivateCloudConversationOutcome::NotFoundOrNonceMismatch);
@@ -1106,6 +1305,39 @@ pub fn activate_cloud_conversation_tx(
                 return Ok(ActivateCloudConversationOutcome::AlreadyActive(Box::new(row)));
             }
             CloudLifecycleState::Initializing => {
+                if let Some(ref bot_id) = row.bot_id {
+                    let bot_blocked = match super::bots::get_bot_by_id(tx, bot_id)? {
+                        None => true,
+                        Some(bot) => bot.paused,
+                    };
+                    if bot_blocked {
+                        transition_row_to_deleting_tx(tx, cfg, uid, &row, now_ms)?;
+                        return Ok(ActivateCloudConversationOutcome::RejectedAndPurgeQueued {
+                            conversation_id: row.id,
+                            init_nonce: row.init_nonce,
+                            frozen: true,
+                        });
+                    }
+                }
+                let updated = tx.execute(
+                    "UPDATE cloud_conversations \
+                     SET lifecycle_state = 'active', \
+                         init_deadline_ms = NULL, \
+                         updated_at = ?4 \
+                     WHERE id = ?1 \
+                       AND init_nonce = ?2 \
+                       AND lifecycle_state = 'initializing' \
+                       AND init_deadline_ms > ?3",
+                    sql_params!(id, init_nonce, now_ms, now_ms),
+                )?;
+                if updated == 1 {
+                    let activated = get_cloud_conversation(tx, id)?.ok_or_else(|| {
+                        anyhow::anyhow!("activated cloud conversation {id} vanished")
+                    })?;
+                    return Ok(ActivateCloudConversationOutcome::Activated(Box::new(
+                        activated,
+                    )));
+                }
                 transition_row_to_deleting_tx(tx, cfg, uid, &row, now_ms)?;
                 return Ok(ActivateCloudConversationOutcome::RejectedAndPurgeQueued {
                     conversation_id: row.id,
@@ -1121,7 +1353,7 @@ pub fn activate_cloud_conversation_tx(
                     frozen: false,
                 });
             }
-            CloudLifecycleState::Sealed => {
+            CloudLifecycleState::Sealed | CloudLifecycleState::Released => {
                 return Ok(ActivateCloudConversationOutcome::NotFoundOrNonceMismatch);
             }
         }
@@ -1372,7 +1604,7 @@ pub fn patch_cloud_conversation(
                 init_nonce: row.init_nonce,
             });
         }
-        CloudLifecycleState::Initializing => {
+        CloudLifecycleState::Initializing | CloudLifecycleState::Released => {
             return Ok(PatchCloudConversationOutcome::NotActive(row.lifecycle_state));
         }
         CloudLifecycleState::Active => {}
@@ -1516,12 +1748,13 @@ pub enum CloudMetaUpdateOutcome {
         conversation_id: String,
         init_nonce: String,
     },
+    Released,
     NotFound,
 }
 
 /// Applies `/__internal/cloud-conv/meta/:id` callback (`RFC-010` §4.1.4):
-/// rejects deleted/deleting rows (`410`), rejects stale `(archive_epoch, meta_seq)`, and preserves
-/// owner-chosen titles (`name_source = 'owner'`).
+/// rejects deleted/deleting rows (`410`), rejects released rows, rejects stale
+/// `(archive_epoch, meta_seq)`, and preserves owner-chosen titles (`name_source = 'owner'`).
 pub fn update_cloud_conversation_meta(
     tx: &mut dyn MetaTx,
     id: &str,
@@ -1542,6 +1775,9 @@ pub fn update_cloud_conversation_meta(
             conversation_id: row.id,
             init_nonce: row.init_nonce,
         });
+    }
+    if row.lifecycle_state == CloudLifecycleState::Released {
+        return Ok(CloudMetaUpdateOutcome::Released);
     }
     if cb.archive_epoch != row.archive_epoch {
         return Ok(CloudMetaUpdateOutcome::StaleArchiveEpoch {
@@ -1642,7 +1878,7 @@ pub fn latch_cloud_data_access_mode(
                 init_nonce: row.init_nonce,
             });
         }
-        CloudLifecycleState::Initializing => {
+        CloudLifecycleState::Initializing | CloudLifecycleState::Released => {
             return Ok(LatchDataAccessOutcome::NotActive(row.lifecycle_state));
         }
         CloudLifecycleState::Active => {}
@@ -1666,6 +1902,102 @@ pub fn latch_cloud_data_access_mode(
 }
 
 // ============================================================================
+// Atomic `PikaBeginSeal` / `PikaBeginRelease` Barrier (`WaitLifecycle.tla`)
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BeginSealOrReleaseOutcome {
+    /// Atomic barrier `cloud:sealing:<conv_id> = 1` acquired on `'active'` conversation with zero
+    /// active/waking `waits`. Subsequent `register_wait_tx` calls are rejected with
+    /// `RegisterWaitOutcome::ConversationSealed` until cleared or committed.
+    Acquired(Box<CloudConversationRow>),
+    /// Conversation is already `'sealed'` (when `mode == "seal"`).
+    AlreadySealed(Box<CloudConversationRow>),
+    /// Conversation is already `'released'` (when `mode == "release"`).
+    AlreadyReleased(Box<CloudConversationRow>),
+    /// Refused when `mode == "release"` on a non-`bot_automated` conversation (`Human` or
+    /// `BotPersistent`), BEFORE acquiring the barrier or touching `ConversationDO`.
+    NotIsolatedBotAutomated(CloudOwnerKind),
+    /// Refused per `WaitLifecycle.tla` `PikaBeginSeal`: active or waking `waits` exist.
+    ActiveWaitsBlocking,
+    /// Conversation is in an incompatible lifecycle state.
+    InvalidLifecycle(CloudLifecycleState),
+    /// Conversation is `'deleting'` or permanently deleted.
+    Deleted {
+        conversation_id: String,
+        init_nonce: String,
+    },
+    NotFound,
+}
+
+/// Acquires the atomic `PikaBeginSeal` / `PikaBeginRelease` barrier (`cloud:sealing:<conv_id> = 1`)
+/// BEFORE `Edge` calls `ConversationDO /__internal/seal` or `/__internal/release`, guaranteeing
+/// `ConversationDO` is never sealed/released while active/waking `waits` exist and blocking any
+/// concurrent `register_wait_tx` (`WaitLifecycle.tla` `~convSealed`).
+pub fn begin_cloud_conv_seal_or_release_tx(
+    tx: &mut dyn MetaTx,
+    conv_id: &str,
+    mode: &str,
+) -> Result<BeginSealOrReleaseOutcome> {
+    if !matches!(mode, "seal" | "release") {
+        bail!("invalid seal/release barrier mode {mode:?} (expected \"seal\" or \"release\")");
+    }
+    let Some(row) = get_cloud_conversation(tx, conv_id)? else {
+        if let Some(del) = get_deleted_cloud_conversation(tx, conv_id)? {
+            return Ok(BeginSealOrReleaseOutcome::Deleted {
+                conversation_id: del.conversation_id,
+                init_nonce: del.init_nonce,
+            });
+        }
+        return Ok(BeginSealOrReleaseOutcome::NotFound);
+    };
+    match row.lifecycle_state {
+        CloudLifecycleState::Deleting => {
+            return Ok(BeginSealOrReleaseOutcome::Deleted {
+                conversation_id: row.id,
+                init_nonce: row.init_nonce,
+            });
+        }
+        CloudLifecycleState::Sealed => {
+            if mode == "seal" {
+                return Ok(BeginSealOrReleaseOutcome::AlreadySealed(Box::new(row)));
+            }
+            return Ok(BeginSealOrReleaseOutcome::InvalidLifecycle(
+                row.lifecycle_state,
+            ));
+        }
+        CloudLifecycleState::Released => {
+            if mode == "release" {
+                return Ok(BeginSealOrReleaseOutcome::AlreadyReleased(Box::new(row)));
+            }
+            return Ok(BeginSealOrReleaseOutcome::InvalidLifecycle(
+                row.lifecycle_state,
+            ));
+        }
+        CloudLifecycleState::Initializing => {
+            return Ok(BeginSealOrReleaseOutcome::InvalidLifecycle(
+                row.lifecycle_state,
+            ));
+        }
+        CloudLifecycleState::Active => {}
+    }
+
+    if mode == "release" && row.owner_kind != CloudOwnerKind::BotAutomated {
+        return Ok(BeginSealOrReleaseOutcome::NotIsolatedBotAutomated(
+            row.owner_kind,
+        ));
+    }
+
+    if super::bots::has_active_or_waking_waits_for_conv(tx, conv_id)? {
+        return Ok(BeginSealOrReleaseOutcome::ActiveWaitsBlocking);
+    }
+
+    let key = cloud_sealing_barrier_setting_key(conv_id);
+    set_u64_setting(tx, &key, 1)?;
+    Ok(BeginSealOrReleaseOutcome::Acquired(Box::new(row)))
+}
+
+// ============================================================================
 // Irreversible Seal (`active -> sealed`)
 // ============================================================================
 
@@ -1684,6 +2016,9 @@ pub enum SealCloudConversationOutcome {
     Sealed(Box<CloudConversationRow>),
     AlreadySealed(Box<CloudConversationRow>),
     ManifestConflict(Box<CloudConversationRow>),
+    /// Refused per `WaitLifecycle.tla` `PikaBeginSeal`: active or waking `waits` exist for this
+    /// conversation and must settle or be cancelled before sealing.
+    ActiveWaitsBlockingSeal,
     InvalidLifecycle(CloudLifecycleState),
     Deleted {
         conversation_id: String,
@@ -1693,7 +2028,9 @@ pub enum SealCloudConversationOutcome {
 }
 
 /// Irreversibly seals an `'active'` conversation with its complete manifest (`RFC-010` §4.1.1,
-/// §4.2.5), clearing `repair_state = 'none'` and `repair_deadline_ms = NULL` simultaneously.
+/// §4.2.5), enforcing the `WaitLifecycle.tla` `PikaBeginSeal` guard (refusing seal if ANY
+/// active/waking row exists in `waits` for `id`) and clearing `repair_state = 'none'` and
+/// `repair_deadline_ms = NULL` simultaneously.
 pub fn seal_cloud_conversation(
     tx: &mut dyn MetaTx,
     id: &str,
@@ -1735,10 +2072,14 @@ pub fn seal_cloud_conversation(
                 init_nonce: row.init_nonce,
             });
         }
-        CloudLifecycleState::Initializing => {
+        CloudLifecycleState::Initializing | CloudLifecycleState::Released => {
             return Ok(SealCloudConversationOutcome::InvalidLifecycle(row.lifecycle_state));
         }
         CloudLifecycleState::Active => {}
+    }
+
+    if super::bots::has_active_or_waking_waits_for_conv(tx, id)? {
+        return Ok(SealCloudConversationOutcome::ActiveWaitsBlockingSeal);
     }
 
     let changed = tx.execute(
@@ -1764,9 +2105,170 @@ pub fn seal_cloud_conversation(
     if changed != 1 {
         bail!("seal_cloud_conversation failed to transition active row {id}");
     }
+    clear_cloud_conv_sealing_barrier_tx(tx, id)?;
     let updated = get_cloud_conversation(tx, id)?
         .ok_or_else(|| anyhow::anyhow!("sealed cloud conversation {id} vanished"))?;
     Ok(SealCloudConversationOutcome::Sealed(Box::new(updated)))
+}
+
+// ============================================================================
+// Isolated-Run Release (`active -> released`) & Released Archive TTL Expiry
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReleaseCloudConversationOutcome {
+    Released(Box<CloudConversationRow>),
+    AlreadyReleased(Box<CloudConversationRow>),
+    /// Refused when `row.owner_kind != CloudOwnerKind::BotAutomated`.
+    NotIsolatedBotAutomated(CloudOwnerKind),
+    ActiveWaitsBlockingRelease,
+    InvalidLifecycle(CloudLifecycleState),
+    Deleted {
+        conversation_id: String,
+        init_nonce: String,
+    },
+    NotFound,
+}
+
+/// Transitions `'active' -> 'released'` (`RFC-016` §4.2):
+/// - Refuses if active/waking `waits` exist for `id`.
+/// - Sets `archive_expires_at_ms = now_ms + retention_ms` (default 30 days).
+/// - Queues runtime-only `ConversationDO` storage purge via [`upsert_pending_cloud_purge`]
+///   **WITHOUT calling [`withdraw_cloud_archive_stream_tx`]** so the R2 transcript archive remains
+///   readable until `archive_expires_at_ms`!
+pub fn release_cloud_conversation_tx(
+    tx: &mut dyn MetaTx,
+    id: &str,
+    retention_ms: Option<i64>,
+    now_ms: i64,
+) -> Result<ReleaseCloudConversationOutcome> {
+    let Some(row) = get_cloud_conversation(tx, id)? else {
+        if let Some(del) = get_deleted_cloud_conversation(tx, id)? {
+            return Ok(ReleaseCloudConversationOutcome::Deleted {
+                conversation_id: del.conversation_id,
+                init_nonce: del.init_nonce,
+            });
+        }
+        return Ok(ReleaseCloudConversationOutcome::NotFound);
+    };
+
+    match row.lifecycle_state {
+        CloudLifecycleState::Released => {
+            return Ok(ReleaseCloudConversationOutcome::AlreadyReleased(Box::new(row)));
+        }
+        CloudLifecycleState::Deleting => {
+            return Ok(ReleaseCloudConversationOutcome::Deleted {
+                conversation_id: row.id,
+                init_nonce: row.init_nonce,
+            });
+        }
+        CloudLifecycleState::Initializing | CloudLifecycleState::Sealed => {
+            return Ok(ReleaseCloudConversationOutcome::InvalidLifecycle(row.lifecycle_state));
+        }
+        CloudLifecycleState::Active => {}
+    }
+
+    if row.owner_kind != CloudOwnerKind::BotAutomated {
+        return Ok(ReleaseCloudConversationOutcome::NotIsolatedBotAutomated(
+            row.owner_kind,
+        ));
+    }
+
+    if super::bots::has_active_or_waking_waits_for_conv(tx, id)? {
+        return Ok(ReleaseCloudConversationOutcome::ActiveWaitsBlockingRelease);
+    }
+
+    let ttl = retention_ms
+        .unwrap_or(DEFAULT_RELEASED_ARCHIVE_RETENTION_MS)
+        .max(1);
+    let archive_expires_at_ms = now_ms.saturating_add(ttl);
+
+    let changed = tx.execute(
+        "UPDATE cloud_conversations \
+         SET lifecycle_state = 'released', \
+             init_deadline_ms = NULL, \
+             repair_state = 'none', \
+             repair_deadline_ms = NULL, \
+             sealed_entry_id = NULL, \
+             sealed_entry_count = NULL, \
+             sealed_inbox_count = NULL, \
+             sealed_sha256 = NULL, \
+             archive_expires_at_ms = ?2, \
+             updated_at = ?3 \
+         WHERE id = ?1 AND lifecycle_state = 'active' AND owner_kind = 'bot_automated'",
+        sql_params!(id, archive_expires_at_ms, now_ms),
+    )?;
+    if changed != 1 {
+        bail!("release_cloud_conversation_tx failed to transition active bot_automated row {id}");
+    }
+    clear_cloud_conv_sealing_barrier_tx(tx, id)?;
+    upsert_pending_cloud_purge(tx, &row.id, &row.init_nonce, now_ms)?;
+    let updated = get_cloud_conversation(tx, id)?
+        .ok_or_else(|| anyhow::anyhow!("released cloud conversation {id} vanished"))?;
+    Ok(ReleaseCloudConversationOutcome::Released(Box::new(updated)))
+}
+
+/// Expires `'released'` conversations whose `archive_expires_at_ms <= now_ms` (`RFC-016` §4.2):
+/// withdraws each R2 archive stream via [`withdraw_cloud_archive_stream_tx`], records a permanent
+/// tombstone in `deleted_cloud_conversations`, and either removes the expired row (if its DO purge
+/// already finished) or folds it into `'deleting'` so any remaining DO purge completes cleanly.
+pub fn expire_released_cloud_archives_tx(
+    tx: &mut dyn MetaTx,
+    cfg: &EngineConfig,
+    uid: &str,
+    now_ms: i64,
+    limit: usize,
+) -> CoreResult<BoundedSweepResult> {
+    let lim = limit.max(1);
+    let fetch_lim = i64::try_from(lim.saturating_add(1)).unwrap_or(i64::MAX);
+    let rows = tx.query_map(
+        &format!(
+            "SELECT {} FROM {} \
+             WHERE lifecycle_state = 'released' AND archive_expires_at_ms <= ?1 \
+             ORDER BY archive_expires_at_ms ASC, id ASC LIMIT ?2",
+            CloudConversationRow::COLS,
+            CloudConversationRow::TABLE,
+        ),
+        sql_params!(now_ms, fetch_lim),
+        CloudConversationRow::from_row,
+    )?;
+    let has_more = rows.len() > lim;
+    let mut expired = 0usize;
+    for row in rows.into_iter().take(lim) {
+        withdraw_cloud_archive_stream_tx(tx, cfg, uid, &row.session_id, now_ms)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO deleted_cloud_conversations \
+                (conversation_id, init_nonce, deleted_at) \
+             VALUES (?1, ?2, ?3)",
+            sql_params!(&row.id, &row.init_nonce, now_ms),
+        )?;
+        delete_cloud_model_meta_hints(tx, &row.id)?;
+        clear_cloud_conv_sealing_barrier_tx(tx, &row.id)?;
+        let purge_still_pending = tx.exists(
+            "SELECT 1 FROM pending_cloud_purges WHERE conversation_id = ?1 LIMIT 1",
+            sql_params!(&row.id),
+        )?;
+        if purge_still_pending {
+            tx.execute(
+                "UPDATE cloud_conversations \
+                 SET lifecycle_state = 'deleting', \
+                     archive_expires_at_ms = NULL, \
+                     updated_at = ?2 \
+                 WHERE id = ?1 AND lifecycle_state = 'released'",
+                sql_params!(&row.id, now_ms),
+            )?;
+        } else {
+            tx.execute(
+                "DELETE FROM cloud_conversations WHERE id = ?1 AND lifecycle_state = 'released'",
+                sql_params!(&row.id),
+            )?;
+        }
+        expired += 1;
+    }
+    Ok(BoundedSweepResult {
+        count: expired,
+        has_more,
+    })
 }
 
 // ============================================================================
@@ -1818,7 +2320,7 @@ pub fn begin_cloud_archive_repair_tx(
                 init_nonce: row.init_nonce,
             });
         }
-        CloudLifecycleState::Initializing => {
+        CloudLifecycleState::Initializing | CloudLifecycleState::Released => {
             return Ok(BeginArchiveRepairOutcome::InvalidLifecycle(row.lifecycle_state));
         }
         CloudLifecycleState::Active => {}
@@ -2236,6 +2738,7 @@ pub fn cloud_maintenance_commit_tx(
                         sql_params!(conversation_id),
                     )?;
                     delete_cloud_model_meta_hints(tx, conversation_id)?;
+                    clear_cloud_conv_sealing_barrier_tx(tx, conversation_id)?;
                     purges_completed += 1;
                 }
             }
@@ -2471,6 +2974,11 @@ pub fn inspect_cloud_gc_deadlines(r: &dyn MetaRead, now_ms: i64) -> Result<Cloud
         || r.exists(
             "SELECT 1 FROM object_intents WHERE expires_at <= ?1 LIMIT 1",
             sql_params!(now_ms),
+        )?
+        || r.exists(
+            "SELECT 1 FROM cloud_conversations \
+             WHERE lifecycle_state = 'released' AND archive_expires_at_ms <= ?1 LIMIT 1",
+            sql_params!(now_ms),
         )?;
     let f_retired = min_future_i64(
         r,
@@ -2482,7 +2990,13 @@ pub fn inspect_cloud_gc_deadlines(r: &dyn MetaRead, now_ms: i64) -> Result<Cloud
         "SELECT MIN(expires_at) FROM object_intents WHERE expires_at > ?1",
         now_ms,
     )?;
-    let next_future_ms = [idemp.next_future_ms, f_retired, f_intent]
+    let f_released = min_future_i64(
+        r,
+        "SELECT MIN(archive_expires_at_ms) FROM cloud_conversations \
+         WHERE lifecycle_state = 'released' AND archive_expires_at_ms > ?1",
+        now_ms,
+    )?;
+    let next_future_ms = [idemp.next_future_ms, f_retired, f_intent, f_released]
         .into_iter()
         .flatten()
         .min();

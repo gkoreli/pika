@@ -475,12 +475,16 @@ fn append_herder_step_sessions(
     Ok(())
 }
 
-/// Plans deletion of a project strictly by canonical `project_key` (RFC-008 §4.1.3):
+/// Plans deletion of a project strictly by canonical `project_key` (RFC-008 §4.1.3 & RFC-016):
 /// - root sessions where `project_key = ?1` (excluding owned `is_child_link = 1` children of live sessions)
 /// - Herder runs where `project_key = ?1` and their step sessions
-/// - `memory_scopes WHERE kind = 'project' AND key = ?1`
+/// - `memory_scopes WHERE kind = 'project' AND key = ?1` (plus logical `project:<id>` when
+///   `project_key` maps 1:1 to a single-repo legacy logical project!)
 /// - cascades strictly along `is_child_link = 1` edges, surfacing `cross_project_children`.
 pub fn plan_project_by_key(r: &dyn MetaRead, project_key: &str) -> CoreResult<DeletePlan> {
+    if let Some(proj_id) = project_key.strip_prefix("project:") {
+        return plan_project_by_id(r, proj_id);
+    }
     let mut roots = r.query_col::<String>(
         &format!("SELECT s.id FROM sessions s WHERE s.project_key = ?1{ROOT_SESSION_FILTER}"),
         sql_params![project_key],
@@ -493,12 +497,74 @@ pub fn plan_project_by_key(r: &dyn MetaRead, project_key: &str) -> CoreResult<De
         .into_iter()
         .collect();
     append_herder_step_sessions(r, &herder_runs, &mut roots)?;
-    let memory_scopes = r.query_col::<String>(
+    let mut memory_scopes = r.query_col::<String>(
         "SELECT key FROM memory_scopes WHERE kind = 'project' AND key = ?1",
         sql_params![project_key],
     )?;
+    if let Some(proj_id) = catalog::resolve_legacy_physical_project_id(r, project_key)? {
+        let linked_repos = catalog::resolve_physical_keys_for_project(r, &proj_id)?;
+        if linked_repos.len() <= 1 {
+            let logical_scope = format!("project:{proj_id}");
+            for sk in r.query_col::<String>(
+                "SELECT key FROM memory_scopes WHERE kind = 'project' AND key = ?1",
+                sql_params![logical_scope.as_str()],
+            )? {
+                if !memory_scopes.contains(&sk) {
+                    memory_scopes.push(sk);
+                }
+            }
+        }
+    }
     let sessions = with_descendants(r, roots)?;
     let cross_project_children = collect_cross_project_children(r, project_key, &sessions)?;
+
+    Ok(DeletePlan {
+        sessions,
+        herder_runs,
+        memory_scopes,
+        cross_project_children,
+    })
+}
+
+/// Plans deletion of a logical `Project` by `project_id` (`RFC-016` §6.2):
+/// - includes logical memory scope `project:<project_id>`
+/// - includes sessions & Herder runs ONLY for linked physical repos that are NOT shared with
+///   another logical Project (respecting `Project <-> Repo` M:N isolation!)
+pub fn plan_project_by_id(r: &dyn MetaRead, project_id: &str) -> CoreResult<DeletePlan> {
+    let logical_scope = format!("project:{project_id}");
+    let memory_scopes = r.query_col::<String>(
+        "SELECT key FROM memory_scopes WHERE kind = 'project' AND key = ?1",
+        sql_params![logical_scope.as_str()],
+    )?;
+    let linked_repos = catalog::resolve_physical_keys_for_project(r, project_id)?;
+    let mut roots: Vec<String> = Vec::new();
+    let mut herder_runs: BTreeSet<String> = BTreeSet::new();
+    let mut exclusive_repos: BTreeSet<String> = BTreeSet::new();
+    for repo_key in linked_repos {
+        let owners = catalog::list_projects_for_repo(r, &repo_key)?;
+        if owners.iter().any(|p| p.id != project_id) {
+            continue;
+        }
+        exclusive_repos.insert(repo_key.clone());
+        roots.extend(r.query_col::<String>(
+            &format!("SELECT s.id FROM sessions s WHERE s.project_key = ?1{ROOT_SESSION_FILTER}"),
+            sql_params![repo_key.as_str()],
+        )?);
+        for run_id in r.query_col::<String>(
+            "SELECT run_id FROM herder_runs WHERE project_key = ?1",
+            sql_params![repo_key.as_str()],
+        )? {
+            herder_runs.insert(run_id);
+        }
+    }
+    append_herder_step_sessions(r, &herder_runs, &mut roots)?;
+    let sessions = with_descendants(r, roots)?;
+    let cross_project_children = if exclusive_repos.len() == 1 {
+        let only_key = exclusive_repos.iter().next().unwrap();
+        collect_cross_project_children(r, only_key, &sessions)?
+    } else {
+        Vec::new()
+    };
 
     Ok(DeletePlan {
         sessions,
@@ -583,10 +649,11 @@ fn retire_stream_objects(
     Ok(())
 }
 
-/// Orphan-GC-only descendant traversal (`RFC-010` §4.1.2 item 4): excludes protected cloud
-/// sessions (`initializing`, `active`, `sealed`) and stops before crossing into them so orphan
-/// cleanup never touches live cloud conversation subtrees. Explicit delete closures continue to
-/// use unmodified [`with_descendants`] so [`apply_delete_plan`] rejects with `CloudSessionActive`.
+/// Orphan-GC-only descendant traversal (`RFC-010` §4.1.2 item 4, `RFC-016` §4.2): excludes
+/// protected cloud sessions (`initializing`, `active`, `sealed`, `released`) and stops before
+/// crossing into them so orphan cleanup never touches live or TTL-retained cloud conversation
+/// subtrees. Explicit delete closures continue to use unmodified [`with_descendants`] so
+/// [`apply_delete_plan`] rejects with `CloudSessionActive`.
 fn with_descendants_orphan_scoped(
     r: &dyn MetaRead,
     roots: impl IntoIterator<Item = String>,
@@ -597,7 +664,7 @@ fn with_descendants_orphan_scoped(
         if r.exists(
             "SELECT 1 FROM cloud_conversations \
              WHERE session_id = ?1 \
-               AND lifecycle_state IN ('initializing', 'active', 'sealed') \
+               AND lifecycle_state IN ('initializing', 'active', 'sealed', 'released') \
              LIMIT 1",
             sql_params![id.as_str()],
         )? {
@@ -613,7 +680,7 @@ fn with_descendants_orphan_scoped(
                AND NOT EXISTS ( \
                    SELECT 1 FROM cloud_conversations cc \
                    WHERE cc.session_id = s.id \
-                     AND cc.lifecycle_state IN ('initializing', 'active', 'sealed') \
+                     AND cc.lifecycle_state IN ('initializing', 'active', 'sealed', 'released') \
                )",
             sql_params![id],
         )?);
@@ -910,6 +977,9 @@ pub fn delete_project_by_key_tx(
     project_key: &str,
     now_ms: i64,
 ) -> CoreResult<Option<DeleteOutcome>> {
+    if let Some(proj_id) = project_key.strip_prefix("project:") {
+        return delete_project_by_id_tx(tx, cfg, uid, proj_id, now_ms);
+    }
     let plan = plan_project_by_key(tx, project_key)?;
     // Reject BEFORE mutating `projects.published` if any session in closure is cloud-protected.
     ensure_no_protected_cloud_sessions(tx, &plan.sessions)?;
@@ -932,6 +1002,32 @@ pub fn delete_project_by_key_tx(
     Ok(Some(apply_delete_plan(tx, cfg, uid, &plan, now_ms)?))
 }
 
+/// Deletes a logical `Project` by `project_id`, removing its logical `project:<id>` memory scope,
+/// `project_repos` & `bot_projects` rows, and any exclusive (non-shared) repo sessions/runs.
+pub fn delete_project_by_id_tx(
+    tx: &mut dyn MetaTx,
+    cfg: &EngineConfig,
+    uid: &str,
+    project_id: &str,
+    now_ms: i64,
+) -> CoreResult<Option<DeleteOutcome>> {
+    let plan = plan_project_by_id(tx, project_id)?;
+    ensure_no_protected_cloud_sessions(tx, &plan.sessions)?;
+    let deleted_row = catalog::delete_project(tx, project_id)?;
+    if plan.is_empty() {
+        if deleted_row {
+            catalog::bump_catalog_rev(tx)?;
+        }
+        return Ok(deleted_row.then(|| DeleteOutcome {
+            deleted_sessions: 0,
+            deleted_herder_runs: 0,
+            followup_sweep_at: now_ms + cfg.followup_sweep_ms,
+            close_session_ids: Vec::new(),
+        }));
+    }
+    Ok(Some(apply_delete_plan(tx, cfg, uid, &plan, now_ms)?))
+}
+
 pub fn delete_orphans_tx(
     tx: &mut dyn MetaTx,
     cfg: &EngineConfig,
@@ -941,8 +1037,8 @@ pub fn delete_orphans_tx(
 ) -> CoreResult<Option<DeleteOutcome>> {
     let mut roots = Vec::new();
     for &id in session_ids {
-        // RFC-008 §4.1.3 + RFC-010 §4.1.2:
-        // - Exclude protected cloud sessions (`initializing`, `active`, `sealed`) from orphan roots.
+        // RFC-008 §4.1.3 + RFC-010 §4.1.2 + RFC-016 §4.2:
+        // - Exclude protected cloud sessions (`initializing`, `active`, `sealed`, `released`) from orphan roots.
         // - Late-arriving sessions are auto-deleted iff they carry `is_child_link = 1` pointing to
         //   a tombstoned parent session NOT in `withdrawn_cloud_sessions`, OR reference a tombstoned
         //   `herder_run_id` (preserving independent Herder tombstone semantics).
@@ -952,7 +1048,7 @@ pub fn delete_orphans_tx(
                     AND NOT EXISTS( \
                         SELECT 1 FROM cloud_conversations cc \
                         WHERE cc.session_id = s.id \
-                          AND cc.lifecycle_state IN ('initializing', 'active', 'sealed') \
+                          AND cc.lifecycle_state IN ('initializing', 'active', 'sealed', 'released') \
                     ) \
                     AND ( \
                         (s.is_child_link = 1 \

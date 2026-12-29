@@ -1,252 +1,808 @@
-//! Portable Bot registry, automations, encrypted webhooks, 7-day offline webhook delivery queue,
-//! bot runs, and bot needs catalog CRUD helpers (`wasm32`-clean, canonical `node_id` FK & Unix ms).
+//! Clean `0.11.0` `PikaDO` Bot control-plane catalog helpers (`RFC-016` Phase A):
+//! - Bot CRUD (`bots`, `bot_slugs`, `bot_projects`)
+//! - Synced `{ botId, minEpoch }` Pause & Resume (`BotPauseFence.tla`, `cloud_abort_outbox`, `bot_node_epoch_acks`)
+//! - Schedules & linearized single-TX claims (`bot_automations`, `bot_schedule_claims`)
+//! - Webhooks & short transient retry outbox (`bot_webhooks`, `bot_webhook_outbox`)
+//! - Scoped `timer | node_online` `waits` with atomic 32-slot tenant quota (`WaitLifecycle.tla`)
+//! - Append-only Bot budget ledger (`bot_budget_ledger`, `bot_usage_sources`)
+//! - Revoked node token tombstones (`revoked_node_tokens`)
+//! - Monotone Needs-you projection (`attention_items`)
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
 
 use crate::sql_params;
-use crate::traits::{MetaRead, MetaReadExt, MetaTx};
+use crate::traits::{MetaRead, MetaReadExt, MetaTx, SqlVal};
 
-use super::{assert_row_bound, bump_u64_setting, get_u64_setting};
+use super::assert_row_bound;
+use super::cloud::{
+    CloudLifecycleState, delete_cloud_model_meta_hints, get_cloud_conversation,
+    insert_withdrawn_cloud_session, is_cloud_conv_sealing_or_releasing,
+    list_active_bot_conversation_ids, upsert_pending_cloud_purge,
+};
+use super::streams::insert_deleted_streams;
 
-pub const SETTING_BOT_SYNC_REV: &str = "bot_sync_rev";
+/// Maximum UTF-8 byte length for `bots.soul_md` (`DOMAIN.md` §1, `RFC-016` §2.1).
+pub const MAX_BOT_SOUL_BYTES: usize = 8_192;
 
-pub fn get_bot_sync_rev(r: &dyn MetaRead) -> Result<u64> {
-    Ok(get_u64_setting(r, SETTING_BOT_SYNC_REV)?.unwrap_or(0))
-}
+/// Maximum automations allowed per Bot (`RFC-016` §3.1).
+pub const MAX_BOT_AUTOMATIONS: usize = 128;
 
-pub fn bump_bot_sync_rev(tx: &mut dyn MetaTx) -> Result<u64> {
-    bump_u64_setting(tx, SETTING_BOT_SYNC_REV)
-}
+/// Maximum UTF-8 byte length for `bot_automations.prompt` (`RFC-016` §3.1).
+pub const MAX_BOT_AUTOMATION_PROMPT_BYTES: usize = 65_536;
 
-pub fn node_has_bots_or_pending_deliveries(r: &dyn MetaRead, node_id: &str) -> Result<bool> {
-    if r.exists(
-        "SELECT 1 FROM bots WHERE node_id = ?1 LIMIT 1",
-        sql_params!(node_id),
-    )? {
-        return Ok(true);
-    }
-    r.exists(
-        "SELECT 1 FROM bot_webhook_deliveries \
-         WHERE node_id = ?1 AND status IN ('buffered', 'dispatched') LIMIT 1",
-        sql_params!(node_id),
-    )
-}
+/// Tenant-wide active/waking Wait quota across BOTH Bots and plain Human Conversations
+/// (`WaitLifecycle.tla`, `RFC-016` §3.2).
+pub const MAX_TENANT_WAITS: usize = 32;
+
+/// Default Wait TTL (`60 min`).
+pub const DEFAULT_WAIT_TTL_MS: i64 = 60 * 60 * 1000;
+
+/// Maximum Wait TTL (`24 h`).
+pub const MAX_WAIT_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// Verbatim Unified Internal Admission producer atom for `PikaDO.waits` (`WaitLifecycle.tla`).
+pub const WAIT_PRODUCER: &str = "pika_control";
+
+/// Verbatim wake body when `node_online` fires before deadline (`WaitLifecycle.tla`).
+pub const WAIT_ONLINE_BODY: &str = "wait_online_body";
+
+/// Verbatim wake body when deadline wins (`WaitLifecycle.tla`).
+pub const WAIT_TIMEOUT_BODY: &str = "wait_timeout_body";
 
 // ============================================================================
-// Bots
+// 1. Bots, Slugs, & Bot-Project Membership
 // ============================================================================
 
 sql_table_row! {
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub struct BotRow => "bots" (insert) {
-        pub id: String,
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct BotV2Row => "bots" (insert) {
+        pub bot_id: String,
         pub slug: String,
         pub name: String,
         pub description: String,
         pub avatar: String,
-        pub host_node_id: Option<String> { col = "node_id" },
-        pub host_generation: i64,
-        pub previous_host_node_id: Option<String>,
-        pub host_moved_at: Option<i64>,
         pub soul_md: String,
-        pub memory_md: String,
-        pub prev_memory_md: Option<String>,
-        pub permission_mode: String,
+        pub preset: String,
+        pub enabled: bool,
+        pub paused: bool,
+        pub bot_epoch: i64,
         pub default_model: Option<String>,
         pub default_thinking: Option<String>,
-        pub default_cwd: Option<String>,
-        pub tools_json: String,
-        pub chatrooms_json: String,
-        pub look_around_json: String,
-        pub memory_upkeep_json: String,
-        pub enabled: bool,
-        pub revision: i64,
+        pub budget_cap_usd_micros: Option<i64>,
+        pub budget_cap_tokens: Option<i64>,
+        pub budget_period: String,
+        pub block_unpriced_models: bool,
         pub created_at: i64,
         pub updated_at: i64,
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct BotCounts {
-    pub open_needs: u64,
-    pub automations: u64,
-    pub webhooks: u64,
+sql_table_row! {
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct BotSlugRow => "bot_slugs" (insert) {
+        pub slug: String,
+        pub bot_id: String,
+        pub status: String,
+        pub slug_rev: i64,
+        pub updated_at: i64,
+    }
 }
 
-fn bot_approx_bytes(bot: &BotRow) -> usize {
-    bot.id.len()
-        + bot.slug.len()
-        + bot.name.len()
-        + bot.description.len()
-        + bot.avatar.len()
-        + bot.soul_md.len()
-        + bot.memory_md.len()
-        + bot.prev_memory_md.as_ref().map_or(0, String::len)
-        + bot.tools_json.len()
-        + bot.chatrooms_json.len()
-        + bot.look_around_json.len()
-        + bot.memory_upkeep_json.len()
-        + 512
+sql_table_row! {
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct BotProjectRow => "bot_projects" {
+        pub bot_id: String,
+        pub project_id: String,
+        pub created_at: i64,
+    }
 }
 
-const MAX_BOT_ROW_BYTES: usize = 1024 * 1024;
-
-fn assert_bot_row_bound(approx_bytes: usize) -> Result<()> {
-    if approx_bytes >= MAX_BOT_ROW_BYTES {
-        anyhow::bail!(
-            "encoded row size {approx_bytes} for table bots violates < {MAX_BOT_ROW_BYTES} byte cap"
+fn validate_bot_row(bot: &BotV2Row) -> Result<()> {
+    if bot.soul_md.len() > MAX_BOT_SOUL_BYTES {
+        bail!(
+            "soul_too_large: soul_md {} bytes exceeds {MAX_BOT_SOUL_BYTES} byte cap",
+            bot.soul_md.len()
         );
     }
+    if bot.bot_epoch < 1 {
+        bail!("invalid bot_epoch {}", bot.bot_epoch);
+    }
+    assert_row_bound(
+        "bots",
+        bot.bot_id.len()
+            + bot.slug.len()
+            + bot.name.len()
+            + bot.description.len()
+            + bot.avatar.len()
+            + bot.soul_md.len()
+            + 512,
+    )
+}
+
+/// Inserts a new `0.11.0` Bot row and registers its initial `'active'` slug in `bot_slugs`.
+pub fn insert_bot(tx: &mut dyn MetaTx, bot: &BotV2Row) -> Result<()> {
+    validate_bot_row(bot)?;
+    bot.insert(tx)?;
+    let _ = upsert_bot_slug_active(tx, &bot.slug, &bot.bot_id, bot.created_at)?;
     Ok(())
 }
 
-pub fn insert_bot(tx: &mut dyn MetaTx, bot: &BotRow) -> Result<()> {
-    assert_bot_row_bound(bot_approx_bytes(bot))?;
-    bot.insert(tx)
-}
-
-pub fn update_bot(tx: &mut dyn MetaTx, bot: &BotRow) -> Result<usize> {
-    assert_bot_row_bound(bot_approx_bytes(bot))?;
-    tx.execute(
+/// Updates editable Bot metadata/configuration without mutating `paused` or `bot_epoch`
+/// (which are exclusively mutated by [`pause_bot_tx`] and [`resume_bot_tx`]).
+/// If `slug` changed, tombstones the old active slug and activates the new slug in `bot_slugs`.
+pub fn update_bot(tx: &mut dyn MetaTx, bot: &BotV2Row) -> Result<usize> {
+    validate_bot_row(bot)?;
+    let existing = get_bot_by_id(tx, &bot.bot_id)?;
+    let changed = tx.execute(
         "UPDATE bots SET \
-            slug = ?2, name = ?3, description = ?4, avatar = ?5, node_id = ?6, \
-            host_generation = ?7, previous_host_node_id = ?8, host_moved_at = ?9, \
-            soul_md = ?10, memory_md = ?11, prev_memory_md = ?12, permission_mode = ?13, \
-            default_model = ?14, default_thinking = ?15, default_cwd = ?16, tools_json = ?17, \
-            chatrooms_json = ?18, look_around_json = ?19, memory_upkeep_json = ?20, \
-            enabled = ?21, revision = ?22, updated_at = ?23 \
-         WHERE id = ?1",
+            slug = ?2, name = ?3, description = ?4, avatar = ?5, soul_md = ?6, \
+            preset = ?7, enabled = ?8, default_model = ?9, default_thinking = ?10, \
+            budget_cap_usd_micros = ?11, budget_cap_tokens = ?12, budget_period = ?13, \
+            block_unpriced_models = ?14, updated_at = ?15 \
+         WHERE bot_id = ?1",
         sql_params!(
-            &bot.id,
+            &bot.bot_id,
             &bot.slug,
             &bot.name,
             &bot.description,
             &bot.avatar,
-            bot.host_node_id.as_deref(),
-            bot.host_generation,
-            bot.previous_host_node_id.as_deref(),
-            bot.host_moved_at,
             &bot.soul_md,
-            &bot.memory_md,
-            bot.prev_memory_md.as_deref(),
-            &bot.permission_mode,
+            &bot.preset,
+            bot.enabled,
             bot.default_model.as_deref(),
             bot.default_thinking.as_deref(),
-            bot.default_cwd.as_deref(),
-            &bot.tools_json,
-            &bot.chatrooms_json,
-            &bot.look_around_json,
-            &bot.memory_upkeep_json,
-            bot.enabled,
-            bot.revision,
+            bot.budget_cap_usd_micros,
+            bot.budget_cap_tokens,
+            &bot.budget_period,
+            bot.block_unpriced_models,
             bot.updated_at,
         ),
+    )?;
+    if changed > 0
+        && let Some(prev) = existing
+        && prev.slug != bot.slug
+    {
+        tombstone_bot_slug(tx, &prev.slug, bot.updated_at)?;
+        let _ = upsert_bot_slug_active(tx, &bot.slug, &bot.bot_id, bot.updated_at)?;
+    }
+    Ok(changed)
+}
+
+pub fn get_bot_by_id(r: &dyn MetaRead, bot_id: &str) -> Result<Option<BotV2Row>> {
+    r.query_opt_map(
+        &format!(
+            "SELECT {} FROM {} WHERE bot_id = ?1 LIMIT 1",
+            BotV2Row::COLS,
+            BotV2Row::TABLE,
+        ),
+        sql_params!(bot_id),
+        BotV2Row::from_row,
     )
 }
 
-pub fn get_bot_by_id(r: &dyn MetaRead, id: &str) -> Result<Option<BotRow>> {
+/// Resolves a Bot strictly via an `'active'` slug in `bot_slugs` (tombstoned slugs return `None`).
+pub fn get_bot_by_slug(r: &dyn MetaRead, slug: &str) -> Result<Option<BotV2Row>> {
     r.query_opt_map(
-        &format!("SELECT {} FROM {} WHERE id = ?1 LIMIT 1", BotRow::COLS, BotRow::TABLE),
-        sql_params!(id),
-        BotRow::from_row,
-    )
-}
-
-pub fn get_bot_by_slug(r: &dyn MetaRead, slug: &str) -> Result<Option<BotRow>> {
-    r.query_opt_map(
-        &format!("SELECT {} FROM {} WHERE slug = ?1 LIMIT 1", BotRow::COLS, BotRow::TABLE),
+        &format!(
+            "SELECT {} FROM {} b \
+             JOIN bot_slugs bs ON bs.bot_id = b.bot_id \
+             WHERE bs.slug = ?1 AND bs.status = 'active' \
+             LIMIT 1",
+            BotV2Row::cols_as("b"),
+            BotV2Row::TABLE,
+        ),
         sql_params!(slug),
-        BotRow::from_row,
+        BotV2Row::from_row,
     )
 }
 
-pub fn list_bots(r: &dyn MetaRead, limit: usize) -> Result<Vec<BotRow>> {
+pub fn list_bots(r: &dyn MetaRead, limit: usize) -> Result<Vec<BotV2Row>> {
     r.query_map(
         &format!(
-            "SELECT {} FROM {} ORDER BY created_at ASC, id ASC LIMIT ?1",
-            BotRow::COLS,
-            BotRow::TABLE,
+            "SELECT {} FROM {} ORDER BY created_at ASC, bot_id ASC LIMIT ?1",
+            BotV2Row::COLS,
+            BotV2Row::TABLE,
         ),
         sql_params!(limit.clamp(1, 500) as i64),
-        BotRow::from_row,
+        BotV2Row::from_row,
     )
 }
 
-pub fn list_bots_for_node(r: &dyn MetaRead, node_id: &str, limit: usize) -> Result<Vec<BotRow>> {
+/// Deletes a Bot and its control-plane child rows cleanly, cancelling any active/waking `waits`
+/// (releasing quota once) and tombstoning active `bot_slugs`.
+pub fn delete_bot_cascade(tx: &mut dyn MetaTx, bot_id: &str, now_ms: i64) -> Result<bool> {
+    let p = sql_params!(bot_id);
+    let _ = cancel_bot_waits_tx(tx, bot_id, now_ms)?;
+    tx.execute(
+        "UPDATE bot_slugs SET status = 'tombstone', slug_rev = slug_rev + 1, updated_at = ?2 \
+         WHERE bot_id = ?1 AND status = 'active'",
+        sql_params!(bot_id, now_ms),
+    )?;
+    for sql in [
+        "DELETE FROM bot_projects WHERE bot_id = ?1",
+        "DELETE FROM bot_schedule_claims WHERE bot_id = ?1",
+        "DELETE FROM bot_automations WHERE bot_id = ?1",
+        "DELETE FROM bot_webhook_outbox WHERE bot_id = ?1",
+        "DELETE FROM bot_webhooks WHERE bot_id = ?1",
+        "DELETE FROM bot_budget_ledger WHERE bot_id = ?1",
+        "DELETE FROM bot_usage_sources WHERE bot_id = ?1",
+        "DELETE FROM cloud_abort_outbox WHERE bot_id = ?1",
+        "DELETE FROM bot_node_epoch_acks WHERE bot_id = ?1",
+        "DELETE FROM attention_items WHERE bot_id = ?1",
+    ] {
+        tx.execute(sql, p)?;
+    }
+    Ok(tx.execute("DELETE FROM bots WHERE bot_id = ?1", p)? > 0)
+}
+
+// --- `bot_slugs` helpers ---
+
+pub fn get_bot_slug(r: &dyn MetaRead, slug: &str) -> Result<Option<BotSlugRow>> {
+    r.query_opt_map(
+        &format!(
+            "SELECT {} FROM {} WHERE slug = ?1 LIMIT 1",
+            BotSlugRow::COLS,
+            BotSlugRow::TABLE,
+        ),
+        sql_params!(slug),
+        BotSlugRow::from_row,
+    )
+}
+
+pub fn list_bot_slugs(r: &dyn MetaRead, bot_id: &str) -> Result<Vec<BotSlugRow>> {
     r.query_map(
         &format!(
-            "SELECT {} FROM {} WHERE node_id = ?1 ORDER BY created_at ASC, id ASC LIMIT ?2",
-            BotRow::COLS,
-            BotRow::TABLE,
+            "SELECT {} FROM {} WHERE bot_id = ?1 ORDER BY status ASC, slug ASC",
+            BotSlugRow::COLS,
+            BotSlugRow::TABLE,
         ),
-        sql_params!(node_id, limit.clamp(1, 500) as i64),
-        BotRow::from_row,
+        sql_params!(bot_id),
+        BotSlugRow::from_row,
     )
 }
 
-pub fn delete_bot_cascade(tx: &mut dyn MetaTx, bot_id: &str) -> Result<bool> {
-    let p = sql_params!(bot_id);
-    tx.execute("DELETE FROM bot_webhook_deliveries WHERE bot_id = ?1", p)?;
-    tx.execute("DELETE FROM bot_webhooks WHERE bot_id = ?1", p)?;
-    tx.execute("DELETE FROM bot_automations WHERE bot_id = ?1", p)?;
-    tx.execute("DELETE FROM bot_runs WHERE bot_id = ?1", p)?;
-    tx.execute("DELETE FROM bot_needs WHERE bot_id = ?1", p)?;
-    Ok(tx.execute("DELETE FROM bots WHERE id = ?1", p)? > 0)
+pub fn upsert_bot_slug_active(
+    tx: &mut dyn MetaTx,
+    slug: &str,
+    bot_id: &str,
+    now_ms: i64,
+) -> Result<BotSlugRow> {
+    if let Some(existing) = get_bot_slug(tx, slug)? {
+        if existing.status == "active" && existing.bot_id != bot_id {
+            bail!("bot slug {slug:?} is already active for another bot");
+        }
+        let next_rev = existing.slug_rev.saturating_add(1);
+        tx.execute(
+            "UPDATE bot_slugs SET bot_id = ?2, status = 'active', slug_rev = ?3, updated_at = ?4 \
+             WHERE slug = ?1",
+            sql_params!(slug, bot_id, next_rev, now_ms),
+        )?;
+        Ok(BotSlugRow {
+            slug: slug.to_owned(),
+            bot_id: bot_id.to_owned(),
+            status: "active".to_owned(),
+            slug_rev: next_rev,
+            updated_at: now_ms,
+        })
+    } else {
+        let row = BotSlugRow {
+            slug: slug.to_owned(),
+            bot_id: bot_id.to_owned(),
+            status: "active".to_owned(),
+            slug_rev: 1,
+            updated_at: now_ms,
+        };
+        row.insert(tx)?;
+        Ok(row)
+    }
 }
 
-pub fn bot_counts_for_id(r: &dyn MetaRead, bot_id: &str) -> Result<BotCounts> {
-    let p = sql_params!(bot_id);
-    let open_needs = r.query_count(
-        "SELECT COUNT(*) FROM bot_needs WHERE bot_id = ?1 AND status = 'open'",
-        p,
+pub fn tombstone_bot_slug(tx: &mut dyn MetaTx, slug: &str, now_ms: i64) -> Result<bool> {
+    Ok(tx.execute(
+        "UPDATE bot_slugs SET status = 'tombstone', slug_rev = slug_rev + 1, updated_at = ?2 \
+         WHERE slug = ?1 AND status = 'active'",
+        sql_params!(slug, now_ms),
+    )? > 0)
+}
+
+pub fn rename_bot_slug_tx(
+    tx: &mut dyn MetaTx,
+    bot_id: &str,
+    new_slug: &str,
+    now_ms: i64,
+) -> Result<BotSlugRow> {
+    let Some(bot) = get_bot_by_id(tx, bot_id)? else {
+        bail!("bot {bot_id:?} not found");
+    };
+    if bot.slug != new_slug {
+        let _ = tombstone_bot_slug(tx, &bot.slug, now_ms)?;
+    }
+    let slug_row = upsert_bot_slug_active(tx, new_slug, bot_id, now_ms)?;
+    tx.execute(
+        "UPDATE bots SET slug = ?2, updated_at = ?3 WHERE bot_id = ?1",
+        sql_params!(bot_id, new_slug, now_ms),
     )?;
-    let automations = r.query_count("SELECT COUNT(*) FROM bot_automations WHERE bot_id = ?1", p)?;
-    let webhooks = r.query_count("SELECT COUNT(*) FROM bot_webhooks WHERE bot_id = ?1", p)?;
-    Ok(BotCounts {
-        open_needs: open_needs.max(0) as u64,
-        automations: automations.max(0) as u64,
-        webhooks: webhooks.max(0) as u64,
-    })
+    Ok(slug_row)
 }
 
-pub fn bot_counts_map(r: &dyn MetaRead) -> Result<BTreeMap<String, BotCounts>> {
-    let mut map: BTreeMap<String, BotCounts> = BTreeMap::new();
-    for row in r.query(
-        "SELECT bot_id, COUNT(*) FROM bot_needs WHERE status = 'open' GROUP BY bot_id LIMIT 500",
-        &[],
-    )? {
-        let id = row.get_str(0)?.to_owned();
-        let cnt = row.get_i64(1)?.max(0) as u64;
-        map.entry(id).or_default().open_needs = cnt;
+// --- `bot_projects` helpers ---
+
+pub fn grant_bot_project(
+    tx: &mut dyn MetaTx,
+    bot_id: &str,
+    project_id: &str,
+    now_ms: i64,
+) -> Result<()> {
+    tx.execute(
+        "INSERT OR IGNORE INTO bot_projects (bot_id, project_id, created_at) VALUES (?1, ?2, ?3)",
+        sql_params!(bot_id, project_id, now_ms),
+    )?;
+    Ok(())
+}
+
+pub fn revoke_bot_project(tx: &mut dyn MetaTx, bot_id: &str, project_id: &str) -> Result<bool> {
+    Ok(tx.execute(
+        "DELETE FROM bot_projects WHERE bot_id = ?1 AND project_id = ?2",
+        sql_params!(bot_id, project_id),
+    )? > 0)
+}
+
+pub fn list_bot_projects(r: &dyn MetaRead, bot_id: &str) -> Result<Vec<String>> {
+    r.query_col(
+        "SELECT project_id FROM bot_projects WHERE bot_id = ?1 ORDER BY project_id ASC",
+        sql_params!(bot_id),
+    )
+}
+
+pub fn list_bot_project_rows(r: &dyn MetaRead, bot_id: &str) -> Result<Vec<BotProjectRow>> {
+    r.query_map(
+        &format!(
+            "SELECT {} FROM {} WHERE bot_id = ?1 ORDER BY project_id ASC",
+            BotProjectRow::COLS,
+            BotProjectRow::TABLE,
+        ),
+        sql_params!(bot_id),
+        BotProjectRow::from_row,
+    )
+}
+
+pub fn list_project_bots(r: &dyn MetaRead, project_id: &str) -> Result<Vec<String>> {
+    r.query_col(
+        "SELECT bot_id FROM bot_projects WHERE project_id = ?1 ORDER BY bot_id ASC",
+        sql_params!(project_id),
+    )
+}
+
+pub fn bot_has_project(r: &dyn MetaRead, bot_id: &str, project_id: &str) -> Result<bool> {
+    r.exists(
+        "SELECT 1 FROM bot_projects WHERE bot_id = ?1 AND project_id = ?2 LIMIT 1",
+        sql_params!(bot_id, project_id),
+    )
+}
+
+// ============================================================================
+// 2. Pause & Resume (`S1` / `BotPauseFence.tla`)
+// ============================================================================
+
+sql_table_row! {
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct CloudAbortOutboxRow => "cloud_abort_outbox" {
+        pub conv_id: String,
+        pub bot_id: String,
+        pub abort_epoch: i64,
+        pub status: String,
+        pub attempts: i64,
+        pub next_retry_at: i64,
+        pub acked_at: Option<i64>,
+        pub created_at: i64,
     }
-    for row in r.query(
-        "SELECT bot_id, COUNT(*) FROM bot_automations GROUP BY bot_id LIMIT 500",
-        &[],
-    )? {
-        let id = row.get_str(0)?.to_owned();
-        let cnt = row.get_i64(1)?.max(0) as u64;
-        map.entry(id).or_default().automations = cnt;
+}
+
+sql_table_row! {
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct BotNodeEpochAckRow => "bot_node_epoch_acks" {
+        pub node_id: String,
+        pub bot_id: String,
+        pub acked_epoch: i64,
+        pub updated_at: i64,
     }
-    for row in r.query(
-        "SELECT bot_id, COUNT(*) FROM bot_webhooks GROUP BY bot_id LIMIT 500",
-        &[],
-    )? {
-        let id = row.get_str(0)?.to_owned();
-        let cnt = row.get_i64(1)?.max(0) as u64;
-        map.entry(id).or_default().webhooks = cnt;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PauseBotOutcome {
+    pub bot_id: String,
+    pub bot_epoch: i64,
+    pub already_paused: bool,
+    pub cancelled_waits: usize,
+    pub enqueued_cloud_aborts: Vec<String>,
+    pub folded_initializing_convs: Vec<String>,
+}
+
+/// Atomic single-TX Bot Pause (`BotPauseFence.tla` `PikaPause`):
+/// 1. Sets `paused = 1` and increments `bot_epoch += 1` (idempotent if already paused).
+/// 2. Cancels all open Bot `waits` (`active` or unsent `waking_*`), releasing quota strictly once.
+/// 3. Folds any `lifecycle_state = 'initializing'` Bot Conversations into `'deleting'`
+///    (`init_deadline_ms = NULL`, tombstone in `deleted_cloud_conversations`, `pending_cloud_purges`,
+///    `deleted_streams`, `withdrawn_cloud_sessions`, model meta cleanup) so no pre-Pause
+///    initializing epoch-1 conversation can ever activate after Pause or Resume!
+/// 4. Inserts `cloud_abort_outbox(conv_id, bot_id, abort_epoch = bot_epoch)` for **EVERY**
+///    `lifecycle_state = 'active'` Bot Conversation in `cloud_conversations` (including idle ones!).
+pub fn pause_bot_tx(
+    tx: &mut dyn MetaTx,
+    bot_id: &str,
+    now_ms: i64,
+) -> Result<Option<PauseBotOutcome>> {
+    let Some(bot) = get_bot_by_id(tx, bot_id)? else {
+        return Ok(None);
+    };
+    let already_paused = bot.paused;
+    let next_epoch = if already_paused {
+        bot.bot_epoch
+    } else {
+        bot.bot_epoch.saturating_add(1)
+    };
+    if !already_paused {
+        tx.execute(
+            "UPDATE bots SET paused = 1, bot_epoch = ?2, updated_at = ?3 WHERE bot_id = ?1",
+            sql_params!(bot_id, next_epoch, now_ms),
+        )?;
+    }
+
+    let cancelled_waits = cancel_bot_waits_tx(tx, bot_id, now_ms)?;
+
+    // Fold every `initializing` Bot conversation into `deleting` so pre-Pause epoch-1 creates
+    // can never race activation after Pause or Resume (`BotPauseFence.tla` / `RFC-016` §2.2).
+    let init_rows: Vec<(String, String, String)> = tx
+        .query(
+            "SELECT id, init_nonce, session_id FROM cloud_conversations \
+             WHERE bot_id = ?1 AND lifecycle_state = 'initializing' \
+             ORDER BY id ASC",
+            sql_params!(bot_id),
+        )?
+        .into_iter()
+        .map(|row| {
+            Ok((
+                row.get_str(0)?.to_owned(),
+                row.get_str(1)?.to_owned(),
+                row.get_str(2)?.to_owned(),
+            ))
+        })
+        .collect::<Result<_>>()?;
+    let mut folded_initializing_convs = Vec::with_capacity(init_rows.len());
+    for (conv_id, init_nonce, session_id) in init_rows {
+        let changed = tx.execute(
+            "UPDATE cloud_conversations \
+             SET lifecycle_state = 'deleting', \
+                 init_deadline_ms = NULL, \
+                 repair_state = 'none', \
+                 repair_deadline_ms = NULL, \
+                 sealed_entry_id = NULL, \
+                 sealed_entry_count = NULL, \
+                 sealed_inbox_count = NULL, \
+                 sealed_sha256 = NULL, \
+                 archive_expires_at_ms = NULL, \
+                 updated_at = ?2 \
+             WHERE id = ?1 AND lifecycle_state = 'initializing'",
+            sql_params!(&conv_id, now_ms),
+        )?;
+        if changed == 1 {
+            tx.execute(
+                "INSERT OR IGNORE INTO deleted_cloud_conversations \
+                    (conversation_id, init_nonce, deleted_at) \
+                 VALUES (?1, ?2, ?3)",
+                sql_params!(&conv_id, &init_nonce, now_ms),
+            )?;
+            let skey = crate::gc::session_stream_key(&session_id);
+            insert_deleted_streams(tx, std::slice::from_ref(&skey), now_ms)?;
+            insert_withdrawn_cloud_session(tx, &session_id, now_ms)?;
+            upsert_pending_cloud_purge(tx, &conv_id, &init_nonce, now_ms)?;
+            delete_cloud_model_meta_hints(tx, &conv_id)?;
+            folded_initializing_convs.push(conv_id);
+        }
+    }
+
+    let active_conv_ids = list_active_bot_conversation_ids(tx, bot_id)?;
+    let mut enqueued_cloud_aborts = Vec::with_capacity(active_conv_ids.len());
+    for conv_id in active_conv_ids {
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO cloud_abort_outbox \
+                (conv_id, bot_id, abort_epoch, status, attempts, next_retry_at, acked_at, created_at) \
+             VALUES (?1, ?2, ?3, 'pending', 0, ?4, NULL, ?4)",
+            sql_params!(&conv_id, bot_id, next_epoch, now_ms),
+        )?;
+        if inserted > 0 {
+            enqueued_cloud_aborts.push(conv_id);
+        }
+    }
+
+    Ok(Some(PauseBotOutcome {
+        bot_id: bot_id.to_owned(),
+        bot_epoch: next_epoch,
+        already_paused,
+        cancelled_waits,
+        enqueued_cloud_aborts,
+        folded_initializing_convs,
+    }))
+}
+
+/// Records a durable Cloud `ConversationDO` cutoff ACK (`AbortAckMsg(abort_epoch)`).
+/// Marks all pending abort rows for `conv_id` at `<= abort_epoch` as `'acked'`.
+pub fn ack_cloud_abort_tx(
+    tx: &mut dyn MetaTx,
+    conv_id: &str,
+    abort_epoch: i64,
+    now_ms: i64,
+) -> Result<bool> {
+    Ok(tx.execute(
+        "UPDATE cloud_abort_outbox \
+         SET status = 'acked', acked_at = ?3 \
+         WHERE conv_id = ?1 AND abort_epoch <= ?2 AND status = 'pending'",
+        sql_params!(conv_id, abort_epoch, now_ms),
+    )? > 0)
+}
+
+pub fn record_cloud_abort_attempt_tx(
+    tx: &mut dyn MetaTx,
+    conv_id: &str,
+    abort_epoch: i64,
+    next_retry_at: i64,
+) -> Result<bool> {
+    Ok(tx.execute(
+        "UPDATE cloud_abort_outbox \
+         SET attempts = attempts + 1, next_retry_at = ?3 \
+         WHERE conv_id = ?1 AND abort_epoch = ?2 AND status = 'pending'",
+        sql_params!(conv_id, abort_epoch, next_retry_at),
+    )? > 0)
+}
+
+pub fn list_due_cloud_aborts(
+    r: &dyn MetaRead,
+    now_ms: i64,
+    limit: usize,
+) -> Result<Vec<CloudAbortOutboxRow>> {
+    r.query_map(
+        &format!(
+            "SELECT {} FROM {} \
+             WHERE status = 'pending' AND next_retry_at <= ?1 \
+             ORDER BY next_retry_at ASC, conv_id ASC LIMIT ?2",
+            CloudAbortOutboxRow::COLS,
+            CloudAbortOutboxRow::TABLE,
+        ),
+        sql_params!(now_ms, limit.clamp(1, 200) as i64),
+        CloudAbortOutboxRow::from_row,
+    )
+}
+
+/// Returns `true` iff ZERO pending `cloud_abort_outbox` rows remain for `bot_id` at `<= bot_epoch`.
+pub fn is_bot_cloud_drained(r: &dyn MetaRead, bot_id: &str, bot_epoch: i64) -> Result<bool> {
+    Ok(!r.exists(
+        "SELECT 1 FROM cloud_abort_outbox \
+         WHERE bot_id = ?1 AND abort_epoch <= ?2 AND status = 'pending' LIMIT 1",
+        sql_params!(bot_id, bot_epoch),
+    )?)
+}
+
+/// Monotone upsert of a node's applied `bot_epoch_ack` (`MAX(existing, acked_epoch)`).
+pub fn record_node_bot_epoch_ack_tx(
+    tx: &mut dyn MetaTx,
+    node_id: &str,
+    bot_id: &str,
+    acked_epoch: i64,
+    now_ms: i64,
+) -> Result<i64> {
+    tx.execute(
+        "INSERT INTO bot_node_epoch_acks (node_id, bot_id, acked_epoch, updated_at) \
+         VALUES (?1, ?2, ?3, ?4) \
+         ON CONFLICT(node_id, bot_id) DO UPDATE SET \
+             acked_epoch = MAX(bot_node_epoch_acks.acked_epoch, excluded.acked_epoch), \
+             updated_at = excluded.updated_at",
+        sql_params!(node_id, bot_id, acked_epoch, now_ms),
+    )?;
+    let stored = tx
+        .query_scalar::<i64>(
+            "SELECT acked_epoch FROM bot_node_epoch_acks WHERE node_id = ?1 AND bot_id = ?2",
+            sql_params!(node_id, bot_id),
+        )?
+        .unwrap_or(acked_epoch);
+    Ok(stored)
+}
+
+/// Returns authoritative `{ bot_id -> bot_epoch }` map across ALL Bots for reconnect `welcome`.
+pub fn list_all_bot_min_epochs(r: &dyn MetaRead) -> Result<BTreeMap<String, i64>> {
+    let mut map = BTreeMap::new();
+    for row in r.query("SELECT bot_id, bot_epoch FROM bots ORDER BY bot_id ASC", &[])? {
+        map.insert(row.get_str(0)?.to_owned(), row.get_i64(1)?);
     }
     Ok(map)
 }
 
+pub fn list_bot_node_epoch_acks(r: &dyn MetaRead, bot_id: &str) -> Result<Vec<BotNodeEpochAckRow>> {
+    r.query_map(
+        &format!(
+            "SELECT {} FROM {} WHERE bot_id = ?1 ORDER BY node_id ASC",
+            BotNodeEpochAckRow::COLS,
+            BotNodeEpochAckRow::TABLE,
+        ),
+        sql_params!(bot_id),
+        BotNodeEpochAckRow::from_row,
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfflineBotNode {
+    pub node_id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotPauseDrainStatus {
+    pub bot_id: String,
+    pub paused: bool,
+    pub bot_epoch: i64,
+    pub pause_committed: bool,
+    pub cloud_drained: bool,
+    pub pending_cloud_conv_ids: Vec<String>,
+    pub connected_nodes_drained: bool,
+    pub pending_connected_nodes: Vec<String>,
+    pub offline_nodes: Vec<OfflineBotNode>,
+    pub cascade_drained: bool,
+}
+
+/// Computes `pause_committed` vs `cascade_drained` (`BotPauseFence.tla` `PikaDeclareCascadeDrained`):
+/// `cascade_drained` is `true` iff `paused && cloud_drained` AND EVERY connected control-capable
+/// node has `acked_epoch >= bot_epoch`, while naming any offline nodes that will fence on reconnect.
+pub fn compute_bot_pause_drain_status(
+    r: &dyn MetaRead,
+    bot_id: &str,
+    connected_control_nodes: &[&str],
+) -> Result<Option<BotPauseDrainStatus>> {
+    let Some(bot) = get_bot_by_id(r, bot_id)? else {
+        return Ok(None);
+    };
+    let pending_cloud_conv_ids: Vec<String> = r.query_col(
+        "SELECT conv_id FROM cloud_abort_outbox \
+         WHERE bot_id = ?1 AND abort_epoch <= ?2 AND status = 'pending' \
+         ORDER BY conv_id ASC",
+        sql_params!(bot_id, bot.bot_epoch),
+    )?;
+    let cloud_drained = pending_cloud_conv_ids.is_empty();
+
+    let mut acks: BTreeMap<String, i64> = BTreeMap::new();
+    for row in r.query(
+        "SELECT node_id, acked_epoch FROM bot_node_epoch_acks WHERE bot_id = ?1",
+        sql_params!(bot_id),
+    )? {
+        acks.insert(row.get_str(0)?.to_owned(), row.get_i64(1)?);
+    }
+
+    let connected_set: BTreeSet<&str> = connected_control_nodes.iter().copied().collect();
+    let mut pending_connected_nodes: Vec<String> = Vec::new();
+    for &node_id in &connected_set {
+        let acked = acks.get(node_id).copied().unwrap_or(0);
+        if acked < bot.bot_epoch {
+            pending_connected_nodes.push(node_id.to_owned());
+        }
+    }
+    let connected_nodes_drained = pending_connected_nodes.is_empty();
+
+    // Collect offline nodes (registered in `nodes` or previously in `bot_node_epoch_acks`) that
+    // have not yet acked `bot_epoch`.
+    let mut node_names: BTreeMap<String, String> = BTreeMap::new();
+    for row in r.query("SELECT id, name FROM nodes ORDER BY id ASC", &[])? {
+        let id = row.get_str(0)?.to_owned();
+        let name = row.get_str(1)?.to_owned();
+        node_names.insert(id.clone(), if name.is_empty() { id } else { name });
+    }
+    for node_id in acks.keys() {
+        node_names
+            .entry(node_id.clone())
+            .or_insert_with(|| node_id.clone());
+    }
+
+    let mut offline_nodes = Vec::new();
+    for (node_id, name) in node_names {
+        if connected_set.contains(node_id.as_str()) {
+            continue;
+        }
+        let acked = acks.get(&node_id).copied().unwrap_or(0);
+        if acked < bot.bot_epoch {
+            offline_nodes.push(OfflineBotNode { node_id, name });
+        }
+    }
+
+    let pause_committed = bot.paused;
+    let cascade_drained = bot.paused && cloud_drained && connected_nodes_drained;
+
+    Ok(Some(BotPauseDrainStatus {
+        bot_id: bot.bot_id,
+        paused: bot.paused,
+        bot_epoch: bot.bot_epoch,
+        pause_committed,
+        cloud_drained,
+        pending_cloud_conv_ids,
+        connected_nodes_drained,
+        pending_connected_nodes,
+        offline_nodes,
+        cascade_drained,
+    }))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ResumeBotOutcome {
+    Resumed {
+        bot_id: String,
+        bot_epoch: i64,
+    },
+    AlreadyRunning {
+        bot_id: String,
+        bot_epoch: i64,
+    },
+    BlockedByPendingCloudAborts {
+        bot_id: String,
+        bot_epoch: i64,
+        pending_conv_ids: Vec<String>,
+    },
+    NotFound,
+}
+
+/// Resumes a paused Bot (`BotPauseFence.tla` `PikaResume`):
+/// - Refuses with `BlockedByPendingCloudAborts` if ANY `cloud_abort_outbox` row for `<= bot_epoch`
+///   is still `'pending'`.
+/// - Stays non-blocking on offline nodes.
+/// - Clears `paused = 0` while keeping `bot_epoch` UNCHANGED!
+pub fn resume_bot_tx(tx: &mut dyn MetaTx, bot_id: &str, now_ms: i64) -> Result<ResumeBotOutcome> {
+    let Some(bot) = get_bot_by_id(tx, bot_id)? else {
+        return Ok(ResumeBotOutcome::NotFound);
+    };
+    if !bot.paused {
+        return Ok(ResumeBotOutcome::AlreadyRunning {
+            bot_id: bot.bot_id,
+            bot_epoch: bot.bot_epoch,
+        });
+    }
+    let pending_conv_ids: Vec<String> = tx.query_col(
+        "SELECT conv_id FROM cloud_abort_outbox \
+         WHERE bot_id = ?1 AND abort_epoch <= ?2 AND status = 'pending' \
+         ORDER BY conv_id ASC",
+        sql_params!(bot_id, bot.bot_epoch),
+    )?;
+    if !pending_conv_ids.is_empty() {
+        return Ok(ResumeBotOutcome::BlockedByPendingCloudAborts {
+            bot_id: bot.bot_id,
+            bot_epoch: bot.bot_epoch,
+            pending_conv_ids,
+        });
+    }
+    tx.execute(
+        "UPDATE bots SET paused = 0, updated_at = ?2 WHERE bot_id = ?1",
+        sql_params!(bot_id, now_ms),
+    )?;
+    Ok(ResumeBotOutcome::Resumed {
+        bot_id: bot.bot_id,
+        bot_epoch: bot.bot_epoch,
+    })
+}
+
 // ============================================================================
-// Bot Automations
+// 3. Schedules (`bot_automations` + `bot_schedule_claims`)
 // ============================================================================
 
 sql_table_row! {
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub struct BotAutomationRow => "bot_automations" (insert) {
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct BotAutomationV2Row => "bot_automations" (insert) {
         pub id: String,
         pub bot_id: String,
         pub name: String,
@@ -254,38 +810,79 @@ sql_table_row! {
         pub trigger_kind: String,
         pub schedule_spec: String,
         pub timezone: String,
-        pub event_filter_json: String,
-        pub permission_mode: Option<String>,
-        pub cwd: Option<String>,
-        pub enabled: bool,
-        pub missed_run_grace_min: i64,
+        pub project_id: Option<String>,
+        pub conversation_mode: String,
+        pub overlap_policy: String,
         pub max_turns: i64,
-        pub last_run_at: Option<i64>,
+        pub enabled: bool,
+        pub revoked: bool,
+        pub missed_run_grace_min: i64,
+        pub schedule_rev: i64,
+        pub next_run_at: Option<i64>,
+        pub last_conv_id: Option<String>,
         pub last_status: Option<String>,
         pub created_at: i64,
         pub updated_at: i64,
     }
 }
 
-pub fn insert_bot_automation(tx: &mut dyn MetaTx, row: &BotAutomationRow) -> Result<()> {
+sql_table_row! {
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct BotScheduleClaimRow => "bot_schedule_claims" (insert) {
+        pub automation_id: String,
+        pub schedule_rev: i64,
+        pub utc_slot_ms: i64,
+        pub bot_id: String,
+        pub conv_id: String,
+        pub occurrence_id: String,
+        pub admission_id: String,
+        pub frozen_envelope_json: String,
+        pub content_digest: String,
+        pub bot_epoch: i64,
+        pub retry_until_ms: i64,
+        pub status: String,
+        pub created_at: i64,
+        pub updated_at: i64,
+    }
+}
+
+fn validate_automation(row: &BotAutomationV2Row) -> Result<()> {
+    if row.prompt.len() > MAX_BOT_AUTOMATION_PROMPT_BYTES {
+        bail!(
+            "automation prompt {} bytes exceeds {MAX_BOT_AUTOMATION_PROMPT_BYTES} byte cap",
+            row.prompt.len()
+        );
+    }
+    if !(1..=500).contains(&row.max_turns) {
+        bail!("automation max_turns {} out of 1..=500 range", row.max_turns);
+    }
     assert_row_bound(
         "bot_automations",
-        row.name.len() + row.prompt.len() + row.event_filter_json.len() + 512,
+        row.name.len() + row.prompt.len() + row.schedule_spec.len() + 512,
+    )
+}
+
+pub fn insert_bot_automation(tx: &mut dyn MetaTx, row: &BotAutomationV2Row) -> Result<()> {
+    validate_automation(row)?;
+    let existing = tx.query_count(
+        "SELECT COUNT(*) FROM bot_automations WHERE bot_id = ?1",
+        sql_params!(&row.bot_id),
     )?;
+    if usize::try_from(existing).unwrap_or(0) >= MAX_BOT_AUTOMATIONS {
+        bail!("bot {} reached max {MAX_BOT_AUTOMATIONS} automations", row.bot_id);
+    }
     row.insert(tx)
 }
 
-pub fn update_bot_automation(tx: &mut dyn MetaTx, row: &BotAutomationRow) -> Result<usize> {
-    assert_row_bound(
-        "bot_automations",
-        row.name.len() + row.prompt.len() + row.event_filter_json.len() + 512,
-    )?;
+pub fn update_bot_automation(tx: &mut dyn MetaTx, row: &BotAutomationV2Row) -> Result<usize> {
+    validate_automation(row)?;
     tx.execute(
         "UPDATE bot_automations SET \
             name = ?3, prompt = ?4, trigger_kind = ?5, schedule_spec = ?6, timezone = ?7, \
-            event_filter_json = ?8, permission_mode = ?9, cwd = ?10, enabled = ?11, \
-            missed_run_grace_min = ?12, max_turns = ?13, last_run_at = ?14, last_status = ?15, \
-            updated_at = ?16 \
+            project_id = ?8, conversation_mode = ?9, overlap_policy = ?10, max_turns = ?11, \
+            enabled = ?12, revoked = ?13, missed_run_grace_min = ?14, schedule_rev = ?15, \
+            next_run_at = ?16, last_conv_id = ?17, last_status = ?18, updated_at = ?19 \
          WHERE id = ?1 AND bot_id = ?2",
         sql_params!(
             &row.id,
@@ -295,32 +892,49 @@ pub fn update_bot_automation(tx: &mut dyn MetaTx, row: &BotAutomationRow) -> Res
             &row.trigger_kind,
             &row.schedule_spec,
             &row.timezone,
-            &row.event_filter_json,
-            row.permission_mode.as_deref(),
-            row.cwd.as_deref(),
-            row.enabled,
-            row.missed_run_grace_min,
+            row.project_id.as_deref(),
+            &row.conversation_mode,
+            &row.overlap_policy,
             row.max_turns,
-            row.last_run_at,
+            row.enabled,
+            row.revoked,
+            row.missed_run_grace_min,
+            row.schedule_rev,
+            row.next_run_at,
+            row.last_conv_id.as_deref(),
             row.last_status.as_deref(),
             row.updated_at,
         ),
     )
 }
 
+/// Explicitly revokes an automation (`revoked = 1, enabled = 0`, distinct from `once` auto-disable).
+pub fn revoke_bot_automation(
+    tx: &mut dyn MetaTx,
+    bot_id: &str,
+    auto_id: &str,
+    now_ms: i64,
+) -> Result<bool> {
+    Ok(tx.execute(
+        "UPDATE bot_automations SET revoked = 1, enabled = 0, next_run_at = NULL, updated_at = ?3 \
+         WHERE id = ?1 AND bot_id = ?2",
+        sql_params!(auto_id, bot_id, now_ms),
+    )? > 0)
+}
+
 pub fn get_bot_automation(
     r: &dyn MetaRead,
     bot_id: &str,
     auto_id: &str,
-) -> Result<Option<BotAutomationRow>> {
+) -> Result<Option<BotAutomationV2Row>> {
     r.query_opt_map(
         &format!(
             "SELECT {} FROM {} WHERE id = ?1 AND bot_id = ?2 LIMIT 1",
-            BotAutomationRow::COLS,
-            BotAutomationRow::TABLE,
+            BotAutomationV2Row::COLS,
+            BotAutomationV2Row::TABLE,
         ),
         sql_params!(auto_id, bot_id),
-        BotAutomationRow::from_row,
+        BotAutomationV2Row::from_row,
     )
 }
 
@@ -328,35 +942,36 @@ pub fn list_bot_automations(
     r: &dyn MetaRead,
     bot_id: &str,
     limit: usize,
-) -> Result<Vec<BotAutomationRow>> {
+) -> Result<Vec<BotAutomationV2Row>> {
     r.query_map(
         &format!(
             "SELECT {} FROM {} WHERE bot_id = ?1 ORDER BY created_at ASC, id ASC LIMIT ?2",
-            BotAutomationRow::COLS,
-            BotAutomationRow::TABLE,
+            BotAutomationV2Row::COLS,
+            BotAutomationV2Row::TABLE,
         ),
         sql_params!(bot_id, limit.clamp(1, 500) as i64),
-        BotAutomationRow::from_row,
+        BotAutomationV2Row::from_row,
     )
 }
 
-pub fn list_bot_automations_for_node(
+pub fn list_due_bot_automations(
     r: &dyn MetaRead,
-    node_id: &str,
+    now_ms: i64,
     limit: usize,
-) -> Result<Vec<BotAutomationRow>> {
+) -> Result<Vec<BotAutomationV2Row>> {
     r.query_map(
         &format!(
-            "SELECT {} \
-             FROM {} a \
-             JOIN bots b ON b.id = a.bot_id \
-             WHERE b.node_id = ?1 \
-             ORDER BY a.created_at ASC, a.id ASC LIMIT ?2",
-            BotAutomationRow::cols_as("a"),
-            BotAutomationRow::TABLE,
+            "SELECT {} FROM {} a \
+             JOIN bots b ON b.bot_id = a.bot_id \
+             WHERE b.enabled = 1 AND b.paused = 0 \
+               AND a.enabled = 1 AND a.revoked = 0 \
+               AND a.next_run_at IS NOT NULL AND a.next_run_at <= ?1 \
+             ORDER BY a.next_run_at ASC, a.id ASC LIMIT ?2",
+            BotAutomationV2Row::cols_as("a"),
+            BotAutomationV2Row::TABLE,
         ),
-        sql_params!(node_id, limit.clamp(1, 1000) as i64),
-        BotAutomationRow::from_row,
+        sql_params!(now_ms, limit.clamp(1, 128) as i64),
+        BotAutomationV2Row::from_row,
     )
 }
 
@@ -365,34 +980,328 @@ pub fn delete_bot_automation(tx: &mut dyn MetaTx, bot_id: &str, auto_id: &str) -
         "UPDATE bot_webhooks SET automation_id = NULL WHERE bot_id = ?1 AND automation_id = ?2",
         sql_params!(bot_id, auto_id),
     )?;
+    tx.execute(
+        "DELETE FROM bot_schedule_claims WHERE bot_id = ?1 AND automation_id = ?2",
+        sql_params!(bot_id, auto_id),
+    )?;
     Ok(tx.execute(
         "DELETE FROM bot_automations WHERE id = ?1 AND bot_id = ?2",
         sql_params!(auto_id, bot_id),
     )? > 0)
 }
 
-pub fn touch_bot_automation_run(
-    tx: &mut dyn MetaTx,
-    bot_id: &str,
-    auto_id: &str,
-    last_run_at: i64,
-    last_status: &str,
-    updated_at: i64,
-) -> Result<usize> {
-    tx.execute(
-        "UPDATE bot_automations SET last_run_at = ?3, last_status = ?4, updated_at = ?5 \
-         WHERE id = ?1 AND bot_id = ?2",
-        sql_params!(auto_id, bot_id, last_run_at, last_status, updated_at),
+pub fn get_bot_schedule_claim(
+    r: &dyn MetaRead,
+    automation_id: &str,
+    schedule_rev: i64,
+    utc_slot_ms: i64,
+) -> Result<Option<BotScheduleClaimRow>> {
+    r.query_opt_map(
+        &format!(
+            "SELECT {} FROM {} \
+             WHERE automation_id = ?1 AND schedule_rev = ?2 AND utc_slot_ms = ?3 LIMIT 1",
+            BotScheduleClaimRow::COLS,
+            BotScheduleClaimRow::TABLE,
+        ),
+        sql_params!(automation_id, schedule_rev, utc_slot_ms),
+        BotScheduleClaimRow::from_row,
     )
 }
 
+pub fn list_bot_schedule_claims(
+    r: &dyn MetaRead,
+    bot_id: &str,
+    status_filter: Option<&str>,
+    limit: usize,
+) -> Result<Vec<BotScheduleClaimRow>> {
+    let lim = limit.clamp(1, 200) as i64;
+    if let Some(status) = status_filter {
+        r.query_map(
+            &format!(
+                "SELECT {} FROM {} \
+                 WHERE bot_id = ?1 AND status = ?2 \
+                 ORDER BY utc_slot_ms ASC, automation_id ASC LIMIT ?3",
+                BotScheduleClaimRow::COLS,
+                BotScheduleClaimRow::TABLE,
+            ),
+            sql_params!(bot_id, status, lim),
+            BotScheduleClaimRow::from_row,
+        )
+    } else {
+        r.query_map(
+            &format!(
+                "SELECT {} FROM {} \
+                 WHERE bot_id = ?1 \
+                 ORDER BY utc_slot_ms DESC, automation_id ASC LIMIT ?2",
+                BotScheduleClaimRow::COLS,
+                BotScheduleClaimRow::TABLE,
+            ),
+            sql_params!(bot_id, lim),
+            BotScheduleClaimRow::from_row,
+        )
+    }
+}
+
+/// Lists pending `'dispatched'` schedule claims awaiting admission settlement/reconciliation
+/// across all bots, ordered oldest-updated first (`RFC-016` §3.1).
+pub fn list_pending_dispatched_schedule_claims(
+    r: &dyn MetaRead,
+    limit: usize,
+) -> Result<Vec<BotScheduleClaimRow>> {
+    r.query_map(
+        &format!(
+            "SELECT {} FROM {} \
+             WHERE status = 'dispatched' \
+             ORDER BY updated_at ASC LIMIT ?1",
+            BotScheduleClaimRow::COLS,
+            BotScheduleClaimRow::TABLE,
+        ),
+        sql_params!(limit.clamp(1, 200) as i64),
+        BotScheduleClaimRow::from_row,
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaimScheduleSlotParams {
+    pub automation_id: String,
+    pub bot_id: String,
+    pub utc_slot_ms: i64,
+    pub next_run_at: Option<i64>,
+    pub conv_id: String,
+    pub occurrence_id: String,
+    pub admission_id: String,
+    pub frozen_envelope_json: String,
+    pub content_digest: String,
+    pub retry_until_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClaimScheduleSlotOutcome {
+    Claimed(Box<BotScheduleClaimRow>),
+    SkippedOverlap { next_run_at: Option<i64> },
+    QueueSaturated { next_run_at: Option<i64> },
+    AlreadyClaimed(Box<BotScheduleClaimRow>),
+    NotEligible(&'static str),
+}
+
+/// Single-TX schedule claim (`RFC-016` §3.1):
+/// - Checks Bot enabled/unpaused and Automation enabled/unrevoked/due.
+/// - Always advances `next_run_at` past the current slot (including under `skip` & `queue_one` saturation).
+/// - For `once`, disables `enabled = 0` (`once_consumed`) while keeping `revoked = 0` distinct.
+/// - Inserts `bot_schedule_claims(status = 'claimed')`.
+pub fn claim_due_schedule_slot_tx(
+    tx: &mut dyn MetaTx,
+    params: &ClaimScheduleSlotParams,
+    now_ms: i64,
+) -> Result<ClaimScheduleSlotOutcome> {
+    assert_row_bound(
+        "bot_schedule_claims",
+        params.frozen_envelope_json.len() + 512,
+    )?;
+    let Some(bot) = get_bot_by_id(tx, &params.bot_id)? else {
+        return Ok(ClaimScheduleSlotOutcome::NotEligible("bot_not_found"));
+    };
+    if !bot.enabled {
+        return Ok(ClaimScheduleSlotOutcome::NotEligible("bot_disabled"));
+    }
+    if bot.paused {
+        return Ok(ClaimScheduleSlotOutcome::NotEligible("bot_paused"));
+    }
+    let Some(auto) = get_bot_automation(tx, &params.bot_id, &params.automation_id)? else {
+        return Ok(ClaimScheduleSlotOutcome::NotEligible("automation_not_found"));
+    };
+    if auto.revoked {
+        return Ok(ClaimScheduleSlotOutcome::NotEligible("automation_revoked"));
+    }
+    if !auto.enabled {
+        return Ok(ClaimScheduleSlotOutcome::NotEligible("automation_disabled"));
+    }
+    if !auto.next_run_at.is_some_and(|t| t <= now_ms) {
+        return Ok(ClaimScheduleSlotOutcome::NotEligible("not_due"));
+    }
+
+    if let Some(existing) =
+        get_bot_schedule_claim(tx, &auto.id, auto.schedule_rev, params.utc_slot_ms)?
+    {
+        return Ok(ClaimScheduleSlotOutcome::AlreadyClaimed(Box::new(existing)));
+    }
+
+    let is_once = auto.trigger_kind == "once";
+    let effective_next_run_at = if is_once { None } else { params.next_run_at };
+
+    let claimed_cnt = tx.query_count(
+        "SELECT COUNT(*) FROM bot_schedule_claims \
+         WHERE automation_id = ?1 AND status = 'claimed'",
+        sql_params!(&auto.id),
+    )?;
+    let dispatched_cnt = tx.query_count(
+        "SELECT COUNT(*) FROM bot_schedule_claims \
+         WHERE automation_id = ?1 AND status = 'dispatched'",
+        sql_params!(&auto.id),
+    )?;
+    let in_flight = claimed_cnt + dispatched_cnt;
+
+    if auto.overlap_policy == "skip" && in_flight > 0 {
+        tx.execute(
+            "UPDATE bot_automations \
+             SET enabled = ?2, next_run_at = ?3, last_status = 'skipped_overlap', updated_at = ?4 \
+             WHERE id = ?1",
+            sql_params!(&auto.id, !is_once, effective_next_run_at, now_ms),
+        )?;
+        return Ok(ClaimScheduleSlotOutcome::SkippedOverlap {
+            next_run_at: effective_next_run_at,
+        });
+    }
+    if auto.overlap_policy == "queue_one" && claimed_cnt >= 1 {
+        tx.execute(
+            "UPDATE bot_automations \
+             SET enabled = ?2, next_run_at = ?3, last_status = 'queue_saturated', updated_at = ?4 \
+             WHERE id = ?1",
+            sql_params!(&auto.id, !is_once, effective_next_run_at, now_ms),
+        )?;
+        return Ok(ClaimScheduleSlotOutcome::QueueSaturated {
+            next_run_at: effective_next_run_at,
+        });
+    }
+
+    // Advance cursor (and disable `once` via `enabled = 0`, keeping `revoked = 0`).
+    tx.execute(
+        "UPDATE bot_automations \
+         SET enabled = ?2, next_run_at = ?3, last_conv_id = ?4, last_status = 'claimed', updated_at = ?5 \
+         WHERE id = ?1",
+        sql_params!(
+            &auto.id,
+            !is_once,
+            effective_next_run_at,
+            &params.conv_id,
+            now_ms,
+        ),
+    )?;
+
+    let claim = BotScheduleClaimRow {
+        automation_id: auto.id,
+        schedule_rev: auto.schedule_rev,
+        utc_slot_ms: params.utc_slot_ms,
+        bot_id: bot.bot_id,
+        conv_id: params.conv_id.clone(),
+        occurrence_id: params.occurrence_id.clone(),
+        admission_id: params.admission_id.clone(),
+        frozen_envelope_json: params.frozen_envelope_json.clone(),
+        content_digest: params.content_digest.clone(),
+        bot_epoch: bot.bot_epoch,
+        retry_until_ms: params.retry_until_ms,
+        status: "claimed".to_owned(),
+        created_at: now_ms,
+        updated_at: now_ms,
+    };
+    claim.insert(tx)?;
+    Ok(ClaimScheduleSlotOutcome::Claimed(Box::new(claim)))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DispatchScheduleClaimOutcome {
+    Dispatched(Box<BotScheduleClaimRow>),
+    Cancelled { reason: &'static str },
+    AlreadyInState(String),
+    NotFound,
+}
+
+/// Serialized `claimed -> dispatched` linearization TX (`RFC-016` §3.1):
+/// verifies `paused == 0 && revoked == 0 && enabled_or_once_consumed && schedule_rev == current
+/// && bot_epoch == current`, marking `cancelled` cleanly if invalidated before dispatch.
+pub fn transition_schedule_claim_to_dispatched_tx(
+    tx: &mut dyn MetaTx,
+    automation_id: &str,
+    schedule_rev: i64,
+    utc_slot_ms: i64,
+    now_ms: i64,
+) -> Result<DispatchScheduleClaimOutcome> {
+    let Some(mut claim) = get_bot_schedule_claim(tx, automation_id, schedule_rev, utc_slot_ms)?
+    else {
+        return Ok(DispatchScheduleClaimOutcome::NotFound);
+    };
+    if claim.status != "claimed" {
+        return Ok(DispatchScheduleClaimOutcome::AlreadyInState(claim.status));
+    }
+
+    let cancel_reason: Option<&'static str> = match get_bot_by_id(tx, &claim.bot_id)? {
+        None => Some("bot_not_found"),
+        Some(bot) if !bot.enabled => Some("bot_disabled"),
+        Some(bot) if bot.paused => Some("bot_paused"),
+        Some(bot) if bot.bot_epoch != claim.bot_epoch => Some("bot_epoch_changed"),
+        Some(_) => match get_bot_automation(tx, &claim.bot_id, automation_id)? {
+            None => Some("automation_not_found"),
+            Some(auto) if auto.revoked => Some("automation_revoked"),
+            Some(auto) if auto.schedule_rev != claim.schedule_rev => Some("schedule_rev_changed"),
+            Some(auto) if !auto.enabled && auto.trigger_kind != "once" => {
+                Some("automation_disabled")
+            }
+            Some(_) => None,
+        },
+    };
+
+    if let Some(reason) = cancel_reason {
+        tx.execute(
+            "UPDATE bot_schedule_claims SET status = 'cancelled', updated_at = ?4 \
+             WHERE automation_id = ?1 AND schedule_rev = ?2 AND utc_slot_ms = ?3 AND status = 'claimed'",
+            sql_params!(automation_id, schedule_rev, utc_slot_ms, now_ms),
+        )?;
+        return Ok(DispatchScheduleClaimOutcome::Cancelled { reason });
+    }
+
+    let changed = tx.execute(
+        "UPDATE bot_schedule_claims SET status = 'dispatched', updated_at = ?4 \
+         WHERE automation_id = ?1 AND schedule_rev = ?2 AND utc_slot_ms = ?3 AND status = 'claimed'",
+        sql_params!(automation_id, schedule_rev, utc_slot_ms, now_ms),
+    )?;
+    if changed != 1 {
+        bail!("failed to transition schedule claim {automation_id}/{schedule_rev}/{utc_slot_ms}");
+    }
+    tx.execute(
+        "UPDATE bot_automations SET last_status = 'dispatched', updated_at = ?2 WHERE id = ?1",
+        sql_params!(automation_id, now_ms),
+    )?;
+    claim.status = "dispatched".to_owned();
+    claim.updated_at = now_ms;
+    Ok(DispatchScheduleClaimOutcome::Dispatched(Box::new(claim)))
+}
+
+/// Settles a `claimed` or `dispatched` schedule claim into a terminal status
+/// (`'settled'`, `'cancelled'`, or `'once_completed'`).
+pub fn settle_schedule_claim_tx(
+    tx: &mut dyn MetaTx,
+    automation_id: &str,
+    schedule_rev: i64,
+    utc_slot_ms: i64,
+    terminal_status: &str,
+    now_ms: i64,
+) -> Result<bool> {
+    if !matches!(terminal_status, "settled" | "cancelled" | "once_completed") {
+        bail!("invalid terminal schedule claim status {terminal_status:?}");
+    }
+    let changed = tx.execute(
+        "UPDATE bot_schedule_claims SET status = ?4, updated_at = ?5 \
+         WHERE automation_id = ?1 AND schedule_rev = ?2 AND utc_slot_ms = ?3 \
+           AND status IN ('claimed', 'dispatched')",
+        sql_params!(automation_id, schedule_rev, utc_slot_ms, terminal_status, now_ms),
+    )?;
+    if changed > 0 {
+        tx.execute(
+            "UPDATE bot_automations SET last_status = ?2, updated_at = ?3 WHERE id = ?1",
+            sql_params!(automation_id, terminal_status, now_ms),
+        )?;
+    }
+    Ok(changed > 0)
+}
+
 // ============================================================================
-// Bot Webhooks
+// 4. Webhooks & Outbox (`bot_webhooks` + `bot_webhook_outbox`)
 // ============================================================================
 
 sql_table_row! {
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub struct BotWebhookRow => "bot_webhooks" (insert) {
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct BotWebhookV2Row => "bot_webhooks" (insert) {
         pub id: String,
         pub bot_id: String,
         pub automation_id: Option<String>,
@@ -401,6 +1310,7 @@ sql_table_row! {
         pub secret_enc: String,
         pub secret_preview: String,
         pub event_filter_json: String,
+        pub project_id: Option<String>,
         pub enabled: bool,
         pub created_at: i64,
         pub updated_at: i64,
@@ -408,7 +1318,26 @@ sql_table_row! {
     }
 }
 
-pub fn insert_bot_webhook(tx: &mut dyn MetaTx, row: &BotWebhookRow) -> Result<()> {
+sql_table_row! {
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct BotWebhookOutboxRow => "bot_webhook_outbox" {
+        pub receipt_id: String,
+        pub webhook_id: String,
+        pub bot_id: String,
+        pub dedup_key: String,
+        pub conv_id: String,
+        pub frozen_admission_id: String,
+        pub serialized_envelope: String,
+        pub content_digest: String,
+        pub status: String,
+        pub expires_at: i64,
+        pub created_at: i64,
+        pub updated_at: i64,
+    }
+}
+
+pub fn insert_bot_webhook(tx: &mut dyn MetaTx, row: &BotWebhookV2Row) -> Result<()> {
     assert_row_bound(
         "bot_webhooks",
         row.name.len() + row.secret_enc.len() + row.event_filter_json.len() + 512,
@@ -416,15 +1345,15 @@ pub fn insert_bot_webhook(tx: &mut dyn MetaTx, row: &BotWebhookRow) -> Result<()
     row.insert(tx)
 }
 
-pub fn get_bot_webhook_by_id(r: &dyn MetaRead, hook_id: &str) -> Result<Option<BotWebhookRow>> {
+pub fn get_bot_webhook_by_id(r: &dyn MetaRead, hook_id: &str) -> Result<Option<BotWebhookV2Row>> {
     r.query_opt_map(
         &format!(
             "SELECT {} FROM {} WHERE id = ?1 LIMIT 1",
-            BotWebhookRow::COLS,
-            BotWebhookRow::TABLE,
+            BotWebhookV2Row::COLS,
+            BotWebhookV2Row::TABLE,
         ),
         sql_params!(hook_id),
-        BotWebhookRow::from_row,
+        BotWebhookV2Row::from_row,
     )
 }
 
@@ -432,15 +1361,15 @@ pub fn get_bot_webhook(
     r: &dyn MetaRead,
     bot_id: &str,
     hook_id: &str,
-) -> Result<Option<BotWebhookRow>> {
+) -> Result<Option<BotWebhookV2Row>> {
     r.query_opt_map(
         &format!(
             "SELECT {} FROM {} WHERE id = ?1 AND bot_id = ?2 LIMIT 1",
-            BotWebhookRow::COLS,
-            BotWebhookRow::TABLE,
+            BotWebhookV2Row::COLS,
+            BotWebhookV2Row::TABLE,
         ),
         sql_params!(hook_id, bot_id),
-        BotWebhookRow::from_row,
+        BotWebhookV2Row::from_row,
     )
 }
 
@@ -448,23 +1377,24 @@ pub fn list_bot_webhooks(
     r: &dyn MetaRead,
     bot_id: &str,
     limit: usize,
-) -> Result<Vec<BotWebhookRow>> {
+) -> Result<Vec<BotWebhookV2Row>> {
     r.query_map(
         &format!(
             "SELECT {} FROM {} WHERE bot_id = ?1 ORDER BY created_at ASC, id ASC LIMIT ?2",
-            BotWebhookRow::COLS,
-            BotWebhookRow::TABLE,
+            BotWebhookV2Row::COLS,
+            BotWebhookV2Row::TABLE,
         ),
         sql_params!(bot_id, limit.clamp(1, 500) as i64),
-        BotWebhookRow::from_row,
+        BotWebhookV2Row::from_row,
     )
 }
 
-pub fn update_bot_webhook(tx: &mut dyn MetaTx, row: &BotWebhookRow) -> Result<usize> {
+pub fn update_bot_webhook(tx: &mut dyn MetaTx, row: &BotWebhookV2Row) -> Result<usize> {
     tx.execute(
         "UPDATE bot_webhooks SET \
             automation_id = ?3, name = ?4, provider = ?5, secret_enc = ?6, \
-            secret_preview = ?7, event_filter_json = ?8, enabled = ?9, updated_at = ?10 \
+            secret_preview = ?7, event_filter_json = ?8, project_id = ?9, \
+            enabled = ?10, updated_at = ?11 \
          WHERE id = ?1 AND bot_id = ?2",
         sql_params!(
             &row.id,
@@ -475,6 +1405,7 @@ pub fn update_bot_webhook(tx: &mut dyn MetaTx, row: &BotWebhookRow) -> Result<us
             &row.secret_enc,
             &row.secret_preview,
             &row.event_filter_json,
+            row.project_id.as_deref(),
             row.enabled,
             row.updated_at,
         ),
@@ -488,7 +1419,7 @@ pub fn delete_bot_webhook(tx: &mut dyn MetaTx, bot_id: &str, hook_id: &str) -> R
     )? > 0;
     if deleted {
         tx.execute(
-            "DELETE FROM bot_webhook_deliveries WHERE webhook_id = ?1 AND bot_id = ?2",
+            "DELETE FROM bot_webhook_outbox WHERE webhook_id = ?1 AND bot_id = ?2",
             sql_params!(hook_id, bot_id),
         )?;
     }
@@ -506,358 +1437,998 @@ pub fn touch_bot_webhook_delivery(
     )
 }
 
-// ============================================================================
-// Bot Webhook Deliveries (7-day offline queue)
-// ============================================================================
-
-sql_table_row! {
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub struct BotWebhookDeliveryRow => "bot_webhook_deliveries" (insert) {
-        pub id: String,
-        pub webhook_id: String,
-        pub bot_id: String,
-        pub automation_id: Option<String>,
-        pub target_node_id: Option<String> { col = "node_id" },
-        pub provider: String,
-        pub event_name: String,
-        pub delivery_id: String,
-        pub headers_json: String,
-        pub payload_json: String,
-        pub status: String,
-        pub error: Option<String>,
-        pub received_at: i64,
-        pub expires_at: i64,
-        pub dispatched_at: Option<i64>,
-        pub acked_at: Option<i64>,
-    }
-}
-
-pub fn insert_bot_webhook_delivery(
+/// Idempotent ingest-time insert into `bot_webhook_outbox` keyed by `UNIQUE (webhook_id, dedup_key)`.
+/// Returns `(row, inserted)` where `inserted == false` on duplicate `(webhook_id, dedup_key)`.
+pub fn insert_bot_webhook_outbox_idempotent(
     tx: &mut dyn MetaTx,
-    row: &BotWebhookDeliveryRow,
-) -> Result<()> {
-    assert_row_bound(
-        "bot_webhook_deliveries",
-        row.headers_json.len() + row.payload_json.len() + 512,
+    row: &BotWebhookOutboxRow,
+) -> Result<(BotWebhookOutboxRow, bool)> {
+    let changed = tx.execute(
+        "INSERT OR IGNORE INTO bot_webhook_outbox \
+            (receipt_id, webhook_id, bot_id, dedup_key, conv_id, frozen_admission_id, \
+             serialized_envelope, content_digest, status, expires_at, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        sql_params!(
+            &row.receipt_id,
+            &row.webhook_id,
+            &row.bot_id,
+            &row.dedup_key,
+            &row.conv_id,
+            &row.frozen_admission_id,
+            &row.serialized_envelope,
+            &row.content_digest,
+            &row.status,
+            row.expires_at,
+            row.created_at,
+            row.updated_at,
+        ),
     )?;
-    row.insert(tx)
+    if changed == 1 {
+        return Ok((row.clone(), true));
+    }
+    let existing = tx
+        .query_opt_map(
+            &format!(
+                "SELECT {} FROM {} WHERE webhook_id = ?1 AND dedup_key = ?2 LIMIT 1",
+                BotWebhookOutboxRow::COLS,
+                BotWebhookOutboxRow::TABLE,
+            ),
+            sql_params!(&row.webhook_id, &row.dedup_key),
+            BotWebhookOutboxRow::from_row,
+        )?
+        .ok_or_else(|| anyhow::anyhow!("webhook outbox dedup conflict without existing row"))?;
+    Ok((existing, false))
 }
 
-pub fn get_bot_webhook_delivery(
+pub fn get_bot_webhook_outbox(
     r: &dyn MetaRead,
-    delivery_row_id: &str,
-) -> Result<Option<BotWebhookDeliveryRow>> {
+    receipt_id: &str,
+) -> Result<Option<BotWebhookOutboxRow>> {
     r.query_opt_map(
         &format!(
-            "SELECT {} FROM {} WHERE id = ?1 LIMIT 1",
-            BotWebhookDeliveryRow::COLS,
-            BotWebhookDeliveryRow::TABLE,
+            "SELECT {} FROM {} WHERE receipt_id = ?1 LIMIT 1",
+            BotWebhookOutboxRow::COLS,
+            BotWebhookOutboxRow::TABLE,
         ),
-        sql_params!(delivery_row_id),
-        BotWebhookDeliveryRow::from_row,
+        sql_params!(receipt_id),
+        BotWebhookOutboxRow::from_row,
     )
 }
 
-pub fn list_bot_webhook_deliveries(
+pub fn list_pending_bot_webhook_outbox(
     r: &dyn MetaRead,
-    webhook_id: &str,
-    limit: usize,
-) -> Result<Vec<BotWebhookDeliveryRow>> {
-    r.query_map(
-        &format!(
-            "SELECT {} FROM {} \
-             WHERE webhook_id = ?1 ORDER BY received_at DESC, id DESC LIMIT ?2",
-            BotWebhookDeliveryRow::COLS,
-            BotWebhookDeliveryRow::TABLE,
-        ),
-        sql_params!(webhook_id, limit.clamp(1, 200) as i64),
-        BotWebhookDeliveryRow::from_row,
-    )
-}
-
-pub fn list_pending_bot_deliveries_for_node(
-    r: &dyn MetaRead,
-    node_id: &str,
     now_ms: i64,
     limit: usize,
-) -> Result<Vec<BotWebhookDeliveryRow>> {
+) -> Result<Vec<BotWebhookOutboxRow>> {
     r.query_map(
         &format!(
             "SELECT {} FROM {} \
-             WHERE node_id = ?1 AND status IN ('buffered', 'dispatched') AND expires_at >= ?2 \
-             ORDER BY received_at ASC, id ASC LIMIT ?3",
-            BotWebhookDeliveryRow::COLS,
-            BotWebhookDeliveryRow::TABLE,
+             WHERE status IN ('pending', 'dispatched') AND expires_at > ?1 \
+             ORDER BY created_at ASC, receipt_id ASC LIMIT ?2",
+            BotWebhookOutboxRow::COLS,
+            BotWebhookOutboxRow::TABLE,
         ),
-        sql_params!(node_id, now_ms, limit.clamp(1, 200) as i64),
-        BotWebhookDeliveryRow::from_row,
+        sql_params!(now_ms, limit.clamp(1, 200) as i64),
+        BotWebhookOutboxRow::from_row,
     )
 }
 
-pub fn mark_bot_webhook_delivery_dispatched(
+pub fn update_bot_webhook_outbox_status(
     tx: &mut dyn MetaTx,
-    delivery_row_id: &str,
-    dispatched_at: i64,
-) -> Result<usize> {
-    tx.execute(
-        "UPDATE bot_webhook_deliveries SET status = 'dispatched', dispatched_at = ?2 \
-         WHERE id = ?1 AND status = 'buffered'",
-        sql_params!(delivery_row_id, dispatched_at),
-    )
-}
-
-pub fn ack_bot_webhook_delivery(
-    tx: &mut dyn MetaTx,
-    delivery_row_id: &str,
+    receipt_id: &str,
     status: &str,
-    error: Option<&str>,
-    acked_at: i64,
-) -> Result<usize> {
-    tx.execute(
-        "UPDATE bot_webhook_deliveries SET status = ?2, error = ?3, acked_at = ?4 WHERE id = ?1",
-        sql_params!(delivery_row_id, status, error, acked_at),
-    )
+    now_ms: i64,
+) -> Result<bool> {
+    Ok(tx.execute(
+        "UPDATE bot_webhook_outbox SET status = ?2, updated_at = ?3 WHERE receipt_id = ?1",
+        sql_params!(receipt_id, status, now_ms),
+    )? > 0)
 }
 
-pub fn reroute_buffered_deliveries_for_bot(
-    tx: &mut dyn MetaTx,
-    bot_id: &str,
-    new_node_id: Option<&str>,
-) -> Result<usize> {
+pub fn expire_bot_webhook_outbox(tx: &mut dyn MetaTx, now_ms: i64) -> Result<usize> {
     tx.execute(
-        "UPDATE bot_webhook_deliveries SET node_id = ?2 \
-         WHERE bot_id = ?1 AND status = 'buffered'",
-        sql_params!(bot_id, new_node_id),
-    )
-}
-
-pub fn expire_bot_webhook_deliveries(tx: &mut dyn MetaTx, now_ms: i64) -> Result<usize> {
-    tx.execute(
-        "UPDATE bot_webhook_deliveries SET status = 'expired' \
-         WHERE status IN ('buffered', 'dispatched') AND expires_at < ?1",
+        "UPDATE bot_webhook_outbox SET status = 'expired', updated_at = ?1 \
+         WHERE status IN ('pending', 'dispatched') AND expires_at <= ?1",
         sql_params!(now_ms),
     )
 }
 
 // ============================================================================
-// Bot Runs
+// 5. Scoped `waits` (`WaitLifecycle.tla` — `timer | node_online` ONLY, 32-slot quota)
 // ============================================================================
 
-sql_table_row! {
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub struct BotRunRow => "bot_runs" (upsert(id)) {
-        pub id: String,
-        pub bot_id: String { immutable },
-        pub automation_id: Option<String>,
-        pub host_node_id: Option<String> { col = "node_id" },
-        pub trigger_kind: String,
-        pub trigger_ref: Option<String>,
-        pub permission_mode: String,
-        pub status: String,
-        pub session_id: Option<String>,
-        pub worker_branch: Option<String>,
-        pub summary: Option<String>,
-        pub error: Option<String>,
-        pub started_at: i64 { immutable },
-        pub finished_at: Option<i64>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitKind {
+    Timer,
+    NodeOnline,
+}
+
+impl WaitKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Timer => "timer",
+            Self::NodeOnline => "node_online",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "timer" => Ok(Self::Timer),
+            "node_online" => Ok(Self::NodeOnline),
+            other => bail!("invalid wait kind {other:?} (only timer | node_online allowed)"),
+        }
     }
 }
 
-pub fn upsert_bot_run(tx: &mut dyn MetaTx, row: &BotRunRow) -> Result<()> {
-    assert_row_bound(
-        "bot_runs",
-        row.summary.as_ref().map_or(0, String::len) + row.error.as_ref().map_or(0, String::len) + 512,
-    )?;
-    row.upsert(tx)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitState {
+    Active,
+    WakingEvent,
+    WakingDeadline,
+    SettledEvent,
+    SettledDeadline,
+    Cancelled,
+    DeadLetter,
 }
 
-pub fn get_bot_run(r: &dyn MetaRead, bot_id: &str, run_id: &str) -> Result<Option<BotRunRow>> {
+impl WaitState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::WakingEvent => "waking_event",
+            Self::WakingDeadline => "waking_deadline",
+            Self::SettledEvent => "settled_event",
+            Self::SettledDeadline => "settled_deadline",
+            Self::Cancelled => "cancelled",
+            Self::DeadLetter => "dead_letter",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "active" => Ok(Self::Active),
+            "waking_event" => Ok(Self::WakingEvent),
+            "waking_deadline" => Ok(Self::WakingDeadline),
+            "settled_event" => Ok(Self::SettledEvent),
+            "settled_deadline" => Ok(Self::SettledDeadline),
+            "cancelled" => Ok(Self::Cancelled),
+            "dead_letter" => Ok(Self::DeadLetter),
+            other => bail!("invalid wait state {other:?}"),
+        }
+    }
+
+    pub const fn is_active_or_waking(self) -> bool {
+        matches!(
+            self,
+            Self::Active | Self::WakingEvent | Self::WakingDeadline
+        )
+    }
+
+    pub const fn is_terminal(self) -> bool {
+        !self.is_active_or_waking()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitWinner {
+    WaitEvent,
+    WaitDeadline,
+    Cancelled,
+}
+
+impl WaitWinner {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WaitEvent => "wait_event",
+            Self::WaitDeadline => "wait_deadline",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "wait_event" => Ok(Self::WaitEvent),
+            "wait_deadline" => Ok(Self::WaitDeadline),
+            "cancelled" => Ok(Self::Cancelled),
+            other => bail!("invalid wait winner {other:?}"),
+        }
+    }
+}
+
+sql_table_row! {
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct WaitRow => "waits" (insert) {
+        pub wait_id: String,
+        pub kind: WaitKind {
+            decode = |c| WaitKind::parse(c.str()?),
+            encode = |v| Ok(SqlVal::Text(v.as_str().to_owned())),
+        },
+        pub conversation_id: String,
+        pub bot_id: Option<String>,
+        pub target_node_id: Option<String>,
+        pub producer: String,
+        pub occurrence_id: String,
+        pub state: WaitState {
+            decode = |c| WaitState::parse(c.str()?),
+            encode = |v| Ok(SqlVal::Text(v.as_str().to_owned())),
+        },
+        pub winner: Option<WaitWinner> {
+            decode = |c| c.opt_str()?.map(WaitWinner::parse).transpose(),
+            encode = |v| Ok(match v {
+                Some(w) => SqlVal::Text(w.as_str().to_owned()),
+                None => SqlVal::Null,
+            }),
+        },
+        pub outbox_body: Option<String>,
+        pub deadline_ms: i64,
+        pub quota_held: bool,
+        pub trigger_kind: Option<String>,
+        pub target_doc_id: Option<String>,
+        pub target_room: Option<String>,
+        pub bot_epoch: Option<i64>,
+        pub created_at: i64,
+        pub updated_at: i64,
+    }
+}
+
+pub fn get_wait(r: &dyn MetaRead, wait_id: &str) -> Result<Option<WaitRow>> {
     r.query_opt_map(
         &format!(
-            "SELECT {} FROM {} WHERE id = ?1 AND bot_id = ?2 LIMIT 1",
-            BotRunRow::COLS,
-            BotRunRow::TABLE,
+            "SELECT {} FROM {} WHERE wait_id = ?1 LIMIT 1",
+            WaitRow::COLS,
+            WaitRow::TABLE,
         ),
-        sql_params!(run_id, bot_id),
-        BotRunRow::from_row,
+        sql_params!(wait_id),
+        WaitRow::from_row,
     )
 }
 
-pub fn get_bot_run_by_id(r: &dyn MetaRead, run_id: &str) -> Result<Option<BotRunRow>> {
-    r.query_opt_map(
-        &format!(
-            "SELECT {} FROM {} WHERE id = ?1 LIMIT 1",
-            BotRunRow::COLS,
-            BotRunRow::TABLE,
-        ),
-        sql_params!(run_id),
-        BotRunRow::from_row,
+pub fn count_held_wait_quota(r: &dyn MetaRead) -> Result<usize> {
+    let n = r.query_count("SELECT COUNT(*) FROM waits WHERE quota_held = 1", &[])?;
+    Ok(usize::try_from(n).unwrap_or(0))
+}
+
+pub fn has_active_or_waking_waits_for_conv(r: &dyn MetaRead, conv_id: &str) -> Result<bool> {
+    r.exists(
+        "SELECT 1 FROM waits \
+         WHERE conversation_id = ?1 AND state IN ('active', 'waking_event', 'waking_deadline') \
+         LIMIT 1",
+        sql_params!(conv_id),
     )
 }
 
-pub fn list_bot_runs(r: &dyn MetaRead, bot_id: &str, limit: usize) -> Result<Vec<BotRunRow>> {
+pub fn list_waits_for_conv(r: &dyn MetaRead, conv_id: &str) -> Result<Vec<WaitRow>> {
     r.query_map(
         &format!(
-            "SELECT {} FROM {} WHERE bot_id = ?1 ORDER BY started_at DESC, id DESC LIMIT ?2",
-            BotRunRow::COLS,
-            BotRunRow::TABLE,
+            "SELECT {} FROM {} WHERE conversation_id = ?1 ORDER BY created_at ASC, wait_id ASC",
+            WaitRow::COLS,
+            WaitRow::TABLE,
         ),
-        sql_params!(bot_id, limit.clamp(1, 200) as i64),
-        BotRunRow::from_row,
+        sql_params!(conv_id),
+        WaitRow::from_row,
     )
 }
 
-pub fn update_bot_run(tx: &mut dyn MetaTx, row: &BotRunRow) -> Result<usize> {
-    assert_row_bound(
-        "bot_runs",
-        row.summary.as_ref().map_or(0, String::len) + row.error.as_ref().map_or(0, String::len) + 512,
+pub fn list_waking_waits(r: &dyn MetaRead, limit: usize) -> Result<Vec<WaitRow>> {
+    r.query_map(
+        &format!(
+            "SELECT {} FROM {} \
+             WHERE state IN ('waking_event', 'waking_deadline') \
+             ORDER BY updated_at ASC, wait_id ASC LIMIT ?1",
+            WaitRow::COLS,
+            WaitRow::TABLE,
+        ),
+        sql_params!(limit.clamp(1, 128) as i64),
+        WaitRow::from_row,
+    )
+}
+
+pub fn next_wait_deadline_ms(r: &dyn MetaRead) -> Result<Option<i64>> {
+    r.query_opt(
+        "SELECT MIN(deadline_ms) FROM waits WHERE state = 'active'",
+        &[],
+    )?
+    .map(|row| row.get_opt_i64(0))
+    .transpose()
+    .map(Option::flatten)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegisterWaitParams {
+    pub wait_id: String,
+    pub kind: WaitKind,
+    pub conversation_id: String,
+    pub bot_id: Option<String>,
+    pub target_node_id: Option<String>,
+    pub occurrence_id: String,
+    pub ttl_ms: Option<i64>,
+    pub target_node_already_online: bool,
+    pub trigger_kind: Option<String>,
+    pub target_doc_id: Option<String>,
+    pub target_room: Option<String>,
+    pub bot_epoch: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RegisterWaitOutcome {
+    Registered(Box<WaitRow>),
+    /// Synchronous fast path (`WaitLifecycle.tla` `RegisterWaitSyncOnline`): settles immediately
+    /// as `settled_event`, consuming ZERO quota and emitting ZERO async wake!
+    AlreadyOnline(Box<WaitRow>),
+    QuotaExceeded { held: usize, limit: usize },
+    /// Refused per `WaitLifecycle.tla` `~convSealed`: the atomic `PikaBeginSeal` /
+    /// `PikaBeginRelease` barrier (`cloud:sealing:<conv_id>`) is currently set.
+    ConversationSealed,
+    ConversationNotActive(Option<CloudLifecycleState>),
+    BotPaused,
+    InvalidParams(&'static str),
+}
+
+/// Registers a scoped `timer | node_online` Wait in ONE `PikaDO` SQLite TX (`WaitLifecycle.tla`):
+/// - Rejects if Conversation is not `'active'` (sealed/released/initializing/deleting/missing).
+/// - Rejects BOTH `RegisterWaitSyncOnline` and `RegisterWaitAsync` with
+///   [`RegisterWaitOutcome::ConversationSealed`] while the atomic `cloud:sealing:<conv_id>`
+///   barrier is set (`WaitLifecycle.tla` `~convSealed`).
+/// - Rejects if associated Bot is paused or disabled.
+/// - Returns synchronous [`RegisterWaitOutcome::AlreadyOnline`] (0 quota consumed!) if
+///   `kind == NodeOnline && target_node_already_online`.
+/// - Atomically enforces the 32-slot tenant-wide quota (`MAX_TENANT_WAITS = 32`).
+pub fn register_wait_tx(
+    tx: &mut dyn MetaTx,
+    params: &RegisterWaitParams,
+    now_ms: i64,
+) -> Result<RegisterWaitOutcome> {
+    if params.kind == WaitKind::NodeOnline
+        && params.target_node_id.as_deref().unwrap_or("").is_empty()
+    {
+        return Ok(RegisterWaitOutcome::InvalidParams("target_node_id_required"));
+    }
+    let ttl_ms = params.ttl_ms.unwrap_or(DEFAULT_WAIT_TTL_MS);
+    if ttl_ms <= 0 || ttl_ms > MAX_WAIT_TTL_MS {
+        return Ok(RegisterWaitOutcome::InvalidParams("invalid_ttl_ms"));
+    }
+    if params.bot_epoch.is_some_and(|e| e < 1) {
+        return Ok(RegisterWaitOutcome::InvalidParams("invalid_bot_epoch"));
+    }
+    let clean_trigger_kind = params
+        .trigger_kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if let Some(ref tk) = clean_trigger_kind
+        && crate::policy::TriggerKind::parse(tk).is_none()
+    {
+        return Ok(RegisterWaitOutcome::InvalidParams("invalid_trigger_kind"));
+    }
+    let clean_target_doc_id = params
+        .target_doc_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let clean_target_room = params
+        .target_room
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let Some(conv) = get_cloud_conversation(tx, &params.conversation_id)? else {
+        return Ok(RegisterWaitOutcome::ConversationNotActive(None));
+    };
+    if conv.lifecycle_state != CloudLifecycleState::Active {
+        return Ok(RegisterWaitOutcome::ConversationNotActive(Some(
+            conv.lifecycle_state,
+        )));
+    }
+    if is_cloud_conv_sealing_or_releasing(tx, &params.conversation_id)? {
+        return Ok(RegisterWaitOutcome::ConversationSealed);
+    }
+
+    let effective_bot_id = params.bot_id.clone().or(conv.bot_id);
+    let mut frozen_bot_epoch = params.bot_epoch;
+    if let Some(ref bid) = effective_bot_id {
+        match get_bot_by_id(tx, bid)? {
+            Some(bot) if bot.paused || !bot.enabled => return Ok(RegisterWaitOutcome::BotPaused),
+            None => return Ok(RegisterWaitOutcome::BotPaused),
+            Some(bot) => {
+                if frozen_bot_epoch.is_none() {
+                    frozen_bot_epoch = Some(bot.bot_epoch.max(1));
+                }
+            }
+        }
+    }
+
+    let deadline_ms = now_ms.saturating_add(ttl_ms);
+
+    if params.kind == WaitKind::NodeOnline && params.target_node_already_online {
+        let row = WaitRow {
+            wait_id: params.wait_id.clone(),
+            kind: WaitKind::NodeOnline,
+            conversation_id: params.conversation_id.clone(),
+            bot_id: effective_bot_id,
+            target_node_id: params.target_node_id.clone(),
+            producer: WAIT_PRODUCER.to_owned(),
+            occurrence_id: params.occurrence_id.clone(),
+            state: WaitState::SettledEvent,
+            winner: Some(WaitWinner::WaitEvent),
+            outbox_body: None,
+            deadline_ms,
+            quota_held: false,
+            trigger_kind: clean_trigger_kind,
+            target_doc_id: clean_target_doc_id,
+            target_room: clean_target_room,
+            bot_epoch: frozen_bot_epoch,
+            created_at: now_ms,
+            updated_at: now_ms,
+        };
+        row.insert(tx)?;
+        return Ok(RegisterWaitOutcome::AlreadyOnline(Box::new(row)));
+    }
+
+    let held = count_held_wait_quota(tx)?;
+    if held >= MAX_TENANT_WAITS {
+        return Ok(RegisterWaitOutcome::QuotaExceeded {
+            held,
+            limit: MAX_TENANT_WAITS,
+        });
+    }
+
+    let row = WaitRow {
+        wait_id: params.wait_id.clone(),
+        kind: params.kind,
+        conversation_id: params.conversation_id.clone(),
+        bot_id: effective_bot_id,
+        target_node_id: params.target_node_id.clone(),
+        producer: WAIT_PRODUCER.to_owned(),
+        occurrence_id: params.occurrence_id.clone(),
+        state: WaitState::Active,
+        winner: None,
+        outbox_body: None,
+        deadline_ms,
+        quota_held: true,
+        trigger_kind: clean_trigger_kind,
+        target_doc_id: clean_target_doc_id,
+        target_room: clean_target_room,
+        bot_epoch: frozen_bot_epoch,
+        created_at: now_ms,
+        updated_at: now_ms,
+    };
+    row.insert(tx)?;
+    Ok(RegisterWaitOutcome::Registered(Box::new(row)))
+}
+
+/// Arbitrates all `active` `node_online` waits for `node_id` (`WaitLifecycle.tla` `NodeComesOnline`):
+/// enforces STRICT deadline priority — if `now_ms >= deadline_ms`, transitions to `waking_deadline`
+/// with `"wait_timeout_body"`, NEVER `waking_event`!
+pub fn arbitrate_node_online_waits_tx(
+    tx: &mut dyn MetaTx,
+    node_id: &str,
+    now_ms: i64,
+) -> Result<Vec<WaitRow>> {
+    let rows = tx.query_map(
+        &format!(
+            "SELECT {} FROM {} \
+             WHERE kind = 'node_online' AND target_node_id = ?1 AND state = 'active' \
+             ORDER BY created_at ASC, wait_id ASC",
+            WaitRow::COLS,
+            WaitRow::TABLE,
+        ),
+        sql_params!(node_id),
+        WaitRow::from_row,
     )?;
-    tx.execute(
-        "UPDATE bot_runs SET \
-            status = ?3, session_id = ?4, worker_branch = ?5, summary = ?6, error = ?7, \
-            finished_at = ?8 \
-         WHERE id = ?1 AND bot_id = ?2",
-        sql_params!(
-            &row.id,
-            &row.bot_id,
-            &row.status,
-            row.session_id.as_deref(),
-            row.worker_branch.as_deref(),
-            row.summary.as_deref(),
-            row.error.as_deref(),
-            row.finished_at,
+
+    let mut transitioned = Vec::with_capacity(rows.len());
+    for mut row in rows {
+        let (next_state, next_winner, body) = if now_ms >= row.deadline_ms {
+            (
+                WaitState::WakingDeadline,
+                WaitWinner::WaitDeadline,
+                WAIT_TIMEOUT_BODY,
+            )
+        } else {
+            (
+                WaitState::WakingEvent,
+                WaitWinner::WaitEvent,
+                WAIT_ONLINE_BODY,
+            )
+        };
+        let changed = tx.execute(
+            "UPDATE waits \
+             SET state = ?2, winner = ?3, outbox_body = ?4, updated_at = ?5 \
+             WHERE wait_id = ?1 AND state = 'active'",
+            sql_params!(
+                &row.wait_id,
+                next_state.as_str(),
+                next_winner.as_str(),
+                body,
+                now_ms,
+            ),
+        )?;
+        if changed == 1 {
+            row.state = next_state;
+            row.winner = Some(next_winner);
+            row.outbox_body = Some(body.to_owned());
+            row.updated_at = now_ms;
+            transitioned.push(row);
+        }
+    }
+    Ok(transitioned)
+}
+
+/// Arbitrates due `active` waits (`deadline_ms <= now_ms`) into `waking_deadline` with
+/// `"wait_timeout_body"` (`WaitLifecycle.tla` `ArbitrateDeadline`).
+pub fn arbitrate_due_wait_deadlines_tx(
+    tx: &mut dyn MetaTx,
+    now_ms: i64,
+    limit: usize,
+) -> Result<Vec<WaitRow>> {
+    let rows = tx.query_map(
+        &format!(
+            "SELECT {} FROM {} \
+             WHERE state = 'active' AND deadline_ms <= ?1 \
+             ORDER BY deadline_ms ASC, wait_id ASC LIMIT ?2",
+            WaitRow::COLS,
+            WaitRow::TABLE,
         ),
+        sql_params!(now_ms, limit.clamp(1, 128) as i64),
+        WaitRow::from_row,
+    )?;
+
+    let mut transitioned = Vec::with_capacity(rows.len());
+    for mut row in rows {
+        let changed = tx.execute(
+            "UPDATE waits \
+             SET state = 'waking_deadline', winner = 'wait_deadline', \
+                 outbox_body = ?2, updated_at = ?3 \
+             WHERE wait_id = ?1 AND state = 'active'",
+            sql_params!(&row.wait_id, WAIT_TIMEOUT_BODY, now_ms),
+        )?;
+        if changed == 1 {
+            row.state = WaitState::WakingDeadline;
+            row.winner = Some(WaitWinner::WaitDeadline);
+            row.outbox_body = Some(WAIT_TIMEOUT_BODY.to_owned());
+            row.updated_at = now_ms;
+            transitioned.push(row);
+        }
+    }
+    Ok(transitioned)
+}
+
+/// Cancels a single Wait in `active` or unsent `waking_*` state, releasing `quota_held` strictly
+/// once (idempotent no-op if already terminal).
+pub fn cancel_wait_tx(tx: &mut dyn MetaTx, wait_id: &str, now_ms: i64) -> Result<bool> {
+    Ok(tx.execute(
+        "UPDATE waits \
+         SET state = 'cancelled', winner = 'cancelled', outbox_body = NULL, \
+             quota_held = 0, updated_at = ?2 \
+         WHERE wait_id = ?1 AND state IN ('active', 'waking_event', 'waking_deadline')",
+        sql_params!(wait_id, now_ms),
+    )? > 0)
+}
+
+/// Cancels all `active` and unsent `waking_*` Waits for `bot_id`, releasing `quota_held` strictly
+/// once per cancelled Wait.
+pub fn cancel_bot_waits_tx(tx: &mut dyn MetaTx, bot_id: &str, now_ms: i64) -> Result<usize> {
+    tx.execute(
+        "UPDATE waits \
+         SET state = 'cancelled', winner = 'cancelled', outbox_body = NULL, \
+             quota_held = 0, updated_at = ?2 \
+         WHERE bot_id = ?1 AND state IN ('active', 'waking_event', 'waking_deadline')",
+        sql_params!(bot_id, now_ms),
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitSettleOutcome {
+    Delivered,
+    DeadLetter,
+}
+
+/// Settles a `waking_event` or `waking_deadline` Wait into its terminal state, releasing
+/// `quota_held` strictly once (idempotent no-op on already-terminal Waits).
+pub fn settle_wait_tx(
+    tx: &mut dyn MetaTx,
+    wait_id: &str,
+    outcome: WaitSettleOutcome,
+    now_ms: i64,
+) -> Result<bool> {
+    let Some(row) = get_wait(tx, wait_id)? else {
+        return Ok(false);
+    };
+    let next_state = match (row.state, outcome) {
+        (WaitState::WakingEvent, WaitSettleOutcome::Delivered) => WaitState::SettledEvent,
+        (WaitState::WakingDeadline, WaitSettleOutcome::Delivered) => WaitState::SettledDeadline,
+        (WaitState::WakingEvent | WaitState::WakingDeadline, WaitSettleOutcome::DeadLetter) => {
+            WaitState::DeadLetter
+        }
+        _ => return Ok(false),
+    };
+    Ok(tx.execute(
+        "UPDATE waits \
+         SET state = ?2, quota_held = 0, updated_at = ?3 \
+         WHERE wait_id = ?1 AND state = ?4",
+        sql_params!(wait_id, next_state.as_str(), now_ms, row.state.as_str()),
+    )? == 1)
+}
+
 // ============================================================================
-// Bot Needs
+// 6. Append-Only Bot Budget Ledger (`bot_budget_ledger` + `bot_usage_sources`)
 // ============================================================================
 
-sql_table_row! {
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub struct BotNeedRow => "bot_needs" (upsert(id)) {
-        pub id: String,
-        pub bot_id: String { immutable },
-        pub run_id: Option<String>,
-        pub host_node_id: Option<String> { col = "node_id" },
-        pub kind: String,
-        pub title: String,
-        pub body: String,
-        pub metadata_json: String,
-        pub status: String,
-        pub resolution: Option<String>,
-        pub created_at: i64 { immutable },
-        pub resolved_at: Option<i64>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotUsagePricingStatus {
+    Priced,
+    Unpriced,
+}
+
+impl BotUsagePricingStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Priced => "priced",
+            Self::Unpriced => "unpriced",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "priced" => Ok(Self::Priced),
+            "unpriced" => Ok(Self::Unpriced),
+            other => bail!("invalid pricing_status {other:?}"),
+        }
     }
 }
 
-pub fn upsert_bot_need(tx: &mut dyn MetaTx, row: &BotNeedRow) -> Result<()> {
-    assert_row_bound(
-        "bot_needs",
-        row.title.len() + row.body.len() + row.metadata_json.len() + 512,
-    )?;
-    row.upsert(tx)
+sql_table_row! {
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct BotBudgetLedgerRow => "bot_budget_ledger" {
+        pub bot_id: String,
+        pub period_key: String,
+        pub usd_micros: i64,
+        pub tokens: i64,
+        pub unpriced_turns: i64,
+        pub updated_at: i64,
+    }
 }
 
-pub fn get_bot_need(r: &dyn MetaRead, bot_id: &str, need_id: &str) -> Result<Option<BotNeedRow>> {
-    r.query_opt_map(
-        &format!(
-            "SELECT {} FROM {} WHERE id = ?1 AND bot_id = ?2 LIMIT 1",
-            BotNeedRow::COLS,
-            BotNeedRow::TABLE,
-        ),
-        sql_params!(need_id, bot_id),
-        BotNeedRow::from_row,
-    )
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotBudgetCheck {
+    pub allowed: bool,
+    pub reason: Option<String>,
+    pub spent_usd_micros: i64,
+    pub cap_usd_micros: Option<i64>,
+    pub spent_tokens: i64,
+    pub cap_tokens: Option<i64>,
+    pub unpriced_turns: i64,
 }
 
-pub fn get_bot_need_by_id(r: &dyn MetaRead, need_id: &str) -> Result<Option<BotNeedRow>> {
-    r.query_opt_map(
-        &format!(
-            "SELECT {} FROM {} WHERE id = ?1 LIMIT 1",
-            BotNeedRow::COLS,
-            BotNeedRow::TABLE,
-        ),
-        sql_params!(need_id),
-        BotNeedRow::from_row,
-    )
-}
-
-pub fn list_bot_needs(
+pub fn get_bot_budget_ledger(
     r: &dyn MetaRead,
     bot_id: &str,
-    status_filter: Option<&str>,
+    period_key: &str,
+) -> Result<Option<BotBudgetLedgerRow>> {
+    r.query_opt_map(
+        &format!(
+            "SELECT {} FROM {} WHERE bot_id = ?1 AND period_key = ?2 LIMIT 1",
+            BotBudgetLedgerRow::COLS,
+            BotBudgetLedgerRow::TABLE,
+        ),
+        sql_params!(bot_id, period_key),
+        BotBudgetLedgerRow::from_row,
+    )
+}
+
+/// Pre-checks `spent < cap` and optional `block_unpriced_models` before admitting a new turn.
+pub fn check_bot_budget_allowed(
+    r: &dyn MetaRead,
+    bot_id: &str,
+    period_key: &str,
+    model_is_priced: bool,
+) -> Result<BotBudgetCheck> {
+    let Some(bot) = get_bot_by_id(r, bot_id)? else {
+        return Ok(BotBudgetCheck {
+            allowed: false,
+            reason: Some("bot_not_found".to_owned()),
+            spent_usd_micros: 0,
+            cap_usd_micros: None,
+            spent_tokens: 0,
+            cap_tokens: None,
+            unpriced_turns: 0,
+        });
+    };
+    let ledger = get_bot_budget_ledger(r, bot_id, period_key)?;
+    let spent_usd_micros = ledger.as_ref().map_or(0, |l| l.usd_micros);
+    let spent_tokens = ledger.as_ref().map_or(0, |l| l.tokens);
+    let unpriced_turns = ledger.as_ref().map_or(0, |l| l.unpriced_turns);
+
+    if !model_is_priced && bot.block_unpriced_models {
+        return Ok(BotBudgetCheck {
+            allowed: false,
+            reason: Some("unpriced_model_blocked".to_owned()),
+            spent_usd_micros,
+            cap_usd_micros: bot.budget_cap_usd_micros,
+            spent_tokens,
+            cap_tokens: bot.budget_cap_tokens,
+            unpriced_turns,
+        });
+    }
+    if let Some(cap) = bot.budget_cap_usd_micros
+        && spent_usd_micros >= cap
+    {
+        return Ok(BotBudgetCheck {
+            allowed: false,
+            reason: Some("usd_budget_exceeded".to_owned()),
+            spent_usd_micros,
+            cap_usd_micros: bot.budget_cap_usd_micros,
+            spent_tokens,
+            cap_tokens: bot.budget_cap_tokens,
+            unpriced_turns,
+        });
+    }
+    if let Some(cap) = bot.budget_cap_tokens
+        && spent_tokens >= cap
+    {
+        return Ok(BotBudgetCheck {
+            allowed: false,
+            reason: Some("token_budget_exceeded".to_owned()),
+            spent_usd_micros,
+            cap_usd_micros: bot.budget_cap_usd_micros,
+            spent_tokens,
+            cap_tokens: bot.budget_cap_tokens,
+            unpriced_turns,
+        });
+    }
+
+    Ok(BotBudgetCheck {
+        allowed: true,
+        reason: None,
+        spent_usd_micros,
+        cap_usd_micros: bot.budget_cap_usd_micros,
+        spent_tokens,
+        cap_tokens: bot.budget_cap_tokens,
+        unpriced_turns,
+    })
+}
+
+/// Idempotent append-only usage recording (`RFC-016` §3.3, `InternalAdmissionInbox.tla` `PikaSinkUsage`):
+/// executes `INSERT OR IGNORE` into `bot_usage_sources` and increments `bot_budget_ledger` ONLY
+/// when the source row was actually inserted (returns `true` if newly recorded, `false` on replay).
+#[allow(clippy::too_many_arguments)]
+pub fn record_bot_usage_tx(
+    tx: &mut dyn MetaTx,
+    source_key: &str,
+    bot_id: &str,
+    period_key: &str,
+    usd_micros: i64,
+    tokens: i64,
+    pricing_status: BotUsagePricingStatus,
+    price_source_version: &str,
+    now_ms: i64,
+) -> Result<bool> {
+    if usd_micros < 0 || tokens < 0 {
+        bail!("negative usage delta: usd_micros={usd_micros} tokens={tokens}");
+    }
+    let inserted = tx.execute(
+        "INSERT OR IGNORE INTO bot_usage_sources \
+            (source_key, bot_id, period_key, usd_micros, tokens, pricing_status, price_source_version, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        sql_params!(
+            source_key,
+            bot_id,
+            period_key,
+            usd_micros,
+            tokens,
+            pricing_status.as_str(),
+            price_source_version,
+            now_ms,
+        ),
+    )?;
+    if inserted == 0 {
+        return Ok(false);
+    }
+    let unpriced_delta: i64 = i64::from(pricing_status == BotUsagePricingStatus::Unpriced);
+    tx.execute(
+        "INSERT INTO bot_budget_ledger \
+            (bot_id, period_key, usd_micros, tokens, unpriced_turns, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+         ON CONFLICT(bot_id, period_key) DO UPDATE SET \
+             usd_micros = bot_budget_ledger.usd_micros + excluded.usd_micros, \
+             tokens = bot_budget_ledger.tokens + excluded.tokens, \
+             unpriced_turns = bot_budget_ledger.unpriced_turns + excluded.unpriced_turns, \
+             updated_at = MAX(bot_budget_ledger.updated_at, excluded.updated_at)",
+        sql_params!(
+            bot_id,
+            period_key,
+            usd_micros,
+            tokens,
+            unpriced_delta,
+            now_ms,
+        ),
+    )?;
+    Ok(true)
+}
+
+// ============================================================================
+// 7. Revoked Node Tokens (`revoked_node_tokens`)
+// ============================================================================
+
+sql_table_row! {
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct RevokedNodeTokenRow => "revoked_node_tokens" {
+        pub token_hash: String,
+        pub node_id: String,
+        pub tenant_id: String,
+        pub revoked_at: i64,
+    }
+}
+
+pub fn insert_revoked_node_token_tx(
+    tx: &mut dyn MetaTx,
+    token_hash: &str,
+    node_id: &str,
+    tenant_id: &str,
+    revoked_at: i64,
+) -> Result<()> {
+    tx.execute(
+        "INSERT OR IGNORE INTO revoked_node_tokens (token_hash, node_id, tenant_id, revoked_at) \
+         VALUES (?1, ?2, ?3, ?4)",
+        sql_params!(token_hash, node_id, tenant_id, revoked_at),
+    )?;
+    Ok(())
+}
+
+pub fn is_node_token_revoked(r: &dyn MetaRead, token_hash: &str) -> Result<bool> {
+    r.exists(
+        "SELECT 1 FROM revoked_node_tokens WHERE token_hash = ?1 LIMIT 1",
+        sql_params!(token_hash),
+    )
+}
+
+pub fn get_revoked_node_token(
+    r: &dyn MetaRead,
+    token_hash: &str,
+) -> Result<Option<RevokedNodeTokenRow>> {
+    r.query_opt_map(
+        &format!(
+            "SELECT {} FROM {} WHERE token_hash = ?1 LIMIT 1",
+            RevokedNodeTokenRow::COLS,
+            RevokedNodeTokenRow::TABLE,
+        ),
+        sql_params!(token_hash),
+        RevokedNodeTokenRow::from_row,
+    )
+}
+
+// ============================================================================
+// 8. Monotone Needs-You Projection (`attention_items`)
+// ============================================================================
+
+sql_table_row! {
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct AttentionItemRow => "attention_items" (insert) {
+        pub item_id: String,
+        pub kind: String,
+        pub conv_id: Option<String>,
+        pub bot_id: Option<String>,
+        pub state: String,
+        pub tool_name: Option<String>,
+        pub frozen_policy_target_json: Option<String>,
+        pub target_summary: Option<String>,
+        pub expires_at: Option<i64>,
+        pub proj_rev: i64,
+        pub created_at: i64,
+        pub updated_at: i64,
+    }
+}
+
+pub fn is_attention_state_terminal(state: &str) -> bool {
+    matches!(
+        state,
+        "completed" | "denied" | "expired" | "cancelled" | "unknown" | "resolved" | "dismissed"
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttentionUpsertOutcome {
+    Inserted,
+    Updated,
+    IgnoredStaleRev,
+    IgnoredTerminalRegression,
+}
+
+pub fn get_attention_item(r: &dyn MetaRead, item_id: &str) -> Result<Option<AttentionItemRow>> {
+    r.query_opt_map(
+        &format!(
+            "SELECT {} FROM {} WHERE item_id = ?1 LIMIT 1",
+            AttentionItemRow::COLS,
+            AttentionItemRow::TABLE,
+        ),
+        sql_params!(item_id),
+        AttentionItemRow::from_row,
+    )
+}
+
+pub fn list_attention_items(
+    r: &dyn MetaRead,
+    state_filter: Option<&str>,
     limit: usize,
-) -> Result<Vec<BotNeedRow>> {
+) -> Result<Vec<AttentionItemRow>> {
     let lim = limit.clamp(1, 200) as i64;
-    if let Some(status) = status_filter {
+    if let Some(state) = state_filter {
         r.query_map(
             &format!(
-                "SELECT {} FROM {} \
-                 WHERE bot_id = ?1 AND status = ?2 \
-                 ORDER BY created_at DESC, id DESC LIMIT ?3",
-                BotNeedRow::COLS,
-                BotNeedRow::TABLE,
+                "SELECT {} FROM {} WHERE state = ?1 ORDER BY updated_at DESC, item_id DESC LIMIT ?2",
+                AttentionItemRow::COLS,
+                AttentionItemRow::TABLE,
             ),
-            sql_params!(bot_id, status, lim),
-            BotNeedRow::from_row,
+            sql_params!(state, lim),
+            AttentionItemRow::from_row,
         )
     } else {
         r.query_map(
             &format!(
-                "SELECT {} FROM {} \
-                 WHERE bot_id = ?1 \
-                 ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END, created_at DESC, id DESC LIMIT ?2",
-                BotNeedRow::COLS,
-                BotNeedRow::TABLE,
+                "SELECT {} FROM {} ORDER BY updated_at DESC, item_id DESC LIMIT ?1",
+                AttentionItemRow::COLS,
+                AttentionItemRow::TABLE,
             ),
-            sql_params!(bot_id, lim),
-            BotNeedRow::from_row,
+            sql_params!(lim),
+            AttentionItemRow::from_row,
         )
     }
 }
 
-pub fn list_bot_needs_for_node(
-    r: &dyn MetaRead,
-    node_id: &str,
-    limit: usize,
-) -> Result<Vec<BotNeedRow>> {
-    r.query_map(
-        &format!(
-            "SELECT {} \
-             FROM {} n \
-             JOIN bots b ON b.id = n.bot_id \
-             WHERE b.node_id = ?1 \
-             ORDER BY CASE WHEN n.status = 'open' THEN 0 ELSE 1 END, n.created_at DESC, n.id DESC \
-             LIMIT ?2",
-            BotNeedRow::cols_as("n"),
-            BotNeedRow::TABLE,
-        ),
-        sql_params!(node_id, limit.clamp(1, 1000) as i64),
-        BotNeedRow::from_row,
-    )
-}
-
-pub fn update_bot_need(tx: &mut dyn MetaTx, row: &BotNeedRow) -> Result<usize> {
+/// Monotone upsert of a Needs-you `attention_items` projection (`ApprovalToolPark.tla`
+/// `ProjectionMonotone`): enforces strictly increasing `proj_rev` AND never regresses a terminal
+/// state back to `open` (or any non-terminal state).
+pub fn upsert_attention_item_monotone_tx(
+    tx: &mut dyn MetaTx,
+    item: &AttentionItemRow,
+) -> Result<AttentionUpsertOutcome> {
     assert_row_bound(
-        "bot_needs",
-        row.title.len() + row.body.len() + row.metadata_json.len() + 512,
+        "attention_items",
+        item.frozen_policy_target_json.as_ref().map_or(0, String::len)
+            + item.target_summary.as_ref().map_or(0, String::len)
+            + 512,
     )?;
+    let Some(existing) = get_attention_item(tx, &item.item_id)? else {
+        item.insert(tx)?;
+        return Ok(AttentionUpsertOutcome::Inserted);
+    };
+    if item.proj_rev <= existing.proj_rev {
+        return Ok(AttentionUpsertOutcome::IgnoredStaleRev);
+    }
+    if is_attention_state_terminal(&existing.state) && !is_attention_state_terminal(&item.state) {
+        return Ok(AttentionUpsertOutcome::IgnoredTerminalRegression);
+    }
     tx.execute(
-        "UPDATE bot_needs SET \
-            title = ?3, body = ?4, metadata_json = ?5, status = ?6, resolution = ?7, \
-            resolved_at = ?8 \
-         WHERE id = ?1 AND bot_id = ?2",
+        "UPDATE attention_items SET \
+            kind = ?2, conv_id = ?3, bot_id = ?4, state = ?5, tool_name = ?6, \
+            frozen_policy_target_json = ?7, target_summary = ?8, expires_at = ?9, \
+            proj_rev = ?10, updated_at = ?11 \
+         WHERE item_id = ?1 AND proj_rev < ?10",
         sql_params!(
-            &row.id,
-            &row.bot_id,
-            &row.title,
-            &row.body,
-            &row.metadata_json,
-            &row.status,
-            row.resolution.as_deref(),
-            row.resolved_at,
+            &item.item_id,
+            &item.kind,
+            item.conv_id.as_deref(),
+            item.bot_id.as_deref(),
+            &item.state,
+            item.tool_name.as_deref(),
+            item.frozen_policy_target_json.as_deref(),
+            item.target_summary.as_deref(),
+            item.expires_at,
+            item.proj_rev,
+            item.updated_at,
         ),
-    )
+    )?;
+    Ok(AttentionUpsertOutcome::Updated)
 }

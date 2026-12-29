@@ -1,6 +1,6 @@
 //! Static SQLite DDL schema, clean-start v1 tables, indexes, and table classification manifests.
 
-/// Non-derived state tables that MUST NEVER be cleared by `pika reindex` (RFC-008 §4.1).
+/// Non-derived state tables that MUST NEVER be cleared by `pika reindex` (RFC-008 §4.1, RFC-016).
 pub const NON_DERIVED_TABLES: &[&str] = &[
     "settings",
     "auth_sessions",
@@ -25,6 +25,7 @@ pub const NON_DERIVED_TABLES: &[&str] = &[
     "relay_boards",
     "relay_handles",
     "projects",
+    "project_repos",
     "visitor_views",
     "owner_tokens",
     "node_channels",
@@ -35,11 +36,19 @@ pub const NON_DERIVED_TABLES: &[&str] = &[
     "node_agents",
     "agent_reads",
     "bots",
+    "bot_slugs",
+    "bot_projects",
     "bot_automations",
+    "bot_schedule_claims",
     "bot_webhooks",
-    "bot_webhook_deliveries",
-    "bot_runs",
-    "bot_needs",
+    "bot_webhook_outbox",
+    "bot_budget_ledger",
+    "bot_usage_sources",
+    "cloud_abort_outbox",
+    "bot_node_epoch_acks",
+    "waits",
+    "revoked_node_tokens",
+    "attention_items",
     "cloud_conversations",
     "deleted_cloud_conversations",
     "withdrawn_cloud_sessions",
@@ -78,7 +87,8 @@ pub const REINDEX_CLEAR_TABLES: &[&str] = &[
 
 pub const CATALOG_SCHEMA_SQL: &str = r#"
 -- ============================================================================
--- A. Non-Derived State Tables (43 tables)
+-- A. Non-Derived Base State Tables (projects, bots v2, and cloud_conversations
+--    are created/migrated by guarded Migrations 1, 2, 3 in `init_schema`)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS settings (
@@ -337,18 +347,6 @@ CREATE TABLE IF NOT EXISTS relay_handles (
     assigned_at INTEGER NOT NULL
 ) WITHOUT ROWID;
 
-CREATE TABLE IF NOT EXISTS projects (
-    key TEXT PRIMARY KEY,
-    name TEXT,
-    collapsed INTEGER NOT NULL DEFAULT 0 CHECK (collapsed IN (0, 1)),
-    published INTEGER NOT NULL DEFAULT 0 CHECK (published IN (0, 1)),
-    in_workspace INTEGER NOT NULL DEFAULT 0 CHECK (in_workspace IN (0, 1)),
-    rebound_to TEXT,
-    updated_at INTEGER NOT NULL
-) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS idx_projects_published ON projects(key) WHERE published = 1;
-CREATE INDEX IF NOT EXISTS idx_projects_rebound ON projects(rebound_to) WHERE rebound_to IS NOT NULL;
-
 CREATE TABLE IF NOT EXISTS visitor_views (
     day TEXT NOT NULL,
     country TEXT NOT NULL,
@@ -451,179 +449,6 @@ CREATE TABLE IF NOT EXISTS node_agents (
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_node_agents_workspace ON node_agents (workspace_id) WHERE workspace_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_node_agents_project_active ON node_agents (project_key) WHERE kind = 'agent' AND archived = 0 AND project_key IS NOT NULL;
-
-CREATE TABLE IF NOT EXISTS bots (
-    id TEXT PRIMARY KEY,
-    slug TEXT NOT NULL UNIQUE,
-    name TEXT NOT NULL,
-    description TEXT NOT NULL DEFAULT '',
-    avatar TEXT NOT NULL DEFAULT '',
-    node_id TEXT,
-    host_generation INTEGER NOT NULL DEFAULT 1,
-    previous_host_node_id TEXT,
-    host_moved_at INTEGER,
-    soul_md TEXT NOT NULL DEFAULT '',
-    memory_md TEXT NOT NULL DEFAULT '',
-    prev_memory_md TEXT,
-    permission_mode TEXT NOT NULL DEFAULT 'propose-only',
-    default_model TEXT,
-    default_thinking TEXT,
-    default_cwd TEXT,
-    tools_json TEXT NOT NULL DEFAULT '{}',
-    chatrooms_json TEXT NOT NULL DEFAULT '[]',
-    look_around_json TEXT NOT NULL DEFAULT '{}',
-    memory_upkeep_json TEXT NOT NULL DEFAULT '{}',
-    enabled INTEGER NOT NULL DEFAULT 1,
-    revision INTEGER NOT NULL DEFAULT 1,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
-) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS idx_bots_node ON bots(node_id);
-
-CREATE TABLE IF NOT EXISTS bot_automations (
-    id TEXT PRIMARY KEY,
-    bot_id TEXT NOT NULL,
-    name TEXT NOT NULL,
-    prompt TEXT NOT NULL,
-    trigger_kind TEXT NOT NULL,
-    schedule_spec TEXT NOT NULL DEFAULT '',
-    timezone TEXT NOT NULL DEFAULT 'UTC',
-    event_filter_json TEXT NOT NULL DEFAULT '{}',
-    permission_mode TEXT,
-    cwd TEXT,
-    enabled INTEGER NOT NULL DEFAULT 1,
-    missed_run_grace_min INTEGER NOT NULL DEFAULT 60,
-    max_turns INTEGER NOT NULL DEFAULT 24,
-    last_run_at INTEGER,
-    last_status TEXT,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
-) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS idx_bot_automations_bot ON bot_automations(bot_id, created_at);
-
-CREATE TABLE IF NOT EXISTS bot_webhooks (
-    id TEXT PRIMARY KEY,
-    bot_id TEXT NOT NULL,
-    automation_id TEXT,
-    name TEXT NOT NULL,
-    provider TEXT NOT NULL DEFAULT 'generic',
-    secret_enc TEXT NOT NULL,
-    secret_preview TEXT NOT NULL DEFAULT '',
-    event_filter_json TEXT NOT NULL DEFAULT '{}',
-    enabled INTEGER NOT NULL DEFAULT 1,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL,
-    last_delivery_at INTEGER
-) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS idx_bot_webhooks_bot ON bot_webhooks(bot_id, created_at);
-
-CREATE TABLE IF NOT EXISTS bot_webhook_deliveries (
-    id TEXT PRIMARY KEY,
-    webhook_id TEXT NOT NULL,
-    bot_id TEXT NOT NULL,
-    automation_id TEXT,
-    node_id TEXT,
-    provider TEXT NOT NULL,
-    event_name TEXT NOT NULL DEFAULT '',
-    delivery_id TEXT NOT NULL DEFAULT '',
-    headers_json TEXT NOT NULL DEFAULT '{}',
-    payload_json TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'buffered',
-    error TEXT,
-    received_at INTEGER NOT NULL,
-    expires_at INTEGER NOT NULL,
-    dispatched_at INTEGER,
-    acked_at INTEGER
-) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS idx_bot_webhook_deliveries_hook ON bot_webhook_deliveries(webhook_id, received_at DESC);
-CREATE INDEX IF NOT EXISTS idx_bot_webhook_deliveries_bot ON bot_webhook_deliveries(bot_id, status);
-CREATE INDEX IF NOT EXISTS idx_bot_webhook_deliveries_node ON bot_webhook_deliveries(node_id, status, received_at ASC);
-
-CREATE TABLE IF NOT EXISTS bot_runs (
-    id TEXT PRIMARY KEY,
-    bot_id TEXT NOT NULL,
-    automation_id TEXT,
-    node_id TEXT,
-    trigger_kind TEXT NOT NULL,
-    trigger_ref TEXT,
-    permission_mode TEXT NOT NULL DEFAULT 'propose-only',
-    status TEXT NOT NULL DEFAULT 'queued',
-    session_id TEXT,
-    worker_branch TEXT,
-    summary TEXT,
-    error TEXT,
-    started_at INTEGER NOT NULL,
-    finished_at INTEGER
-) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS idx_bot_runs_bot ON bot_runs(bot_id, started_at DESC);
-
-CREATE TABLE IF NOT EXISTS bot_needs (
-    id TEXT PRIMARY KEY,
-    bot_id TEXT NOT NULL,
-    run_id TEXT,
-    node_id TEXT,
-    kind TEXT NOT NULL,
-    title TEXT NOT NULL,
-    body TEXT NOT NULL DEFAULT '',
-    metadata_json TEXT NOT NULL DEFAULT '{}',
-    status TEXT NOT NULL DEFAULT 'open',
-    resolution TEXT,
-    created_at INTEGER NOT NULL,
-    resolved_at INTEGER
-) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS idx_bot_needs_bot ON bot_needs(bot_id, status, created_at DESC);
-
-CREATE TABLE IF NOT EXISTS cloud_conversations (
-    id                 TEXT PRIMARY KEY,
-    lifecycle_state    TEXT NOT NULL DEFAULT 'initializing'
-                       CHECK (lifecycle_state IN ('initializing', 'active', 'sealed', 'deleting')),
-    init_deadline_ms   INTEGER,
-    init_nonce         TEXT NOT NULL,
-    config_revision    INTEGER NOT NULL DEFAULT 1,
-    meta_seq           INTEGER NOT NULL DEFAULT 0,
-    archive_epoch      INTEGER NOT NULL DEFAULT 1,
-    repair_state       TEXT NOT NULL DEFAULT 'none'
-                       CHECK (repair_state IN ('none', 'pending')),
-    repair_deadline_ms INTEGER,
-    sealed_entry_id    INTEGER,
-    sealed_entry_count INTEGER,
-    sealed_inbox_count INTEGER,
-    sealed_sha256      TEXT,
-    data_access_mode   TEXT NOT NULL DEFAULT 'unrestricted'
-                       CHECK (data_access_mode IN ('unrestricted', 'private_memory', 'external_tools')),
-    name               TEXT,
-    name_source        TEXT NOT NULL DEFAULT 'auto' CHECK (name_source IN ('auto', 'owner')),
-    provider           TEXT,
-    model              TEXT,
-    thinking           TEXT CHECK (thinking IS NULL OR thinking IN ('off','minimal','low','medium','high','xhigh','max')),
-    service_tier       TEXT CHECK (service_tier IS NULL OR service_tier IN ('standard','fast','flex')),
-    language           TEXT,
-    tools_json         TEXT NOT NULL DEFAULT '{"memory":true,"web":false,"mcp":false,"browser":false}',
-    session_id         TEXT NOT NULL UNIQUE,
-    pinned             INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
-    archived           INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
-    status             TEXT NOT NULL DEFAULT 'idle'
-                       CHECK (status IN ('idle','running','queued','paused','interrupted','error')),
-    last_error         TEXT,
-    archive_state      TEXT NOT NULL DEFAULT 'ok'
-                       CHECK (archive_state IN ('ok','pending','paused','desynced')),
-    created_at         INTEGER NOT NULL,
-    updated_at         INTEGER NOT NULL,
-    last_turn_at       INTEGER,
-    CHECK ((lifecycle_state = 'initializing') = (init_deadline_ms IS NOT NULL)),
-    CHECK ((repair_state = 'pending') = (repair_deadline_ms IS NOT NULL)),
-    CHECK (lifecycle_state = 'active' OR repair_state = 'none'),
-    CHECK ((lifecycle_state = 'sealed') = (sealed_entry_id IS NOT NULL)),
-    CHECK ((lifecycle_state = 'sealed') = (sealed_entry_count IS NOT NULL)),
-    CHECK ((lifecycle_state = 'sealed') = (sealed_inbox_count IS NOT NULL)),
-    CHECK ((lifecycle_state = 'sealed') = (sealed_sha256 IS NOT NULL))
-) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS idx_cloud_conversations_list
-    ON cloud_conversations(lifecycle_state, archived, pinned DESC, updated_at DESC, id DESC);
-CREATE INDEX IF NOT EXISTS idx_cloud_conversations_init_deadline
-    ON cloud_conversations(init_deadline_ms ASC) WHERE lifecycle_state = 'initializing';
-CREATE INDEX IF NOT EXISTS idx_cloud_conversations_repair_deadline
-    ON cloud_conversations(repair_deadline_ms ASC) WHERE lifecycle_state = 'active' AND repair_state = 'pending';
 
 CREATE TABLE IF NOT EXISTS deleted_cloud_conversations (
     conversation_id TEXT PRIMARY KEY,
@@ -1036,9 +861,347 @@ CREATE INDEX IF NOT EXISTS idx_relay_mailbox_session_seq ON relay_mailbox(sessio
 CREATE INDEX IF NOT EXISTS idx_relay_mailbox_sent_at ON relay_mailbox(sent_at);
 CREATE INDEX IF NOT EXISTS idx_relay_mailbox_room ON relay_mailbox(room);
 CREATE INDEX IF NOT EXISTS idx_relay_room_messages_id ON relay_room_messages(id);
-CREATE INDEX IF NOT EXISTS idx_bot_webhook_deliveries_expires ON bot_webhook_deliveries(expires_at) WHERE status IN ('buffered', 'dispatched');
 CREATE INDEX IF NOT EXISTS idx_segments_object ON segments(object);
 CREATE INDEX IF NOT EXISTS idx_segments_sidecar ON segments(sidecar);
 CREATE INDEX IF NOT EXISTS idx_tail_chunks_staged_object ON tail_chunks(staged_object) WHERE staged_object IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_retired_objects_prefix_key ON retired_objects(is_prefix, key_or_prefix);
+"#;
+
+/// Migration 1 (`migration:bots_v2_cutover`): drops legacy v1 Bot tables BEFORE creating v2 tables
+/// so v1 `bots(node_id)` never collides.
+pub const BOTS_V1_DROP_SQL: &str = r#"
+DROP TABLE IF EXISTS bot_needs;
+DROP TABLE IF EXISTS bot_runs;
+DROP TABLE IF EXISTS bot_webhook_deliveries;
+DROP TABLE IF EXISTS bot_webhooks;
+DROP TABLE IF EXISTS bot_automations;
+DROP TABLE IF EXISTS bots;
+"#;
+
+/// Migration 1 (`migration:bots_v2_cutover`): clean `0.11.0` `PikaDO` Bot & control-plane tables.
+pub const BOTS_V2_SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS bots (
+    bot_id TEXT PRIMARY KEY,
+    slug TEXT NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    avatar TEXT NOT NULL DEFAULT '',
+    soul_md TEXT NOT NULL DEFAULT '',
+    preset TEXT NOT NULL DEFAULT 'proposer' CHECK (preset IN ('reader', 'proposer', 'operator')),
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    paused INTEGER NOT NULL DEFAULT 0 CHECK (paused IN (0, 1)),
+    bot_epoch INTEGER NOT NULL DEFAULT 1,
+    default_model TEXT,
+    default_thinking TEXT,
+    budget_cap_usd_micros INTEGER,
+    budget_cap_tokens INTEGER,
+    budget_period TEXT NOT NULL DEFAULT 'monthly' CHECK (budget_period IN ('daily', 'monthly')),
+    block_unpriced_models INTEGER NOT NULL DEFAULT 0 CHECK (block_unpriced_models IN (0, 1)),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS bot_slugs (
+    slug TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('active', 'tombstone')),
+    slug_rev INTEGER NOT NULL DEFAULT 1,
+    updated_at INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_bot_slugs_bot_status ON bot_slugs(bot_id, status);
+
+CREATE TABLE IF NOT EXISTS bot_projects (
+    bot_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (bot_id, project_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_bot_projects_project ON bot_projects(project_id);
+
+CREATE TABLE IF NOT EXISTS bot_automations (
+    id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    trigger_kind TEXT NOT NULL CHECK (trigger_kind IN ('cron', 'interval', 'once', 'look_around')),
+    schedule_spec TEXT NOT NULL DEFAULT '',
+    timezone TEXT NOT NULL DEFAULT 'UTC',
+    project_id TEXT,
+    conversation_mode TEXT NOT NULL DEFAULT 'persistent' CHECK (conversation_mode IN ('persistent', 'fresh')),
+    overlap_policy TEXT NOT NULL DEFAULT 'skip' CHECK (overlap_policy IN ('skip', 'queue_one')),
+    max_turns INTEGER NOT NULL DEFAULT 24 CHECK (max_turns BETWEEN 1 AND 500),
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    revoked INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0, 1)),
+    missed_run_grace_min INTEGER NOT NULL DEFAULT 60,
+    schedule_rev INTEGER NOT NULL DEFAULT 1,
+    next_run_at INTEGER,
+    last_conv_id TEXT,
+    last_status TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_bot_automations_due ON bot_automations(bot_id, enabled, next_run_at);
+CREATE INDEX IF NOT EXISTS idx_bot_automations_next_run
+    ON bot_automations(next_run_at) WHERE enabled = 1 AND revoked = 0 AND next_run_at IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS bot_schedule_claims (
+    automation_id TEXT NOT NULL,
+    schedule_rev INTEGER NOT NULL,
+    utc_slot_ms INTEGER NOT NULL,
+    bot_id TEXT NOT NULL,
+    conv_id TEXT NOT NULL,
+    occurrence_id TEXT NOT NULL,
+    admission_id TEXT NOT NULL,
+    frozen_envelope_json TEXT NOT NULL,
+    content_digest TEXT NOT NULL,
+    bot_epoch INTEGER NOT NULL,
+    retry_until_ms INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('claimed', 'dispatched', 'settled', 'cancelled', 'once_completed')),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (automation_id, schedule_rev, utc_slot_ms)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_bot_schedule_claims_bot_status ON bot_schedule_claims(bot_id, status);
+CREATE INDEX IF NOT EXISTS idx_bot_schedule_claims_dispatched
+    ON bot_schedule_claims(status, updated_at ASC) WHERE status = 'dispatched';
+
+CREATE TABLE IF NOT EXISTS bot_webhooks (
+    id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL,
+    automation_id TEXT,
+    name TEXT NOT NULL,
+    provider TEXT NOT NULL DEFAULT 'generic',
+    secret_enc TEXT NOT NULL,
+    secret_preview TEXT NOT NULL DEFAULT '',
+    event_filter_json TEXT NOT NULL DEFAULT '{}',
+    project_id TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    last_delivery_at INTEGER
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_bot_webhooks_bot ON bot_webhooks(bot_id, created_at);
+
+CREATE TABLE IF NOT EXISTS bot_webhook_outbox (
+    receipt_id TEXT PRIMARY KEY,
+    webhook_id TEXT NOT NULL,
+    bot_id TEXT NOT NULL,
+    dedup_key TEXT NOT NULL,
+    conv_id TEXT NOT NULL,
+    frozen_admission_id TEXT NOT NULL,
+    serialized_envelope TEXT NOT NULL,
+    content_digest TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending', 'dispatched', 'settled', 'filtered', 'expired', 'dead_letter')),
+    expires_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE (webhook_id, dedup_key)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_bot_webhook_outbox_pending
+    ON bot_webhook_outbox(status, expires_at) WHERE status IN ('pending', 'dispatched');
+CREATE INDEX IF NOT EXISTS idx_bot_webhook_outbox_bot ON bot_webhook_outbox(bot_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS bot_budget_ledger (
+    bot_id TEXT NOT NULL,
+    period_key TEXT NOT NULL,
+    usd_micros INTEGER NOT NULL DEFAULT 0,
+    tokens INTEGER NOT NULL DEFAULT 0,
+    unpriced_turns INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (bot_id, period_key)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS bot_usage_sources (
+    source_key TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL,
+    period_key TEXT NOT NULL,
+    usd_micros INTEGER NOT NULL DEFAULT 0,
+    tokens INTEGER NOT NULL DEFAULT 0,
+    pricing_status TEXT NOT NULL CHECK (pricing_status IN ('priced', 'unpriced')),
+    price_source_version TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_bot_usage_sources_bot_period ON bot_usage_sources(bot_id, period_key);
+
+CREATE TABLE IF NOT EXISTS cloud_abort_outbox (
+    conv_id TEXT NOT NULL,
+    bot_id TEXT NOT NULL,
+    abort_epoch INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'acked')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_retry_at INTEGER NOT NULL,
+    acked_at INTEGER,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (conv_id, abort_epoch)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_cloud_abort_outbox_bot_retry
+    ON cloud_abort_outbox(bot_id, status, next_retry_at);
+CREATE INDEX IF NOT EXISTS idx_cloud_abort_outbox_pending_retry
+    ON cloud_abort_outbox(next_retry_at) WHERE status = 'pending';
+
+CREATE TABLE IF NOT EXISTS bot_node_epoch_acks (
+    node_id TEXT NOT NULL,
+    bot_id TEXT NOT NULL,
+    acked_epoch INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (node_id, bot_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_bot_node_epoch_acks_bot ON bot_node_epoch_acks(bot_id, acked_epoch);
+
+CREATE TABLE IF NOT EXISTS waits (
+    wait_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('timer', 'node_online')),
+    conversation_id TEXT NOT NULL,
+    bot_id TEXT,
+    target_node_id TEXT,
+    producer TEXT NOT NULL DEFAULT 'pika_control' CHECK (producer = 'pika_control'),
+    occurrence_id TEXT NOT NULL UNIQUE,
+    state TEXT NOT NULL CHECK (state IN (
+        'active', 'waking_event', 'waking_deadline',
+        'settled_event', 'settled_deadline', 'cancelled', 'dead_letter'
+    )),
+    winner TEXT CHECK (winner IS NULL OR winner IN ('wait_event', 'wait_deadline', 'cancelled')),
+    outbox_body TEXT,
+    deadline_ms INTEGER NOT NULL,
+    quota_held INTEGER NOT NULL DEFAULT 1 CHECK (quota_held IN (0, 1)),
+    trigger_kind TEXT,
+    target_doc_id TEXT,
+    target_room TEXT,
+    bot_epoch INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_waits_state_deadline ON waits(state, deadline_ms);
+CREATE INDEX IF NOT EXISTS idx_waits_kind_node_state ON waits(kind, target_node_id, state);
+CREATE INDEX IF NOT EXISTS idx_waits_conv_state ON waits(conversation_id, state);
+CREATE INDEX IF NOT EXISTS idx_waits_bot_state ON waits(bot_id, state) WHERE bot_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS revoked_node_tokens (
+    token_hash TEXT PRIMARY KEY,
+    node_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    revoked_at INTEGER NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS attention_items (
+    item_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    conv_id TEXT,
+    bot_id TEXT,
+    state TEXT NOT NULL,
+    tool_name TEXT,
+    frozen_policy_target_json TEXT,
+    target_summary TEXT,
+    expires_at INTEGER,
+    proj_rev INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_attention_items_state_updated ON attention_items(state, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_attention_items_bot_state
+    ON attention_items(bot_id, state) WHERE bot_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_attention_items_conv
+    ON attention_items(conv_id) WHERE conv_id IS NOT NULL;
+"#;
+
+/// Migration 2 (`migration:projects_mn_backfill`): logical `projects` + M:N `project_repos`.
+pub const PROJECTS_MN_SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS projects (
+    id TEXT PRIMARY KEY,
+    name TEXT,
+    collapsed INTEGER NOT NULL DEFAULT 0 CHECK (collapsed IN (0, 1)),
+    published INTEGER NOT NULL DEFAULT 0 CHECK (published IN (0, 1)),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_projects_published ON projects(id) WHERE published = 1;
+
+CREATE TABLE IF NOT EXISTS project_repos (
+    project_id TEXT NOT NULL,
+    repo_key TEXT NOT NULL,
+    is_legacy_default INTEGER NOT NULL DEFAULT 0 CHECK (is_legacy_default IN (0, 1)),
+    rebound_to TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (project_id, repo_key)
+) WITHOUT ROWID;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_project_repos_legacy_default
+    ON project_repos(repo_key) WHERE is_legacy_default = 1;
+CREATE INDEX IF NOT EXISTS idx_project_repos_repo_key ON project_repos(repo_key);
+CREATE INDEX IF NOT EXISTS idx_project_repos_rebound
+    ON project_repos(rebound_to) WHERE rebound_to IS NOT NULL;
+"#;
+
+/// Migration 3 (`migration:cloud_conv_released_state`): `cloud_conversations` with `'released'`
+/// lifecycle state and Bot/Project metadata columns.
+pub const CLOUD_CONVERSATIONS_V2_SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS cloud_conversations (
+    id                    TEXT PRIMARY KEY,
+    lifecycle_state       TEXT NOT NULL DEFAULT 'initializing'
+                          CHECK (lifecycle_state IN ('initializing', 'active', 'sealed', 'released', 'deleting')),
+    init_deadline_ms      INTEGER,
+    init_nonce            TEXT NOT NULL,
+    config_revision       INTEGER NOT NULL DEFAULT 1,
+    meta_seq              INTEGER NOT NULL DEFAULT 0,
+    archive_epoch         INTEGER NOT NULL DEFAULT 1,
+    repair_state          TEXT NOT NULL DEFAULT 'none'
+                          CHECK (repair_state IN ('none', 'pending')),
+    repair_deadline_ms    INTEGER,
+    sealed_entry_id       INTEGER,
+    sealed_entry_count    INTEGER,
+    sealed_inbox_count    INTEGER,
+    sealed_sha256         TEXT,
+    data_access_mode      TEXT NOT NULL DEFAULT 'unrestricted'
+                          CHECK (data_access_mode IN ('unrestricted', 'private_memory', 'external_tools')),
+    name                  TEXT,
+    name_source           TEXT NOT NULL DEFAULT 'auto' CHECK (name_source IN ('auto', 'owner')),
+    provider              TEXT,
+    model                 TEXT,
+    thinking              TEXT CHECK (thinking IS NULL OR thinking IN ('off','minimal','low','medium','high','xhigh','max')),
+    service_tier          TEXT CHECK (service_tier IS NULL OR service_tier IN ('standard','fast','flex')),
+    language              TEXT,
+    tools_json            TEXT NOT NULL DEFAULT '{"memory":true,"web":false,"mcp":false,"browser":false}',
+    session_id            TEXT NOT NULL UNIQUE,
+    pinned                INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
+    archived              INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
+    status                TEXT NOT NULL DEFAULT 'idle'
+                          CHECK (status IN ('idle','running','queued','paused','interrupted','error')),
+    last_error            TEXT,
+    archive_state         TEXT NOT NULL DEFAULT 'ok'
+                          CHECK (archive_state IN ('ok','pending','paused','desynced')),
+    created_at            INTEGER NOT NULL,
+    updated_at            INTEGER NOT NULL,
+    last_turn_at          INTEGER,
+    project_id            TEXT,
+    owner_kind            TEXT NOT NULL DEFAULT 'human'
+                          CHECK (owner_kind IN ('human', 'bot_persistent', 'bot_automated')),
+    bot_id                TEXT,
+    trust_class           TEXT NOT NULL DEFAULT 'owner_trusted'
+                          CHECK (trust_class IN ('owner_trusted', 'untrusted_external')),
+    logical_key           TEXT,
+    release_after_ms      INTEGER,
+    archive_expires_at_ms INTEGER,
+    CHECK ((lifecycle_state = 'initializing') = (init_deadline_ms IS NOT NULL)),
+    CHECK ((repair_state = 'pending') = (repair_deadline_ms IS NOT NULL)),
+    CHECK (lifecycle_state = 'active' OR repair_state = 'none'),
+    CHECK ((lifecycle_state = 'sealed') = (sealed_entry_id IS NOT NULL)),
+    CHECK ((lifecycle_state = 'sealed') = (sealed_entry_count IS NOT NULL)),
+    CHECK ((lifecycle_state = 'sealed') = (sealed_inbox_count IS NOT NULL)),
+    CHECK ((lifecycle_state = 'sealed') = (sealed_sha256 IS NOT NULL)),
+    CHECK ((lifecycle_state = 'released') = (archive_expires_at_ms IS NOT NULL))
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_cloud_conversations_list
+    ON cloud_conversations(lifecycle_state, archived, pinned DESC, updated_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_cloud_conversations_init_deadline
+    ON cloud_conversations(init_deadline_ms ASC) WHERE lifecycle_state = 'initializing';
+CREATE INDEX IF NOT EXISTS idx_cloud_conversations_repair_deadline
+    ON cloud_conversations(repair_deadline_ms ASC) WHERE lifecycle_state = 'active' AND repair_state = 'pending';
+CREATE INDEX IF NOT EXISTS idx_cloud_conversations_bot_active
+    ON cloud_conversations(bot_id, lifecycle_state) WHERE bot_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_cloud_conversations_logical_key
+    ON cloud_conversations(bot_id, logical_key)
+    WHERE logical_key IS NOT NULL AND lifecycle_state IN ('initializing', 'active');
+CREATE INDEX IF NOT EXISTS idx_cloud_conversations_released_expiry
+    ON cloud_conversations(archive_expires_at_ms ASC) WHERE lifecycle_state = 'released';
 "#;

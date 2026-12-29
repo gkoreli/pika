@@ -79,6 +79,7 @@ fn make_create_params(id: &str, sid: &str, deadline: i64) -> CreateCloudConversa
         tools_json: CLOUD_DEFAULT_TOOLS_JSON.to_owned(),
         idempotency_key: None,
         req_hash: None,
+        ..Default::default()
     }
 }
 
@@ -106,7 +107,7 @@ fn user_msg(id: &str, text: &str) -> String {
 #[test]
 fn ddl_manifest_and_lifecycle_check_constraints() {
     let meta = RusqliteMeta::in_memory_initialized().unwrap();
-    assert_eq!(NON_DERIVED_TABLES.len(), 45);
+    assert_eq!(NON_DERIVED_TABLES.len(), 54);
     let non_derived: BTreeSet<&str> = NON_DERIVED_TABLES.iter().copied().collect();
     let derived: BTreeSet<&str> = REINDEX_CLEAR_TABLES.iter().copied().collect();
     assert!(non_derived.is_disjoint(&derived));

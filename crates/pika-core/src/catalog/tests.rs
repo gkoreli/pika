@@ -32,7 +32,7 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         .unwrap();
 
     let expected = [
-        // 45 non-derived state tables
+        // 54 non-derived state tables
         "settings",
         "auth_sessions",
         "pkce_codes",
@@ -57,6 +57,7 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "relay_boards",
         "relay_handles",
         "projects",
+        "project_repos",
         "visitor_views",
         "owner_tokens",
         "node_channels",
@@ -67,11 +68,19 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "node_agents",
         "agent_reads",
         "bots",
+        "bot_slugs",
+        "bot_projects",
         "bot_automations",
+        "bot_schedule_claims",
         "bot_webhooks",
-        "bot_webhook_deliveries",
-        "bot_runs",
-        "bot_needs",
+        "bot_webhook_outbox",
+        "bot_budget_ledger",
+        "bot_usage_sources",
+        "cloud_abort_outbox",
+        "bot_node_epoch_acks",
+        "waits",
+        "revoked_node_tokens",
+        "attention_items",
         "cloud_conversations",
         "deleted_cloud_conversations",
         "withdrawn_cloud_sessions",
@@ -107,8 +116,8 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "object_intents",
         "retired_objects",
     ];
-    assert_eq!(expected.len(), 72);
-    assert_eq!(NON_DERIVED_TABLES.len(), 45);
+    assert_eq!(expected.len(), 81);
+    assert_eq!(NON_DERIVED_TABLES.len(), 54);
     for name in expected {
         assert!(tables.contains(name), "missing table {name}");
     }
@@ -128,10 +137,13 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "session_hidden",
         "session_dream",
         "documents",
+        "bot_webhook_deliveries",
+        "bot_runs",
+        "bot_needs",
     ] {
         assert!(!tables.contains(removed), "legacy table {removed} must be removed");
     }
-    assert_eq!(tables.len(), 72);
+    assert_eq!(tables.len(), 81);
     // Non-derived and reindex-clear manifests must be strictly disjoint.
     let non_derived_set: BTreeSet<&str> = NON_DERIVED_TABLES.iter().copied().collect();
     for derived in REINDEX_CLEAR_TABLES {
@@ -145,16 +157,25 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "node_agents",
         "agent_reads",
         "projects",
+        "project_repos",
         "pkce_codes",
         "rate_limits",
         "relay_presence",
         "relay_handles",
         "bots",
+        "bot_slugs",
+        "bot_projects",
         "bot_automations",
+        "bot_schedule_claims",
         "bot_webhooks",
-        "bot_webhook_deliveries",
-        "bot_runs",
-        "bot_needs",
+        "bot_webhook_outbox",
+        "bot_budget_ledger",
+        "bot_usage_sources",
+        "cloud_abort_outbox",
+        "bot_node_epoch_acks",
+        "waits",
+        "revoked_node_tokens",
+        "attention_items",
         "cloud_conversations",
         "deleted_cloud_conversations",
         "withdrawn_cloud_sessions",
@@ -190,7 +211,9 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "idx_pkce_codes_expires",
         "idx_rate_limits_window",
         "idx_projects_published",
-        "idx_projects_rebound",
+        "idx_project_repos_legacy_default",
+        "idx_project_repos_repo_key",
+        "idx_project_repos_rebound",
         "idx_node_agents_workspace",
         "idx_node_agents_project_active",
         "idx_relay_rooms_workspace",
@@ -206,14 +229,26 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "session_links_arena",
         "session_links_arena_flag",
         "idx_session_arena_matches_order",
-        "idx_bots_node",
-        "idx_bot_automations_bot",
+        "idx_bot_slugs_bot_status",
+        "idx_bot_projects_project",
+        "idx_bot_automations_due",
+        "idx_bot_automations_next_run",
+        "idx_bot_schedule_claims_bot_status",
+        "idx_bot_schedule_claims_dispatched",
         "idx_bot_webhooks_bot",
-        "idx_bot_webhook_deliveries_hook",
-        "idx_bot_webhook_deliveries_bot",
-        "idx_bot_webhook_deliveries_node",
-        "idx_bot_runs_bot",
-        "idx_bot_needs_bot",
+        "idx_bot_webhook_outbox_pending",
+        "idx_bot_webhook_outbox_bot",
+        "idx_bot_usage_sources_bot_period",
+        "idx_cloud_abort_outbox_bot_retry",
+        "idx_cloud_abort_outbox_pending_retry",
+        "idx_bot_node_epoch_acks_bot",
+        "idx_waits_state_deadline",
+        "idx_waits_kind_node_state",
+        "idx_waits_conv_state",
+        "idx_waits_bot_state",
+        "idx_attention_items_state_updated",
+        "idx_attention_items_bot_state",
+        "idx_attention_items_conv",
         "idx_session_models_sid",
         "idx_session_day_sid",
         "idx_session_activity_day_sid",
@@ -224,7 +259,6 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "idx_relay_mailbox_sent_at",
         "idx_relay_mailbox_room",
         "idx_relay_room_messages_id",
-        "idx_bot_webhook_deliveries_expires",
         "idx_segments_object",
         "idx_segments_sidecar",
         "idx_tail_chunks_staged_object",
@@ -232,6 +266,9 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "idx_cloud_conversations_list",
         "idx_cloud_conversations_init_deadline",
         "idx_cloud_conversations_repair_deadline",
+        "idx_cloud_conversations_bot_active",
+        "idx_cloud_conversations_logical_key",
+        "idx_cloud_conversations_released_expiry",
         "idx_pending_cloud_purges_due",
         "idx_cloud_idempotency_expires",
         "idx_cloud_memory_saves_rate",
@@ -680,48 +717,55 @@ fn search_index_catalog_helpers_and_90_bind_chunking() {
 }
 
 #[test]
-fn bots_catalog_crud_reroute_expiry_and_cascade_delete() {
+fn bots_v2_catalog_crud_slugs_projects_webhooks_and_cascade_delete() {
     let meta = RusqliteMeta::in_memory().unwrap();
     meta.tx(|tx| init_schema(tx)).unwrap();
 
     meta.tx(|tx| {
-        assert_eq!(get_bot_sync_rev(tx)?, 0);
-        assert_eq!(bump_bot_sync_rev(tx)?, 1);
-
         let t0: i64 = 1_765_152_000_000;
-        let bot = BotRow {
-            id: "bot_1".into(),
+        let bot = BotV2Row {
+            bot_id: "bot_1".into(),
             slug: "gardener".into(),
             name: "Gardener".into(),
             description: "Keeps repo tidy".into(),
             avatar: String::new(),
-            host_node_id: Some("node-a".into()),
-            host_generation: 1,
-            previous_host_node_id: None,
-            host_moved_at: None,
             soul_md: "# Soul".into(),
-            memory_md: "v1".into(),
-            prev_memory_md: None,
-            permission_mode: "propose-only".into(),
+            preset: "proposer".into(),
+            enabled: true,
+            paused: false,
+            bot_epoch: 1,
             default_model: Some("claude-sonnet".into()),
             default_thinking: None,
-            default_cwd: None,
-            tools_json: "{}".into(),
-            chatrooms_json: "[]".into(),
-            look_around_json: "{}".into(),
-            memory_upkeep_json: "{}".into(),
-            enabled: true,
-            revision: 1,
+            budget_cap_usd_micros: Some(5_000_000),
+            budget_cap_tokens: Some(1_000_000),
+            budget_period: "monthly".into(),
+            block_unpriced_models: false,
             created_at: t0,
             updated_at: t0,
         };
         insert_bot(tx, &bot)?;
         assert_eq!(get_bot_by_id(tx, "bot_1")?, Some(bot.clone()));
-        assert_eq!(get_bot_by_slug(tx, "gardener")?, Some(bot));
-        assert!(node_has_bots_or_pending_deliveries(tx, "node-a")?);
-        assert!(!node_has_bots_or_pending_deliveries(tx, "node-b")?);
+        assert_eq!(get_bot_by_slug(tx, "gardener")?, Some(bot.clone()));
 
-        let auto = BotAutomationRow {
+        // Rename slug: old slug becomes tombstone alongside active slug (NO UNIQUE(bot_id)!)
+        let renamed = rename_bot_slug_tx(tx, "bot_1", "caretaker", t0 + 100)?;
+        assert_eq!(renamed.slug, "caretaker");
+        assert_eq!(renamed.status, "active");
+        assert_eq!(get_bot_by_slug(tx, "gardener")?, None);
+        assert_eq!(get_bot_slug(tx, "gardener")?.unwrap().status, "tombstone");
+        assert_eq!(get_bot_by_slug(tx, "caretaker")?.unwrap().bot_id, "bot_1");
+        assert_eq!(list_bot_slugs(tx, "bot_1")?.len(), 2);
+
+        // M:N bot_projects
+        grant_bot_project(tx, "bot_1", "proj_a", t0)?;
+        grant_bot_project(tx, "bot_1", "proj_b", t0)?;
+        assert!(bot_has_project(tx, "bot_1", "proj_a")?);
+        assert_eq!(list_bot_projects(tx, "bot_1")?, vec!["proj_a", "proj_b"]);
+        assert_eq!(list_project_bots(tx, "proj_a")?, vec!["bot_1"]);
+        assert!(revoke_bot_project(tx, "bot_1", "proj_b")?);
+        assert_eq!(list_bot_projects(tx, "bot_1")?, vec!["proj_a"]);
+
+        let auto = BotAutomationV2Row {
             id: "auto_1".into(),
             bot_id: "bot_1".into(),
             name: "Daily".into(),
@@ -729,21 +773,24 @@ fn bots_catalog_crud_reroute_expiry_and_cascade_delete() {
             trigger_kind: "cron".into(),
             schedule_spec: "0 9 * * *".into(),
             timezone: "UTC".into(),
-            event_filter_json: "{}".into(),
-            permission_mode: None,
-            cwd: None,
-            enabled: true,
-            missed_run_grace_min: 60,
+            project_id: Some("proj_a".into()),
+            conversation_mode: "persistent".into(),
+            overlap_policy: "skip".into(),
             max_turns: 24,
-            last_run_at: None,
+            enabled: true,
+            revoked: false,
+            missed_run_grace_min: 60,
+            schedule_rev: 1,
+            next_run_at: Some(t0 + 60_000),
+            last_conv_id: None,
             last_status: None,
             created_at: t0,
             updated_at: t0,
         };
         insert_bot_automation(tx, &auto)?;
-        assert_eq!(list_bot_automations_for_node(tx, "node-a", 10)?, vec![auto]);
+        assert_eq!(list_bot_automations(tx, "bot_1", 10)?, vec![auto]);
 
-        let hook = BotWebhookRow {
+        let hook = BotWebhookV2Row {
             id: "whk_1".into(),
             bot_id: "bot_1".into(),
             automation_id: Some("auto_1".into()),
@@ -752,6 +799,7 @@ fn bots_catalog_crud_reroute_expiry_and_cascade_delete() {
             secret_enc: r#"{"v":1,"alg":"aes-256-gcm","nonce":"aa","ct":"bb"}"#.into(),
             secret_preview: "••••1234".into(),
             event_filter_json: "{}".into(),
+            project_id: Some("proj_a".into()),
             enabled: true,
             created_at: t0,
             updated_at: t0,
@@ -759,84 +807,39 @@ fn bots_catalog_crud_reroute_expiry_and_cascade_delete() {
         };
         insert_bot_webhook(tx, &hook)?;
 
-        let deliv = BotWebhookDeliveryRow {
-            id: "whd_1".into(),
+        let outbox = BotWebhookOutboxRow {
+            receipt_id: "rcpt_1".into(),
             webhook_id: "whk_1".into(),
             bot_id: "bot_1".into(),
-            automation_id: Some("auto_1".into()),
-            target_node_id: Some("node-a".into()),
-            provider: "github".into(),
-            event_name: "pull_request".into(),
-            delivery_id: "d-1".into(),
-            headers_json: "{}".into(),
-            payload_json: "{}".into(),
-            status: "buffered".into(),
-            error: None,
-            received_at: t0,
-            expires_at: t0 + 7 * 86_400_000,
-            dispatched_at: None,
-            acked_at: None,
+            dedup_key: "p:abc123".into(),
+            conv_id: "cc_wh_1".into(),
+            frozen_admission_id: "adm_1".into(),
+            serialized_envelope: r#"{"event":"push"}"#.into(),
+            content_digest: "deadbeef".into(),
+            status: "pending".into(),
+            expires_at: t0 + 3_600_000,
+            created_at: t0,
+            updated_at: t0,
         };
-        insert_bot_webhook_delivery(tx, &deliv)?;
-        assert_eq!(reroute_buffered_deliveries_for_bot(tx, "bot_1", Some("node-b"))?, 1);
-        assert_eq!(
-            list_pending_bot_deliveries_for_node(tx, "node-b", t0 + 86_400_000, 10)?.len(),
-            1
-        );
-        assert_eq!(expire_bot_webhook_deliveries(tx, t0 + 8 * 86_400_000)?, 1);
-        assert!(
-            list_pending_bot_deliveries_for_node(tx, "node-b", t0 + 8 * 86_400_000, 10)?
-                .is_empty()
-        );
+        let (row1, ins1) = insert_bot_webhook_outbox_idempotent(tx, &outbox)?;
+        assert!(ins1);
+        assert_eq!(row1, outbox);
+        // Duplicate (webhook_id, dedup_key) returns existing row without inserting a second row
+        let mut dup = outbox.clone();
+        dup.receipt_id = "rcpt_2".into();
+        let (row2, ins2) = insert_bot_webhook_outbox_idempotent(tx, &dup)?;
+        assert!(!ins2);
+        assert_eq!(row2.receipt_id, "rcpt_1");
+        assert_eq!(list_pending_bot_webhook_outbox(tx, t0 + 1_000, 10)?.len(), 1);
+        assert_eq!(expire_bot_webhook_outbox(tx, t0 + 3_600_000)?, 1);
+        assert!(list_pending_bot_webhook_outbox(tx, t0 + 3_600_000, 10)?.is_empty());
 
-        let run = BotRunRow {
-            id: "brun_1".into(),
-            bot_id: "bot_1".into(),
-            automation_id: Some("auto_1".into()),
-            host_node_id: Some("node-a".into()),
-            trigger_kind: "cron".into(),
-            trigger_ref: None,
-            permission_mode: "propose-only".into(),
-            status: "succeeded".into(),
-            session_id: Some("s1".into()),
-            worker_branch: None,
-            summary: Some("ok".into()),
-            error: None,
-            started_at: t0 + 3_600_000,
-            finished_at: Some(t0 + 3_660_000),
-        };
-        upsert_bot_run(tx, &run)?;
-        assert_eq!(list_bot_runs(tx, "bot_1", 10)?, vec![run]);
-
-        let need = BotNeedRow {
-            id: "bneed_1".into(),
-            bot_id: "bot_1".into(),
-            run_id: Some("brun_1".into()),
-            host_node_id: Some("node-a".into()),
-            kind: "proposal".into(),
-            title: "Approve PR".into(),
-            body: "Details".into(),
-            metadata_json: "{}".into(),
-            status: "open".into(),
-            resolution: None,
-            created_at: t0 + 3_660_000,
-            resolved_at: None,
-        };
-        upsert_bot_need(tx, &need)?;
-
-        let counts = bot_counts_map(tx)?;
-        assert_eq!(
-            counts.get("bot_1"),
-            Some(&BotCounts { open_needs: 1, automations: 1, webhooks: 1 })
-        );
-
-        assert!(delete_bot_cascade(tx, "bot_1")?);
+        assert!(delete_bot_cascade(tx, "bot_1", t0 + 5_000)?);
         assert!(get_bot_by_id(tx, "bot_1")?.is_none());
+        assert!(get_bot_by_slug(tx, "caretaker")?.is_none());
+        assert!(list_bot_projects(tx, "bot_1")?.is_empty());
         assert!(list_bot_automations(tx, "bot_1", 10)?.is_empty());
         assert!(list_bot_webhooks(tx, "bot_1", 10)?.is_empty());
-        assert!(list_bot_webhook_deliveries(tx, "whk_1", 10)?.is_empty());
-        assert!(list_bot_runs(tx, "bot_1", 10)?.is_empty());
-        assert!(list_bot_needs(tx, "bot_1", None, 10)?.is_empty());
         Ok(())
     })
     .unwrap();
@@ -1164,29 +1167,17 @@ fn step2_immutable_on_conflict_columns_and_bot_join_cols_as_parity() {
     assert!(!rp_sql.contains("connected_at = excluded.connected_at"));
     assert!(!rp_sql.contains("session_id = excluded.session_id"));
 
-    let run_sql = BotRunRow::upsert_sql();
-    assert!(run_sql.contains("ON CONFLICT(id) DO UPDATE SET"));
-    assert!(!run_sql.contains("id = excluded.id"));
-    assert!(!run_sql.contains("bot_id = excluded.bot_id"));
-    assert!(!run_sql.contains("started_at = excluded.started_at"));
-
-    let need_sql = BotNeedRow::upsert_sql();
-    assert!(need_sql.contains("ON CONFLICT(id) DO UPDATE SET"));
-    assert!(!need_sql.contains("id = excluded.id"));
-    assert!(!need_sql.contains("bot_id = excluded.bot_id"));
-    assert!(!need_sql.contains("created_at = excluded.created_at"));
-
-    // Verify cols_as("a") and cols_as("n")
+    // Verify cols_as("a") and cols_as("p")
     assert_eq!(
-        BotAutomationRow::cols_as("a"),
+        BotAutomationV2Row::cols_as("a"),
         "a.id, a.bot_id, a.name, a.prompt, a.trigger_kind, a.schedule_spec, a.timezone, \
-         a.event_filter_json, a.permission_mode, a.cwd, a.enabled, a.missed_run_grace_min, \
-         a.max_turns, a.last_run_at, a.last_status, a.created_at, a.updated_at"
+         a.project_id, a.conversation_mode, a.overlap_policy, a.max_turns, a.enabled, a.revoked, \
+         a.missed_run_grace_min, a.schedule_rev, a.next_run_at, a.last_conv_id, a.last_status, \
+         a.created_at, a.updated_at"
     );
     assert_eq!(
-        BotNeedRow::cols_as("n"),
-        "n.id, n.bot_id, n.run_id, n.node_id, n.kind, n.title, n.body, \
-         n.metadata_json, n.status, n.resolution, n.created_at, n.resolved_at"
+        ProjectRow::cols_as("p"),
+        "p.id, p.name, p.collapsed, p.published, p.created_at, p.updated_at"
     );
 
     meta.tx(|tx| {
@@ -1257,152 +1248,67 @@ fn step2_immutable_on_conflict_columns_and_bot_join_cols_as_parity() {
         assert!(got_rp.busy);
         assert_eq!(got_rp.remembered_seq, 5);
 
-        // 3. Bots + BotRunRow (bot_id, started_at immutable) + BotNeedRow (id, bot_id, created_at immutable)
-        let bot = BotRow {
-            id: "bot_orig".into(),
+        // 3. Full-field join parity on `list_due_bot_automations` (cols_as("a"))
+        //    and `list_projects_for_repo` (cols_as("p"))
+        let bot = BotV2Row {
+            bot_id: "bot_orig".into(),
             slug: "orig".into(),
             name: "Orig".into(),
             description: "desc".into(),
             avatar: "av".into(),
-            host_node_id: Some("node-join".into()),
-            host_generation: 2,
-            previous_host_node_id: Some("node-prev".into()),
-            host_moved_at: Some(50),
             soul_md: "soul".into(),
-            memory_md: "mem".into(),
-            prev_memory_md: Some("prev".into()),
-            permission_mode: "full".into(),
+            preset: "operator".into(),
+            enabled: true,
+            paused: false,
+            bot_epoch: 1,
             default_model: Some("m".into()),
             default_thinking: Some("high".into()),
-            default_cwd: Some("/work".into()),
-            tools_json: "{}".into(),
-            chatrooms_json: "[]".into(),
-            look_around_json: "{}".into(),
-            memory_upkeep_json: "{}".into(),
-            enabled: true,
-            revision: 3,
+            budget_cap_usd_micros: Some(1_000_000),
+            budget_cap_tokens: Some(500_000),
+            budget_period: "daily".into(),
+            block_unpriced_models: true,
             created_at: 100,
             updated_at: 101,
         };
         insert_bot(tx, &bot)?;
-
-        let run1 = BotRunRow {
-            id: "run_imm".into(),
-            bot_id: "bot_orig".into(),
-            automation_id: Some("auto_full".into()),
-            host_node_id: Some("node-join".into()),
-            trigger_kind: "cron".into(),
-            trigger_ref: Some("ref1".into()),
-            permission_mode: "propose-only".into(),
-            status: "running".into(),
-            session_id: None,
-            worker_branch: None,
-            summary: None,
-            error: None,
-            started_at: 1_000,
-            finished_at: None,
-        };
-        upsert_bot_run(tx, &run1)?;
-        let run2 = BotRunRow {
-            bot_id: "bot_other".into(), // immutable: must stay "bot_orig"
-            host_node_id: Some("node-updated".into()),
-            status: "succeeded".into(),
-            session_id: Some("sess-1".into()),
-            worker_branch: Some("br-1".into()),
-            summary: Some("done".into()),
-            error: Some("none".into()),
-            started_at: 9_999, // immutable: must stay 1_000
-            finished_at: Some(2_000),
-            ..run1.clone()
-        };
-        upsert_bot_run(tx, &run2)?;
-        let got_run = get_bot_run_by_id(tx, "run_imm")?.unwrap();
-        assert_eq!(got_run.bot_id, "bot_orig");
-        assert_eq!(got_run.started_at, 1_000);
-        assert_eq!(got_run.host_node_id.as_deref(), Some("node-updated"));
-        assert_eq!(got_run.status, "succeeded");
-        assert_eq!(got_run.session_id.as_deref(), Some("sess-1"));
-        assert_eq!(got_run.worker_branch.as_deref(), Some("br-1"));
-        assert_eq!(got_run.summary.as_deref(), Some("done"));
-        assert_eq!(got_run.error.as_deref(), Some("none"));
-        assert_eq!(got_run.finished_at, Some(2_000));
-
-        let need1 = BotNeedRow {
-            id: "need_imm".into(),
-            bot_id: "bot_orig".into(),
-            run_id: Some("run_imm".into()),
-            host_node_id: Some("node-join".into()),
-            kind: "approval".into(),
-            title: "Original title".into(),
-            body: "Original body".into(),
-            metadata_json: r#"{"v":1}"#.into(),
-            status: "open".into(),
-            resolution: None,
-            created_at: 3_000,
-            resolved_at: None,
-        };
-        upsert_bot_need(tx, &need1)?;
-        let need2 = BotNeedRow {
-            bot_id: "bot_other".into(), // immutable: must stay "bot_orig"
-            run_id: Some("run_2".into()),
-            host_node_id: Some("node-join-2".into()),
-            kind: "question".into(),
-            title: "Updated title".into(),
-            body: "Updated body".into(),
-            metadata_json: r#"{"v":2}"#.into(),
-            status: "resolved".into(),
-            resolution: Some("approved".into()),
-            created_at: 8_888, // immutable: must stay 3_000
-            resolved_at: Some(4_000),
-            ..need1.clone()
-        };
-        upsert_bot_need(tx, &need2)?;
-        let got_need = get_bot_need_by_id(tx, "need_imm")?.unwrap();
-        assert_eq!(got_need.id, "need_imm");
-        assert_eq!(got_need.bot_id, "bot_orig");
-        assert_eq!(got_need.created_at, 3_000);
-        assert_eq!(got_need.run_id.as_deref(), Some("run_2"));
-        assert_eq!(got_need.host_node_id.as_deref(), Some("node-join-2"));
-        assert_eq!(got_need.kind, "question");
-        assert_eq!(got_need.title, "Updated title");
-        assert_eq!(got_need.body, "Updated body");
-        assert_eq!(got_need.metadata_json, r#"{"v":2}"#);
-        assert_eq!(got_need.status, "resolved");
-        assert_eq!(got_need.resolution.as_deref(), Some("approved"));
-        assert_eq!(got_need.resolved_at, Some(4_000));
-
-        // 4. Full-field parity on list_bot_automations_for_node (cols_as("a"))
-        //    and list_bot_needs_for_node (cols_as("n")) with ALL optional fields populated
-        let full_auto = BotAutomationRow {
+        let full_auto = BotAutomationV2Row {
             id: "auto_full".into(),
             bot_id: "bot_orig".into(),
             name: "Full Auto".into(),
             prompt: "Do everything".into(),
-            trigger_kind: "event".into(),
+            trigger_kind: "cron".into(),
             schedule_spec: "*/15 * * * *".into(),
             timezone: "America/Los_Angeles".into(),
-            event_filter_json: r#"{"events":["push"]}"#.into(),
-            permission_mode: Some("propose-only".into()),
-            cwd: Some("/repo/app".into()),
-            enabled: false,
-            missed_run_grace_min: 120,
+            project_id: Some("proj_1".into()),
+            conversation_mode: "fresh".into(),
+            overlap_policy: "queue_one".into(),
             max_turns: 42,
-            last_run_at: Some(5_000),
-            last_status: Some("failed".into()),
+            enabled: true,
+            revoked: false,
+            missed_run_grace_min: 120,
+            schedule_rev: 2,
+            next_run_at: Some(5_000),
+            last_conv_id: Some("cc_prev".into()),
+            last_status: Some("settled".into()),
             created_at: 2_000,
             updated_at: 5_001,
         };
         insert_bot_automation(tx, &full_auto)?;
-        assert_eq!(
-            list_bot_automations_for_node(tx, "node-join", 10)?,
-            vec![full_auto]
-        );
+        assert_eq!(list_due_bot_automations(tx, 6_000, 10)?, vec![full_auto]);
 
-        // `bot_orig` is hosted on "node-join", so list_bot_needs_for_node("node-join")
-        // returns `got_need` with every field decoded via `BotNeedRow::cols_as("n")`.
+        let proj = ProjectRow {
+            id: "proj_1".into(),
+            name: Some("Pika Core".into()),
+            collapsed: true,
+            published: true,
+            created_at: 100,
+            updated_at: 200,
+        };
+        create_project(tx, &proj)?;
+        link_project_repo(tx, "proj_1", "repo:https://github.com/org/pika", true, 200)?;
         assert_eq!(
-            list_bot_needs_for_node(tx, "node-join", 10)?,
-            vec![got_need]
+            list_projects_for_repo(tx, "repo:https://github.com/org/pika")?,
+            vec![proj]
         );
 
         // Also verify StreamToolCallRow decode parity

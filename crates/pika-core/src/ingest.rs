@@ -1781,6 +1781,12 @@ pub fn commit_batch_for_caller(
                         conv.id
                     )));
                 }
+                CloudLifecycleState::Released => {
+                    return Err(CoreError::ConversationSealed(format!(
+                        "cloud conversation {} is released",
+                        conv.id
+                    )));
+                }
                 CloudLifecycleState::Initializing | CloudLifecycleState::Active => {}
             }
             if conv.session_id != cloud.session_id || conv.archive_epoch != cloud.archive_epoch {

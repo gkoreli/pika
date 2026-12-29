@@ -1,16 +1,21 @@
-//! In-memory agent `memory/search` (`RFC-001` §1.2.6, retiring `memory_notes_fts`).
+//! In-memory agent `memory/search` (`RFC-001` §1.2.6, `RFC-014` §4.1, `RFC-016` §6.2).
 //!
-//! Evaluates `<= 1,400` live notes across `user` and optional canonical `scopeKey` project scopes
-//! in pure Rust: 3-field (`title`, `hook`, `body`) equal-weight BM25 (`k1 = 1.2`, `b = 0.75`,
-//! scope-local `idf`, `note_id` ascending tie-break), `AND -> OR -> case-insensitive substring`
-//! fallback in `INDEX_ORDER`, and canonical `scopeKey` validation.
+//! Evaluates `<= 1,400` live notes across canonical logical scopes (`"user"`, `"project:<id>"`,
+//! `"bot:<botId>"`, `"room:<room>"`) plus deterministic `< 0.11.0` physical-key resolution
+//! (`"repo:<url>"` / `"local:<nodeId>:<16hex>"` via `project_repos.is_legacy_default = 1`) in pure
+//! Rust: 3-field (`title`, `hook`, `body`) equal-weight BM25 (`k1 = 1.2`, `b = 0.75`, scope-local
+//! `idf`, `note_id` ascending tie-break), `AND -> OR -> case-insensitive substring` fallback in
+//! `INDEX_ORDER`, and explicit authorized scope-set filtering BEFORE BM25 scoring (supporting
+//! no-user queries for untrusted Bot runs).
+
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize, Serializer};
 
 use crate::catalog;
 use crate::tokenizer::{split_search_phrases, tokenize_terms};
 use crate::traits::{MetaRead, MetaReadExt};
-use crate::util::{format_iso_ms, is_canonical_local_project_key, valid_project};
+use crate::util::{format_iso_ms, is_canonical_local_project_key, valid_project, valid_room_name};
 pub use crate::util::{normalize_repository, repository_label};
 use crate::{CoreError, CoreResult, sql_params};
 
@@ -21,9 +26,12 @@ pub const ARCHIVAL: &str = "archival";
 pub const SEARCH_DEFAULT_LIMIT: usize = 20;
 pub const SEARCH_MAX_LIMIT: usize = 100;
 pub const USER_SCOPE_KEY: &str = "user";
+pub const PROJECT_SCOPE_KIND: &str = "project";
+pub const BOT_SCOPE_KIND: &str = "bot";
 pub const ROOM_SCOPE_KIND: &str = "room";
 pub const USER_LIMIT_BYTES: usize = 4096;
 pub const PROJECT_LIMIT_BYTES: usize = 8192;
+pub const BOT_LIMIT_BYTES: usize = 8192;
 pub const ROOM_LIMIT_BYTES: usize = 4096;
 
 fn iso<S: Serializer>(ms: &i64, s: S) -> Result<S::Ok, S::Error> {
@@ -53,11 +61,34 @@ impl MemoryScope {
         }
     }
 
-    pub fn room(name: &str) -> Self {
+    pub fn project_id(id: &str, label: Option<&str>) -> Self {
+        let clean_id = id.strip_prefix("project:").unwrap_or(id);
+        let display = label
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .unwrap_or(clean_id);
         Self {
-            key: format!("room:{name}"),
+            key: format!("project:{clean_id}"),
+            kind: PROJECT_SCOPE_KIND.to_owned(),
+            label: display.to_owned(),
+        }
+    }
+
+    pub fn bot(bot_id: &str) -> Self {
+        let clean_id = bot_id.strip_prefix("bot:").unwrap_or(bot_id);
+        Self {
+            key: format!("bot:{clean_id}"),
+            kind: BOT_SCOPE_KIND.to_owned(),
+            label: clean_id.to_owned(),
+        }
+    }
+
+    pub fn room(name: &str) -> Self {
+        let clean = name.strip_prefix("room:").unwrap_or(name);
+        Self {
+            key: format!("room:{clean}"),
             kind: ROOM_SCOPE_KIND.to_owned(),
-            label: name.to_owned(),
+            label: clean.to_owned(),
         }
     }
 
@@ -65,6 +96,7 @@ impl MemoryScope {
         match self.kind.as_str() {
             USER_SCOPE_KEY => USER_LIMIT_BYTES,
             ROOM_SCOPE_KIND => ROOM_LIMIT_BYTES,
+            BOT_SCOPE_KIND => BOT_LIMIT_BYTES,
             _ => PROJECT_LIMIT_BYTES,
         }
     }
@@ -122,8 +154,17 @@ pub struct MemorySearchView {
     pub total: usize,
 }
 
-/// Parses an optional canonical `scopeKey` (`"user"` | `"repo:<url>"` | `"local:<nodeId>:<16hex>"`)
-/// plus optional display `projectName`. Returns `Ok(None)` for `"user"` or omitted `scopeKey`.
+fn valid_logical_scope_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !id
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\' | ':'))
+}
+
+/// Parses an optional canonical `scopeKey` (`"user"` | `"project:<id>"` | `"repo:<url>"` |
+/// `"local:<nodeId>:<16hex>"`) plus optional display `projectName`.
+/// Returns `Ok(None)` for `"user"` or omitted `scopeKey`.
 pub fn project_scope_from_key(
     scope_key: Option<&str>,
     project_name: Option<&str>,
@@ -139,6 +180,12 @@ pub fn project_scope_from_key(
     if sk == USER_SCOPE_KEY {
         return Ok(None);
     }
+    if let Some(proj_id) = sk.strip_prefix("project:") {
+        if !valid_logical_scope_id(proj_id) {
+            return Err(CoreError::BadRequest("invalid scopeKey".to_owned()));
+        }
+        return Ok(Some(MemoryScope::project_id(proj_id, project_name)));
+    }
     if let Some(raw_url) = sk.strip_prefix("repo:") {
         let url = normalize_repository(raw_url).ok_or_else(|| {
             CoreError::BadRequest("invalid scopeKey".to_owned())
@@ -146,7 +193,7 @@ pub fn project_scope_from_key(
         let label = project_name.map_or_else(|| repository_label(&url), str::to_owned);
         return Ok(Some(MemoryScope {
             key: format!("repo:{url}"),
-            kind: "project".to_owned(),
+            kind: PROJECT_SCOPE_KIND.to_owned(),
             label,
         }));
     }
@@ -154,14 +201,15 @@ pub fn project_scope_from_key(
         let label = project_name.unwrap_or(sk).to_owned();
         return Ok(Some(MemoryScope {
             key: sk.to_owned(),
-            kind: "project".to_owned(),
+            kind: PROJECT_SCOPE_KIND.to_owned(),
             label,
         }));
     }
     Err(CoreError::BadRequest("invalid scopeKey".to_owned()))
 }
 
-/// Resolves a required target `scopeKey` (`"user"` | `"repo:<url>"` | `"local:<nodeId>:<16hex>"`).
+/// Resolves a required target `scopeKey` (`"user"` | `"project:<id>"` | `"bot:<botId>"` |
+/// `"room:<room>"` | `"repo:<url>"` | `"local:<nodeId>:<16hex>"`).
 pub fn resolve_target_scope(
     scope_key: &str,
     project_name: Option<&str>,
@@ -173,6 +221,18 @@ pub fn resolve_target_scope(
     if trimmed == USER_SCOPE_KEY {
         let _ = project_scope_from_key(None, project_name)?;
         return Ok(MemoryScope::user());
+    }
+    if let Some(bot_id) = trimmed.strip_prefix("bot:") {
+        if !valid_logical_scope_id(bot_id) {
+            return Err(CoreError::BadRequest("invalid scopeKey".to_owned()));
+        }
+        return Ok(MemoryScope::bot(bot_id));
+    }
+    if let Some(room_name) = trimmed.strip_prefix("room:") {
+        if !valid_room_name(room_name) {
+            return Err(CoreError::BadRequest("invalid scopeKey".to_owned()));
+        }
+        return Ok(MemoryScope::room(room_name));
     }
     project_scope_from_key(Some(trimmed), project_name)?
         .ok_or_else(|| CoreError::BadRequest("invalid scopeKey".to_owned()))
@@ -197,10 +257,10 @@ pub fn validate_memory_query<'a>(
     }
     let scope = match query.scope.filter(|s| !s.is_empty()) {
         None => None,
-        Some(s @ ("user" | "project" | "room")) => Some(s),
+        Some(s @ ("user" | "project" | "bot" | "room")) => Some(s),
         Some(_) => {
             return Err(CoreError::BadRequest(
-                "scope must be user, project, or room".to_owned(),
+                "scope must be user, project, bot, or room".to_owned(),
             ));
         }
     };
@@ -241,11 +301,48 @@ pub fn validate_memory_query<'a>(
     })
 }
 
-fn stored_scope(r: &dyn MetaRead, scope: MemoryScope) -> CoreResult<MemoryScope> {
+fn stored_scope(r: &dyn MetaRead, mut scope: MemoryScope) -> CoreResult<MemoryScope> {
+    if scope.kind == PROJECT_SCOPE_KIND && !scope.key.starts_with("project:") {
+        let rebound = catalog::resolve_project_key_rebind(r, &scope.key)?;
+        if let Some(proj_id) = catalog::resolve_legacy_physical_project_id(r, &rebound)? {
+            let logical_key = format!("project:{proj_id}");
+            let has_logical = r.exists(
+                "SELECT 1 FROM memory_scopes WHERE key = ?1 LIMIT 1",
+                sql_params![logical_key.as_str()],
+            )?;
+            let has_physical = if has_logical {
+                false
+            } else {
+                r.exists(
+                    "SELECT 1 FROM memory_scopes WHERE key = ?1 LIMIT 1",
+                    sql_params![rebound.as_str()],
+                )?
+            };
+            scope.key = if has_physical { rebound } else { logical_key };
+        } else {
+            scope.key = rebound;
+        }
+    }
     let label = r.query_scalar::<String>(
         "SELECT label FROM memory_scopes WHERE key = ?1",
         sql_params![scope.key.as_str()],
     )?;
+    let label = match label {
+        Some(l) => Some(l),
+        None if scope.kind == PROJECT_SCOPE_KIND => {
+            if let Some(proj_id) = scope.key.strip_prefix("project:") {
+                r.query_scalar::<Option<String>>(
+                    "SELECT name FROM projects WHERE id = ?1",
+                    sql_params![proj_id],
+                )?
+                .flatten()
+                .filter(|n| !n.is_empty())
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
     Ok(match label {
         Some(label) => MemoryScope { label, ..scope },
         None => scope,
@@ -260,29 +357,23 @@ const NOTE_SELECT: &str = "SELECT n.id, n.category, n.title, n.hook, n.body, n.p
 const INDEX_ORDER: &str = "ORDER BY CASE n.category WHEN 'user' THEN 0 WHEN 'feedback' THEN 1
     WHEN 'project' THEN 2 WHEN 'reference' THEN 3 ELSE 4 END, n.category, n.created_at, n.id";
 
-pub fn load_memory_search_inputs(
+/// Loads live memory notes strictly across an explicit caller-authorized slice of [`MemoryScope`]s
+/// BEFORE BM25 scoring (`RFC-014` §4.1, `RFC-016` §6.2).
+///
+/// Explicitly supports **no-user** queries (e.g., untrusted Bot runs passing `&[MemoryScope::bot(id)]`
+/// without `"user"` or `"project:*"`). Physical keys (`repo:*` / `local:*`) passed in
+/// `authorized_scopes` are mapped deterministically via `project_repos.is_legacy_default = 1`.
+pub fn load_memory_search_inputs_for_scopes(
     r: &dyn MetaRead,
-    scope_key: Option<&str>,
-    project_name: Option<&str>,
+    authorized_scopes: &[MemoryScope],
 ) -> CoreResult<(Vec<MemoryScope>, Vec<MemoryNote>)> {
-    load_memory_search_inputs_with_extra(r, scope_key, project_name, &[])
-}
-
-pub fn load_memory_search_inputs_with_extra(
-    r: &dyn MetaRead,
-    scope_key: Option<&str>,
-    project_name: Option<&str>,
-    extra_scopes: &[MemoryScope],
-) -> CoreResult<(Vec<MemoryScope>, Vec<MemoryNote>)> {
-    let proj = project_scope_from_key(scope_key, project_name)?;
-    let mut scopes = Vec::with_capacity(2 + extra_scopes.len());
-    scopes.push(stored_scope(r, MemoryScope::user())?);
-    if let Some(mut p) = proj {
-        p.key = catalog::resolve_project_key_rebind(r, &p.key)?;
-        scopes.push(stored_scope(r, p)?);
-    }
-    for extra in extra_scopes {
-        scopes.push(stored_scope(r, extra.clone())?);
+    let mut scopes = Vec::with_capacity(authorized_scopes.len());
+    let mut seen_keys: BTreeSet<String> = BTreeSet::new();
+    for raw_scope in authorized_scopes {
+        let resolved = stored_scope(r, raw_scope.clone())?;
+        if seen_keys.insert(resolved.key.clone()) {
+            scopes.push(resolved);
+        }
     }
 
     let sql = format!(
@@ -317,6 +408,30 @@ pub fn load_memory_search_inputs_with_extra(
         }
     }
     Ok((scopes, notes))
+}
+
+pub fn load_memory_search_inputs(
+    r: &dyn MetaRead,
+    scope_key: Option<&str>,
+    project_name: Option<&str>,
+) -> CoreResult<(Vec<MemoryScope>, Vec<MemoryNote>)> {
+    load_memory_search_inputs_with_extra(r, scope_key, project_name, &[])
+}
+
+pub fn load_memory_search_inputs_with_extra(
+    r: &dyn MetaRead,
+    scope_key: Option<&str>,
+    project_name: Option<&str>,
+    extra_scopes: &[MemoryScope],
+) -> CoreResult<(Vec<MemoryScope>, Vec<MemoryNote>)> {
+    let proj = project_scope_from_key(scope_key, project_name)?;
+    let mut requested = Vec::with_capacity(2 + extra_scopes.len());
+    requested.push(MemoryScope::user());
+    if let Some(p) = proj {
+        requested.push(p);
+    }
+    requested.extend(extra_scopes.iter().cloned());
+    load_memory_search_inputs_for_scopes(r, &requested)
 }
 
 #[inline]
@@ -505,6 +620,18 @@ pub fn search_memory_in_ram(
         mode: "substring".to_owned(),
         total,
     })
+}
+
+/// Runs bounded BM25 memory search strictly over an explicit caller-authorized scope set
+/// (`RFC-014` §4.1, `RFC-016` §6.2). Never implicitly adds `"user"` or unauthorized project scopes.
+pub fn search_memory_notes_in_scopes(
+    r: &dyn MetaRead,
+    authorized_scopes: &[MemoryScope],
+    query: &MemorySearchQuery<'_>,
+) -> CoreResult<MemorySearchView> {
+    let _ = validate_memory_query(query)?;
+    let (scopes, notes) = load_memory_search_inputs_for_scopes(r, authorized_scopes)?;
+    search_memory_in_ram(scopes, notes, query)
 }
 
 pub fn search_memory(
