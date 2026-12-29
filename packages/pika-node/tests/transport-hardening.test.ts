@@ -442,6 +442,7 @@ describe("Step 0: Link welcome.limits.maxFrameBytes, Daemon.handle reply guard, 
 					memoryMd: "ok",
 					hasUndo: false,
 					permissionMode: "propose-only",
+					memoryUpkeep: { enabled: false },
 					enabled: true,
 					revision: 1,
 					createdAt: 1,
@@ -821,6 +822,9 @@ describe("Step 0: Bot budgets & bot.memory.write preflight (bot.ts)", () => {
 			memoryMd: "Initial memory",
 			hasUndo: false,
 			permissionMode: "propose-only",
+			// Disable built-in nightly 03:00 UTC memory_upkeep catch-up so tests running
+			// during 03:00–04:00 UTC do not fire an unrelated run sync during applyServerSyncSnapshot.
+			memoryUpkeep: { enabled: false },
 			enabled: true,
 			revision: 1,
 			createdAt: 1_700_000_000_000,
