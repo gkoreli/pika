@@ -84,6 +84,7 @@ import {
 } from "./cloud-agent.ts";
 import { boundedSummary } from "./agent-summary.ts";
 import { collectDiagnostics } from "./diagnostics.ts";
+import { getSandboxDiagnostic, invalidateSandboxPreflight } from "./sandbox-config.ts";
 import { asNodeError, NodeError } from "./errors.ts";
 import { FffHost } from "./fff-host.ts";
 import { LocalReview } from "./local-review.ts";
@@ -1162,9 +1163,34 @@ export class Daemon {
 							...(this.lsp ? this.lsp.stderrTails() : {}),
 						}),
 						lingerStatus: () => this.#lingerStatus,
+						sandbox: async () => {
+							const d = await getSandboxDiagnostic(this.paths, { config: this.config() });
+							const { overrideFilePath, overrideFilePresent, ...diag } = d;
+							return diag;
+						},
 					},
 					{ includeLogs: request.includeLogs === true },
 				);
+			case "node.sandbox_status": {
+				const d = await getSandboxDiagnostic(this.paths, { refresh: request.refreshProbe === true, config: this.config() });
+				const { overrideFilePath, overrideFilePresent, ...diag } = d;
+				return { diagnostic: diag, overrideFilePath, overrideFilePresent };
+			}
+			case "node.sandbox_config": {
+				const cfg = this.config();
+				const prev = cfg.sandbox && typeof cfg.sandbox === "object" ? { ...cfg.sandbox } : {};
+				if (request.enabled === null) delete prev.enabled;
+				else if (request.enabled !== undefined) prev.enabled = request.enabled;
+				cfg.sandbox = prev;
+				saveConfig(this.paths, cfg);
+				if (request.clearOverrideFile === true) {
+					try { const { rmSync } = await import("node:fs"); rmSync(join(this.paths.agentDir, "sandbox.json"), { force: true }); } catch { /* absent */ }
+				}
+				invalidateSandboxPreflight();
+				const d = await getSandboxDiagnostic(this.paths, { refresh: true, config: this.config() });
+				const { overrideFilePath, overrideFilePresent, ...diag } = d;
+				return { diagnostic: diag, overrideFilePath, overrideFilePresent };
+			}
 			case "node.upgrade_status":
 				return await this.autoUpgrade.status({ checkNow: request.checkNow === true });
 			case "node.upgrade_config":

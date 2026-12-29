@@ -166,7 +166,7 @@ export const FS_READ_BYTES_CAPABILITY = "fs-read-bytes";
 export const REVIEW_FOLDER_CAPABILITY = "review-folder";
 export const WEB_PAGE_READ_CAPABILITY = "web-page-read";
 export const CAPABILITIES = [
-	"terminal", "files", "agent", "bots", "browser", "desktop", "rtc", "lsp", "search", "magpie-quota", "safe-write", "dismiss-interruption", "webhook-run-again", "file-review", FS_READ_BYTES_CAPABILITY, REVIEW_FOLDER_CAPABILITY, WEB_PAGE_READ_CAPABILITY, "pair-v2", DOCUMENTS_CAPABILITY, MESSAGE_ID_CAPABILITY,
+	"terminal", "files", "agent", "bots", "browser", "desktop", "rtc", "lsp", "search", "magpie-quota", "safe-write", "dismiss-interruption", "webhook-run-again", "file-review", FS_READ_BYTES_CAPABILITY, REVIEW_FOLDER_CAPABILITY, WEB_PAGE_READ_CAPABILITY, "pair-v2", DOCUMENTS_CAPABILITY, MESSAGE_ID_CAPABILITY, "sandbox",
 ] as const;
 export type Capability = typeof CAPABILITIES[number];
 
@@ -1512,6 +1512,51 @@ export type InterruptedByRestart = Infer<typeof interruptedByRestartSchema>;
 const failedTurnSchema = s.obj({ turn: int(1), reason: s.opt(label(256)) });
 export type FailedTurn = Infer<typeof failedTurnSchema>;
 
+const sandboxBackendSchema = s.lit("seatbelt", "bubblewrap", "unsupported");
+const sandboxSwitchSourceSchema = s.lit("default", "config", "sandbox_json", "user", "fork", "exec_floor", "legacy");
+export interface AgentSandboxState {
+	enabled: boolean;
+	source: "default" | "config" | "sandbox_json" | "user" | "fork" | "exec_floor" | "legacy";
+	backend: "seatbelt" | "bubblewrap" | "unsupported";
+	locked?: boolean;
+	blocked?: boolean;
+	reason?: string;
+}
+const agentSandboxStateSchema = s.obj({
+	enabled: s.bool, source: sandboxSwitchSourceSchema, backend: sandboxBackendSchema,
+	locked: s.opt(s.bool), blocked: s.opt(s.bool), reason: s.opt(str(512)),
+});
+export const isAgentSandboxState = s.guard(agentSandboxStateSchema);
+export interface NodeSandboxDiagnostic {
+	platformSupported: boolean;
+	backend: "seatbelt" | "bubblewrap" | "unsupported";
+	defaultEnabled: boolean;
+	defaultSource: "platform" | "config.json" | "sandbox.json" | "invalid";
+	probeStatus: "ok" | "failed" | "skipped" | "unsupported";
+	probeCheckedAt?: number;
+	binaryPath?: string;
+	binaryVersion?: string;
+	error?: string;
+	installHint?: string;
+}
+const nodeSandboxDiagnosticSchema = s.obj({
+	platformSupported: s.bool, backend: sandboxBackendSchema, defaultEnabled: s.bool,
+	defaultSource: s.lit("platform", "config.json", "sandbox.json", "invalid"),
+	probeStatus: s.lit("ok", "failed", "skipped", "unsupported"),
+	probeCheckedAt: s.opt(time), binaryPath: s.opt(str(256)), binaryVersion: s.opt(str(128)),
+	error: s.opt(str(512)), installHint: s.opt(str(512)),
+});
+export const isNodeSandboxDiagnostic = s.guard(nodeSandboxDiagnosticSchema);
+export interface NodeSandboxStatusResult {
+	diagnostic: NodeSandboxDiagnostic;
+	overrideFilePath?: string;
+	overrideFilePresent: boolean;
+}
+const nodeSandboxStatusResultSchema = s.obj({
+	diagnostic: nodeSandboxDiagnosticSchema, overrideFilePath: s.opt(absPath), overrideFilePresent: s.bool,
+});
+export const isNodeSandboxStatusResult = s.guard(nodeSandboxStatusResultSchema);
+
 const agentInfoSchema = s.obj(
 	{
 		agentId: id, sessionId: safeId, rootSessionId: safeId, cwd: absPath, name: s.opt(label(LIMITS.maxAgentName)),
@@ -1526,7 +1571,7 @@ const agentInfoSchema = s.obj(
 		projectKey: s.opt(projectKey), projectName: s.opt(label(1_024)), projectRoot: s.opt(absPath),
 		conversationTools: s.opt(conversationToolsSchema), activeDescendants: s.opt(int(0)),
 		botId: s.opt(safeId), botPermissionMode: s.opt(botPermissionModeSchema), botTriggerKind: s.opt(botTriggerKindSchema),
-		interruptedByRestart: s.opt(interruptedByRestartSchema), failedTurn: s.opt(failedTurnSchema),
+		interruptedByRestart: s.opt(interruptedByRestartSchema), failedTurn: s.opt(failedTurnSchema), sandbox: s.opt(agentSandboxStateSchema),
 	},
 	{
 		refine: info => {
@@ -1623,6 +1668,10 @@ const agentCommandSchema = s.disc("type", {
 		replaceInstructions: s.opt(s.bool), label: s.opt(label(256)),
 	}),
 	orchestration: orchestrationCommandSchema,
+	set_sandbox: s.obj({ enabled: s.bool }),
+	sandbox_allow: s.obj({ path: absPath, scope: s.lit("project", "session"), kind: s.opt(s.lit("file", "directory")), createIfMissing: s.opt(s.bool) }),
+	sandbox_deny: s.obj({ path: absPath }),
+	sandbox_status: s.empty,
 });
 export type AgentCommand = Infer<typeof agentCommandSchema>;
 export type AgentOrchestrationCommand = Extract<AgentCommand, { type: "orchestration" }>;
@@ -1707,6 +1756,7 @@ export interface NodeDiagnosticsResult {
 	lingerStatus?: "enabled" | "disabled" | "unknown" | "not_applicable";
 	hostTotalMemBytes?: number; hostFreeMemBytes?: number; cpuCount?: number; cpuModel?: string; loadAvg?: [number, number, number]; hostUptimeSec?: number;
 	logs?: { daemonLog?: string; workerStderr?: Record<string, string>; truncated: boolean; byteLength: number };
+	sandbox?: NodeSandboxDiagnostic;
 }
 export interface NodeUpgradeResult {
 	status: "upgrading" | "up_to_date" | "drained" | "aborted";
@@ -2257,7 +2307,7 @@ const spawnBase = {
 	name: s.opt(label(LIMITS.maxAgentName)), provider: s.opt(agentIdent), model: s.opt(agentModelId),
 	thinking: s.opt(agentThinkingLevel), serviceTier: s.opt(serviceTierSchema), language: s.opt(agentLanguageName),
 	clientNonce: s.opt(safeId),
-	autoAttach: s.opt(s.bool), initialPrompt: s.opt(agentInitialPromptSchema), deferHydration: s.opt(s.bool),
+	autoAttach: s.opt(s.bool), initialPrompt: s.opt(agentInitialPromptSchema), deferHydration: s.opt(s.bool), sandbox: s.opt(s.bool),
 };
 const providerRequiresModel = (m: { provider?: string; model?: string }) => m.provider === undefined || m.model !== undefined;
 const byTermId = s.obj({ terminalId: id });
@@ -2408,6 +2458,8 @@ const requestSchemas = {
 	"node.upgrade_status": s.obj({ checkNow: s.opt(s.bool) }),
 	"node.upgrade_config": s.obj({ autoUpgrade: s.opt(s.bool), checkIntervalMinutes: s.opt(int(15, 10_080)) }),
 	"node.diagnostics": s.obj({ includeLogs: s.opt(s.bool) }),
+	"node.sandbox_status": s.obj({ refreshProbe: s.opt(s.bool) }),
+	"node.sandbox_config": s.obj({ enabled: s.opt(s.nullable(s.bool)), clearOverrideFile: s.opt(s.bool) }),
 	"browser.attach": s.obj({ agentId: id, maxWidth: s.opt(int(64, 4_096)), maxHeight: s.opt(int(64, 4_096)), quality: s.opt(int(1, 100)) }),
 	"browser.detach": byAgentId,
 	"browser.control": s.obj({ agentId: id, mode: controlMode, pauseRun: s.opt(s.bool) }),
@@ -2740,6 +2792,8 @@ export interface Results {
 	"node.upgrade_status": NodeUpgradeStatusResult;
 	"node.upgrade_config": NodeUpgradeStatusResult;
 	"node.diagnostics": NodeDiagnosticsResult;
+	"node.sandbox_status": NodeSandboxStatusResult;
+	"node.sandbox_config": NodeSandboxStatusResult;
 	"browser.attach": {
 		agentId: string; attached: boolean; mode: ControlMode; width?: number; height?: number;
 		url?: string; title?: string; leaseActive?: boolean; leaseHeldBySelf?: boolean;

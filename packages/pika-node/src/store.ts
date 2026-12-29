@@ -186,6 +186,11 @@ export interface NodeCloudControlConfig {
 	[key: string]: unknown;
 }
 
+export interface NodeSandboxConfig {
+	enabled?: boolean;
+	[key: string]: unknown;
+}
+
 export interface EffectiveCloudControlConfig {
 	/** Default when omitted: `"propose-only"` (Cloud control is ON by default, RFC-014 §6). */
 	mode: NodeCloudControlMode;
@@ -277,6 +282,8 @@ export interface Config {
 	lsp?: NodeLspConfig;
 	/** Node-local Cloud Actor control ceiling (RFC-014 §6, RFC-015): default `"propose-only"`. */
 	cloudControl?: NodeCloudControlConfig;
+	/** Node sandbox default (RFC-013 §8.1); preserved raw, validated for `enabled`. */
+	sandbox?: NodeSandboxConfig;
 	/** Durable local pairing generation (incremented on account switch / hard reset). */
 	pairingGen?: number;
 	/** Last authenticated tenant id stored from `welcome` (drives tenant-mismatch hard reset). */
@@ -343,6 +350,7 @@ const KNOWN_CONFIG_KEYS = new Set([
 	"optionalModules",
 	"lsp",
 	"cloudControl",
+	"sandbox",
 	"pairingGen",
 	"tenantId",
 ]);
@@ -569,6 +577,9 @@ function parseConfigV1(p: Paths, raw: Record<string, unknown>): Config {
 		// Preserved raw; `effectiveCloudControlConfig` fails closed to "off" on malformed shapes.
 		config.cloudControl = structuredClone(raw.cloudControl) as NodeCloudControlConfig;
 	}
+	if (raw.sandbox !== undefined) {
+		config.sandbox = structuredClone(raw.sandbox) as NodeSandboxConfig;
+	}
 	if (raw.pairingGen !== undefined) {
 		if (typeof raw.pairingGen !== "number" || !Number.isSafeInteger(raw.pairingGen) || raw.pairingGen < 1) {
 			throw new Error(`${p.config}: pairingGen must be a positive integer`);
@@ -651,6 +662,10 @@ export interface PathPolicyOptions {
 	nodeHome: string;
 	uploadsDir?: string;
 	userHome?: string;
+	/** RFC-013: below `"full"`, `uploads/` is denied unless explicitly staged into scoped scratch. */
+	execFloor?: "read-only" | "propose-only" | "full";
+	/** Daemon-internal allocation roots exempt from the `$PIKA_NODE_HOME` deny (verified `node_allocations` only). */
+	allowedAllocationRoots?: readonly string[];
 }
 
 interface CachedPolicyRoots {
@@ -693,8 +708,12 @@ export function isDeniedNodePath(targetPath: string, options: PathPolicyOptions)
 	const resolvedTarget = resolveRealPathForPolicy(targetPath);
 	const { resolvedNodeHome, resolvedUploads, resolvedPiAgent } = getCachedPolicyRoots(options);
 
+	for (const root of options.allowedAllocationRoots ?? []) {
+		if (pathInside(resolvedTarget, resolveRealPathForPolicy(root))) return false;
+	}
 	if (pathInside(resolvedTarget, resolvedPiAgent)) return true;
-	if (pathInside(resolvedTarget, resolvedNodeHome) && !pathInside(resolvedTarget, resolvedUploads)) {
+	const uploadsAllowed = options.execFloor === undefined || options.execFloor === "full";
+	if (pathInside(resolvedTarget, resolvedNodeHome) && !(uploadsAllowed && pathInside(resolvedTarget, resolvedUploads))) {
 		return true;
 	}
 	return false;

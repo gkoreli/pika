@@ -95,6 +95,7 @@ export function tailAndCapLog(
 }
 
 export interface DiagnosticsContext {
+	sandbox?: () => Promise<import("@pika/protocol/protocol").NodeSandboxDiagnostic>;
 	paths: Paths;
 	startedAt: number;
 	checkoutPaths: () => string[];
@@ -284,6 +285,9 @@ export async function collectDiagnostics(
 		...(lingerStatus !== undefined ? { lingerStatus } : {}),
 	};
 
+	if (ctx.sandbox) {
+		try { result.sandbox = await ctx.sandbox(); } catch { /* diagnostics never fail on probe */ }
+	}
 	if (options.includeLogs) {
 		result.logs = await collectRedactedLogs(ctx);
 	}

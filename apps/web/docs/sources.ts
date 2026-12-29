@@ -73,6 +73,7 @@ const commandEntries: [string, string, string][] = [
 	["language", "language", "Choose the model's response language."],
 	["spokesman", "spokesman", "Configure the secondary communicator model and rewrite mode."],
 	["scratch", "scratch", "Inspect project scratch directories, manage external write rules, and run scratch garbage collection."],
+	["sandbox", "scratch", "Toggle or inspect the OS command sandbox for this session (/sandbox on|off|status)."],
 	["ps", "processes", "List managed background processes, view logs, restart, or stop them."],
 	["fff-health", "fff", "Inspect FFF sidecar, index, and database health."],
 	["fff-rescan", "fff", "Trigger a fresh FFF file scan for the current workspace."],

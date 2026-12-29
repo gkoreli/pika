@@ -93,7 +93,7 @@ describe("published documentation content", () => {
 			}
 		}
 		const cmds = data.commands.map((c) => c.command);
-		const expectedCmds = "/commit /review /herder /goal /handoff /memory /fast /magpie-auto-continue /agent-browser /agent-desktop /council /swarm /spokesman /scratch /ps /fff-health /fff-rescan /fff-mode".split(" ");
+		const expectedCmds = "/commit /review /herder /goal /handoff /memory /fast /magpie-auto-continue /agent-browser /agent-desktop /council /swarm /spokesman /scratch /sandbox /ps /fff-health /fff-rescan /fff-mode".split(" ");
 		expect(cmds).toEqual(expect.arrayContaining([...registered.keys(), ...expectedCmds]));
 		expect([new Set(cmds).size, data.groups.map((g) => g.title), data.groups.find((g) => g.title === "Reference")?.items.length, data.groups.find((g) => g.title === "Guides")?.items.length, data.groups.flatMap((g) => g.items.map((i) => i.slug)).sort()])
 			.toEqual([data.commands.length, ["Getting started", "Reference", "Guides", "pika", "Development"], 21, 3, data.pages.map((p) => p.slug).sort()]);

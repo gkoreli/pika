@@ -44,6 +44,8 @@ const USAGE = `pika-node ${VERSION}
                                            set auto-upgrade check interval in minutes (15-10080)
   pika-node config set cloud-control <off|propose-only|full>
                                            set node-local Cloud Actor control ceiling (default: propose-only)
+  pika-node config set sandbox <on|off|default>
+                                           set node sandbox default (default: platform default)
   pika-node clients [list]                 allowed and pending client keys
   pika-node clients add <prefix>           allow the pending client whose fingerprint starts with <prefix> (≥ 20 hex)
   pika-node clients remove <prefix>
@@ -235,6 +237,12 @@ async function status(p: Paths): Promise<void> {
 		link: { state: string; url?: string; node?: string; nodeName?: string; error?: string; channels: number };
 	};
 	const link = state.link;
+	try {
+		const { getSandboxDiagnostic } = await import("./sandbox-config.ts");
+		const cfg = loadConfig(p);
+		const d = await getSandboxDiagnostic(p, { config: cfg });
+		process.stdout.write(`sandbox: ${d.backend} (${d.probeStatus}, default: ${d.defaultEnabled ? "on" : "off"} via ${d.defaultSource})${d.installHint ? `\n  hint: ${d.installHint}` : ""}\n`);
+	} catch { /* status never fails on probe */ }
 	process.stdout.write(
 		[
 			`pika-node daemon: running (pid ${state.pid}, version ${state.version}, since ${new Date(state.startedAt).toISOString()})`,
@@ -645,7 +653,7 @@ async function upgradeCmd(p: Paths, args: string[]): Promise<void> {
 function configCmd(p: Paths, args: string[]): void {
 	const [action, key, value] = args;
 	if (action !== "set") {
-		fail("usage: pika-node config set <desktop|auto-upgrade|auto-upgrade-interval|cloud-control> <value>");
+		fail("usage: pika-node config set <desktop|auto-upgrade|auto-upgrade-interval|cloud-control|sandbox> <value>");
 	}
 	ensureDirs(p);
 	const config = loadConfig(p);
@@ -687,6 +695,18 @@ function configCmd(p: Paths, args: string[]): void {
 		process.stdout.write(`cloud control mode set to ${mode}\n`);
 		return;
 	}
+	if (key === "sandbox") {
+		if (value !== "on" && value !== "off" && value !== "default") {
+			fail("usage: pika-node config set sandbox <on|off|default>");
+		}
+		const prevSandbox = config.sandbox && typeof config.sandbox === "object" ? { ...config.sandbox } : {};
+		if (value === "default") delete prevSandbox.enabled;
+		else prevSandbox.enabled = value === "on";
+		config.sandbox = prevSandbox;
+		saveConfig(p, config);
+		process.stdout.write(`sandbox default set to ${value}\n`);
+		return;
+	}
 	if (key === "auto-upgrade-interval") {
 		const parsed = value ? Number.parseInt(value, 10) : Number.NaN;
 		if (!Number.isSafeInteger(parsed) || parsed < 15 || parsed > 10_080) {
@@ -702,7 +722,7 @@ function configCmd(p: Paths, args: string[]): void {
 		process.stdout.write(`auto-upgrade check interval set to ${parsed} minutes\n`);
 		return;
 	}
-	fail("usage: pika-node config set <desktop|auto-upgrade|auto-upgrade-interval|cloud-control> <value>");
+	fail("usage: pika-node config set <desktop|auto-upgrade|auto-upgrade-interval|cloud-control|sandbox> <value>");
 }
 
 async function main(argv: string[]): Promise<void> {

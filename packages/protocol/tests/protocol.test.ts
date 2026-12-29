@@ -457,7 +457,7 @@ describe("checkouts", () => {
 		expect(maxListEnvelopeBytes).toBeLessThan(1_048_576);
 		expect(CAPABILITIES).toEqual([
 			"terminal", "files", "agent", "bots", "browser", "desktop", "rtc", "lsp", "search", "magpie-quota", "safe-write",
-			"dismiss-interruption", "webhook-run-again", "file-review", "fs-read-bytes", "review-folder", "web-page-read", "pair-v2", "documents", "message-id",
+			"dismiss-interruption", "webhook-run-again", "file-review", "fs-read-bytes", "review-folder", "web-page-read", "pair-v2", "documents", "message-id", "sandbox",
 		]);
 		expect(isUnixMs(now)).toBe(true);
 		expect(isUnixMs(-1)).toBe(false);

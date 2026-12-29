@@ -296,6 +296,16 @@ function ensureActivityColumn(db: DatabaseSync): void {
 }
 
 /** Additive v1 column for per-agent idempotent messageId cache (last 64 IDs + answers). */
+function ensureSandboxColumns(db: DatabaseSync): void {
+	const hasEnabled = () => db.prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'sandbox_enabled'").get() !== undefined;
+	const hasPending = () => db.prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'sandbox_pending_override'").get() !== undefined;
+	if (hasEnabled() && hasPending()) return;
+	runInTransaction(db, () => {
+		if (!hasEnabled()) db.exec("ALTER TABLE sessions ADD COLUMN sandbox_enabled INTEGER");
+		if (!hasPending()) db.exec("ALTER TABLE sessions ADD COLUMN sandbox_pending_override INTEGER");
+	});
+}
+
 function ensureMessageIdsColumn(db: DatabaseSync): void {
 	const missing = () => db.prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'message_ids_json'").get() === undefined;
 	if (!missing()) return;
@@ -374,6 +384,7 @@ export function openNodeDb(dbPath: string): DatabaseSync {
 		ensureAdditiveV1Objects(db);
 		ensureActivityColumn(db);
 		ensureMessageIdsColumn(db);
+		ensureSandboxColumns(db);
 		ensureAdditiveV2Tables(db);
 		tightenMode(dbPath);
 		tightenMode(`${dbPath}-wal`);

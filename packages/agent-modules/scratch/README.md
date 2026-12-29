@@ -147,6 +147,7 @@ A symbolic link under `<cwd>/.pi/scratch/` is not a scratch directory, whether i
   - `--dry-run` reports which scratch directories would be removed or kept without deleting anything.
   - `--yes` skips interactive review prompts (removing `SAFE` directories and keeping `REVIEW`, `ACTIVE`, and `PINNED` directories).
   - `--all` runs garbage collection across every project closure listed in `<agentDir>/scratch-index.json` and prunes entries whose project directories no longer exist.
+- `/sandbox [on|off|status]` — toggle or inspect the OS command sandbox for this session (kernel Seatbelt/Bubblewrap confinement; locked ON under `read-only`/`propose-only` execution floors).
 - `/scratch allow <path>` — canonicalize `<path>` and add it to `<cwd>/.pi/scratch/policy.json` and the current session allowlist. A directory allows everything under it.
 - `/scratch deny <path>` — remove `<path>` from `<cwd>/.pi/scratch/policy.json` and active session allowlists.
 - `/scratch pin <name>` — mark scratch directory `<name>` as `PINNED`.
