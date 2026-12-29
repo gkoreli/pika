@@ -139,6 +139,23 @@ function shikiDietPlugin(options: { worker?: boolean } = {}): Plugin {
 	};
 }
 
+/**
+ * Node 22.19 supports `import "node:sqlite"` at runtime, yet omits `"node:sqlite"` from
+ * `module.builtinModules`. Vitest builds `resolve.external` from `builtinModules` with
+ * `noExternal: true`, so Vite 8's `builtin:vite-resolve` rejects `"node:sqlite"` in jsdom
+ * tests on Node 22.19. Externalize it only in test mode (never in production builds).
+ */
+function vitestNodeSqlitePlugin(): Plugin {
+	return {
+		name: "pika-vitest-node-sqlite",
+		enforce: "pre",
+		resolveId(id) {
+			if (id === "node:sqlite") return { id, external: true };
+			return undefined;
+		},
+	};
+}
+
 export default defineConfig(({ mode }) => ({
 	base: "./",
 	plugins: [
@@ -147,7 +164,7 @@ export default defineConfig(({ mode }) => ({
 		devPreview(mode),
 		react(),
 		babel({ presets: [reactCompilerPreset()] }),
-		...(mode === "test" ? [] : [tailwindcss()]),
+		...(mode === "test" ? [vitestNodeSqlitePlugin()] : [tailwindcss()]),
 	],
 	worker: {
 		format: "es",
