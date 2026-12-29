@@ -379,21 +379,16 @@ pika reindex
 
 ### Prebuilt image
 
-The [`pika image`](../../.github/workflows/pika-image.yml) workflow publishes a multi-arch image (`linux/amd64` and `linux/arm64`, each built natively and smoke-tested) to `ghcr.io/minhuw/pika-server`:
+The [`Release`](../../.github/workflows/release.yml) workflow publishes a multi-arch image (`linux/amd64` and `linux/arm64`, each built natively and smoke-tested) to `ghcr.io/minhuw/pika-server`:
 
 | Tag | Source |
 | --- | --- |
-| `latest`, `0.1.0`, `0.1` | a `v0.1.0` release tag |
-| `edge` | the newest `main` commit matching the image workflow's paths: pika, published documentation sources, or the workflow itself |
-| `sha-<commit>` | that commit |
+| `latest`, `0.1.0`, `0.1` | an official `v0.1.0` release (`mode: release` on `main`) |
+| `sha-<commit>` | that release commit |
 
-Prefer a version tag in production and `edge` to follow `main`.
+Prefer a pinned version tag in production.
 
-To release, set `version` in `Cargo.toml`, commit, then push a matching tag; the workflow refuses a tag that disagrees with `Cargo.toml`:
-
-```bash
-git tag v0.1.0 && git push origin v0.1.0
-```
+To release, bump the lockstep version across the repo, push to `main` and wait for `CI` to pass, then dispatch `.github/workflows/release.yml` (`mode: dry-run` to verify without publishing, or `mode: release` to publish and tag `vX.Y.Z`).
 
 Published from this public repository, the package is public, so servers pull it without logging in. A fork or a private copy of the repository may publish it as private; then make it public under the package's **Package settings → Change visibility**, or log in on the server with `docker login ghcr.io` and a token that has `read:packages`.
 

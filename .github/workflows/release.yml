@@ -1,43 +1,60 @@
 name: Release
 
-# Single-tag official release & deployment pipeline.
-# Pushing one stable SemVer tag `vX.Y.Z` (e.g. `v0.5.0`) runs:
-#   1. Preflight (strict `vX.Y.Z` tag check, lockstep version parity across Rust + JS/TS,
-#      and GitHub Release immutability check)
-#   2. Full CI gate (`.github/workflows/ci.yml`)
-#   3. Parallel builds & verifications (zero production mutations):
-#      - Docker multi-arch build + smoke test (`pika-image.yml`, `mode: smoke`)
-#      - `pika-node` multi-platform build + Ed25519 sign + live previous-release upgrade check
-#      - macOS arm64 Electron Desktop build + Developer ID sign + Apple notarization
-#   4. Atomic official deployment & publication (only after ALL stages above pass):
-#      - Cloudflare Edge deploy + `/api/health` version verification (`deploy-cloudflare.yml`)
-#      - GHCR multi-arch image publication (`<x.y.z>`, `<x.y>`, `latest`, `sha-<commit>`)
-#      - Unified immutable GitHub Release `vX.Y.Z` (Desktop + Node + combined `SHA256SUMS.txt`),
-#        `node-stable` channel pointer update for `pika-node` self-upgrades, and Homebrew Cask
-#        update in `<owner>/homebrew-pika` (via `HOMEBREW_TAP_DEPLOY_KEY` or `HOMEBREW_TAP_TOKEN`).
+# Unified official release & dry-run pipeline (workflow_dispatch, tag-last).
 #
-# Dev/prerelease tags (e.g. `v0.5.0-dev`, `v0.5.0-rc.1`) are explicitly rejected.
+# Modes:
+#   - `dry-run` (default): runs preflight (advisory CI check + strict lockstep version check)
+#     and all parallel build/sign/notarize/smoke/upgrade/Cloudflare-build gates with ZERO
+#     external mutations (no Cloudflare deploy, no GHCR push, no git tag, no GitHub Release,
+#     no Homebrew update).
+#   - `release`: requires `main` ref, a completed green `ci.yml` run on exact `GITHUB_SHA`,
+#     and that neither tag `vX.Y.Z` nor GitHub Release `vX.Y.Z` exists yet. After all build
+#     and verification gates pass:
+#       1. Deploys prebuilt Cloudflare Edge + web bundle (`deploy-cloudflare.yml`) and verifies
+#          live `/api/health` version.
+#       2. Pushes native multi-arch GHCR images (`<x.y.z>`, `<x.y>`, `latest`, `sha-<commit>`).
+#       3. Creates retry-safe annotated tag `vX.Y.Z` at exact `GITHUB_SHA` and publishes ONE
+#          immutable unified GitHub Release (`--latest=true`).
+#       4. Updates the mutable `node-stable` channel pointer (`publish-node-stable`) and
+#          Homebrew Cask `Casks/pika.rb` (`publish-homebrew`) in parallel so each mutable
+#          post-release target is independently retryable without re-running immutable release creation.
 
 on:
-  push:
-    tags:
-      - "v*"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "dry-run (build, sign, notarize & verify ONLY) or release (publish official vX.Y.Z)"
+        type: choice
+        required: true
+        default: dry-run
+        options:
+          - dry-run
+          - release
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release
   cancel-in-progress: false
+
+env:
+  DESCRIPTION: Self-hosted store, viewer, relay, and Workspace control plane for Pi coding-agent workflows
+  WORKER_BUILD_VERSION: "0.9.0"
 
 jobs:
   preflight:
-    name: Validate release tag & lockstep versions
+    name: Preflight (CI check, lockstep versions & immutability)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
     outputs:
-      tag: ${{ steps.check.outputs.tag }}
       version: ${{ steps.check.outputs.version }}
+      minor_version: ${{ steps.check.outputs.minor_version }}
+      tag: ${{ steps.check.outputs.tag }}
+      build_number: ${{ steps.check.outputs.build_number }}
     steps:
       - uses: actions/checkout@v7
 
@@ -45,145 +62,1091 @@ jobs:
         with:
           node-version: 22.19.0
 
-      - name: Verify official SemVer tag, lockstep versions, and release immutability
+      - name: Verify CI status, lockstep versions, and release immutability
         id: check
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_SHA: ${{ github.sha }}
+          RELEASE_MODE: ${{ inputs.mode }}
         run: |
-          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Tag '$TAG' is not an official stable SemVer release tag (expected vX.Y.Z; dev/prerelease deployments are disabled)."
+          set -euo pipefail
+
+          query_release_status() {
+            local target_tag="$1"
+            local body_file http_code curl_rc=0
+            body_file="$(mktemp)"
+            http_code="$(
+              curl -sS --max-time 30 \
+                -H "Authorization: Bearer ${GH_TOKEN}" \
+                -H "Accept: application/vnd.github+json" \
+                -H "X-GitHub-Api-Version: 2022-11-28" \
+                -o "$body_file" -w '%{http_code}' \
+                "${GITHUB_API_URL:-https://api.github.com}/repos/${GH_REPO}/releases/tags/${target_tag}"
+            )" || curl_rc=$?
+            if (( curl_rc != 0 )); then
+              rm -f "$body_file"
+              echo "::error::Network/curl error (exit ${curl_rc}) querying GitHub Release ${target_tag}" >&2
+              return 1
+            fi
+            if [[ "$http_code" == "200" ]]; then
+              rm -f "$body_file"
+              printf 'exists'
+              return 0
+            elif [[ "$http_code" == "404" ]]; then
+              rm -f "$body_file"
+              printf 'missing'
+              return 0
+            else
+              local snippet
+              snippet="$(head -c 300 "$body_file" 2>/dev/null || true)"
+              rm -f "$body_file"
+              echo "::error::Unexpected HTTP ${http_code} querying GitHub Release ${target_tag}: ${snippet}" >&2
+              return 1
+            fi
+          }
+
+          version=$(node -p 'JSON.parse(require("node:fs").readFileSync("package.json", "utf8")).version ?? ""')
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Root package.json version '$version' is not an official stable SemVer version (expected X.Y.Z; dev/prerelease releases are disabled)."
             exit 1
           fi
-          version="${TAG#v}"
+          minor_version="${version%.*}"
+          tag="v${version}"
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "::error::GitHub Release $TAG already exists. Published releases are immutable; bump to a new SemVer version and BUILD_NUMBER."
+          if [[ "$RELEASE_MODE" == "release" && "$GITHUB_REF" != "refs/heads/main" ]]; then
+            echo "::error::Official release mode must be dispatched from refs/heads/main (got ${GITHUB_REF})."
             exit 1
           fi
 
-          EXPECTED_VERSION="$version" EXPECTED_REPO="$GH_REPO" node --input-type=module -e '
-            import fs from "node:fs";
-
-            const expected = process.env.EXPECTED_VERSION;
-            const expectedRepo = process.env.EXPECTED_REPO;
-            const failures = [];
-
-            const cargoFiles = [
-              "crates/edge-store/Cargo.toml",
-              "crates/pika-core/Cargo.toml",
-              "crates/pika-backend/Cargo.toml",
-              "crates/pika-server/Cargo.toml",
-              "crates/pika-rtc-helper/Cargo.toml",
-              "workers/pika-edge/Cargo.toml",
-            ];
-            for (const file of cargoFiles) {
-              const txt = fs.readFileSync(file, "utf8");
-              const m = /^version\s*=\s*"([^"]+)"/m.exec(txt);
-              const actual = m?.[1] ?? "<missing>";
-              if (actual !== expected) {
-                failures.push(`${file}: version=${actual}, expected ${expected}`);
+          # Check exact GITHUB_SHA CI status via GitHub API (hard gate in release mode, advisory in dry-run).
+          runs_json="$(gh api "repos/${GH_REPO}/actions/workflows/ci.yml/runs?head_sha=${GITHUB_SHA}&per_page=20")"
+          RUNS_JSON="$runs_json" RELEASE_MODE="$RELEASE_MODE" GITHUB_SHA="$GITHUB_SHA" node --input-type=module -e '
+            const payload = JSON.parse(process.env.RUNS_JSON);
+            const mode = process.env.RELEASE_MODE;
+            const sha = process.env.GITHUB_SHA;
+            const runs = (payload.workflow_runs ?? [])
+              .filter((r) => r.event === "push" || r.event === "workflow_dispatch")
+              .sort((a, b) => (b.run_number ?? 0) - (a.run_number ?? 0));
+            const latest = runs[0];
+            if (!latest) {
+              const msg = `No push/workflow_dispatch CI run found for commit ${sha}.`;
+              if (mode === "release") {
+                console.error(`::error::${msg} Push to main or run CI on this commit first.`);
+                process.exit(1);
               }
+              console.log(`::notice::[dry-run] ${msg}`);
+              process.exit(0);
             }
-
-            const pkgFiles = [
-              "package.json",
-              "packages/protocol/package.json",
-              "packages/agent-modules/package.json",
-              "packages/pika-node/package.json",
-              "apps/web/package.json",
-              "apps/desktop/package.json",
-              "e2e/package.json",
-              "workers/pika-tail/package.json",
-              "workers/pika-conv/package.json",
-            ];
-            for (const file of pkgFiles) {
-              const actual = JSON.parse(fs.readFileSync(file, "utf8")).version ?? "<missing>";
-              if (actual !== expected) {
-                failures.push(`${file}: version=${actual}, expected ${expected}`);
+            if (latest.status !== "completed") {
+              const msg = `Latest CI run #${latest.run_number} on ${sha} is still ${latest.status}: ${latest.html_url}`;
+              if (mode === "release") {
+                console.error(`::error::${msg}`);
+                process.exit(1);
               }
+              console.log(`::notice::[dry-run] ${msg}`);
+              process.exit(0);
             }
-
-            const pathsSrc = fs.readFileSync("packages/pika-node/src/paths.ts", "utf8");
-            const srcVersion = /export\s+const\s+VERSION\s*=\s*"([^"]+)"/.exec(pathsSrc)?.[1] ?? "<missing>";
-            if (srcVersion !== expected) {
-              failures.push(`packages/pika-node/src/paths.ts: VERSION=${srcVersion}, expected ${expected}`);
+            if (latest.conclusion !== "success") {
+              const msg = `Latest CI run #${latest.run_number} on ${sha} concluded "${latest.conclusion}": ${latest.html_url}`;
+              if (mode === "release") {
+                console.error(`::error::${msg}`);
+                process.exit(1);
+              }
+              console.log(`::notice::[dry-run] ${msg}`);
+              process.exit(0);
             }
-            const srcBuild = Number(/export\s+const\s+BUILD_NUMBER\s*=\s*(\d+)/.exec(pathsSrc)?.[1] ?? "0");
-            if (!Number.isSafeInteger(srcBuild) || srcBuild < 1) {
-              failures.push(`packages/pika-node/src/paths.ts: invalid BUILD_NUMBER=${srcBuild}`);
-            }
-
-            const upgradeSrc = fs.readFileSync("packages/pika-node/src/upgrade.ts", "utf8");
-            const defaultRepo = /export\s+const\s+DEFAULT_RELEASE_REPO\s*=\s*"([^"]+)"/.exec(upgradeSrc)?.[1] ?? "<missing>";
-            if (defaultRepo !== expectedRepo) {
-              failures.push(`packages/pika-node/src/upgrade.ts: DEFAULT_RELEASE_REPO=${defaultRepo}, expected ${expectedRepo}`);
-            }
-
-            if (failures.length > 0) {
-              for (const f of failures) console.error(`::error::${f}`);
-              process.exit(1);
-            }
-            console.log(`Verified lockstep release v${expected} (BUILD_NUMBER=${srcBuild}) across ${cargoFiles.length + pkgFiles.length + 2} sources.`);
+            console.log(`Verified green CI run #${latest.run_number} on ${sha}: ${latest.html_url}`);
           '
 
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          # Fail-closed GitHub Release immutability check (200=exists, 404=missing, else abort).
+          release_status="$(query_release_status "$tag")"
+          if [[ "$release_status" == "exists" ]]; then
+            if [[ "$RELEASE_MODE" == "release" ]]; then
+              echo "::error::GitHub Release ${tag} already exists. Published releases are immutable; bump to a new SemVer version and BUILD_NUMBER."
+              exit 1
+            fi
+            echo "::notice::[dry-run] GitHub Release ${tag} already exists (release mode will refuse until version is bumped)."
+          fi
+
+          # Fail-closed tag check aligned with retry-safe publish-release:
+          # - Absent tag -> ok.
+          # - Existing tag resolving to exact GITHUB_SHA (with no GitHub Release yet) -> allow retry.
+          # - Existing tag resolving to any other SHA -> fail closed in release mode.
+          tag_refs_json="$(gh api "repos/${GH_REPO}/git/matching-refs/tags/${tag}")"
+          existing_tag_ref="$(jq -c --arg ref "refs/tags/${tag}" '[.[] | select(.ref == $ref)][0] // empty' <<<"$tag_refs_json")"
+          if [[ -n "$existing_tag_ref" ]]; then
+            obj_type="$(jq -r '.object.type // empty' <<<"$existing_tag_ref")"
+            obj_sha="$(jq -r '.object.sha // empty' <<<"$existing_tag_ref")"
+            tag_commit_sha="$obj_sha"
+            hops=0
+            while [[ "$obj_type" == "tag" && -n "$obj_sha" ]]; do
+              hops=$((hops + 1))
+              if (( hops > 5 )); then
+                echo "::error::Tag ${tag} exceeds annotated tag dereference depth."
+                exit 1
+              fi
+              tag_obj_json="$(gh api "repos/${GH_REPO}/git/tags/${obj_sha}")"
+              obj_type="$(jq -r '.object.type // empty' <<<"$tag_obj_json")"
+              obj_sha="$(jq -r '.object.sha // empty' <<<"$tag_obj_json")"
+              tag_commit_sha="$obj_sha"
+            done
+            if [[ "$obj_type" != "commit" || -z "$tag_commit_sha" ]]; then
+              echo "::error::Tag ${tag} did not resolve to a commit (type=${obj_type:-<empty>}, sha=${tag_commit_sha:-<empty>})."
+              exit 1
+            fi
+            if [[ "$tag_commit_sha" == "$GITHUB_SHA" ]]; then
+              echo "::notice::Git tag ${tag} already points to exact commit ${GITHUB_SHA} with no GitHub Release yet; allowing retry-safe release continuation."
+            elif [[ "$RELEASE_MODE" == "release" ]]; then
+              echo "::error::Git tag ${tag} already exists pointing to ${tag_commit_sha}, not ${GITHUB_SHA}. Published release tags are immutable; bump to a new SemVer version and BUILD_NUMBER."
+              exit 1
+            else
+              echo "::notice::[dry-run] Git tag ${tag} exists at ${tag_commit_sha} (not ${GITHUB_SHA}; release mode will refuse)."
+            fi
+          fi
+
+          build_number="$(
+            EXPECTED_VERSION="$version" EXPECTED_REPO="$GH_REPO" node --input-type=module -e '
+              import fs from "node:fs";
+              import path from "node:path";
+
+              const expected = process.env.EXPECTED_VERSION;
+              const expectedRepo = process.env.EXPECTED_REPO;
+              const failures = [];
+
+              const cargoFiles = [
+                "crates/edge-store/Cargo.toml",
+                "crates/pika-core/Cargo.toml",
+                "crates/pika-backend/Cargo.toml",
+                "crates/pika-server/Cargo.toml",
+                "crates/pika-rtc-helper/Cargo.toml",
+                "workers/pika-edge/Cargo.toml",
+              ];
+              for (const file of cargoFiles) {
+                const txt = fs.readFileSync(file, "utf8");
+                const m = /^version\s*=\s*"([^"]+)"/m.exec(txt);
+                const actual = m?.[1] ?? "<missing>";
+                if (actual !== expected) {
+                  failures.push(`${file}: version=${actual}, expected ${expected}`);
+                }
+              }
+
+              // Dynamically discover every package.json across the workspace; fail closed if any package lacks
+              // a version string unless explicitly allowlisted as unversioned. Always require standalone workers/pika-conv.
+              const UNVERSIONED_ALLOWLIST = new Set(["packages/docs-script/package.json"]);
+              const pkgSet = new Set(["package.json", "e2e/package.json", "workers/pika-conv/package.json"]);
+              for (const parent of ["packages", "apps", "workers"]) {
+                if (!fs.existsSync(parent)) continue;
+                for (const entry of fs.readdirSync(parent, { withFileTypes: true })) {
+                  if (!entry.isDirectory()) continue;
+                  const candidate = path.posix.join(parent, entry.name, "package.json");
+                  if (!fs.existsSync(candidate)) continue;
+                  pkgSet.add(candidate);
+                }
+              }
+              const pkgFiles = [...pkgSet].sort();
+              let checkedPkgs = 0;
+              for (const file of pkgFiles) {
+                const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+                if (UNVERSIONED_ALLOWLIST.has(file) && parsed.version === undefined) {
+                  continue;
+                }
+                checkedPkgs++;
+                const actual = typeof parsed.version === "string" && parsed.version.length > 0 ? parsed.version : "<missing>";
+                if (actual !== expected) {
+                  failures.push(`${file}: version=${actual}, expected ${expected}`);
+                }
+              }
+
+              const pathsSrc = fs.readFileSync("packages/pika-node/src/paths.ts", "utf8");
+              const srcVersion = /export\s+const\s+VERSION\s*=\s*"([^"]+)"/.exec(pathsSrc)?.[1] ?? "<missing>";
+              if (srcVersion !== expected) {
+                failures.push(`packages/pika-node/src/paths.ts: VERSION=${srcVersion}, expected ${expected}`);
+              }
+              const srcBuild = Number(/export\s+const\s+BUILD_NUMBER\s*=\s*(\d+)/.exec(pathsSrc)?.[1] ?? "0");
+              if (!Number.isSafeInteger(srcBuild) || srcBuild < 1) {
+                failures.push(`packages/pika-node/src/paths.ts: invalid BUILD_NUMBER=${srcBuild}`);
+              }
+
+              const upgradeSrc = fs.readFileSync("packages/pika-node/src/upgrade.ts", "utf8");
+              const defaultRepo = /export\s+const\s+DEFAULT_RELEASE_REPO\s*=\s*"([^"]+)"/.exec(upgradeSrc)?.[1] ?? "<missing>";
+              if (defaultRepo !== expectedRepo) {
+                failures.push(`packages/pika-node/src/upgrade.ts: DEFAULT_RELEASE_REPO=${defaultRepo}, expected ${expectedRepo}`);
+              }
+
+              if (failures.length > 0) {
+                for (const f of failures) console.error(`::error::${f}`);
+                process.exit(1);
+              }
+              console.error(`Verified lockstep release v${expected} (BUILD_NUMBER=${srcBuild}) across ${cargoFiles.length + checkedPkgs + 2} sources (${UNVERSIONED_ALLOWLIST.size} allowlisted unversioned).`);
+              process.stdout.write(String(srcBuild));
+            '
+          )"
+
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "minor_version=$minor_version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "build_number=$build_number" >> "$GITHUB_OUTPUT"
 
-  ci:
-    name: CI gate
-    needs: preflight
-    uses: ./.github/workflows/ci.yml
+  docker-smoke:
+    name: Docker smoke (${{ matrix.platform }})
+    needs: [preflight]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
 
-  image-smoke:
-    name: Server container smoke test
-    needs: [preflight, ci]
-    permissions:
-      contents: read
-      packages: write
-    uses: ./.github/workflows/pika-image.yml
-    with:
-      mode: smoke
+      - name: Prepare
+        run: |
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/pika-server" >> "$GITHUB_ENV"
+          platform='${{ matrix.platform }}'
+          echo "PLATFORM_PAIR=${platform//\//-}" >> "$GITHUB_ENV"
+
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+          labels: |
+            org.opencontainers.image.title=pika-server
+            org.opencontainers.image.description=${{ env.DESCRIPTION }}
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Build for smoke test
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile
+          platforms: ${{ matrix.platform }}
+          labels: ${{ steps.meta.outputs.labels }}
+          tags: pika:smoke
+          build-args: PIKA_REVISION=${{ github.sha }}
+          load: true
+          cache-from: type=gha,scope=pika-${{ env.PLATFORM_PAIR }}
+          cache-to: type=gha,mode=max,scope=pika-${{ env.PLATFORM_PAIR }}
+
+      - name: Run container smoke test
+        env:
+          PIKA_REVISION: ${{ github.sha }}
+        run: ./scripts/smoke-docker.sh --image pika:smoke --revision "${PIKA_REVISION}"
 
   build-node:
-    name: Build, sign & verify pika-node
-    needs: [preflight, ci]
-    uses: ./.github/workflows/release-node.yml
-    with:
-      release_tag: ${{ needs.preflight.outputs.tag }}
-    secrets: inherit
+    name: Build pika-node (${{ matrix.platform }})
+    needs: [preflight]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: darwin-arm64
+            os: macos-15
+            build_rtc_helper: true
+          - platform: linux-x64
+            os: ubuntu-24.04
+            build_rtc_helper: false
+          - platform: linux-arm64
+            os: ubuntu-24.04-arm
+            build_rtc_helper: false
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22.19.0
+          cache: pnpm
+
+      - name: Install pika-node workspace dependencies
+        run: pnpm --filter @pika/node... install --frozen-lockfile
+
+      - name: Check node-pty spawns a PTY
+        run: node --experimental-strip-types --no-warnings=ExperimentalWarning packages/pika-node/scripts/preflight.ts
+
+      - name: Setup Rust toolchain (macOS pika-rtc-helper)
+        if: matrix.build_rtc_helper
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies (pika-rtc-helper)
+        if: matrix.build_rtc_helper
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/pika-rtc-helper -> target
+
+      - name: Build and test pika-rtc-helper (macOS)
+        if: matrix.build_rtc_helper
+        run: |
+          cargo test --locked --manifest-path crates/pika-rtc-helper/Cargo.toml
+          cargo build --release --locked --manifest-path crates/pika-rtc-helper/Cargo.toml
+
+      - name: Package PikaRtcHelper.app (macOS)
+        if: matrix.build_rtc_helper
+        run: |
+          bash crates/pika-rtc-helper/scripts/package-macos-app.sh \
+            --binary target/release/pika-rtc-helper \
+            --out-dir crates/pika-rtc-helper/dist \
+            --no-install
+
+      - name: Build platform tarball and verify isolated daemon boot
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          BUILD_NUMBER: ${{ needs.preflight.outputs.build_number }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+        run: |
+          extra_args=(--allow-unsigned)
+          if [[ "${{ matrix.build_rtc_helper }}" == "true" ]]; then
+            extra_args+=(
+              --rtc-helper-bin target/release/pika-rtc-helper
+              --rtc-helper-app crates/pika-rtc-helper/dist/PikaRtcHelper.app
+              --require-rtc-helper
+            )
+          fi
+          node scripts/release-node.mjs \
+            --version "$VERSION" \
+            --build-number "$BUILD_NUMBER" \
+            --platform "${{ matrix.platform }}" \
+            --tag "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --out-dir "$RUNNER_TEMP/node-release" \
+            "${extra_args[@]}"
+
+      - name: Upload platform release artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: pika-node-${{ matrix.platform }}
+          path: |
+            ${{ runner.temp }}/node-release/pika-node-*.tar.gz
+            ${{ runner.temp }}/node-release/manifest-${{ matrix.platform }}.json
+            ${{ runner.temp }}/node-release/SHA256SUMS-${{ matrix.platform }}.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  sign-node:
+    name: Sign pika-node manifest & verify upgrade
+    needs: [preflight, build-node]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22.19.0
+          cache: pnpm
+
+      - name: Download platform artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: pika-node-*
+          path: ${{ runner.temp }}/node-release
+          merge-multiple: true
+
+      - name: Resolve previous published pika-node release for monotonicity and upgrade check
+        id: prev
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          CURRENT_TAG: ${{ needs.preflight.outputs.tag }}
+        run: |
+          set -euo pipefail
+          releases_json="$(gh api --paginate --slurp "repos/${GH_REPO}/releases?per_page=100")"
+          prev_json="$(jq -c --arg current_tag "${CURRENT_TAG}" '
+            [flatten(1)[]
+              | select(
+                  .draft == false
+                  and .tag_name != "node-stable"
+                  and .tag_name != $current_tag
+                  and ((.tag_name | startswith("v")) or (.tag_name | startswith("node-v")))
+                  and any(.assets[]; .name == "pika-node-manifest.json" or .name == "manifest.json")
+                )]
+            | sort_by(.published_at) | reverse | .[0] // empty
+          ' <<<"$releases_json")"
+          if [[ -z "$prev_json" ]]; then
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::No previous published pika-node release found; treating this as a first release (clean-env fresh install check)."
+            exit 0
+          fi
+          prev_tag="$(jq -r '.tag_name' <<<"$prev_json")"
+          echo "found=true" >> "$GITHUB_OUTPUT"
+          echo "tag=$prev_tag" >> "$GITHUB_OUTPUT"
+          mkdir -p "$RUNNER_TEMP/prev-release"
+          manifest_asset="$(jq -r '[.assets[] | select(.name == "pika-node-manifest.json" or .name == "manifest.json") | .name][0] // empty' <<<"$prev_json")"
+          if [[ -z "$manifest_asset" ]]; then
+            echo "::error::Previous release $prev_tag has neither pika-node-manifest.json nor manifest.json; cannot verify monotonic BUILD_NUMBER."
+            exit 1
+          fi
+          gh release download "$prev_tag" --pattern "$manifest_asset" --dir "$RUNNER_TEMP/prev-release"
+          prev_build="$(node -e '
+            const fs = require("node:fs");
+            const raw = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            const m = typeof raw.manifestJson === "string" ? JSON.parse(raw.manifestJson) : raw;
+            if (!Number.isSafeInteger(m.buildNumber) || m.buildNumber < 1) process.exit(1);
+            process.stdout.write(String(m.buildNumber));
+          ' "$RUNNER_TEMP/prev-release/$manifest_asset")"
+          echo "build_number=$prev_build" >> "$GITHUB_OUTPUT"
+          echo "Previous published pika-node release: $prev_tag (buildNumber=$prev_build)"
+
+      - name: Merge, enforce monotonic BUILD_NUMBER, and Ed25519-sign release manifest
+        env:
+          PIKA_NODE_SIGNING_KEY_PEM: ${{ secrets.PIKA_NODE_SIGNING_KEY_PEM }}
+          RELEASE_MODE: ${{ inputs.mode }}
+          PREV_FOUND: ${{ steps.prev.outputs.found }}
+          PREV_BUILD_NUMBER: ${{ steps.prev.outputs.build_number }}
+        run: |
+          set -euo pipefail
+          merge_args=(--merge-manifests "$RUNNER_TEMP/node-release")
+          verify_args=(--verify "$RUNNER_TEMP/node-release")
+          if [[ "$PREV_FOUND" == "true" && -n "$PREV_BUILD_NUMBER" ]]; then
+            merge_args+=(--min-build-number "$PREV_BUILD_NUMBER")
+          fi
+          if [[ -z "${PIKA_NODE_SIGNING_KEY_PEM:-}" ]]; then
+            if [[ "$RELEASE_MODE" == "release" ]]; then
+              echo "::error::Missing required GitHub Secret: PIKA_NODE_SIGNING_KEY_PEM"
+              exit 1
+            fi
+            echo "::notice::PIKA_NODE_SIGNING_KEY_PEM not set in dry-run; generating unsigned merged manifest."
+            node scripts/release-node.mjs "${merge_args[@]}" --allow-unsigned
+          else
+            verify_args+=(--verify-embedded-key)
+            node scripts/release-node.mjs "${merge_args[@]}"
+            node scripts/release-node.mjs "${verify_args[@]}"
+          fi
+
+      - name: Verify SHA-256 checksums
+        working-directory: ${{ runner.temp }}/node-release
+        run: sha256sum -c SHA256SUMS.txt
+
+      - name: Verify previous released pika-node upgrade (or first-release clean-env daemon boot)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          PIKA_NODE_SIGNING_KEY_PEM: ${{ secrets.PIKA_NODE_SIGNING_KEY_PEM }}
+          RELEASE_DIR: ${{ runner.temp }}/node-release
+          PREV_FOUND: ${{ steps.prev.outputs.found }}
+          PREV_TAG: ${{ steps.prev.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${PIKA_NODE_SIGNING_KEY_PEM:-}" ]]; then
+            echo "::notice::Skipping signed upgrade acceptance check (PIKA_NODE_SIGNING_KEY_PEM not set)."
+            exit 0
+          fi
+          work_dir=$(mktemp -d "${RUNNER_TEMP}/pika-release-verify-XXXXXX")
+          cleanup() {
+            if [[ -f "$work_dir/home/run/daemon.pid" ]]; then
+              pid=$(cat "$work_dir/home/run/daemon.pid" 2>/dev/null || true)
+              if [[ -n "$pid" ]]; then
+                kill "$pid" 2>/dev/null || true
+                for _ in $(seq 1 30); do
+                  kill -0 "$pid" 2>/dev/null || break
+                  sleep 0.1
+                done
+                kill -9 "$pid" 2>/dev/null || true
+              fi
+            fi
+            rm -rf "$work_dir" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          candidate_version=$(node -p 'JSON.parse(require("node:fs").readFileSync(process.env.RELEASE_DIR + "/manifest.json", "utf8")).version')
+          candidate_build=$(node -p 'JSON.parse(require("node:fs").readFileSync(process.env.RELEASE_DIR + "/manifest.json", "utf8")).buildNumber')
+          candidate_tag=$(node -p 'JSON.parse(require("node:fs").readFileSync(process.env.RELEASE_DIR + "/manifest.json", "utf8")).tag')
+          candidate_tarball=$(node -p 'JSON.parse(require("node:fs").readFileSync(process.env.RELEASE_DIR + "/manifest.json", "utf8")).artifacts["linux-x64"].artifact')
+          mkdir -p "$work_dir/home"
+
+          if [[ "$PREV_FOUND" == "true" ]]; then
+            echo "Running real previous-release upgrade check from $PREV_TAG -> v${candidate_version} (build ${candidate_build}) using previous release embedded public key..."
+            mkdir -p "$work_dir/prev-dl" "$work_dir/prev-unpacked"
+            gh release download "$PREV_TAG" --pattern "pika-node-*-linux-x64.tar.gz" --dir "$work_dir/prev-dl"
+            prev_tar=$(ls "$work_dir/prev-dl"/pika-node-*-linux-x64.tar.gz | head -n 1)
+            tar -xzf "$prev_tar" -C "$work_dir/prev-unpacked"
+            prev_root=$(find "$work_dir/prev-unpacked" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+            prev_cli="$prev_root/packages/pika-node/src/cli.ts"
+
+            # Boot previous released daemon cleanly in isolated PIKA_NODE_HOME.
+            PIKA_NODE_HOME="$work_dir/home" node "$prev_cli" start
+
+            # Intercept ONLY HTTP transport for this repository's exact GitHub Release URLs so the previous
+            # release keeps its unmodified DEFAULT_RELEASE_URL and built-in EMBEDDED_PUBLISHER_PUBLIC_KEY_PEM.
+            # Clear NODE_OPTIONS immediately after patching so spawned candidate daemons run in a clean Node env.
+            cat > "$work_dir/local-release-mirror.mjs" <<'EOF'
+          import fs from "node:fs";
+          import path from "node:path";
+          const releaseDir = process.env.PIKA_VERIFY_RELEASE_DIR;
+          const candidateTag = process.env.PIKA_VERIFY_CANDIDATE_TAG;
+          const repo = process.env.PIKA_VERIFY_REPO;
+          delete process.env.NODE_OPTIONS;
+          const expectedStableManifestUrl = `https://github.com/${repo}/releases/download/node-stable/pika-node-manifest.json`;
+          const legacyLatestManifestUrl = `https://github.com/${repo}/releases/latest/download/pika-node-manifest.json`;
+          const artifactPrefix = `https://github.com/${repo}/releases/download/${candidateTag}/`;
+          const origFetch = globalThis.fetch;
+          globalThis.fetch = async (input, init) => {
+            const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+            if (url === expectedStableManifestUrl || url === legacyLatestManifestUrl) {
+              return new Response(fs.readFileSync(path.join(releaseDir, "pika-node-manifest.json")), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              });
+            }
+            if (url.startsWith(artifactPrefix)) {
+              const name = path.basename(new URL(url).pathname);
+              const filePath = path.join(releaseDir, name);
+              if (fs.existsSync(filePath)) {
+                return new Response(fs.readFileSync(filePath), { status: 200 });
+              }
+            }
+            return origFetch(input, init);
+          };
+          EOF
+
+            PIKA_NODE_HOME="$work_dir/home" \
+            PIKA_VERIFY_RELEASE_DIR="$RELEASE_DIR" \
+            PIKA_VERIFY_CANDIDATE_TAG="$candidate_tag" \
+            PIKA_VERIFY_REPO="$GH_REPO" \
+            NODE_OPTIONS="--import $work_dir/local-release-mirror.mjs" \
+              node "$prev_cli" upgrade
+          else
+            echo "First node-v* release — verifying clean-environment fresh install and daemon socket boot..."
+            mkdir -p "$work_dir/fresh-unpacked"
+            tar -xzf "$RELEASE_DIR/$candidate_tarball" -C "$work_dir/fresh-unpacked"
+            fresh_root=$(find "$work_dir/fresh-unpacked" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+            fresh_cli="$fresh_root/packages/pika-node/src/cli.ts"
+            (cd /tmp && PIKA_NODE_HOME="$work_dir/home" node "$fresh_cli" start)
+          fi
+
+          # Connect directly to daemon.sock and assert exact version and buildNumber.
+          VERIFY_SOCK="$work_dir/home/run/daemon.sock" \
+          EXPECTED_VERSION="$candidate_version" \
+          EXPECTED_BUILD="$candidate_build" \
+            node --input-type=module -e '
+              import net from "node:net";
+              const sockPath = process.env.VERIFY_SOCK;
+              const expectedVersion = process.env.EXPECTED_VERSION;
+              const expectedBuild = Number(process.env.EXPECTED_BUILD);
+              const welcome = await new Promise((resolve, reject) => {
+                const sock = net.connect(sockPath);
+                let buf = "";
+                const timer = setTimeout(() => { sock.destroy(); reject(new Error("timed out waiting for daemon welcome")); }, 10_000);
+                sock.setEncoding("utf8");
+                sock.once("error", (err) => { clearTimeout(timer); reject(err); });
+                sock.once("connect", () => {
+                  sock.write(JSON.stringify({ type: "hello", role: "client", version: "ci-verify", protocolVersion: 1 }) + "\n");
+                });
+                sock.on("data", (chunk) => {
+                  buf += chunk;
+                  const nl = buf.indexOf("\n");
+                  if (nl < 0) return;
+                  const msg = JSON.parse(buf.slice(0, nl));
+                  if (msg.type === "welcome") {
+                    clearTimeout(timer);
+                    sock.destroy();
+                    resolve(msg);
+                  }
+                });
+              });
+              if (welcome.version !== expectedVersion || welcome.buildNumber !== expectedBuild) {
+                throw new Error(`daemon socket reported v${welcome.version} build ${welcome.buildNumber}, expected exact v${expectedVersion} build ${expectedBuild}`);
+              }
+              console.log("Verified live daemon socket welcome:", JSON.stringify({ version: welcome.version, buildNumber: welcome.buildNumber, activeRuns: welcome.activeRuns }));
+            '
+
+      - name: Upload signed release bundle artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: pika-node-release-bundle
+          path: ${{ runner.temp }}/node-release
+          if-no-files-found: error
+          retention-days: 7
 
   build-desktop:
-    name: Build, sign & notarize Desktop (macOS)
-    needs: [preflight, ci]
-    uses: ./.github/workflows/release-desktop-mac.yml
-    with:
-      release_tag: ${{ needs.preflight.outputs.tag }}
-      notarize: true
-    secrets: inherit
+    name: Build, sign & notarize Desktop (macOS arm64)
+    needs: [preflight]
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      KEYCHAIN_FILE: pika-signing.keychain-db
+      P12_FILE: pika-signing-cert.p12
+      P8_FILE: apple-notary-key.p8
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Validate required signing and notarization secrets
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          missing=()
+          [[ -n "$MACOS_CERT_P12_BASE64" ]] || missing+=(MACOS_CERT_P12_BASE64)
+          [[ -n "$MACOS_CERT_PASSWORD" ]] || missing+=(MACOS_CERT_PASSWORD)
+          [[ -n "$APPLE_API_KEY_BASE64" ]] || missing+=(APPLE_API_KEY_BASE64)
+          [[ -n "$APPLE_API_KEY_ID" ]] || missing+=(APPLE_API_KEY_ID)
+          [[ -n "$APPLE_API_ISSUER" ]] || missing+=(APPLE_API_ISSUER)
+          if [[ "${#missing[@]}" -gt 0 ]]; then
+            echo "::error::Missing required GitHub Secrets: ${missing[*]}"
+            exit 1
+          fi
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22.19.0
+          cache: pnpm
+
+      - name: Write and validate temporary App Store Connect API key (.p8)
+        env:
+          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          P8_PATH="$RUNNER_TEMP/$P8_FILE"
+          P8_PATH="$P8_PATH" node --input-type=module -e '
+            import crypto from "node:crypto";
+            import fs from "node:fs";
+
+            const raw = process.env.APPLE_API_KEY_BASE64 ?? "";
+            const p8Path = process.env.P8_PATH;
+            const fail = (msg) => {
+              console.error(`::error::Invalid APPLE_API_KEY_BASE64: ${msg}`);
+              process.exit(1);
+            };
+            const normalizePem = (text) => {
+              const cleaned = text.replace(/\\r\\n/g, "\n").replace(/\\n/g, "\n").replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim();
+              const m = /^-----(BEGIN (?:EC )?PRIVATE KEY)-----([\s\S]+?)-----(END (?:EC )?PRIVATE KEY)-----$/.exec(cleaned);
+              if (!m) return null;
+              const body = m[2].replace(/\s+/g, "");
+              if (!body || body.length % 4 === 1 || !/^[A-Za-z0-9+/]+={0,2}$/.test(body)) return null;
+              return `-----${m[1]}-----\n${(body.match(/.{1,64}/g) ?? []).join("\n")}\n-----${m[3]}-----\n`;
+            };
+
+            const compact = raw.replace(/\s+/g, "");
+            const isBase64 = compact.length > 0 && compact.length % 4 !== 1 && /^[A-Za-z0-9+/]+={0,2}$/.test(compact);
+            const decoded = isBase64 ? Buffer.from(compact, "base64") : null;
+            const decodedText = decoded ? decoded.toString("utf8") : "";
+
+            let key = null;
+            let sourceKind = "unknown";
+            let pemToWrite = null;
+            const candidates = [];
+            if (decoded) {
+              const normDecoded = normalizePem(decodedText);
+              if (normDecoded) candidates.push(["base64-pem", normDecoded, normDecoded]);
+              const compactInner = decodedText.replace(/\s+/g, "");
+              if (compactInner.length > 0 && compactInner.length % 4 !== 1 && /^[A-Za-z0-9+/]+={0,2}$/.test(compactInner)) {
+                const twice = Buffer.from(compactInner, "base64").toString("utf8");
+                const normTwice = normalizePem(twice);
+                if (normTwice) candidates.push(["double-base64-pem", normTwice, normTwice]);
+              }
+              candidates.push(["base64-der-pkcs8", { key: decoded, format: "der", type: "pkcs8" }, null]);
+              candidates.push(["base64-der-sec1", { key: decoded, format: "der", type: "sec1" }, null]);
+            }
+            const normRaw = normalizePem(raw);
+            if (normRaw) candidates.push(["raw-pem", normRaw, normRaw]);
+
+            let lastErr = "";
+            for (const [kind, input, preservedPem] of candidates) {
+              try {
+                key = crypto.createPrivateKey(input);
+                sourceKind = kind;
+                pemToWrite = preservedPem;
+                break;
+              } catch (err) {
+                lastErr = err instanceof Error ? err.message : String(err);
+              }
+            }
+            if (!key) {
+              fail(
+                `could not parse an EC P-256 PKCS#8 .p8 private key (isBase64=${isBase64}, decodedBytes=${decoded?.length ?? 0}, hasPemHeader=${decodedText.includes("BEGIN ") || raw.includes("BEGIN ")}, parserError=${lastErr || "no PEM/DER candidate"}). Re-encode the original AuthKey_<KEY_ID>.p8 from App Store Connect with: base64 -i AuthKey_<KEY_ID>.p8 | tr -d "\\n"`,
+              );
+            }
+            const keyType = key.asymmetricKeyType ?? "unknown";
+            const curve = key.asymmetricKeyDetails?.namedCurve ?? "none";
+            if (keyType !== "ec" || curve !== "prime256v1") {
+              fail(`expected an App Store Connect EC prime256v1 (.p8) key, got keyType=${keyType} curve=${curve} (source=${sourceKind}).`);
+            }
+            const finalPem = pemToWrite ?? key.export({ type: "pkcs8", format: "pem" }).toString();
+            const pemBodyB64 = finalPem.split("\n").slice(1, -2).join("");
+            const pemDerBytes = Buffer.from(pemBodyB64, "base64").length;
+            const rawMatchesNormalized = decodedText.replace(/\r\n/g, "\n").trim() === finalPem.trim();
+            fs.writeFileSync(p8Path, finalPem, { encoding: "utf8", mode: 0o600 });
+            fs.chmodSync(p8Path, 0o600);
+            const keyId = process.env.APPLE_API_KEY_ID ?? "";
+            const issuer = process.env.APPLE_API_ISSUER ?? "";
+            console.log(
+              `Validated App Store Connect API key (source=${sourceKind}, type=${keyType}, curve=${curve}, derBytes=${pemDerBytes}, rawMatchesNormalized=${rawMatchesNormalized}, keyIdLen=${keyId.length}, keyIdHasWs=${/\s/.test(keyId)}, issuerIsUuid=${/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(issuer)}).`,
+            );
+          '
+          echo "xcode-select: $(xcode-select -p) | notarytool: $(xcrun notarytool --version)"
+          echo "Verifying App Store Connect Notary API credentials..."
+          set +e
+          NOTARY_ERR=$(xcrun notarytool history \
+            --key "$P8_PATH" \
+            --key-id "$APPLE_API_KEY_ID" \
+            --issuer "$APPLE_API_ISSUER" \
+            --output-format json 2>&1 >/dev/null)
+          NOTARY_RC=$?
+          set -e
+          if [[ "$NOTARY_RC" -ne 0 ]]; then
+            echo "::error::xcrun notarytool history failed with exit code ${NOTARY_RC}: ${NOTARY_ERR}"
+            sleep 1
+            ips=$(ls -t "$HOME/Library/Logs/DiagnosticReports"/notarytool*.ips 2>/dev/null | head -n 1 || true)
+            if [[ -n "$ips" ]]; then
+              echo "Crash report summary ($ips):"
+              node --input-type=module -e '
+                import fs from "node:fs";
+                const raw = fs.readFileSync(process.argv[1], "utf8");
+                const nl = raw.indexOf("\n");
+                const payload = JSON.parse(raw.slice(nl + 1));
+                console.log("exception:", JSON.stringify(payload.exception));
+                console.log("termination:", JSON.stringify(payload.termination));
+                console.log("asi:", JSON.stringify(payload.asi));
+                const t = payload.threads?.[payload.faultingThread ?? 0];
+                console.log("faulting frames:", (t?.frames ?? []).slice(0, 12).map((f) => `${f.imageIndex}:${f.symbol ?? f.imageOffset}`));
+                console.log("images:", (payload.usedImages ?? []).slice(0, 12).map((img, i) => `${i}:${img.name}`));
+              ' "$ips" || true
+            fi
+            exit "$NOTARY_RC"
+          fi
+          echo "App Store Connect Notary API credentials verified."
+
+      - name: Install dependencies
+        run: pnpm --filter @pika/web... --filter @pika/desktop... install --frozen-lockfile
+
+      - name: Build web dist for desktop bundle (skip redundant tsc)
+        run: pnpm --filter @pika/web exec vite build
+
+      - name: Import Developer ID certificate into temporary Keychain
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          KEYCHAIN_PATH="$RUNNER_TEMP/$KEYCHAIN_FILE"
+          P12_PATH="$RUNNER_TEMP/$P12_FILE"
+
+          KEYCHAIN_PASSWORD=$(openssl rand -base64 32)
+          echo "::add-mask::$KEYCHAIN_PASSWORD"
+
+          (umask 077 && printf '%s' "$MACOS_CERT_P12_BASE64" | tr -d '[:space:]' | base64 --decode > "$P12_PATH")
+          chmod 600 "$P12_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+
+          security import "$P12_PATH" \
+            -P "$MACOS_CERT_PASSWORD" \
+            -A -t cert -f pkcs12 \
+            -k "$KEYCHAIN_PATH"
+
+          # Remove the raw .p12 as soon as it is imported into the temporary Keychain.
+          rm -f "$P12_PATH"
+
+          security set-key-partition-list \
+            -S apple-tool:,apple:,codesign: \
+            -s -k "$KEYCHAIN_PASSWORD" \
+            "$KEYCHAIN_PATH"
+
+          EXISTING_KEYCHAINS=()
+          while IFS= read -r kc; do
+            kc="${kc#\"}"
+            kc="${kc%\"}"
+            [[ -n "$kc" ]] && EXISTING_KEYCHAINS+=("$kc")
+          done < <(security list-keychains -d user | sed 's/^[[:space:]]*//')
+          security list-keychains -d user -s "$KEYCHAIN_PATH" "${EXISTING_KEYCHAINS[@]}"
+          security default-keychain -d user -s "$KEYCHAIN_PATH"
+
+          IDENTITIES=$(security find-identity -v -p codesigning "$KEYCHAIN_PATH")
+          echo "$IDENTITIES"
+          if ! grep -q "Developer ID Application:" <<<"$IDENTITIES"; then
+            echo "::error::No valid 'Developer ID Application' signing identity found in imported .p12 certificate."
+            exit 1
+          fi
+
+      - name: Build, sign, and notarize macOS distributables
+        env:
+          CSC_KEYCHAIN: ${{ runner.temp }}/${{ env.KEYCHAIN_FILE }}
+          APPLE_API_KEY: ${{ runner.temp }}/${{ env.P8_FILE }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: pnpm --filter @pika/desktop run dist:mac -- --require-notarize
+
+      - name: Verify code signature and notarization
+        run: |
+          shopt -s nullglob
+          apps=(apps/desktop/dist/mac*/pika.app)
+          if [[ "${#apps[@]}" -ne 1 ]]; then
+            echo "::error::Expected 1 built app matching apps/desktop/dist/mac*/pika.app, found ${#apps[@]}: ${apps[*]}"
+            exit 1
+          fi
+          APP_PATH="${apps[0]}"
+          echo "Verifying signed bundle: $APP_PATH"
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+          codesign --display --verbose=2 "$APP_PATH"
+          spctl --assess --type execute --verbose "$APP_PATH"
+          xcrun stapler validate "$APP_PATH"
+
+      - name: Stage distributables and generate SHA-256 checksums
+        run: |
+          STAGE_DIR="$RUNNER_TEMP/release-artifacts"
+          rm -rf "$STAGE_DIR"
+          mkdir -p "$STAGE_DIR"
+
+          shopt -s nullglob
+          dmgs=(apps/desktop/dist/*.dmg)
+          zips=(apps/desktop/dist/*.zip)
+          if [[ "${#dmgs[@]}" -eq 0 || "${#zips[@]}" -eq 0 ]]; then
+            echo "::error::Expected both .dmg and .zip distributables in apps/desktop/dist/ (found ${#dmgs[@]} .dmg, ${#zips[@]} .zip)"
+            exit 1
+          fi
+
+          cp "${dmgs[@]}" "${zips[@]}" "$STAGE_DIR/"
+          (
+            cd "$STAGE_DIR"
+            shasum -a 256 -- *.dmg *.zip > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: pika-desktop-macos-arm64
+          path: |
+            ${{ runner.temp }}/release-artifacts/*.dmg
+            ${{ runner.temp }}/release-artifacts/*.zip
+            ${{ runner.temp }}/release-artifacts/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Clean up temporary Keychain and signing key files
+        if: always()
+        run: |
+          KEYCHAIN_PATH="$RUNNER_TEMP/$KEYCHAIN_FILE"
+          P12_PATH="$RUNNER_TEMP/$P12_FILE"
+          P8_PATH="$RUNNER_TEMP/$P8_FILE"
+          rm -f "$P12_PATH" "$P8_PATH"
+          if [[ -f "$KEYCHAIN_PATH" ]]; then
+            security delete-keychain "$KEYCHAIN_PATH" || true
+          fi
+
+  build-cloudflare:
+    name: Build Cloudflare Edge & web bundle
+    needs: [preflight]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22.19.0
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: workers/pika-edge
+          shared-key: pika-edge-release
+
+      - name: Cache worker-build binary
+        id: cache-worker-build
+        uses: actions/cache@v6
+        with:
+          path: ~/.cargo/bin/worker-build
+          key: worker-build-${{ runner.os }}-${{ runner.arch }}-${{ env.WORKER_BUILD_VERSION }}
+
+      - name: Install worker-build
+        if: steps.cache-worker-build.outputs.cache-hit != 'true'
+        run: cargo install --locked --version "$WORKER_BUILD_VERSION" worker-build
+
+      - name: Install web dependencies
+        run: pnpm --filter @pika/web... install --frozen-lockfile
+
+      - name: Build web dist (skip redundant tsc)
+        run: pnpm --filter @pika/web exec vite build
+
+      - name: Build Cloudflare Edge wasm32 & stage prebuilt bundle
+        env:
+          PIKA_REVISION: ${{ github.sha }}
+        run: |
+          ./scripts/deploy-edge.sh \
+            --no-op \
+            --build-only \
+            --skip-web-build \
+            --prebuilt-out "$RUNNER_TEMP/cloudflare-prebuilt"
+
+      - name: Upload prebuilt Cloudflare Edge & web bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: cloudflare-edge-prebuilt
+          path: ${{ runner.temp }}/cloudflare-prebuilt
+          if-no-files-found: error
+          retention-days: 7
 
   deploy-cloudflare:
     name: Deploy Cloudflare Edge
-    needs: [preflight, ci, image-smoke, build-node, build-desktop]
+    needs: [preflight, docker-smoke, sign-node, build-desktop, build-cloudflare]
+    if: inputs.mode == 'release'
     uses: ./.github/workflows/deploy-cloudflare.yml
     with:
       action: deploy
+      prebuilt_artifact: cloudflare-edge-prebuilt
+      expected_health_version: ${{ needs.preflight.outputs.version }}
     secrets: inherit
 
-  publish-image:
-    name: Publish Server container image
-    needs: [preflight, ci, image-smoke, build-node, build-desktop]
+  docker-push:
+    name: Push container digest (${{ matrix.platform }})
+    needs: [preflight, docker-smoke, sign-node, build-desktop, build-cloudflare]
+    if: inputs.mode == 'release'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     permissions:
       contents: read
       packages: write
-    uses: ./.github/workflows/pika-image.yml
-    with:
-      mode: publish
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Prepare
+        run: |
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/pika-server" >> "$GITHUB_ENV"
+          platform='${{ matrix.platform }}'
+          echo "PLATFORM_PAIR=${platform//\//-}" >> "$GITHUB_ENV"
+
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+          labels: |
+            org.opencontainers.image.title=pika-server
+            org.opencontainers.image.description=${{ env.DESCRIPTION }}
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push by digest (from GHA Buildx cache)
+        id: push
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile
+          platforms: ${{ matrix.platform }}
+          labels: ${{ steps.meta.outputs.labels }}
+          tags: ${{ env.IMAGE }}
+          build-args: PIKA_REVISION=${{ github.sha }}
+          outputs: type=image,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=pika-${{ env.PLATFORM_PAIR }}
+
+      - name: Export digest
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          digest='${{ steps.push.outputs.digest }}'
+          touch "$RUNNER_TEMP/digests/${digest#sha256:}"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: digests-${{ env.PLATFORM_PAIR }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 7
+
+  docker-publish:
+    name: Publish multi-arch container image
+    needs: [preflight, docker-push]
+    if: inputs.mode == 'release'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Prepare
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/pika-server" >> "$GITHUB_ENV"
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/setup-buildx-action@v4
+
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+          flavor: |
+            latest=false
+          tags: |
+            type=sha,prefix=sha-,format=short
+            type=raw,value=${{ needs.preflight.outputs.version }}
+            type=raw,value=${{ needs.preflight.outputs.minor_version }}
+            type=raw,value=latest
+
+      - name: Create and push multi-arch manifest list
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          set -euo pipefail
+          mapfile -t tags < <(jq -r '.tags[]' <<<"$DOCKER_METADATA_OUTPUT_JSON")
+          if [[ "${#tags[@]}" -ne 4 ]]; then
+            echo "::error::Expected 4 image tags (sha, version, minor, latest), got ${#tags[@]}: ${tags[*]}"
+            exit 1
+          fi
+          args=()
+          for tag in "${tags[@]}"; do args+=(-t "$tag"); done
+          for digest in *; do args+=("$IMAGE@sha256:$digest"); done
+          docker buildx imagetools create \
+            --annotation "index:org.opencontainers.image.description=$DESCRIPTION" \
+            --annotation "index:org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --annotation "index:org.opencontainers.image.revision=$GITHUB_SHA" \
+            "${args[@]}"
+
+      - name: Inspect published multi-arch manifest
+        run: docker buildx imagetools inspect "$IMAGE:${{ needs.preflight.outputs.version }}"
 
   publish-release:
-    name: Publish unified GitHub Release & node-stable channel
-    needs: [preflight, ci, image-smoke, build-node, build-desktop, deploy-cloudflare, publish-image]
+    name: Tag & publish immutable GitHub Release
+    needs: [preflight, sign-node, build-desktop, deploy-cloudflare, docker-publish]
+    if: inputs.mode == 'release'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -210,6 +1173,7 @@ jobs:
 
       - name: Verify component bundles & build unified release directory
         run: |
+          set -euo pipefail
           shopt -s nullglob
           node_dir="$RUNNER_TEMP/node-release"
           desktop_dir="$RUNNER_TEMP/desktop-release"
@@ -241,20 +1205,96 @@ jobs:
             cat SHA256SUMS.txt
           )
 
-      - name: Publish immutable GitHub Release and update node-stable channel
-        working-directory: ${{ runner.temp }}/unified-release
+      - name: Create annotated tag & publish immutable GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_SHA: ${{ github.sha }}
           TAG: ${{ needs.preflight.outputs.tag }}
           VERSION: ${{ needs.preflight.outputs.version }}
+          UNIFIED_DIR: ${{ runner.temp }}/unified-release
         run: |
+          set -euo pipefail
           shopt -s nullglob
-          if gh release view "$TAG" >/dev/null 2>&1; then
+
+          query_release_status() {
+            local target_tag="$1"
+            local body_file http_code curl_rc=0
+            body_file="$(mktemp)"
+            http_code="$(
+              curl -sS --max-time 30 \
+                -H "Authorization: Bearer ${GH_TOKEN}" \
+                -H "Accept: application/vnd.github+json" \
+                -H "X-GitHub-Api-Version: 2022-11-28" \
+                -o "$body_file" -w '%{http_code}' \
+                "${GITHUB_API_URL:-https://api.github.com}/repos/${GH_REPO}/releases/tags/${target_tag}"
+            )" || curl_rc=$?
+            if (( curl_rc != 0 )); then
+              rm -f "$body_file"
+              echo "::error::Network/curl error (exit ${curl_rc}) querying GitHub Release ${target_tag}" >&2
+              return 1
+            fi
+            if [[ "$http_code" == "200" ]]; then
+              rm -f "$body_file"
+              printf 'exists'
+              return 0
+            elif [[ "$http_code" == "404" ]]; then
+              rm -f "$body_file"
+              printf 'missing'
+              return 0
+            else
+              local snippet
+              snippet="$(head -c 300 "$body_file" 2>/dev/null || true)"
+              rm -f "$body_file"
+              echo "::error::Unexpected HTTP ${http_code} querying GitHub Release ${target_tag}: ${snippet}" >&2
+              return 1
+            fi
+          }
+
+          release_status="$(query_release_status "$TAG")"
+          if [[ "$release_status" == "exists" ]]; then
             echo "::error::Release $TAG already exists. Published release artifacts are immutable; cut a new SemVer version and BUILD_NUMBER instead of overwriting."
             exit 1
           fi
 
+          # Retry-safe annotated tag creation at exact GITHUB_SHA (fails closed on any API error or SHA mismatch).
+          tag_refs_json="$(gh api "repos/${GH_REPO}/git/matching-refs/tags/${TAG}")"
+          existing_tag_ref="$(jq -c --arg ref "refs/tags/${TAG}" '[.[] | select(.ref == $ref)][0] // empty' <<<"$tag_refs_json")"
+          if [[ -n "$existing_tag_ref" ]]; then
+            obj_type="$(jq -r '.object.type // empty' <<<"$existing_tag_ref")"
+            obj_sha="$(jq -r '.object.sha // empty' <<<"$existing_tag_ref")"
+            tag_commit_sha="$obj_sha"
+            hops=0
+            while [[ "$obj_type" == "tag" && -n "$obj_sha" ]]; do
+              hops=$((hops + 1))
+              if (( hops > 5 )); then
+                echo "::error::Tag ${TAG} exceeds annotated tag dereference depth."
+                exit 1
+              fi
+              tag_obj_json="$(gh api "repos/${GH_REPO}/git/tags/${obj_sha}")"
+              obj_type="$(jq -r '.object.type // empty' <<<"$tag_obj_json")"
+              obj_sha="$(jq -r '.object.sha // empty' <<<"$tag_obj_json")"
+              tag_commit_sha="$obj_sha"
+            done
+            if [[ "$obj_type" != "commit" || -z "$tag_commit_sha" ]]; then
+              echo "::error::Tag ${TAG} did not resolve to a commit (type=${obj_type:-<empty>}, sha=${tag_commit_sha:-<empty>})."
+              exit 1
+            fi
+            if [[ "$tag_commit_sha" != "$GITHUB_SHA" ]]; then
+              echo "::error::Tag ${TAG} already exists pointing to ${tag_commit_sha}, not ${GITHUB_SHA}. Refusing to publish."
+              exit 1
+            fi
+            echo "Tag ${TAG} already points to exact commit ${GITHUB_SHA}; reusing for retry-safe release creation."
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "$TAG" "$GITHUB_SHA" -m "Pika ${VERSION}"
+            git push origin "refs/tags/$TAG"
+            echo "Created and pushed annotated tag ${TAG} at ${GITHUB_SHA}."
+          fi
+
+          cd "$UNIFIED_DIR"
           assets=(
             *.dmg
             *.zip
@@ -274,10 +1314,90 @@ jobs:
             --generate-notes \
             "${assets[@]}"
 
-          # Update component-scoped `node-stable` channel pointer after the immutable `vX.Y.Z`
-          # release tarballs are published so existing `pika-node` daemons self-upgrade seamlessly.
+  publish-node-stable:
+    name: Update node-stable channel pointer
+    needs: [preflight, sign-node, publish-release]
+    if: inputs.mode == 'release'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository for installer script
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: |
+            scripts/install-node.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Download signed pika-node release bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: pika-node-release-bundle
+          path: ${{ runner.temp }}/node-release
+
+      - name: Stage and update component-scoped node-stable release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          node_dir="$RUNNER_TEMP/node-release"
+          channel_dir="$RUNNER_TEMP/node-stable"
+          rm -rf "$channel_dir"
+          mkdir -p "$channel_dir"
+
+          (cd "$node_dir" && sha256sum -c SHA256SUMS.txt)
+          cp scripts/install-node.sh "$channel_dir/install.sh"
+          chmod 755 "$channel_dir/install.sh"
+          cp \
+            "$node_dir/pika-node-manifest.json" \
+            "$node_dir/manifest.json" \
+            "$node_dir/manifest.json.sig" \
+            "$node_dir/manifest.pub.pem" \
+            "$channel_dir/"
+
+          query_release_status() {
+            local target_tag="$1"
+            local body_file http_code curl_rc=0
+            body_file="$(mktemp)"
+            http_code="$(
+              curl -sS --max-time 30 \
+                -H "Authorization: Bearer ${GH_TOKEN}" \
+                -H "Accept: application/vnd.github+json" \
+                -H "X-GitHub-Api-Version: 2022-11-28" \
+                -o "$body_file" -w '%{http_code}' \
+                "${GITHUB_API_URL:-https://api.github.com}/repos/${GH_REPO}/releases/tags/${target_tag}"
+            )" || curl_rc=$?
+            if (( curl_rc != 0 )); then
+              rm -f "$body_file"
+              echo "::error::Network/curl error (exit ${curl_rc}) querying GitHub Release ${target_tag}" >&2
+              return 1
+            fi
+            if [[ "$http_code" == "200" ]]; then
+              rm -f "$body_file"
+              printf 'exists'
+              return 0
+            elif [[ "$http_code" == "404" ]]; then
+              rm -f "$body_file"
+              printf 'missing'
+              return 0
+            else
+              local snippet
+              snippet="$(head -c 300 "$body_file" 2>/dev/null || true)"
+              rm -f "$body_file"
+              echo "::error::Unexpected HTTP ${http_code} querying GitHub Release ${target_tag}: ${snippet}" >&2
+              return 1
+            fi
+          }
+
+          cd "$channel_dir"
           channel_assets=(install.sh pika-node-manifest.json manifest.json manifest.json.sig manifest.pub.pem)
-          if gh release view "node-stable" >/dev/null 2>&1; then
+          channel_status="$(query_release_status "node-stable")"
+          if [[ "$channel_status" == "exists" ]]; then
             gh release upload "node-stable" --clobber "${channel_assets[@]}"
             gh release edit "node-stable" \
               --latest=false \
@@ -293,7 +1413,8 @@ jobs:
 
   publish-homebrew:
     name: Update Homebrew Cask (homebrew-pika)
-    needs: [preflight, publish-release]
+    needs: [preflight, build-desktop, publish-release]
+    if: inputs.mode == 'release'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -305,6 +1426,7 @@ jobs:
           TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
           TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: |
+          set -euo pipefail
           if [[ -n "${TAP_DEPLOY_KEY:-}" ]]; then
             echo "mode=deploy_key" >> "$GITHUB_OUTPUT"
           elif [[ -n "${TAP_TOKEN:-}" ]]; then
@@ -341,6 +1463,7 @@ jobs:
           AUTH_MODE: ${{ steps.auth.outputs.mode }}
           TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
           GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          GITHUB_API_URL: ${{ github.api_url }}
           GH_REPO: ${{ github.repository }}
           TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || format('{0}/homebrew-pika', github.repository_owner) }}
           VERSION: ${{ needs.preflight.outputs.version }}
@@ -393,12 +1516,24 @@ jobs:
           fi
 
           content_b64="$(base64 -w0 "$RUNNER_TEMP/pika.rb")"
-          existing_json="$(gh api "repos/${TAP_REPO}/contents/Casks/pika.rb" 2>/dev/null || true)"
+          cask_body="$(mktemp)"
+          trap 'rm -f "$cask_body"' EXIT
+          cask_http="$(
+            curl -sS --max-time 30 \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              -o "$cask_body" -w '%{http_code}' \
+              "${GITHUB_API_URL:-https://api.github.com}/repos/${TAP_REPO}/contents/Casks/pika.rb"
+          )"
           existing_sha=""
           existing_b64=""
-          if [[ -n "$existing_json" ]]; then
-            existing_sha="$(jq -r '.sha // empty' <<<"$existing_json")"
-            existing_b64="$(jq -r '.content // empty' <<<"$existing_json" | tr -d '\n')"
+          if [[ "$cask_http" == "200" ]]; then
+            existing_sha="$(jq -r '.sha // empty' "$cask_body")"
+            existing_b64="$(jq -r '.content // empty' "$cask_body" | tr -d '\n')"
+          elif [[ "$cask_http" != "404" ]]; then
+            echo "::error::Unexpected HTTP ${cask_http} reading ${TAP_REPO}/contents/Casks/pika.rb: $(head -c 300 "$cask_body")"
+            exit 1
           fi
           if [[ -n "$existing_b64" && "$existing_b64" == "$content_b64" ]]; then
             echo "Casks/pika.rb in ${TAP_REPO} is already up to date for v${VERSION}."
