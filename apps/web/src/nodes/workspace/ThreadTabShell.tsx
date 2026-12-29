@@ -412,7 +412,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 							ref={composerSlotRef}
 							className={cx(
 								"shrink-0 bg-[var(--ws-inset,var(--color-page))]",
-								isDraft ? (compact ? "px-3 pt-1 pb-3" : "px-5 pt-0 pb-8") : compact ? "border-t border-line px-3 pt-2 pb-3" : "px-5 pt-1 pb-5",
+								isDraft ? (compact ? "px-3 pt-1 pb-3" : "px-5 pt-0 pb-8") : compact ? "px-3 pt-2 pb-3" : "px-5 pt-1 pb-5",
 								isDraft && rollbackNudge && draftController.error && "pika-rollback-nudge",
 							)}
 							data-thread-composer-slot={isDraft ? "draft" : "agent"}

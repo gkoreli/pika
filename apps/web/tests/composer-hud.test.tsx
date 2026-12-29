@@ -5,7 +5,8 @@ import type { AgentContextCategory, AgentContextDetailsResult, AgentInfo } from 
 import { EditorStore } from "../src/nodes/editor";
 import type { TerminalSlots } from "../src/nodes/panes/slot-contract";
 import { AgentThreadView } from "../src/nodes/workspace/AgentThreadView";
-import { ComposerDock, HUD_CLICK_AFTER_HOVER_GUARD_MS, HUD_HOVER_OPEN_DELAY_MS, HUD_POPOVER_LEAVE_CLOSE_DELAY_MS, HUD_UPWARD_TRAVEL_GRACE_MS } from "../src/nodes/workspace/ComposerDock";
+import { ComposerDock, HUD_CLICK_AFTER_HOVER_GUARD_MS, HUD_HOVER_OPEN_DELAY_MS, HUD_POPOVER_LEAVE_CLOSE_DELAY_MS, HUD_UPWARD_TRAVEL_GRACE_MS, isSlashCommandText } from "../src/nodes/workspace/ComposerDock";
+import type { SurfaceContextChip } from "../src/nodes/workspace/surfaceContext";
 import { FloatingHighlightsCard } from "../src/nodes/workspace/FloatingHighlightsCard";
 import { ContextTelemetryTrigger } from "../src/nodes/workspace/hud/HudBezel";
 import { HudTelemetryContext } from "../src/nodes/workspace/hud/HudTelemetryContext";
@@ -41,6 +42,7 @@ const PROVIDERS: HarnessModelProvider[] = [
 	{ providerId: "openai", name: "OpenAI", configured: true, models: [{ id: "gpt-6.2-astra", name: "GPT-6.2 Astra", reasoning: true, contextWindow: 1_050_000 }] },
 	{ providerId: "google", name: "Google", configured: true, models: [{ id: "gemini-4-neon", name: "Gemini 4 Neon", reasoning: true, contextWindow: 1_000_000 }] },
 ];
+const PINNED_CHIP: SurfaceContextChip = { id: "pin-1", kind: "browser-pin", label: "Pin · button.submit", selector: "button.submit", dismissible: true };
 
 const SAMPLE_TELEMETRY: AgentTelemetrySnapshot = {
 	tokensPerSec: 84, sparkline: [42, 65, 88, 76, 102, 84], ttftMs: 620,
@@ -752,5 +754,140 @@ describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pa
 		await waitFor(() => {
 			expect(txt(document, "[data-ctx-body='systemPrompt']")).toContain("Legacy snapshot system prompt");
 		});
+	});
+});
+
+describe("serene compact footer, slash-command bypass, and recessed tray", () => {
+	it("recognizes only supported slash commands, never absolute paths", () => {
+		const commands = [{ name: "compact" }, { name: "language" }, { name: "/swarm" }];
+		expect(isSlashCommandText("/compact", commands)).toBe(true);
+		expect(isSlashCommandText("  /language English", commands)).toBe(true);
+		expect(isSlashCommandText("/swarm on", commands)).toBe(true);
+		expect(isSlashCommandText("/Users/me/notes.txt please read", commands)).toBe(false);
+		expect(isSlashCommandText("/unknown", commands)).toBe(false);
+		expect(isSlashCommandText("please /compact", commands)).toBe(false);
+	});
+
+	it("sends /compact and /language intact with chips attached, and the chips ride the next normal message", async () => {
+		const onSubmit = vi.fn(async (_payload: { message: string }) => {});
+		const onConsumeSurfaceChips = vi.fn();
+		const chips = [PINNED_CHIP];
+		const { container, rerender } = render(
+			<ComposerDock compact providers={PROVIDERS} provider="anthropic" modelId="claude-fable-5-2" onSelectModel={noop} onThinkingChange={noop} surfaceChips={chips} onConsumeSurfaceChips={onConsumeSurfaceChips} onSubmit={onSubmit} />,
+		);
+		const textarea = q<HTMLTextAreaElement>(container, "[data-composer-textarea]")!;
+
+		fireEvent.change(textarea, { target: { value: "/compact" } });
+		fireEvent.keyDown(textarea, { key: "Enter" });
+		await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+		expect(onSubmit.mock.calls[0]![0].message).toBe("/compact");
+		expect(onConsumeSurfaceChips).not.toHaveBeenCalled();
+		expect(container.querySelector("[data-surface-chip='pin-1']")).not.toBeNull();
+
+		rerender(<ComposerDock compact providers={PROVIDERS} provider="anthropic" modelId="claude-fable-5-2" onSelectModel={noop} onThinkingChange={noop} surfaceChips={chips} onConsumeSurfaceChips={onConsumeSurfaceChips} onSubmit={onSubmit} />);
+		fireEvent.change(textarea, { target: { value: "/language English" } });
+		fireEvent.keyDown(textarea, { key: "Enter" });
+		await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(2));
+		expect(onSubmit.mock.calls[1]![0].message).toBe("/language English");
+		expect(onConsumeSurfaceChips).not.toHaveBeenCalled();
+
+		rerender(<ComposerDock compact providers={PROVIDERS} provider="anthropic" modelId="claude-fable-5-2" onSelectModel={noop} onThinkingChange={noop} surfaceChips={chips} onConsumeSurfaceChips={onConsumeSurfaceChips} onSubmit={onSubmit} />);
+		fireEvent.change(textarea, { target: { value: "Explain the pin" } });
+		fireEvent.keyDown(textarea, { key: "Enter" });
+		await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(3));
+		const normal = onSubmit.mock.calls[2]![0].message as string;
+		expect(normal).toContain("<workspace_context>");
+		expect(normal).toContain("Explain the pin");
+		expect(onConsumeSurfaceChips).toHaveBeenCalledTimes(1);
+	});
+
+	it("hides the compact language picker at the default and while running, and shows it when switched", () => {
+		const base = {
+			compact: true,
+			providers: PROVIDERS,
+			provider: "anthropic",
+			modelId: "claude-fable-5-2",
+			onSelectModel: noop,
+			onThinkingChange: noop,
+			onSubmit: noop,
+			onChangeResponseLanguage: noop,
+		};
+		const { container, rerender } = render(<ComposerDock {...base} responseLanguage="简体中文" sessionDefaultLanguage="简体中文" sessionLanguagePinned />);
+		// Pinned at its default: one slash away (`/language`), hidden in the resting compact row.
+		expect(container.querySelector("[data-language-picker]")).toBeNull();
+
+		rerender(<ComposerDock {...base} responseLanguage="English" sessionDefaultLanguage="简体中文" sessionLanguagePinned />);
+		expect(container.querySelector("[data-language-picker]")).not.toBeNull();
+
+		rerender(<ComposerDock {...base} responseLanguage="English" sessionDefaultLanguage="简体中文" sessionLanguagePinned running />);
+		expect(container.querySelector("[data-language-picker]")).toBeNull();
+
+		rerender(<ComposerDock {...base} responseLanguage="English" running={false} />);
+		expect(container.querySelector("[data-language-picker]")).not.toBeNull();
+	});
+
+	it("hides the compact context ring below 75% and tones it amber/red at 75/90, without moving Stop", () => {
+		const { container, rerender } = render(dockEl({ compact: true, contextUsage: { tokens: 100_000, contextWindow: 200_000, percent: 50 }, running: true }));
+		expect(container.querySelector("[data-context-usage-meter]")).toBeNull();
+		expect(container.querySelector("[data-composer-stop]")).not.toBeNull();
+
+		rerender(dockEl({ compact: true, contextUsage: { tokens: 150_000, contextWindow: 200_000, percent: 75 }, running: true }));
+		const ring75 = q(container, "[data-context-usage-meter]")!;
+		expect(ring75.className).toContain("text-yellow");
+		expect(container.querySelector("[data-composer-stop]")).not.toBeNull();
+
+		rerender(dockEl({ compact: true, contextUsage: { tokens: 180_000, contextWindow: 200_000, percent: 90 }, running: true }));
+		expect(q(container, "[data-context-usage-meter]").className).toContain("text-red");
+
+		rerender(dockEl({ compact: true, contextUsage: { tokens: 20_000, contextWindow: 200_000, percent: 10 }, compacting: true, running: true }));
+		expect(container.querySelector("[data-context-usage-meter]")).not.toBeNull();
+	});
+
+	it("speaks model and effort in one calm compact voice, hides effort without a model, and voices Select model", () => {
+		const { container, rerender } = render(dockEl({ compact: true, thinking: "high" }));
+		const modelTitle = q<HTMLElement>(q<HTMLButtonElement>(container, "[data-model-picker-trigger]")!, "span");
+		expect(modelTitle.className).toContain("text-meta");
+		expect(modelTitle.className).toContain("font-medium");
+		expect(modelTitle.className).toContain("text-muted");
+		const effort = q(container, "[data-thinking-picker]")!;
+		expect(effort.className).toContain("text-meta");
+		expect(effort.className).toContain("font-medium");
+		expect(effort.className).toContain("text-muted");
+		// Effort bars stay hidden above 308px in compact too (`showChevron` path).
+		expect(effort.querySelector("[data-hud-effort-bars]")?.className).toContain("@max-[308px]:inline-flex");
+
+		rerender(<ComposerDock compact provider="anthropic" modelId="" onSelectModel={noop} onThinkingChange={noop} thinking="high" onSubmit={noop} />);
+		expect(container.querySelector("[data-thinking-picker]")).toBeNull();
+		const trigger = q<HTMLButtonElement>(container, "[data-model-picker-trigger]")!;
+		expect(trigger.textContent).toContain("Select model");
+		expect(trigger.className).toContain("text-ink");
+		expect(trigger.className).toContain("font-medium");
+	});
+
+	it("recesses the compact tray to bg-sidebar and shortens only a tracked document chip to its section", () => {
+		const trackedChip: SurfaceContextChip = {
+			id: "document:doc-1:§2",
+			kind: "document-selection",
+			label: "Paper · §2 Method",
+			tracked: true,
+			documentTitle: "Paper",
+			document: { id: "doc-1", title: "Paper", type: "paper", anchors: ["§2"] },
+			dismissible: true,
+		};
+		const { container } = render(dockEl({ compact: true, surfaceChips: [trackedChip], onDismissSurfaceChip: noop }));
+		const strip = q(container, "[data-surface-context-strip]")!;
+		expect(strip.className).toContain("bg-sidebar");
+		expect(strip.className).not.toContain("bg-soft");
+		const chip = q(container, "[data-surface-chip='document:doc-1:§2']")!;
+		expect(chip.className).toContain("bg-raised");
+		expect(chip.className).toContain("rounded-xs");
+		expect(chip.textContent).toContain("§2 Method");
+		expect(chip.textContent).not.toContain("Paper");
+		expect(chip.getAttribute("title")).toBe("Paper · §2 Method");
+
+		cleanup();
+		const untracked: SurfaceContextChip = { ...trackedChip, tracked: undefined };
+		const second = render(dockEl({ compact: true, surfaceChips: [untracked], onDismissSurfaceChip: noop }));
+		expect(second.container.querySelector("[data-surface-chip='document:doc-1:§2']")?.textContent).toContain("Paper · §2 Method");
 	});
 });

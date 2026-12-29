@@ -379,15 +379,18 @@ export function RunReceiptBar({ receipt, onOpenFile }: RunReceiptBarProps) {
 		>
 			{receipt.files.length > 0 && (
 				<div className="flex flex-wrap items-center gap-1.5">
-					<span className={cx("inline-flex items-center gap-1 font-sans font-medium text-muted tnum", small)}>
-						<span>{formatCount(receipt.files.length)} {receipt.files.length === 1 ? "file" : "files"}</span>
-						{receipt.files.length > 1 && (receipt.totalAdded > 0 || receipt.totalRemoved > 0) && (
-							<span className={cx("inline-flex items-center gap-1 font-mono", small)}>
-								{receipt.totalAdded > 0 && <span className="text-green">+{receipt.totalAdded}</span>}
-								{receipt.totalRemoved > 0 && <span className="text-red">−{receipt.totalRemoved}</span>}
-							</span>
-						)}
-					</span>
+					{/* One file: its own chip already carries the path and its delta, so no count prefix and no repeated total. */}
+					{receipt.files.length > 1 && (
+						<span className={cx("inline-flex items-center gap-1 font-sans font-medium text-muted tnum", small)}>
+							<span>{formatCount(receipt.files.length)} files</span>
+							{(receipt.totalAdded > 0 || receipt.totalRemoved > 0) && (
+								<span className={cx("inline-flex items-center gap-1 font-mono", small)}>
+									{receipt.totalAdded > 0 && <span className="text-green">+{receipt.totalAdded}</span>}
+									{receipt.totalRemoved > 0 && <span className="text-red">−{receipt.totalRemoved}</span>}
+								</span>
+							)}
+						</span>
+					)}
 					{visibleFiles.map((file) => (
 						<button
 							key={file.displayPath}
@@ -426,7 +429,7 @@ export function RunReceiptBar({ receipt, onOpenFile }: RunReceiptBarProps) {
 			)}
 
 			{(receipt.workerCount > 0 || receipt.errorCount > 0) && (
-				<div className="ml-auto flex shrink-0 items-center gap-2">
+				<div className="flex shrink-0 items-center gap-2">
 					{receipt.workerCount > 0 && (
 						<span className={cx("inline-flex items-center gap-1 font-sans text-muted tnum", small)} data-receipt-workers="">
 							<Users {...sign} className="text-subtle" />

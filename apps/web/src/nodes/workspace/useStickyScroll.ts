@@ -133,6 +133,7 @@ export function useStickyScroll({ scrollRef, contentRef, threadKey = null, enabl
 	const programmaticTopRef = useRef<number | null>(null);
 	const programmaticUntilRef = useRef(0);
 	const lastScrollHeightRef = useRef(0);
+	const lastClientHeightRef = useRef(0);
 	const touchStartYRef = useRef<number | null>(null);
 	const scrollbarDragRef = useRef(false);
 	const upwardIntentUntilRef = useRef(0);
@@ -265,6 +266,8 @@ export function useStickyScroll({ scrollRef, contentRef, threadKey = null, enabl
 			if (options?.forcePin) {
 				repinNow();
 				if (el) {
+					// Intentionally not lastClientHeightRef: a viewport shrink pending its
+					// ResizeObserver callback must still be seen as a shrink there.
 					lastScrollHeightRef.current = el.scrollHeight;
 					startFollowLoop();
 				}
@@ -299,6 +302,7 @@ export function useStickyScroll({ scrollRef, contentRef, threadKey = null, enabl
 		setHasUnread(false);
 		setScrollTopProgrammatic(el, restoreDetached ? clamped : maxTop);
 		lastScrollHeightRef.current = el.scrollHeight;
+		lastClientHeightRef.current = el.clientHeight;
 
 		return () => {
 			cancelAnimation();
@@ -311,6 +315,7 @@ export function useStickyScroll({ scrollRef, contentRef, threadKey = null, enabl
 		const el = scrollRef.current;
 		if (!el) return;
 		lastScrollHeightRef.current = el.scrollHeight;
+		lastClientHeightRef.current = el.clientHeight;
 
 		const markUpwardIntent = () => {
 			if (!isScrollable(el)) {
@@ -379,15 +384,26 @@ export function useStickyScroll({ scrollRef, contentRef, threadKey = null, enabl
 		if (typeof ResizeObserver === "function") {
 			resizeObserver = new ResizeObserver(() => {
 				const nextHeight = el.scrollHeight;
+				const nextClientHeight = el.clientHeight;
 				const grew = nextHeight > lastScrollHeightRef.current;
+				// Viewport shrink (context tray mounts, composer wraps) raises maxScrollTop
+				// without scrollHeight growing; pinned mode must follow it or the last
+				// line sits slammed above the composer instead of in the pb-10 tail room.
+				const viewportShrank = nextClientHeight < lastClientHeightRef.current;
 				lastScrollHeightRef.current = nextHeight;
+				lastClientHeightRef.current = nextClientHeight;
 				if (modeRef.current === "detached" && isEffectivelyAtBottom(el)) {
 					repinNow();
 					return;
 				}
-				if (!grew || nowMs() <= (recentPrependAt.get(el) ?? 0)) return;
-				if (modeRef.current === "pinned") startFollowLoop();
-				else setHasUnread(true);
+				if (nowMs() <= (recentPrependAt.get(el) ?? 0)) return;
+				if (modeRef.current === "pinned") {
+					if (grew || viewportShrank) startFollowLoop();
+				} else if (grew) {
+					// Viewport-only resize while detached: preserve scrollback position
+					// and never mark unread — only new content (scrollHeight growth) does.
+					setHasUnread(true);
+				}
 			});
 			resizeObserver.observe(el);
 			if (observedTarget && observedTarget !== el) resizeObserver.observe(observedTarget);

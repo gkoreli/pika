@@ -600,7 +600,7 @@ function DocumentView({
 	// --- The agent -------------------------------------------------------------------------------------------
 
 	const chipFor = useCallback(
-		(anchors: readonly DocAnchor[], label: string, quote: string, image?: ModeSelection["image"]): SurfaceContextChip => {
+		(anchors: readonly DocAnchor[], label: string, quote: string, image?: ModeSelection["image"], tracked = false): SurfaceContextChip => {
 			const addresses = anchors.flatMap((anchor) => addressOf(session, mode, anchor) ?? []);
 			return {
 				id: `document:${summary.id}:${addresses.join(" ")}`,
@@ -609,6 +609,8 @@ function DocumentView({
 				...(quote ? { snippet: quote } : {}),
 				...(image ? { image } : {}),
 				document: { id: summary.id, title: summary.title, type: summary.type, anchors: addresses },
+				...(tracked ? { tracked: true } : {}),
+				...(title ? { documentTitle: title } : {}),
 				dismissible: true,
 			};
 		},
@@ -618,7 +620,10 @@ function DocumentView({
 
 	// The chip in the docked composer follows the selection, and names the document while nothing is selected.
 	const { track } = agents;
-	const tracked = useMemo(() => (selection ? selectionChip(selection) : chipFor([], "", "")), [chipFor, selection, selectionChip]);
+	const tracked = useMemo(
+		() => (selection ? { ...selectionChip(selection), tracked: true } : chipFor([], "", "", undefined, true)),
+		[chipFor, selection, selectionChip],
+	);
 	const trackedRef = useRef(tracked);
 	trackedRef.current = tracked;
 	const trackedKey = `${tracked.id}\n${tracked.label}\n${tracked.snippet ?? ""}`;

@@ -1,16 +1,27 @@
-import { cleanup, fireEvent, render } from "@testing-library/react";
+import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { readFileSync } from "node:fs";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { markdownComponents, streamingMarkdownComponents } from "../src/components/Markdown";
 import { dockedThread } from "../src/dev/DockedThreadPreview";
+import type { AgentThreadState } from "../src/nodes/client";
+import type { AgentAttachEntry, AgentInfo } from "../src/nodes/contract";
 import { AgentThreadView } from "../src/nodes/workspace/AgentThreadView";
+import { DOCKED_ACTIONS } from "../src/nodes/workspace/DockedWorklog";
 import { type DocumentLinks, DocumentLinksContext } from "../src/nodes/workspace/documentLinks";
 
 const q = <T extends Element = HTMLElement>(selector: string) => document.querySelector<T>(selector);
 const all = (selector: string) => [...document.querySelectorAll<HTMLElement>(selector)];
 const nothing = async () => {};
+const makeEntry = (id: string, role: "user" | "assistant", text: string, parentId: string | null = null): AgentAttachEntry =>
+	({
+		type: "message",
+		id,
+		parentId,
+		timestamp: "2026-12-07T10:00:00.000Z",
+		message: { role, content: [{ type: "text", text }] },
+	}) as AgentAttachEntry;
 const links = (over: Partial<DocumentLinks> = {}): DocumentLinks => ({
 	id: "doc",
 	title: "设计说明",
@@ -70,14 +81,15 @@ afterEach(() => {
 });
 
 describe("A docked conversation", () => {
-	it("indents docked prose and bubbles by the 28px gutter under the speaker name", () => {
+	it("starts every turn's prose, tables and code at one shared left edge, headless", () => {
 		show();
 		const bodies = all("[data-docked-turn]");
 		expect(bodies.length).toBeGreaterThan(0);
 		for (const body of bodies) expect(body.className.split(" ").filter((name) => /^p[lrx]-/.test(name))).toEqual(["px-2.5"]);
-		for (const head of all("[data-turn-head='agent']")) expect(head.parentElement!.className).toContain("px-2.5");
-		for (const prose of all("[data-docked-turn] .prose-pika")) expect(prose.className).toContain("pl-7");
-		for (const text of all("[data-user-surface] p")) expect(text.className).toContain("pl-7");
+		// No repeated speaker headers and no 28px gutter in the docked look.
+		expect(document.querySelectorAll("[data-turn-head]").length).toBe(0);
+		for (const prose of all("[data-docked-turn] .prose-pika")) expect(prose.className).not.toContain("pl-7");
+		for (const text of all("[data-user-surface] p")) expect(text.className).not.toContain("pl-7");
 	});
 
 	it("gives a table that streams and one that is settled the same cells, and both a bar that stays", () => {
@@ -95,18 +107,14 @@ describe("A docked conversation", () => {
 		expect(css).toContain("padding-right: calc(var(--prose-cell-x) + 20px);");
 	});
 
-	it("names every turn once, with its time, and says of the last one that it is going on", () => {
+	it("keeps every speaker accessible as screen-reader-only text, with the last turn working", () => {
 		show();
-		const heads = all("[data-turn-head]");
-		expect(heads.map((head) => head.dataset.turnHead)).toEqual(["owner", "agent", "owner", "agent", "owner", "agent"]);
-		expect(heads.map((head) => head.textContent!.replace(/\d\d:\d\d|[A-Z][a-z]{2} \d+$/, "T"))).toEqual([
-			"YouT",
-			"AtlasT",
-			"YouT",
-			"AtlasT",
-			"YouT",
-			"AtlasWorking",
-		]);
+		const names = [...document.querySelectorAll("[data-docked-turn]")].map(() => null);
+		expect(names.length).toBeGreaterThan(0);
+		const sr = [...document.querySelectorAll("span.sr-only")].map((el) => el.textContent?.trim() ?? "");
+		expect(sr.filter((s) => s.startsWith("You"))).toHaveLength(3);
+		expect(sr.filter((s) => s.startsWith("完善文档设计说明"))).toHaveLength(3);
+		expect(sr.at(-1)).toContain("Working");
 	});
 
 	it("draws each call as a line that opens, with the running one apart from the finished ones", () => {
@@ -176,6 +184,108 @@ describe("A docked conversation", () => {
 			{ type: "fork", entryId: expect.any(String) },
 			{ type: "fork", entryId: expect.any(String) },
 		]);
+	});
+
+	it("renders docked user-bubble actions inside the shared docked overlay", () => {
+		show();
+		const bubble = q("[data-agent-user-prompt]")!;
+		expect(bubble).not.toBeNull();
+		const overlay = bubble.querySelector<HTMLElement>("[data-entry-copy]")?.closest("div")?.parentElement;
+		expect(overlay, "user-bubble actions overlay").not.toBeNull();
+		expect(overlay!.className).toBe(DOCKED_ACTIONS);
+		expect(overlay!.className).not.toContain("top-1");
+		expect(overlay!.querySelector("[data-entry-copy]")).not.toBeNull();
+	});
+
+	it("gives only a later compact user row the measured 24px gap on the virtualized path", async () => {
+		const proto = HTMLElement.prototype;
+		const saved = {
+			clientHeight: Object.getOwnPropertyDescriptor(proto, "clientHeight"),
+			clientWidth: Object.getOwnPropertyDescriptor(proto, "clientWidth"),
+			scrollHeight: Object.getOwnPropertyDescriptor(proto, "scrollHeight"),
+		};
+		const VIEWPORT = 20_000;
+		const isStream = (el: HTMLElement) => el.hasAttribute("data-agent-stream");
+		Object.defineProperty(proto, "clientHeight", { configurable: true, get(this: HTMLElement) { return isStream(this) ? VIEWPORT : 0; } });
+		Object.defineProperty(proto, "clientWidth", { configurable: true, get(this: HTMLElement) { return isStream(this) ? 1200 : 0; } });
+		Object.defineProperty(proto, "scrollHeight", { configurable: true, get(this: HTMLElement) { return isStream(this) ? VIEWPORT : 0; } });
+		try {
+			// 62+ historical grouped items (threshold 60, live tail keeps the last 2):
+			// first grouped item is a user entry, later one is the user row under test.
+			const entries: AgentAttachEntry[] = [makeEntry("v-u0", "user", "First prompt")];
+			for (let i = 1; i <= 62; i++) {
+				entries.push(makeEntry(`v-a${i}`, "assistant", `Answer ${i}`, entries.at(-1)!.id));
+				if (i === 31) entries.push(makeEntry("v-u1", "user", "Later prompt", entries.at(-1)!.id));
+			}
+			const agent = {
+				agentId: "atlas-virtual",
+				sessionId: "sess-atlas-virtual",
+				rootSessionId: "sess-atlas-virtual",
+				cwd: "/h",
+				name: "Virtual docked",
+				runState: "idle",
+				archived: false,
+				pinned: false,
+				generation: 1,
+				leafId: entries.at(-1)!.id,
+				provider: "anthropic",
+				model: "claude-opus-5-6",
+				thinking: "medium",
+				pendingRequests: [],
+				createdAt: 1_700_000_000_000,
+				updatedAt: 1_700_000_000_000,
+			} as unknown as AgentInfo;
+			const thread = {
+				agentId: agent.agentId,
+				attached: true,
+				generation: 1,
+				sessionId: agent.sessionId,
+				leafId: agent.leafId,
+				entries,
+				hasMoreBefore: false,
+				resync: false,
+				runState: "idle",
+				streamingMessages: [],
+				bashExecutions: [],
+				processes: [],
+				loadedEntries: {},
+				notices: [],
+			} as unknown as AgentThreadState;
+			render(
+				<DocumentLinksContext.Provider value={links()}>
+					<AgentThreadView
+						node="n"
+						nodeName="n"
+						home="/h"
+						agent={agent}
+						thread={thread}
+						connected
+						filePaths={[]}
+						onAttach={() => {}}
+						onDetach={() => {}}
+						onCommand={nothing}
+						onRespond={nothing}
+						onStop={nothing}
+						compact
+						hideHeader
+					/>
+				</DocumentLinksContext.Provider>,
+			);
+			await waitFor(() => expect(q("[data-transcript-virtualized='true']")).not.toBeNull(), { timeout: 10_000 });
+			const row0 = q("[data-transcript-virtualized='true'] > [data-index='0']")!;
+			expect(row0, "virtualized index 0 row").not.toBeNull();
+			expect(row0.className).not.toContain("pt-4");
+			expect(row0.querySelector("[data-agent-user-prompt]")).not.toBeNull();
+			const rows = all("[data-transcript-virtualized='true'] > [data-index]");
+			const laterUser = rows.find((row) => Number(row.dataset.index) > 0 && row.querySelector("[data-agent-user-prompt]"));
+			expect(laterUser, "later virtualized user row").toBeDefined();
+			expect(laterUser!.className).toContain("pt-4");
+		} finally {
+			for (const [key, descriptor] of Object.entries(saved)) {
+				if (descriptor) Object.defineProperty(proto, key, descriptor);
+				else delete (proto as unknown as Record<string, unknown>)[key];
+			}
+		}
 	});
 
 	it("does not change the big conversation", () => {

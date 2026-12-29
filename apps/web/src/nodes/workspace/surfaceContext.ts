@@ -123,6 +123,8 @@ interface SurfaceContextChipBase {
 	selector?: string;
 	box?: SurfaceContextBox;
 	image?: SurfaceContextImage;
+	/** The document title this chip names, when its label prefixes it. Title attrs are never split on dots. */
+	documentTitle?: string;
 	/** The cloud document the chip points into, and the places in it as the document tools take them. */
 	document?: { id: string; title: string; type: string; proposal?: string; anchors: readonly string[] };
 }
@@ -143,7 +145,11 @@ export interface BrowserPinChip extends SurfaceContextChipBase { kind: "browser-
 export interface DesktopDisplayChip extends SurfaceContextChipBase { kind: "desktop-display"; }
 export interface DesktopFrameChip extends SurfaceContextChipBase { kind: "desktop-frame"; }
 
-export interface DocumentSelectionChip extends SurfaceContextChipBase { kind: "document-selection"; }
+export interface DocumentSelectionChip extends SurfaceContextChipBase {
+	kind: "document-selection";
+	/** The selection as tracked by the currently open document. Rendering may shorten it to the section. */
+	tracked?: boolean;
+}
 
 export type SurfaceContextChip =
 	| CodeSelectionChip

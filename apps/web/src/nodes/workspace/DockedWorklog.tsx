@@ -4,7 +4,6 @@
  */
 import { Check, FileText, GitBranch, GitFork, Minus, X } from "lucide-react";
 import { memo, type ReactNode, useContext, useMemo, useState, useSyncExternalStore } from "react";
-import { Avatar, Time } from "../../components/Avatar";
 import { formatFileLinkTitle } from "../../components/FileTypeIcon";
 import { uiIcon } from "../../components/icons";
 import { MarkdownFileOpenerContext, MarkdownFileResolverContext } from "../../components/Markdown";
@@ -36,30 +35,6 @@ import {
 
 /** What an agent says and does, under its name: from the edge where its sign stands, so that tables and code have the whole width. */
 export const DOCKED_BODY = "px-2.5";
-
-/** Who speaks, and when. While the agent works, that is said instead of a time. */
-export function DockedTurnHead({
-	kind,
-	name,
-	at,
-	working = false,
-	children,
-}: {
-	kind: "owner" | "agent";
-	name: string;
-	at?: number;
-	working?: boolean;
-	children?: ReactNode;
-}) {
-	return (
-		<div className="flex h-5 min-w-0 items-center gap-2 text-meta" data-turn-head={kind}>
-			<Avatar kind={kind} />
-			<span className="min-w-0 truncate font-medium text-ink">{name}</span>
-			{working ? <span className="shrink-0 font-medium text-blue">Working</span> : at !== undefined && <Time at={at} />}
-			{children && <span className="ml-auto flex shrink-0 items-center">{children}</span>}
-		</div>
-	);
-}
 
 /** A block with more calls than this starts with the last ones; the line above them opens the others. */
 const SHOWN_STEPS = 4;
@@ -160,7 +135,11 @@ function DocumentChip({ called, documentId }: { called: ReturnType<typeof useCal
 			{section && <span className="min-w-0 truncate whitespace-pre">{` · ${section}`}</span>}
 		</>
 	);
-	const look = "inline-flex h-6 min-w-0 items-center rounded-xs bg-blue-soft px-1.5 text-left font-medium text-blue";
+	// The live link reads as plain blue text; a mention that cannot be jumped to stays muted ink, with no fill either way.
+	const look = cx(
+		"inline-flex h-6 min-w-0 items-center text-left font-medium",
+		open ? "text-blue" : "text-muted",
+	);
 	return open ? (
 		<button
 			type="button"
@@ -179,7 +158,9 @@ function DocumentChip({ called, documentId }: { called: ReturnType<typeof useCal
 	);
 }
 
-const CODE = "min-w-0 truncate rounded-xs bg-soft px-1 font-mono text-ink";
+// A running call keeps its pill; a finished one's target is quiet muted mono text with no fill.
+const CODE_RUNNING = "min-w-0 truncate rounded-xs bg-soft px-1 font-mono text-ink";
+const CODE_DONE = "min-w-0 truncate font-mono text-muted";
 
 function DockedToolRow({ step, isLive, cwd }: { step: WorklogStep; isLive: boolean; cwd?: string }) {
 	const [open, setOpen] = useState(false);
@@ -197,6 +178,7 @@ function DockedToolRow({ step, isLive, cwd }: { step: WorklogStep; isLive: boole
 		DOCUMENT_VERBS[call.name] ?? (mcp ? "Used" : known === call.name && renderer.label ? renderer.label(parseToolName(call.name)) : known);
 	const [running, failed] = VERBS[done] ?? (mcp ? ["Using", "Failed to use"] : [done, `${done} failed:`]);
 	const verb = now === "running" ? running : now === "error" ? failed : done;
+	const CODE = now === "running" ? CODE_RUNNING : CODE_DONE;
 
 	let target: ReactNode;
 	let plain = "";

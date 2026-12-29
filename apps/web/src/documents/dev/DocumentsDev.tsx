@@ -203,7 +203,7 @@ function Page({ backend, loaders, store }: { backend: MemoryDocuments; loaders: 
 							<div className="min-h-0 flex-1 overflow-y-auto p-3 text-[12px] whitespace-pre-wrap text-muted" data-dev-sent="">
 								{sent.join("\n\n")}
 							</div>
-							<div className="p-2">
+							<div className="px-3 pb-3 pt-1">
 								<ComposerDock
 									compact
 									disabled={offline}

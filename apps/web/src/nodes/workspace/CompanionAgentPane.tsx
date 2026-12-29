@@ -84,6 +84,11 @@ export function CompanionAgentPane({
 
 	const activeSession = activeSessionId ? sessions.find((s) => s.id === activeSessionId) : undefined;
 	const activeLabel = activeSession?.label.trim() ? sanitize(activeSession.label.trim()) : sanitize(fallbackTitle);
+	const activeDetail = activeSession?.detail?.trim() ? sanitize(activeSession.detail.trim()) : undefined;
+	// The machine detail only disambiguates the header when picking is possible and the detail varies across sessions;
+	// with one session (or one shared detail) it is redundant there - it stays in the dropdown rows, tooltip and aria-label.
+	const showHeaderDetail =
+		Boolean(activeDetail) && sessions.length > 1 && new Set(sessions.map((sess) => sess.detail?.trim())).size > 1;
 	const clampedWidth = Math.max(minWidth, Math.min(maxWidth, Math.round(width)));
 	const working = activeSession?.mark === "working";
 	const hasMenuItems = sessions.length > 0 || Boolean(onNewSession);
@@ -139,9 +144,15 @@ export function CompanionAgentPane({
 					<DropdownMenuTrigger
 						type="button"
 						disabled={!hasMenuItems}
-						aria-label={`Switch bound session: ${activeLabel}${working ? ", working" : ""}`}
+						aria-label={`Switch bound session: ${activeLabel}${activeDetail ? ` (${activeDetail})` : ""}${working ? ", working" : ""}`}
 						data-companion-session-picker=""
-						{...tip(working ? `${activeLabel} is working. Switch bound session` : "Switch bound session")}
+						{...tip(
+							working
+								? `${activeLabel}${activeDetail ? ` (${activeDetail})` : ""} is working. Switch bound session`
+								: activeDetail && !showHeaderDetail
+									? `${activeLabel} (${activeDetail}). Switch bound session`
+									: "Switch bound session",
+						)}
 						className={cx(
 							// As wide as its words where the rest of the header moves the window.
 							atWindowTop ? "shrink" : "flex-1",
@@ -152,9 +163,9 @@ export function CompanionAgentPane({
 					>
 						<Avatar kind="agent" working={working} />
 						<span className="min-w-0 truncate font-medium">{activeLabel}</span>
-						{activeSession?.detail?.trim() && <>
+						{showHeaderDetail && activeDetail && <>
 							<span className="shrink-0 text-subtle" aria-hidden="true">·</span>
-							<span className="min-w-0 shrink-[100] truncate text-meta text-muted">{sanitize(activeSession.detail.trim())}</span>
+							<span className="min-w-0 shrink-[100] truncate text-meta text-muted">{activeDetail}</span>
 						</>}
 						{activeSession?.mark && !working && activeSession.mark !== "idle" && <StatusGlyph mark={activeSession.mark} size={14} />}
 						{hasMenuItems && <ChevronDown {...uiIcon(14)} className="shrink-0 text-muted" />}

@@ -449,6 +449,78 @@ describe("Phase 1 Stream Isolation & Perf Guarantees", () => {
 		}
 	});
 
+	it("useStickyScroll follows a clientHeight shrink while pinned (pb-10 tail room stays at the bottom distance) but preserves detached scrollback and never marks viewport resize unread", () => {
+		// Capture the ResizeObserver callbacks the hook registers on the scroll
+		// element / content, so the test can fire them after mutating the mocked
+		// viewport geometry (same pattern as the layout-shrink test above).
+		const observedCallbacks: Array<() => void> = [];
+		const OrigRO = globalThis.ResizeObserver;
+		vi.stubGlobal("ResizeObserver", class {
+			constructor(cb: ResizeObserverCallback) { observedCallbacks.push(() => cb([], this as unknown as ResizeObserver)); }
+			observe() {}
+			unobserve() {}
+			disconnect() {}
+		});
+		// Reduced motion makes startFollowLoop snap synchronously to maxScrollTop,
+		// so a shrink-follow is observable right after the observer callback.
+		const restoreMedia = installMatchMedia((query) => query === "(prefers-reduced-motion: reduce)");
+		try {
+			// Distinct agentId so no stored scroll offset leaks in from other tests.
+			const { container, unmount } = render(
+				<AgentThreadView node="n1" nodeName="mac" home={HOME} agent={makeAgent({ agentId: "ag-shrink-follow", runState: "idle" })} thread={makeThread({ runState: "idle", entries: [makeEntry("s-1", "user", "Q"), makeEntry("s-2", "assistant", "A")] })} connected {...noopThreadHandlers} />,
+			);
+			const scrollEl = container.querySelector<HTMLDivElement>("[data-agent-stream]")!;
+			let mockScrollHeight = 1200;
+			let mockClientHeight = 400;
+			Object.defineProperty(scrollEl, "scrollHeight", { configurable: true, get: () => mockScrollHeight });
+			Object.defineProperty(scrollEl, "clientHeight", { configurable: true, get: () => mockClientHeight });
+			const distanceFromBottom = () => mockScrollHeight - mockClientHeight - scrollEl.scrollTop;
+			const fireResize = () => act(() => { for (const cb of observedCallbacks) cb(); });
+
+			// Pinned at the bottom: scrollTop == maxScrollTop, pb-10 tail room in
+			// place, no Jump-to-bottom chip.
+			scrollEl.scrollTop = 800; // 1200 - 400
+			expect(scrollEl.className).toContain("pb-10");
+			expect(container.querySelector("[data-jump-to-bottom]")).toBeNull();
+			// Sync the observer baselines to the mocked 400px viewport (the hook
+			// captured jsdom's 0px clientHeight at mount).
+			fireResize();
+			expect(scrollEl.scrollTop).toBe(800);
+
+			// Context tray mounts (~37px): clientHeight shrinks 400 -> 363,
+			// scrollHeight unchanged. Pinned mode must follow the new bottom so
+			// the last line rests in the pb-10 tail room, not slammed above the
+			// composer at the old distance.
+			mockClientHeight = 363;
+			fireResize();
+			expect(scrollEl.scrollTop).toBe(837); // 1200 - 363
+			expect(distanceFromBottom()).toBe(0);
+			expect(scrollEl.className).toContain("pb-10");
+			expect(container.querySelector("[data-jump-to-bottom]")).toBeNull();
+
+			// Detach by scrolling up into scrollback.
+			fireEvent.wheel(scrollEl, { deltaY: -120 });
+			scrollEl.scrollTop = 300;
+			fireEvent.scroll(scrollEl);
+			const chip = container.querySelector<HTMLButtonElement>("[data-jump-to-bottom]")!;
+			expect(chip).not.toBeNull();
+			expect(chip.dataset.jumpUnread).toBe("false");
+
+			// Viewport shrinks again while detached: scrollback position is
+			// preserved verbatim and the resize alone never marks unread.
+			mockClientHeight = 326;
+			fireResize();
+			expect(scrollEl.scrollTop).toBe(300);
+			expect(container.querySelector<HTMLButtonElement>("[data-jump-to-bottom]")).not.toBeNull();
+			expect(container.querySelector<HTMLElement>("[data-jump-to-bottom]")?.dataset.jumpUnread).toBe("false");
+			expect(container.querySelector("[data-jump-unread-dot]")).toBeNull();
+			unmount();
+		} finally {
+			restoreMedia();
+			vi.stubGlobal("ResizeObserver", OrigRO);
+		}
+	});
+
 	it("preserves strict FIFO counter order across 100 outbound + 100 inbound frames under worst-case jitter and supports 1-click DevLatencyHud presets", () => {
 		vi.useFakeTimers();
 		const deliveredOutbound: number[] = [];
@@ -538,17 +610,17 @@ describe("Phase 1 Stream Isolation & Perf Guarantees", () => {
 	});
 
 	it("updates compact ContextUsageMeter live from AgentStreamStore with 0 parent re-renders", async () => {
-		const agent = makeAgent({ agentId: "ag-compact-ctx", leafId: "c-u1", contextUsage: { tokens: 20_000, contextWindow: 200_000, percent: 10 } });
+		const agent = makeAgent({ agentId: "ag-compact-ctx", leafId: "c-u1", contextUsage: { tokens: 152_000, contextWindow: 200_000, percent: 76 } });
 		const { fake, client } = await createConnectedClient(agent, [makeEntry("c-u1", "user", "Compact companion prompt")]);
 		let parentRenders = 0;
 		const { container, unmount } = render(<ThreadHarness client={client} compact highlightsOpen={false} onParentRender={() => { parentRenders += 1; }} />);
 		await waitFor(() => expect(container.querySelector("[data-context-usage-meter]")).not.toBeNull());
 		await act(() => settle(25));
 
-		expect(container.querySelector("[data-context-usage-meter]")?.textContent).toContain("10%");
+		expect(container.querySelector("[data-context-usage-meter]")?.textContent).toContain("76%");
 		const baseline = parentRenders;
-		await fake.send({ type: "agent.status", agent: { ...agent, updatedAt: 1_700_000_005_000, contextUsage: { tokens: 128_000, contextWindow: 200_000, percent: 64 } } } as NodeMessage);
-		await waitFor(() => expect(container.querySelector("[data-context-usage-meter]")?.textContent).toContain("64%"));
+		await fake.send({ type: "agent.status", agent: { ...agent, updatedAt: 1_700_000_005_000, contextUsage: { tokens: 160_000, contextWindow: 200_000, percent: 80 } } } as NodeMessage);
+		await waitFor(() => expect(container.querySelector("[data-context-usage-meter]")?.textContent).toContain("80%"));
 		expect(parentRenders - baseline).toBe(0);
 		await teardown(unmount, client);
 	});

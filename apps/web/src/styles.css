@@ -1138,15 +1138,12 @@
 		padding-right: calc(var(--prose-cell-x) + 20px);
 	}
 	/* Beside something else a conversation is narrow: four short columns fit into 340 px, also beside a scrollbar. */
-	/* Docked reading gutter: prose sits 28px in under the speaker name; tables and code break out to the full width. */
-	[data-docked-turn] .prose-pika:not(.prose-thinking) [data-markdown-table],
-	[data-docked-turn] .prose-pika:not(.prose-thinking) [data-code-block] {
-		margin-left: -28px;
-		max-width: calc(100% + 28px) !important;
-	}
 	[data-docked-turn] .prose-pika {
 		--prose-cell-x: 6px;
-		--prose-cell-y: 8px;
+		--prose-cell-y: 7px;
+	}
+	[data-docked-turn] .prose-pika td:first-child {
+		font-weight: 400;
 	}
 	/* A table that is wider still has a bar that stays, since the last column can end exactly at the edge. */
 	[data-docked-turn] [data-markdown-table-scroll],

@@ -1,15 +1,29 @@
 /** The mark of a person or an agent, and the time beside it: the same in documents and in a docked conversation. */
-import { Sparkle, UserRound } from "lucide-react";
+import { UserRound } from "lucide-react";
 import { formatDateTime } from "../lib/format";
 import { uiIcon } from "./icons";
 import { cx } from "./ui";
+
+// The agent spark, drawn at half ink weight: the same four-point path as Lucide's `Sparkle` in its 24-unit canvas, set
+// into a wider 27.4-unit canvas so that at the standard 14px viewport it paints about 9-10px (with a ~0.77px stroke)
+// inside the 20px circle - delicate rather than a second glyph competing with the silhouette.
+const AGENT_SPARK_VIEWBOX = "-1.7 -1.7 27.4 27.4";
+const AGENT_SPARK_PATH =
+	"M11.017 2.814a1 1 0 0 1 1.966 0l1.051 5.558a2 2 0 0 0 1.594 1.594l5.558 1.051a1 1 0 0 1 0 1.966l-5.558 1.051a2 2 0 0 0-1.594 1.594l-1.051 5.558a1 1 0 0 1-1.966 0l-1.051-5.558a2 2 0 0 0-1.594-1.594l-5.558-1.051a1 1 0 0 1 0-1.966l5.558-1.051a2 2 0 0 0 1.594-1.594z";
+
+function AgentSpark() {
+	return (
+		<svg {...uiIcon(14)} viewBox={AGENT_SPARK_VIEWBOX} data-agent-spark="">
+			<path d={AGENT_SPARK_PATH} />
+		</svg>
+	);
+}
 
 /**
  * A circle with a person for the owner, and one with a spark for an agent. Every agent has the same spark, so its name has
  * to stand beside it or be in the label of the control around it. `working` is for a place that knows it: a blue dot.
  */
 export function Avatar({ kind, working = false }: { kind: "owner" | "agent"; working?: boolean }) {
-	const Glyph = kind === "owner" ? UserRound : Sparkle;
 	return (
 		<span
 			aria-hidden="true"
@@ -19,7 +33,7 @@ export function Avatar({ kind, working = false }: { kind: "owner" | "agent"; wor
 			)}
 			data-avatar={kind}
 		>
-			<Glyph {...uiIcon(14)} />
+			{kind === "owner" ? <UserRound {...uiIcon(14)} /> : <AgentSpark />}
 			{working && (
 				<span className="absolute -right-0.5 -bottom-0.5 size-2 rounded-full bg-blue-glyph outline-2 outline-page" data-avatar-working="" />
 			)}

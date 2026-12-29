@@ -38,7 +38,7 @@ import { EMPTY_AGENT_MUTATION_META, type AgentMutationMeta, type ResolvedApprova
 import { AgentStreamTargetProvider, useAgentStream, useAgentStreamSource, useAgentThread, useOptionalTargetAgentStream, type AgentStreamSource } from "./AgentStreamContext";
 import { AskUserCard } from "./AskUserCard";
 import { ComposerAlertBanner, ComposerDock, type ComposerDockHandle, type ComposerDockProps, type ComposerSubmitPayload, type HarnessSlashCommand } from "./ComposerDock";
-import { DOCKED_ACTIONS, DOCKED_BODY, DockedPending, DockedTurnHead, DockedWorklog } from "./DockedWorklog";
+import { DOCKED_ACTIONS, DOCKED_BODY, DockedPending, DockedWorklog } from "./DockedWorklog";
 import { FloatingHighlightsCard, type FloatingHighlightsCardProps, type FloatingHighlightsChangedFile, type FloatingHighlightsTerminalItem } from "./FloatingHighlightsCard";
 import { ContextDetailsDialog } from "./hud/ContextDetailsDialog";
 import { isThinkingLevel, saveLastSelection, type HarnessModelProvider } from "./modelPreferences";
@@ -717,9 +717,9 @@ export const AssistantMessageSurface = memo(function AssistantMessageSurface({
 				? surface === "conversation" ? { "data-conversation-streaming": surfaceId } : { "data-agent-streaming": surfaceId }
 				: { "data-agent-assistant": "", ...(entryId ? { "data-entry-id": entryId } : {}) })}
 		>
-			{text && <StreamingMarkdown text={text} streaming={streaming} showCursor={streaming} className={compact ? "pl-7" : undefined} />}
+			{text && <StreamingMarkdown text={text} streaming={streaming} showCursor={streaming} />}
 			{images && images.length > 0 && (
-				<div className={cx("flex flex-wrap gap-2", compact && "pl-7")}>
+				<div className="flex flex-wrap gap-2">
 					{images.map((img, index) => {
 						const check = classifyImageContent(img);
 						return check.kind === "allowed" ? (
@@ -838,7 +838,7 @@ export const UserPromptBubble = memo(function UserPromptBubble({
 		/>
 	);
 	const mediaNodes = hasRichImages && images && (
-		<div className={cx("flex flex-wrap items-start gap-2", compact ? "mt-1.5 pl-7" : (displayText || parsed.chips.length > 0) && "mt-2")} data-user-images="">
+		<div className={cx("flex flex-wrap items-start gap-2", compact ? "mt-1.5" : (displayText || parsed.chips.length > 0) && "mt-2")} data-user-images="">
 			{images.map((img) => {
 				const check =
 					img.data && !failedImages.has(img.key)
@@ -891,7 +891,7 @@ export const UserPromptBubble = memo(function UserPromptBubble({
 		<div
 			className={cx(
 				"group/entry relative first:mt-0",
-				compact ? "mt-1" : "mt-5",
+				compact ? "mt-4" : "mt-5",
 				optimistic && "pika-bubble-morph",
 			)}
 			data-user-surface={surfaceId}
@@ -902,14 +902,13 @@ export const UserPromptBubble = memo(function UserPromptBubble({
 				: entryId ? { "data-entry-id": entryId } : {})}
 		>
 			{compact ? (
-				<div className="rounded-sm bg-soft px-2.5 py-2">
-					<DockedTurnHead kind="owner" name="You" {...(at !== undefined ? { at } : {})}>
-						{actions}
-					</DockedTurnHead>
-					<MessageContextChips chips={parsed.chips} className="mt-1.5 pl-7" />
-					{displayText && <p className="mt-1 pl-7 font-reading text-talk break-words whitespace-pre-wrap text-ink">{displayText}</p>}
+				<div className="relative rounded-md bg-soft px-2.5 py-2">
+					<span className="sr-only">You{at !== undefined ? `, ${formatDateTime(at)}` : ""}</span>
+					{actions && <div className={DOCKED_ACTIONS}>{actions}</div>}
+					<MessageContextChips chips={parsed.chips} className="mt-1.5" />
+					{displayText && <p className="mt-1 font-reading text-talk break-words whitespace-pre-wrap text-ink">{displayText}</p>}
 					{mediaNodes}
-					{showLegacyImageCount && <p className="mt-1 pl-7 text-meta text-subtle">{imageCount} attached image(s)</p>}
+					{showLegacyImageCount && <p className="mt-1 text-meta text-subtle">{imageCount} attached image(s)</p>}
 				</div>
 			) : (
 			<div className="flex items-start gap-2.5 rounded-sm border border-line/70 bg-soft px-3.5 py-2 transition-colors">
@@ -1160,11 +1159,11 @@ function formatPendingToolsLabel(pendingTools: StreamingMessageState["pendingToo
 const timeOfItem = (item: WorklogBlock | AssistantProseItem): number | undefined =>
 	item.kind === "assistant" ? parseEpochMs(item.entry.timestamp) : item.steps.reduce<number | undefined>((last, step) => step.finishedAt ?? step.startedAt ?? last, undefined);
 
-/** One agent's part of the docked look: its name where its turn begins, and everything it does under that. */
+/** One agent's part of the docked look, headless: plain prose and tools on the page ground; the speaker stays screen-reader-only. */
 function dockedNodes(key: string, nodes: readonly ReactNode[], head: { name: string; at?: number; working: boolean } | undefined): ReactNode[] {
 	return [
-		...(head ? [<div key={`head:${key}`} className="mt-1 px-2.5"><DockedTurnHead kind="agent" {...head} /></div>] : []),
-		<div key={key} className={cx("flex min-w-0 flex-col gap-2", DOCKED_BODY)} data-docked-turn="">{nodes}</div>,
+		...(head ? [<span key={`sr:${key}`} className="sr-only">{head.name}{head.working ? ", Working" : head.at !== undefined ? `, ${formatDateTime(head.at)}` : ""}</span>] : []),
+		<div key={key} className={cx("flex min-w-0 flex-col gap-2", head && "mt-1", DOCKED_BODY)} data-docked-turn="">{nodes}</div>,
 	];
 }
 
@@ -1373,7 +1372,7 @@ function VirtualizedHistoricalTranscriptList(props: HistoricalTranscriptListProp
 						key={vItem.key}
 						data-index={vItem.index}
 						ref={virtualizer.measureElement}
-						className={cx("absolute top-0 left-0 flex w-full flex-col", surface === "conversation" ? "gap-2.5" : compact ? "gap-2" : "gap-3")}
+						className={cx("absolute top-0 left-0 flex w-full flex-col", surface === "conversation" ? "gap-2.5" : compact ? "gap-2" : "gap-3", compact && vItem.index > 0 && item.kind === "entry" && isUserAttachEntry(item.entry) && "pt-4")}
 						style={{ transform: `translateY(${vItem.start}px)` }}
 					>
 						{renderHistoricalItemNodes(item, vItem.index, props)}
@@ -1471,9 +1470,15 @@ const LiveTailRegion = memo(function LiveTailRegion({
 			}
 		} else {
 			nodes.push(
-				<p key="__empty__" className={cx("text-center text-talk text-subtle", surface === "conversation" ? "py-10" : "py-6")} {...(surface === "conversation" ? { "data-conversation-empty": "" } : { "data-agent-empty": "" })}>
-					{emptyMessage}
-				</p>,
+				compact ? (
+					<p key="__empty__" className="px-2.5 pt-6 text-meta text-subtle" data-agent-empty="">
+						{emptyMessage}
+					</p>
+				) : (
+					<p key="__empty__" className={cx("text-center text-talk text-subtle", surface === "conversation" ? "py-10" : "py-6")} {...(surface === "conversation" ? { "data-conversation-empty": "" } : { "data-agent-empty": "" })}>
+						{emptyMessage}
+					</p>
+				),
 			);
 		}
 	}
@@ -2273,13 +2278,11 @@ export const AgentThreadTranscriptBody = memo(function AgentThreadTranscriptBody
 
 			<div className="relative flex min-h-0 flex-1">
 				<div className="@container relative flex min-h-0 min-w-0 flex-1 flex-col">
-					{!compact && (
-						<div
-							aria-hidden="true"
-							data-stream-fade-top=""
-							className="pointer-events-none absolute inset-x-0 top-0 z-[1] h-5 bg-gradient-to-b from-[var(--ws-inset,var(--color-page))] to-transparent"
-						/>
-					)}
+					<div
+						aria-hidden="true"
+						data-stream-fade-top=""
+						className="pointer-events-none absolute inset-x-0 top-0 z-[1] h-5 bg-gradient-to-b from-[var(--ws-inset,var(--color-page))] to-transparent"
+					/>
 					<div
 						ref={setScrollContainer}
 						className={cx(
@@ -2288,7 +2291,7 @@ export const AgentThreadTranscriptBody = memo(function AgentThreadTranscriptBody
 							isConversation
 								? "px-5 pt-5"
 								: compact
-									? "px-2.5 pt-2.5"
+									? "px-2.5 pt-6"
 									: cx("pt-6 pl-5 duration-[180ms] ease-(--ease-standard) motion-reduce:transition-none lg:transition-[padding-right]", effectiveHighlightsOpen ? "inspector-safe-stream" : "pr-5"),
 						)}
 						{...(isConversation ? { "data-conversation-stream": "" } : { "data-agent-stream": "" })}
@@ -2348,13 +2351,11 @@ export const AgentThreadTranscriptBody = memo(function AgentThreadTranscriptBody
 							{notices.map((n) => <Callout key={n.id} tone={n.tone === "error" ? "red" : undefined} title={n.title}>{n.message}</Callout>)}
 						</div>
 					</div>
-					{!compact && (
-						<div
-							aria-hidden="true"
-							data-stream-fade-bottom=""
-							className={cx("pointer-events-none absolute inset-x-0 z-[1] h-7 bg-gradient-to-t from-[var(--ws-inset,var(--color-page))] to-transparent", "bottom-0")}
-						/>
-					)}
+					<div
+						aria-hidden="true"
+						data-stream-fade-bottom=""
+						className={cx("pointer-events-none absolute inset-x-0 z-[1] h-7 bg-gradient-to-t from-[var(--ws-inset,var(--color-page))] to-transparent", "bottom-0")}
+					/>
 					<JumpToBottomChip visible={isDetached} hasUnread={hasUnread} onClick={() => scrollToBottom()} />
 				</div>
 				{renderInspector && !compact && !isConversation && (
@@ -2543,7 +2544,7 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 						)}
 					</div>
 
-					<div className={cx("shrink-0 bg-[var(--ws-inset,var(--color-page))]", compact ? "border-t border-line px-3 pt-2 pb-3" : "px-5 pt-1 pb-5")}>
+					<div className={cx("shrink-0 bg-[var(--ws-inset,var(--color-page))]", compact ? "px-3 pt-2 pb-3" : "px-5 pt-1 pb-5")}>
 						{activeError && (
 							<div className={cx("mx-auto mb-2 w-full", !compact && "max-w-chat")}>
 								<ComposerAlertBanner

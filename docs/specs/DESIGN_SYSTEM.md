@@ -57,7 +57,7 @@ The scales are closed. A size outside them is a mistake, not a variant.
 
 - Only the composer, what floats and the card in use have a shadow. Their edge is a border, never a ring inside the shadow, or it is double.
 - Glass is only on the floating inspector cards.
-- No gradients. The one exception is the fade at the upper and lower edge of the large transcript: it says that the text goes on.
+- No gradients. The one exception is the fade at the upper and lower edge of a transcript: it says that the text goes on.
 - No labels in capitals, and no spinners. Only the ring that is the sign of a state turns, and it stands still under reduced motion.
 - Only an open card of a document has a coloured edge.
 
@@ -92,7 +92,7 @@ The scales are closed. A size outside them is a mistake, not a variant.
 
 ### Docked agent
 
-- It is the same thread as in `Agent`, only narrower, with the full composer. Both speakers share the left edge.
+- It is the same thread as in `Agent`, only narrower, with the full composer. Both speakers share the left edge, repeated name headers are omitted, and questions and answers are set apart by spacing alone (12px within a pair, 24px before the next question).
 - It stands beside every mode but `Agent`. There the inspector card floats instead, closed until the owner opens it.
 - It is 340 wide and can be dragged. It has the ground of the page; the turns of the owner have a quiet fill.
 - In `Documents` its header is level with the bar. Elsewhere it stands under the bar.
@@ -163,7 +163,7 @@ Typst, LaTeX and web pages keep one row down to 800. They first leave out who is
 - In the large conversation, thinking and tool calls fold into one closed row that says what runs. The docked one shows the last few calls. Errors stay visible in red.
 - A request of an agent is a card in the thread, never a dialog.
 - A new agent starts as a draft in a tab, never in a dialog.
-- While a turn runs, a draft goes out as `Steer` or `Follow up`. Without a draft the button is `Stop`.
+- While a turn runs, a draft goes out as `Steer` or `Follow up`. Without a draft the button is `Stop`. `Stop` is the running state of the `Send` slot, not a second primary action.
 - After a crash the owner presses `Continue`. Open tool calls are never repeated by themselves.
 - What the agent will see of the present view stands as chips above the text. Every chip can be removed, and a picture of a page or screen is added only when the owner takes it.
 - Context goes into the message, never into the system prompt, or the prompt cache is lost.

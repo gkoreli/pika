@@ -228,6 +228,15 @@ function SurfaceChipGlyph({ kind }: { kind: SurfaceContextChipKind }) {
 	return <Glyph {...uiIcon(14)} className="shrink-0 text-subtle" />;
 }
 
+/** A supported slash command at the start of the raw draft: `/compact`, `/language …`, or a name in `availableCommands`. Absolute paths such as `/Users/…` never match. */
+export function isSlashCommandText(text: string, availableCommands?: readonly { name: string }[]): boolean {
+	const match = /^\s*\/([^\s]+)/.exec(text);
+	if (!match) return false;
+	const token = (match[1] ?? "").replace(/^\/+/, "").toLowerCase();
+	if (!token || token.includes("/")) return false;
+	return (availableCommands ?? []).some((cmd) => cmd.name.replace(/^\/+/, "").trim().toLowerCase() === token);
+}
+
 const noSubscription = () => () => {};
 /** Said at a picture that this device does not keep with the draft. It is sent all the same. */
 export function UnkeptPicture({ image }: { image: { data: string } }) {
@@ -250,6 +259,9 @@ function LiveCompactContextUsageMeter(props: {
 	const stream = useOptionalTargetAgentStream();
 	const usage = stream?.contextUsage ?? props.fallbackUsage;
 	if (!usage) return null;
+	// Serene compact footer: the ring rests below 75% and only speaks when compaction is near,
+	// matching the 75/90 severity tones of `HudBezel` (`severityTextTone`).
+	if (!props.compacting && usage.percent < 75) return null;
 	return <ContextUsageMeter usage={usage} onCompact={props.onCompact} compacting={props.compacting} disabled={props.disabled} />;
 }
 
@@ -322,9 +334,12 @@ export function ContextUsageMeter({
 			data-context-usage-meter=""
 			data-hud-compacting={compacting ? "true" : undefined}
 			data-tip={tipText}
+			data-context-pct={pct}
 			className={cx(
-				"inline-flex h-7 items-center gap-1.5 rounded-sm px-2 text-ui text-muted transition-colors duration-[120ms] outline-none select-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph",
-				onCompact && !disabled && !compacting ? "hover:bg-hover hover:text-ink" : "opacity-75",
+				"inline-flex h-7 items-center gap-1.5 rounded-sm px-2 text-ui transition-colors duration-[120ms] outline-none select-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph",
+				// 75/90 severity tones, matching `HudBezel.severityTextTone`.
+				pct >= 90 ? "text-red" : pct >= 75 ? "text-yellow" : "text-muted",
+				onCompact && !disabled && !compacting ? "hover:bg-hover" : "opacity-75",
 			)}
 		>
 			{compacting ? (
@@ -566,7 +581,9 @@ export const ComposerDock = memo(function ComposerDock({
 		empty: emptyDraft,
 	} = useDraftField({ drafts, place: draftPlace, area: textareaRef, defaultText: defaultValue, text: controlledValue, images: controlledImages });
 
-	const chipPictures = useMemo(() => contextPictures(surfaceChips ?? []), [surfaceChips]);
+	const resolvedCommandsForSlash = useMemo(() => resolveSlashCommands(slashCommandKind, availableCommands), [availableCommands, slashCommandKind]);
+	const isSlashDraft = isSlashCommandText(draft, resolvedCommandsForSlash);
+	const chipPictures = useMemo(() => contextPictures(isSlashDraft ? [] : surfaceChips ?? []), [isSlashDraft, surfaceChips]);
 	const ofChips = useMemo(() => [...chipPictures.values()], [chipPictures]);
 	const compose = useCallback(
 		(text: string, chips: readonly SurfaceContextChip[] = surfaceChips ?? []) => {
@@ -995,7 +1012,10 @@ export const ComposerDock = memo(function ComposerDock({
 		cancelPrewarmTimer();
 		const rawDraft = effectiveDraft;
 		const prevImages = [...images];
-		const activeChips = surfaceChips ?? [];
+		// A slash command goes out intact: no surface context prepended, and no chips consumed, so a
+		// tracked/pinned chip still rides the next normal message. Field sends therefore also get an empty chip set.
+		const slashCommand = isSlashCommandText(rawDraft, resolvedCommands);
+		const activeChips = slashCommand ? [] : (surfaceChips ?? []);
 		lastSubmittedRef.current = { text: rawDraft, images: prevImages };
 		emptyDraft();
 		const pending = field?.send(rawDraft, prevImages, new Set(activeChips.map((chip) => chip.id)));
@@ -1312,7 +1332,7 @@ export const ComposerDock = memo(function ComposerDock({
 				</Popover>
 
 				{surfaceChips && surfaceChips.length > 0 && (
-					<div className={cx("flex flex-wrap items-center gap-1.5", compact ? "border-b border-line bg-soft px-2.5 py-1.5" : "rounded-t-md border-b border-line bg-soft px-3.5 py-1.5")} data-surface-context-strip="">
+					<div className={cx("flex flex-wrap items-center gap-1.5", compact ? "border-b border-line bg-sidebar px-2.5 py-1.5" : "rounded-t-md border-b border-line bg-soft px-3.5 py-1.5")} data-surface-context-strip="">
 						{surfaceChips.map((chip) => {
 							const cleanLabel = sanitize(chip.label.trim()) || chip.kind;
 							const chipPicture = chipPictures.get(chip.id);
@@ -1321,6 +1341,12 @@ export const ComposerDock = memo(function ComposerDock({
 							const chipTitle = chip.file
 								? `${chip.file}${chip.startLine ? `:${chip.startLine}${chip.endLine && chip.endLine > chip.startLine ? `-${chip.endLine}` : ""}` : ""}`
 								: cleanLabel;
+							// A tracked selection in the open document needs only its section;
+							// the document title is structural (`documentTitle`), never split from the label text.
+							const displayLabel =
+								chip.kind === "document-selection" && chip.tracked && chip.documentTitle && cleanLabel.startsWith(`${chip.documentTitle} · `)
+									? cleanLabel.slice(chip.documentTitle.length + 3)
+									: cleanLabel;
 							return (
 								<span
 									key={chip.id}
@@ -1340,12 +1366,12 @@ export const ComposerDock = memo(function ComposerDock({
 											className="inline-flex min-w-0 max-w-[240px] items-center gap-1.5 text-left text-ink transition-colors hover:text-accent outline-none"
 										>
 											{chipThumb ? <PictureThumb {...chipPicture} className="size-3.5 shrink-0 rounded-full object-cover" /> : <SurfaceChipGlyph kind={chip.kind} />}
-											<span className="truncate">{cleanLabel}</span>
+											<span className="truncate">{displayLabel}</span>
 										</button>
 									) : (
 										<span className={cx("inline-flex min-w-0 items-center gap-1.5", compact ? "text-muted" : "max-w-[240px] text-ink")}>
 											{chipThumb ? <PictureThumb {...chipPicture} className="size-3.5 shrink-0 rounded-full object-cover" /> : <SurfaceChipGlyph kind={chip.kind} />}
-											<span className="truncate">{cleanLabel}</span>
+											<span className="truncate">{displayLabel}</span>
 										</span>
 									)}
 									{chipPicture && <PictureNotes problem={plan.problems.get(chipPicture.data)} still={plan.stills.has(chipPicture.data)} />}
@@ -1355,7 +1381,7 @@ export const ComposerDock = memo(function ComposerDock({
 											type="button"
 											disabled={disabled}
 											onClick={() => onDismissSurfaceChip(chip.id)}
-											aria-label={`Remove ${cleanLabel}`}
+											aria-label={`Remove ${displayLabel}`}
 											data-dismiss-surface-chip={chip.id}
 											className="inline-flex size-4 shrink-0 items-center justify-center rounded-full text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-60"
 										>
@@ -1526,7 +1552,7 @@ export const ComposerDock = memo(function ComposerDock({
 									"relative max-w-[248px] overflow-hidden hover:bg-hover @max-[308px]:max-w-[140px]",
 									TOOLBAR_TRIGGER_BASE,
 									modelPickerOpen && "bg-hover",
-									modelId?.trim() ? "font-medium text-ink" : "text-ink hover:bg-hover",
+									modelId?.trim() ? "font-medium text-ink" : onSelectModel ? "font-medium text-ink" : "text-muted",
 								)}
 							>
 								{showSwitchingHairline && (
@@ -1537,7 +1563,7 @@ export const ComposerDock = memo(function ComposerDock({
 										<MakerLogo maker={activeMaker} size={14} />
 									</span>
 								)}
-								<span className={cx("truncate font-medium", compact ? "text-meta font-medium text-ink" : "hud-model-title text-ui text-ink")}>{compact ? activeCleanModel.title.replace(/^Claude /, "") : activeCleanModel.title}</span>
+								<span className={cx("truncate font-medium", compact ? "text-meta font-medium text-muted" : "hud-model-title text-ui text-ink")}>{compact ? activeCleanModel.title.replace(/^Claude /, "") : activeCleanModel.title}</span>
 								{!compact && activeCleanModel.contextTag && (
 									<span className="shrink-0 font-mono text-meta font-normal text-subtle tnum" data-model-trigger-context="">
 										{activeCleanModel.contextTag}
@@ -1547,23 +1573,31 @@ export const ComposerDock = memo(function ComposerDock({
 							</button>
 						</div>
 
-						<ThinkingEffortPicker
-							value={thinking}
-							onChange={(nextLevel) => onThinkingChange?.(nextLevel)}
-							reasoningSupported={!reasoningUnsupported}
-							{...(activeModelMeta?.thinkingLevels ? { supportedLevels: activeModelMeta.thinkingLevels } : {})}
-							hideWhenUnsupported
-							includeMax
-							disabled={disabled || !onThinkingChange}
-							open={effortMenuOpen}
-							onOpenChange={(next) => {
-								setEffortMenuOpen(next);
-								if (next) closeModelPicker();
-							}}
-							showChevron={compact}
-							showBars
-							className={cx(TOOLBAR_TRIGGER_BASE, "text-muted hover:bg-hover hover:text-ink", compact && "font-normal text-meta")}
-						/>
+						{/* With no model selected there is no effort to choose; the picker rests hidden in compact. */}
+						{!(compact && !modelId?.trim()) && (
+							<ThinkingEffortPicker
+								value={thinking}
+								onChange={(nextLevel) => onThinkingChange?.(nextLevel)}
+								reasoningSupported={!reasoningUnsupported}
+								{...(activeModelMeta?.thinkingLevels ? { supportedLevels: activeModelMeta.thinkingLevels } : {})}
+								hideWhenUnsupported
+								includeMax
+								disabled={disabled || !onThinkingChange}
+								open={effortMenuOpen}
+								onOpenChange={(next) => {
+									setEffortMenuOpen(next);
+									if (next) closeModelPicker();
+								}}
+								showChevron={compact}
+								showBars
+								className={cx(
+									TOOLBAR_TRIGGER_BASE,
+									"text-muted hover:bg-hover hover:text-ink",
+									// Compact speaks one calm voice with the model label: text-meta, medium, muted.
+									compact && "font-medium text-meta",
+								)}
+							/>
+						)}
 
 						{tierTriggerCommon &&
 							(canChangeServiceTier ? (
@@ -1613,21 +1647,29 @@ export const ComposerDock = memo(function ComposerDock({
 
 					<div className={cx("ml-auto flex items-center", compact ? "gap-0.5" : "gap-1.5")}>
 						{toolsBar}
-						{onChangeResponseLanguage && (
-							<ComposerLanguagePicker
-								{...(responseLanguage ? { language: responseLanguage } : {})}
-								{...(sessionDefaultLanguage ? { sessionDefault: sessionDefaultLanguage } : {})}
-								pinned={sessionLanguagePinned}
-								disabled={disabled || running}
-								{...(running ? { disabledHint: "Switch language after the current turn finishes" } : {})}
-								compact={compact}
-								onOpen={() => {
-									closeModelPicker();
-									setEffortMenuOpen(false);
-								}}
-								onSelect={onChangeResponseLanguage}
-							/>
-						)}
+						{/* The language stays one slash away (`/language`) even when this resting compact row omits it. */}
+						{onChangeResponseLanguage &&
+							// While running, and in compact at the session default with no explicit switch, the picker rests hidden.
+							!running &&
+							!(
+								compact &&
+								sessionDefaultLanguage &&
+								(!responseLanguage || responseLanguage.toLowerCase() === sessionDefaultLanguage.toLowerCase())
+							) && (
+								<ComposerLanguagePicker
+									{...(responseLanguage ? { language: responseLanguage } : {})}
+									{...(sessionDefaultLanguage ? { sessionDefault: sessionDefaultLanguage } : {})}
+									pinned={sessionLanguagePinned}
+									disabled={disabled || running}
+									{...(running ? { disabledHint: "Switch language after the current turn finishes" } : {})}
+									compact={compact}
+									onOpen={() => {
+										closeModelPicker();
+										setEffortMenuOpen(false);
+									}}
+									onSelect={onChangeResponseLanguage}
+								/>
+							)}
 						{showDeliverySelector && (
 							<DropdownMenu>
 								<DropdownMenuTrigger
