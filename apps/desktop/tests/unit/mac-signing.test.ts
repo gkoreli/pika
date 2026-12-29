@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -68,8 +69,19 @@ interface BuildMacModule {
 	parseInlineAppleApiKey: (source: string, rawValue: string) => string;
 	materializeAppleApiKeyFile: (source: string, rawValue: string, opts?: { baseDir?: string }) => { dirPath: string; keyPath: string; cleanup: () => void };
 	detectNotarizationConfig: (env?: EnvMap) => { mode: string; apiKeySource?: ApiKeySource; label: string; vars: string[] };
-	buildElectronBuilderArgs: (opts: { mode: string; notarize: boolean; fast?: boolean; arch?: string | null; configFile?: string }) => string[];
-	resolveBuildPlan: (opts: { mode?: string; requireNotarize?: boolean; noNotarize?: boolean; fast?: boolean; arch?: string | null }, env?: EnvMap) => BuildPlan;
+	buildElectronBuilderArgs: (opts: {
+		mode: string;
+		notarize: boolean;
+		fast?: boolean;
+		arch?: string | null;
+		configFile?: string;
+		buildVersion?: string | number | null;
+	}) => string[];
+	resolveDesktopBuildNumber: (repoRoot?: string) => string;
+	resolveBuildPlan: (
+		opts: { mode?: string; requireNotarize?: boolean; noNotarize?: boolean; fast?: boolean; arch?: string | null; buildVersion?: string | number | null },
+		env?: EnvMap,
+	) => BuildPlan & { buildVersion?: string };
 	withPreparedBuildEnv: <T>(plan: BuildPlan, env: EnvMap, runner: (childEnv: EnvMap, cleanup?: () => void) => T | Promise<T>, opts?: { tempBaseDir?: string }) => Promise<T>;
 	formatUsage: () => string;
 	stageRtcHelperApp: (opts?: { appRoot?: string; repoRoot?: string; env?: EnvMap; version?: string }) => {
@@ -1392,5 +1404,115 @@ describe("macOS local installer (scripts/install-mac.mjs)", () => {
 		expect(() => buildMac.parseCliArgs(["--dir", "--fast", "--require-notarize"])).toThrow(/Cannot combine --fast with --require-notarize/);
 		expect(() => buildMac.buildElectronBuilderArgs({ mode: "dist", notarize: false, fast: true })).toThrow(/Cannot enable fast signing/);
 		expect(() => buildMac.buildElectronBuilderArgs({ mode: "dir", notarize: true, fast: true })).toThrow(/Cannot enable fast signing/);
+	});
+
+	it("injects monotonic CFBundleVersion (-c.buildVersion=<BUILD_NUMBER>) from packages/pika-node/src/paths.ts", () => {
+		const repoRoot = resolve(desktopRoot, "../..");
+		const pathsSrc = readFileSync(join(repoRoot, "packages", "pika-node", "src", "paths.ts"), "utf8");
+		const expectedBuild = /^export\s+const\s+BUILD_NUMBER\s*=\s*(\d+);/m.exec(pathsSrc)?.[1];
+		expect(expectedBuild).toMatch(/^[1-9]\d*$/);
+		expect(buildMac.resolveDesktopBuildNumber(repoRoot)).toBe(expectedBuild);
+
+		const plan = buildMac.resolveBuildPlan({ mode: "dist" }, {});
+		expect(plan.buildVersion).toBe(expectedBuild);
+		expect(plan.args).toContain(`-c.buildVersion=${expectedBuild}`);
+		expect(() => buildMac.buildElectronBuilderArgs({ mode: "dist", notarize: false, buildVersion: "0" })).toThrow(/Invalid buildVersion/);
+	});
+
+	it("renders pika-desktop-manifest.json cleanly and fails closed on invalid inputs or missing zip", () => {
+		const repoRoot = resolve(desktopRoot, "../..");
+		const manifestScript = join(repoRoot, "scripts", "render-desktop-manifest.mjs");
+		withTempDir("pika-desktop-manifest-", (dir) => {
+			const zipPath = join(dir, "pika-0.11.0-arm64-mac.zip");
+			const dmgPath = join(dir, "pika-0.11.0-arm64.dmg");
+			const outPath = join(dir, "pika-desktop-manifest.json");
+			const zipBytes = Buffer.from("PK\x03\x04fake-notarized-zip-payload");
+			const dmgBytes = Buffer.from("fake-notarized-dmg-payload");
+			writeFileSync(zipPath, zipBytes);
+			writeFileSync(dmgPath, dmgBytes);
+			const expectedZipSha = createHash("sha256").update(zipBytes).digest("hex");
+			const expectedDmgSha = createHash("sha256").update(dmgBytes).digest("hex");
+
+			const ok = spawnSync(
+				process.execPath,
+				[
+					manifestScript,
+					"--version",
+					"0.11.0",
+					"--build-number",
+					"13",
+					"--repo",
+					"minhuw/pika",
+					"--zip",
+					zipPath,
+					"--dmg",
+					dmgPath,
+					"--sha256",
+					expectedZipSha,
+					"--pub-date",
+					"2026-12-29T12:00:00Z",
+					"--notes",
+					"Release 0.11.0",
+					"--out",
+					outPath,
+				],
+				{ encoding: "utf8" },
+			);
+			expect(ok.status, ok.stderr).toBe(0);
+			const rendered = JSON.parse(readFileSync(outPath, "utf8")) as Record<string, unknown>;
+			expect(rendered).toEqual({
+				version: "0.11.0",
+				name: "v0.11.0",
+				buildNumber: 13,
+				url: "https://github.com/minhuw/pika/releases/download/v0.11.0/pika-0.11.0-arm64-mac.zip",
+				sha256: expectedZipSha,
+				size: zipBytes.length,
+				dmg: {
+					url: "https://github.com/minhuw/pika/releases/download/v0.11.0/pika-0.11.0-arm64.dmg",
+					sha256: expectedDmgSha,
+					size: dmgBytes.length,
+				},
+				pub_date: "2026-12-29T12:00:00Z",
+				notes: "Release 0.11.0",
+			});
+
+			// Default pub_date uses second-precision ISO 8601 UTC (no fractional milliseconds)
+			const defaultDateRes = spawnSync(
+				process.execPath,
+				[manifestScript, "--version", "0.11.0", "--build-number", "13", "--zip", zipPath],
+				{ encoding: "utf8" },
+			);
+			expect(defaultDateRes.status, defaultDateRes.stderr).toBe(0);
+			const defaultManifest = JSON.parse(defaultDateRes.stdout) as { pub_date: string };
+			expect(defaultManifest.pub_date).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
+
+			// Fail closed on invalid SemVer, buildNumber, sha256, mismatch, fractional pub_date, or missing zip
+			for (const badArgs of [
+				["--version", "0.11", "--build-number", "13", "--zip", zipPath],
+				["--version", "0.11.0", "--build-number", "0", "--zip", zipPath],
+				["--version", "0.11.0", "--build-number", "13", "--zip", zipPath, "--sha256", "not-hex"],
+				["--version", "0.11.0", "--build-number", "13", "--zip", zipPath, "--sha256", "b".repeat(64)],
+				["--version", "0.11.0", "--build-number", "13", "--zip", zipPath, "--pub-date", "2026-12-29T12:00:00.000Z"],
+				["--version", "0.11.0", "--build-number", "13", "--zip", join(dir, "pika-0.11.0-arm64-mac.zip.missing")],
+				["--version", "0.11.0", "--build-number", "13", "--zip", join(dir, "wrong-name.zip")],
+			]) {
+				const bad = spawnSync(process.execPath, [manifestScript, ...badArgs], { encoding: "utf8" });
+				expect(bad.status, badArgs.join(" ")).not.toBe(0);
+			}
+		});
+	});
+
+	it("renders Homebrew Cask with auto_updates true and ShipIt cache zap entry", () => {
+		const repoRoot = resolve(desktopRoot, "../..");
+		const caskScript = join(repoRoot, "scripts", "render-homebrew-cask.mjs");
+		const res = spawnSync(
+			process.execPath,
+			[caskScript, "--version", "0.11.0", "--sha256", "c".repeat(64), "--repo", "minhuw/pika"],
+			{ encoding: "utf8" },
+		);
+		expect(res.status, res.stderr).toBe(0);
+		expect(res.stdout).toContain("auto_updates true");
+		expect(res.stdout).toContain("~/Library/Caches/dev.pika.desktop.ShipIt");
+		expect(res.stdout).toContain('version "0.11.0"');
 	});
 });

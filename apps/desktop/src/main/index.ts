@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { BUILD_NUMBER } from "@pika/node/setup";
 import {
 	app,
 	BrowserWindow,
@@ -24,6 +25,7 @@ import { setupNetworkAuth, WebSocketBridge } from "./network";
 import { handleAppProtocolRequest } from "./protocol";
 import { isAllowedRendererUrl, openExternalWithEnv, parseServerUrl, resolveDevRendererUrl, resolveSafeUpdateOrigin } from "./security";
 import { TokenStore } from "./tokenStore";
+import { DesktopUpdater } from "./updater";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const customUserDataDir = process.env.PIKA_USER_DATA_DIR?.trim();
@@ -63,6 +65,7 @@ let pairingController: PkcePairingController | null = null;
 let wsBridge: WebSocketBridge | null = null;
 let macosIntegration: MacOsIntegration | null = null;
 let localNodeController: LocalNodeController | null = null;
+let desktopUpdater: DesktopUpdater | null = null;
 
 function createMainWindow(devOrigin: string | null): BrowserWindow {
 	const icon = resolveAppIconPath();
@@ -161,7 +164,6 @@ if (hasSingleInstanceLock) {
 		const startUrl = devOrigin ? `${devOrigin}/` : "app://pika/";
 
 		pairingController = new PkcePairingController();
-		macosIntegration = new MacOsIntegration(() => mainWindow);
 		localNodeController = new LocalNodeController({
 			userDataDir,
 			nodeHome: resolveDesktopNodeHome(customUserDataDir),
@@ -172,6 +174,21 @@ if (hasSingleInstanceLock) {
 		});
 
 		let stateController: DesktopStateController;
+		desktopUpdater = new DesktopUpdater({
+			platform: process.platform,
+			isPackaged: app.isPackaged,
+			disabled: process.env.PIKA_DESKTOP_HEADLESS === "1" || process.env.PIKA_DESKTOP_DISABLE_AUTO_UPDATE === "1",
+			currentVersion: app.getVersion(),
+			currentBuildNumber: BUILD_NUMBER,
+			getPikaOrigin: () => tokenStore.getServerConfig().origin || null,
+			localNode: localNodeController,
+			onStateChange: (state) => stateController?.emitUpdateStatus(state),
+		});
+		macosIntegration = new MacOsIntegration(() => mainWindow, {
+			onCheckForUpdates: () => {
+				void desktopUpdater?.check();
+			},
+		});
 		wsBridge = new WebSocketBridge(tokenStore, () => stateController.handleAuthRevoked(), {
 			createMessageChannel: () => new MessageChannelMain(),
 		});
@@ -188,6 +205,7 @@ if (hasSingleInstanceLock) {
 				autoStartLocalNode: process.env.PIKA_DESKTOP_HEADLESS !== "1" && !disableLocalNodeAutostart,
 				autoEnrollLocalNode: !disableLocalNodeEnroll,
 				devOrigin,
+				updater: desktopUpdater,
 			},
 		);
 
@@ -232,6 +250,7 @@ if (hasSingleInstanceLock) {
 		const loadPromise = mainWindow.loadURL(startUrl);
 		void stateController.startBackgroundStartup();
 		await loadPromise;
+		desktopUpdater.schedule();
 
 		app.on("activate", () => {
 			if (BrowserWindow.getAllWindows().length === 0) {
@@ -252,6 +271,7 @@ app.on("will-quit", () => {
 	}
 	macosIntegration?.closeAllNotifications();
 	macosIntegration?.unregisterShortcuts();
+	desktopUpdater?.dispose();
 	pairingController?.cancel();
 	wsBridge?.closeAll(1000, "app quitting");
 	localNodeController?.handleAppQuit();

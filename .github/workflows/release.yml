@@ -15,7 +15,8 @@ name: Release
 #       2. Pushes native multi-arch GHCR images (`<x.y.z>`, `<x.y>`, `latest`, `sha-<commit>`).
 #       3. Creates retry-safe annotated tag `vX.Y.Z` at exact `GITHUB_SHA` and publishes ONE
 #          immutable unified GitHub Release (`--latest=true`).
-#       4. Updates the mutable `node-stable` channel pointer (`publish-node-stable`) and
+#       4. Updates the mutable `node-stable` channel pointer (`publish-node-stable`),
+#          mutable `desktop-stable` channel pointer (`publish-desktop-stable`), and
 #          Homebrew Cask `Casks/pika.rb` (`publish-homebrew`) in parallel so each mutable
 #          post-release target is independently retryable without re-running immutable release creation.
 
@@ -231,6 +232,12 @@ jobs:
               const defaultRepo = /export\s+const\s+DEFAULT_RELEASE_REPO\s*=\s*"([^"]+)"/.exec(upgradeSrc)?.[1] ?? "<missing>";
               if (defaultRepo !== expectedRepo) {
                 failures.push(`packages/pika-node/src/upgrade.ts: DEFAULT_RELEASE_REPO=${defaultRepo}, expected ${expectedRepo}`);
+              }
+
+              const desktopUpdaterSrc = fs.readFileSync("apps/desktop/src/main/updater.ts", "utf8");
+              const desktopDefaultRepo = /export\s+const\s+DEFAULT_DESKTOP_RELEASE_REPO\s*=\s*"([^"]+)"/.exec(desktopUpdaterSrc)?.[1] ?? "<missing>";
+              if (desktopDefaultRepo !== expectedRepo) {
+                failures.push(`apps/desktop/src/main/updater.ts: DEFAULT_DESKTOP_RELEASE_REPO=${desktopDefaultRepo}, expected ${expectedRepo}`);
               }
 
               if (failures.length > 0) {
@@ -857,8 +864,14 @@ jobs:
           spctl --assess --type execute --verbose "$APP_PATH"
           xcrun stapler validate "$APP_PATH"
 
-      - name: Stage distributables and generate SHA-256 checksums
+      - name: Stage distributables, generate & verify desktop update manifest, and compute SHA-256 checksums
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          BUILD_NUMBER: ${{ needs.preflight.outputs.build_number }}
+          TAG: ${{ needs.preflight.outputs.tag }}
         run: |
+          set -euo pipefail
           STAGE_DIR="$RUNNER_TEMP/release-artifacts"
           rm -rf "$STAGE_DIR"
           mkdir -p "$STAGE_DIR"
@@ -872,9 +885,53 @@ jobs:
           fi
 
           cp "${dmgs[@]}" "${zips[@]}" "$STAGE_DIR/"
+
+          expected_zip="$STAGE_DIR/pika-${VERSION}-arm64-mac.zip"
+          expected_dmg="$STAGE_DIR/pika-${VERSION}-arm64.dmg"
+          if [[ ! -f "$expected_zip" ]]; then
+            echo "::error::Expected macOS auto-update zip archive ${expected_zip} not found."
+            exit 1
+          fi
+          if [[ ! -f "$expected_dmg" ]]; then
+            echo "::error::Expected macOS DMG installer ${expected_dmg} not found."
+            exit 1
+          fi
+
+          # Verify zip archive contains pika.app/Contents/Info.plist for Squirrel.Mac.
+          if ! zipinfo -1 "$expected_zip" | grep -qx 'pika\.app/Contents/Info\.plist'; then
+            echo "::error::Zip archive ${expected_zip} does not contain pika.app/Contents/Info.plist at archive root."
+            exit 1
+          fi
+
+          manifest_path="$STAGE_DIR/pika-desktop-manifest.json"
+          node scripts/render-desktop-manifest.mjs \
+            --version "$VERSION" \
+            --build-number "$BUILD_NUMBER" \
+            --tag "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --zip "$expected_zip" \
+            --dmg "$expected_dmg" \
+            --out "$manifest_path"
+
+          zip_sha256="$(shasum -a 256 "$expected_zip" | awk '{print tolower($1)}')"
+          MANIFEST_PATH="$manifest_path" \
+          EXPECTED_VERSION="$VERSION" \
+          EXPECTED_BUILD="$BUILD_NUMBER" \
+          EXPECTED_SHA256="$zip_sha256" \
+          EXPECTED_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/pika-${VERSION}-arm64-mac.zip" \
+            node --input-type=module -e '
+              import fs from "node:fs";
+              const m = JSON.parse(fs.readFileSync(process.env.MANIFEST_PATH, "utf8"));
+              if (m.version !== process.env.EXPECTED_VERSION) throw new Error(`version mismatch: ${m.version}`);
+              if (m.buildNumber !== Number(process.env.EXPECTED_BUILD)) throw new Error(`buildNumber mismatch: ${m.buildNumber}`);
+              if (m.sha256 !== process.env.EXPECTED_SHA256) throw new Error(`sha256 mismatch: ${m.sha256}`);
+              if (m.url !== process.env.EXPECTED_URL) throw new Error(`url mismatch: ${m.url}`);
+              console.log("Verified pika-desktop-manifest.json:", JSON.stringify({ version: m.version, buildNumber: m.buildNumber, url: m.url, sha256: m.sha256, size: m.size }));
+            '
+
           (
             cd "$STAGE_DIR"
-            shasum -a 256 -- *.dmg *.zip > SHA256SUMS.txt
+            shasum -a 256 -- *.dmg *.zip pika-desktop-manifest.json > SHA256SUMS.txt
             cat SHA256SUMS.txt
           )
 
@@ -885,6 +942,7 @@ jobs:
           path: |
             ${{ runner.temp }}/release-artifacts/*.dmg
             ${{ runner.temp }}/release-artifacts/*.zip
+            ${{ runner.temp }}/release-artifacts/pika-desktop-manifest.json
             ${{ runner.temp }}/release-artifacts/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 7
@@ -1140,7 +1198,7 @@ jobs:
           (cd "$node_dir" && sha256sum -c SHA256SUMS.txt)
           (cd "$desktop_dir" && sha256sum -c SHA256SUMS.txt)
 
-          cp "$desktop_dir"/*.dmg "$desktop_dir"/*.zip "$unified_dir/"
+          cp "$desktop_dir"/*.dmg "$desktop_dir"/*.zip "$desktop_dir"/pika-desktop-manifest.json "$unified_dir/"
           cp scripts/install-node.sh "$unified_dir/install.sh"
           chmod 755 "$unified_dir/install.sh"
           cp \
@@ -1155,7 +1213,7 @@ jobs:
 
           (
             cd "$unified_dir"
-            checksum_targets=(*.dmg *.zip install.sh pika-node-*.tar.gz manifest.json pika-node-manifest.json)
+            checksum_targets=(*.dmg *.zip pika-desktop-manifest.json install.sh pika-node-*.tar.gz manifest.json pika-node-manifest.json)
             sha256sum -- "${checksum_targets[@]}" > SHA256SUMS.txt
             sha256sum -c SHA256SUMS.txt
             cat SHA256SUMS.txt
@@ -1254,6 +1312,7 @@ jobs:
           assets=(
             *.dmg
             *.zip
+            pika-desktop-manifest.json
             install.sh
             pika-node-*.tar.gz
             pika-node-manifest.json
@@ -1365,6 +1424,100 @@ jobs:
               --title "Pika Node Stable Channel (v${VERSION})" \
               --notes "Component-scoped stable channel pointer for \`pika-node\`. Current immutable release: \`${TAG}\`." \
               "${channel_assets[@]}"
+          fi
+
+  publish-desktop-stable:
+    name: Update desktop-stable channel pointer
+    needs: [preflight, build-desktop, publish-release]
+    if: inputs.mode == 'release'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download notarized macOS Desktop release bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: pika-desktop-macos-arm64
+          path: ${{ runner.temp }}/desktop-release
+
+      - name: Stage and update component-scoped desktop-stable release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          BUILD_NUMBER: ${{ needs.preflight.outputs.build_number }}
+        run: |
+          set -euo pipefail
+          desktop_dir="$RUNNER_TEMP/desktop-release"
+          channel_dir="$RUNNER_TEMP/desktop-stable"
+          rm -rf "$channel_dir"
+          mkdir -p "$channel_dir"
+
+          (cd "$desktop_dir" && sha256sum -c SHA256SUMS.txt)
+          cp "$desktop_dir/pika-desktop-manifest.json" "$channel_dir/pika-desktop-manifest.json"
+
+          MANIFEST_PATH="$channel_dir/pika-desktop-manifest.json" \
+          EXPECTED_VERSION="$VERSION" \
+          EXPECTED_BUILD="$BUILD_NUMBER" \
+            node --input-type=module -e '
+              import fs from "node:fs";
+              const m = JSON.parse(fs.readFileSync(process.env.MANIFEST_PATH, "utf8"));
+              if (m.version !== process.env.EXPECTED_VERSION || m.buildNumber !== Number(process.env.EXPECTED_BUILD)) {
+                throw new Error(`pika-desktop-manifest.json mismatch: got v${m.version} build ${m.buildNumber}, expected v${process.env.EXPECTED_VERSION} build ${process.env.EXPECTED_BUILD}`);
+              }
+            '
+
+          query_release_status() {
+            local target_tag="$1"
+            local body_file http_code curl_rc=0
+            body_file="$(mktemp)"
+            http_code="$(
+              curl -sS --max-time 30 \
+                -H "Authorization: Bearer ${GH_TOKEN}" \
+                -H "Accept: application/vnd.github+json" \
+                -H "X-GitHub-Api-Version: 2022-11-28" \
+                -o "$body_file" -w '%{http_code}' \
+                "${GITHUB_API_URL:-https://api.github.com}/repos/${GH_REPO}/releases/tags/${target_tag}"
+            )" || curl_rc=$?
+            if (( curl_rc != 0 )); then
+              rm -f "$body_file"
+              echo "::error::Network/curl error (exit ${curl_rc}) querying GitHub Release ${target_tag}" >&2
+              return 1
+            fi
+            if [[ "$http_code" == "200" ]]; then
+              rm -f "$body_file"
+              printf 'exists'
+              return 0
+            elif [[ "$http_code" == "404" ]]; then
+              rm -f "$body_file"
+              printf 'missing'
+              return 0
+            else
+              local snippet
+              snippet="$(head -c 300 "$body_file" 2>/dev/null || true)"
+              rm -f "$body_file"
+              echo "::error::Unexpected HTTP ${http_code} querying GitHub Release ${target_tag}: ${snippet}" >&2
+              return 1
+            fi
+          }
+
+          cd "$channel_dir"
+          channel_status="$(query_release_status "desktop-stable")"
+          if [[ "$channel_status" == "exists" ]]; then
+            gh release upload "desktop-stable" --clobber pika-desktop-manifest.json
+            gh release edit "desktop-stable" \
+              --latest=false \
+              --title "Pika Desktop Stable Channel (v${VERSION})" \
+              --notes "Component-scoped stable channel pointer for \`pika.app\` (macOS arm64). Current immutable release: \`${TAG}\`."
+          else
+            gh release create "desktop-stable" \
+              --latest=false \
+              --title "Pika Desktop Stable Channel (v${VERSION})" \
+              --notes "Component-scoped stable channel pointer for \`pika.app\` (macOS arm64). Current immutable release: \`${TAG}\`." \
+              pika-desktop-manifest.json
           fi
 
   publish-homebrew:

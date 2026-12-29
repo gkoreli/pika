@@ -26,6 +26,8 @@ extraResources:
 mac:
   category: public.app-category.developer-tools
   icon: build/icon.icns
+  # Monotonic CFBundleVersion is injected dynamically via -c.buildVersion=<BUILD_NUMBER>
+  # in scripts/build-mac.mjs from packages/pika-node/src/paths.ts (never hardcoded here).
   extendInfo:
     CFBundleIconName: AppIcon
   # identity is intentionally omitted so electron-builder auto-discovers a valid

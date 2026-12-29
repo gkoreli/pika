@@ -197,6 +197,27 @@ export interface LocalNodeClientTrustResult {
 	error?: string;
 }
 
+export type DesktopUpdateStatus = "unsupported" | "idle" | "checking" | "up-to-date" | "downloading" | "downloaded" | "error";
+
+export interface DesktopUpdateState {
+	status: DesktopUpdateStatus;
+	currentVersion: string;
+	currentBuildNumber?: number;
+	availableVersion?: string;
+	availableBuildNumber?: number;
+	releaseNotes?: string;
+	pubDate?: string;
+	checkedAt?: number;
+	error?: string;
+}
+
+export interface DesktopUpdateRestartResult {
+	ok: boolean;
+	deferred?: boolean;
+	activeRuns?: number;
+	error?: string;
+}
+
 export type WsBridgeEvent =
 	| { id: string; kind: "open" }
 	| { id: string; kind: "message"; data: string; bytes?: number }
@@ -237,4 +258,8 @@ export const IPC_CHANNELS = {
 	localNodeTrustClientKey: "pika:desktop:local-node:trust-client-key",
 	localNodeGetRtcHelperStatus: "pika:desktop:local-node:get-rtc-helper-status",
 	localNodeInstallRtcHelper: "pika:desktop:local-node:install-rtc-helper",
+	updaterGetState: "pika:desktop:updater:get-state",
+	updaterCheck: "pika:desktop:updater:check",
+	updaterRestart: "pika:desktop:updater:restart",
+	updateStatus: "pika:desktop:updater:status",
 } as const;

@@ -39,6 +39,9 @@ if (isAppOrigin || allowedDevOrigin !== null) {
 		"localNode.getDesktopPolicy": IPC_CHANNELS.localNodeGetDesktopPolicy,
 		"localNode.getRtcHelperStatus": IPC_CHANNELS.localNodeGetRtcHelperStatus,
 		"localNode.installRtcHelper": IPC_CHANNELS.localNodeInstallRtcHelper,
+		"updater.getState": IPC_CHANNELS.updaterGetState,
+		"updater.check": IPC_CHANNELS.updaterCheck,
+		"updater.restart": IPC_CHANNELS.updaterRestart,
 	};
 
 	const invokeHandlers: Record<string, (...args: unknown[]) => Promise<unknown>> = {
@@ -124,6 +127,7 @@ if (isAppOrigin || allowedDevOrigin !== null) {
 				[IPC_CHANNELS.configChanged, "configChanged"],
 				[IPC_CHANNELS.navigate, "navigate"],
 				[IPC_CHANNELS.toggleWorkspace, "toggleWorkspace"],
+				[IPC_CHANNELS.updateStatus, "updateStatus"],
 			] as const
 		).map(([ch, event]): [string, IpcListener] => [ch, (_e, payload) => port1.postMessage({ type: "event", event, payload })]),
 	];
@@ -204,7 +208,7 @@ if (isAppOrigin || allowedDevOrigin !== null) {
   let port = null, wsPort = null, nextReqId = 1, nextWsId = 1;
   let pendingConfigChange = null, configChangeFlushScheduled = false, ackFlushScheduled = false;
   const pendingPosts = [], pendingWsPosts = [], pendingResolvers = new Map(), wsHandlers = new Map(), pendingAckBytes = new Map();
-  const eventListeners = { configChanged: new Set(), navigate: new Set(), toggleWorkspace: new Set() };
+  const eventListeners = { configChanged: new Set(), navigate: new Set(), toggleWorkspace: new Set(), updateStatus: new Set() };
   const sendOrQueue = (msg) => (port ? port.postMessage(msg) : pendingPosts.push(msg));
   const sendWsOrQueue = (msg) => (wsPort ? wsPort.postMessage(msg) : pendingWsPosts.push(msg));
   const flushAcks = () => {
@@ -372,6 +376,12 @@ if (isAppOrigin || allowedDevOrigin !== null) {
     getRtcHelperStatus: () => invoke("localNode.getRtcHelperStatus"),
     installRtcHelper: () => invoke("localNode.installRtcHelper")
   });
+  const updater = Object.freeze({
+    getState: () => invoke("updater.getState"),
+    check: () => invoke("updater.check"),
+    restart: () => invoke("updater.restart"),
+    onStatus: (fn) => subscribe(eventListeners.updateStatus, fn)
+  });
   const electronAPI = Object.freeze({
     platform: PLATFORM,
     getConfig: () => invoke("getConfig"),
@@ -394,7 +404,8 @@ if (isAppOrigin || allowedDevOrigin !== null) {
     },
     onNavigate: (fn) => subscribe(eventListeners.navigate, fn),
     onToggleWorkspace: (fn) => subscribe(eventListeners.toggleWorkspace, fn),
-    localNode
+    localNode,
+    updater
   });
   Object.defineProperty(window, "electronAPI", { value: electronAPI, enumerable: true, configurable: false, writable: false });
   return true;

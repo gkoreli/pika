@@ -1,4 +1,4 @@
-import { createContext, useContext } from "react";
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import type { WebSocketLike } from "../nodes/socket";
 import { normalizeBase } from "./base";
 
@@ -117,6 +117,27 @@ export interface PickDirectoryResult {
 	path?: string;
 }
 
+export type DesktopUpdateStatus = "unsupported" | "idle" | "checking" | "up-to-date" | "downloading" | "downloaded" | "error";
+
+export interface DesktopUpdateState {
+	status: DesktopUpdateStatus;
+	currentVersion: string;
+	currentBuildNumber?: number;
+	availableVersion?: string;
+	availableBuildNumber?: number;
+	releaseNotes?: string;
+	pubDate?: string;
+	checkedAt?: number;
+	error?: string;
+}
+
+export interface DesktopUpdateRestartResult {
+	ok: boolean;
+	deferred?: boolean;
+	activeRuns?: number;
+	error?: string;
+}
+
 export interface PikaDesktopBridge {
 	readonly platform: "darwin" | "linux" | "win32";
 	getConfig(): Promise<DesktopConfig>;
@@ -146,6 +167,12 @@ export interface PikaDesktopBridge {
 		getRtcHelperStatus?(): Promise<DesktopRtcHelperStatus>;
 		installRtcHelper?(): Promise<DesktopRtcHelperInstallResult>;
 		trustClientKey?(publicKey: string, label?: string): Promise<DesktopLocalNodeTrustResult>;
+	};
+	updater?: {
+		getState(): Promise<DesktopUpdateState>;
+		check(): Promise<DesktopUpdateState>;
+		restart(): Promise<DesktopUpdateRestartResult>;
+		onStatus(listener: (state: DesktopUpdateState) => void): () => void;
 	};
 }
 
@@ -338,4 +365,132 @@ export function describeLocalNodeLinkIssue(
 
 export function useDesktop(): DesktopState {
 	return useContext(DesktopContext);
+}
+
+export type DesktopUpdateRestartErrorKind = "deferred" | "error";
+
+export interface DesktopUpdaterHookState {
+	supported: boolean;
+	state?: DesktopUpdateState;
+	checking: boolean;
+	restarting: boolean;
+	restartError?: string;
+	restartErrorKind?: DesktopUpdateRestartErrorKind;
+	check: () => Promise<DesktopUpdateState | undefined>;
+	restart: () => Promise<DesktopUpdateRestartResult | undefined>;
+	clearRestartError: () => void;
+}
+
+export function useDesktopUpdater(): DesktopUpdaterHookState {
+	const desktop = useDesktop();
+	const updater = desktop.bridge?.updater;
+	const [state, setState] = useState<DesktopUpdateState | undefined>(undefined);
+	const [checking, setChecking] = useState(false);
+	const [restarting, setRestarting] = useState(false);
+	const [restartError, setRestartError] = useState<string | undefined>(undefined);
+	const [restartErrorKind, setRestartErrorKind] = useState<DesktopUpdateRestartErrorKind | undefined>(undefined);
+	const stateSeqRef = useRef(0);
+
+	useEffect(() => {
+		if (!updater) {
+			setState(undefined);
+			setRestartError(undefined);
+			setRestartErrorKind(undefined);
+			return;
+		}
+		let active = true;
+		let receivedEvent = false;
+		const initialSeq = ++stateSeqRef.current;
+
+		// Subscribe BEFORE invoking getState() so a live push arriving first is never overwritten.
+		const unsub = updater.onStatus((next) => {
+			if (!active) return;
+			receivedEvent = true;
+			stateSeqRef.current++;
+			setState(next);
+			if (next.status !== "downloaded") {
+				setRestartError(undefined);
+				setRestartErrorKind(undefined);
+			}
+		});
+		void updater
+			.getState()
+			.then((initial) => {
+				if (active && !receivedEvent && stateSeqRef.current === initialSeq && initial) {
+					setState(initial);
+				}
+			})
+			.catch(() => {
+				// Ignore transient bridge errors; status events will update if available.
+			});
+		return () => {
+			active = false;
+			unsub();
+		};
+	}, [updater]);
+
+	const check = useCallback(async () => {
+		if (!updater) return undefined;
+		setChecking(true);
+		setRestartError(undefined);
+		setRestartErrorKind(undefined);
+		const callSeq = ++stateSeqRef.current;
+		try {
+			const next = await updater.check();
+			if (next && stateSeqRef.current === callSeq) setState(next);
+			return next;
+		} catch (cause) {
+			const msg = cause instanceof Error ? cause.message : String(cause);
+			if (stateSeqRef.current === callSeq) {
+				setState((prev) => ({
+					status: "error",
+					currentVersion: prev?.currentVersion ?? "",
+					...(prev?.currentBuildNumber !== undefined ? { currentBuildNumber: prev.currentBuildNumber } : {}),
+					error: msg,
+				}));
+			}
+			return undefined;
+		} finally {
+			setChecking(false);
+		}
+	}, [updater]);
+
+	const restart = useCallback(async () => {
+		if (!updater) return undefined;
+		setRestarting(true);
+		setRestartError(undefined);
+		setRestartErrorKind(undefined);
+		try {
+			const res = await updater.restart();
+			if (!res.ok) {
+				setRestartError(res.error ?? "Could not restart to install update.");
+				setRestartErrorKind(res.deferred ? "deferred" : "error");
+			}
+			return res;
+		} catch (cause) {
+			const msg = cause instanceof Error ? cause.message : String(cause);
+			setRestartError(msg);
+			setRestartErrorKind("error");
+			return { ok: false, error: msg };
+		} finally {
+			setRestarting(false);
+		}
+	}, [updater]);
+
+	const clearRestartError = useCallback(() => {
+		setRestartError(undefined);
+		setRestartErrorKind(undefined);
+	}, []);
+
+	return {
+		supported: Boolean(updater && state?.status !== "unsupported"),
+		...(state ? { state } : {}),
+		checking,
+		restarting,
+		...(restartError ? { restartError } : {}),
+		...(restartErrorKind ? { restartErrorKind } : {}),
+		check,
+		restart,
+		clearRestartError,
+	};
 }

@@ -22,7 +22,15 @@ import { Input } from "../../components/ui-shadcn/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../components/ui-shadcn/select";
 import { ToggleGroup, ToggleGroupItem } from "../../components/ui-shadcn/toggle-group";
 import { useCopyFeedback } from "../../lib/clipboard";
-import { type DesktopLocalNodePolicy, type DesktopLocalNodeStatus, describeLocalNodeLinkIssue, type PikaDesktopBridge, useDesktop } from "../../lib/desktop";
+import {
+	type DesktopLocalNodePolicy,
+	type DesktopLocalNodeStatus,
+	type DesktopUpdateState,
+	describeLocalNodeLinkIssue,
+	type PikaDesktopBridge,
+	useDesktop,
+	useDesktopUpdater,
+} from "../../lib/desktop";
 import { hasCloudConversationsFeature, useHealth } from "../../lib/relay";
 import { NodeRequestError } from "../channel";
 import type { NodesSnapshot } from "../client";
@@ -106,7 +114,7 @@ const SETTINGS_SEARCH_INDEX: readonly SearchEntry[] = [
 	{ id: "published-projects", section: "publishing", title: "Published projects", description: "Toggle public gallery visibility, resolve conflicts, or delete projects", keywords: "public gallery privacy publish delete conflict project" },
 	{ id: "adopt-local", section: "publishing", title: "Adopt local projects", description: "Rebind local folders into canonical git repository keys", keywords: "adopt local git repository merge" },
 	{ id: "browser-sessions", section: "sessions", sessionsOnly: true, title: "Account & browser sessions", description: "Paired server, active browser logins, and sign out everywhere", keywords: "account login security browser sessions unpair logout" },
-	{ id: "about", section: "about", title: "About & diagnostics", description: "Client runtime, server version, and terminal renderer", keywords: "version revision webgl diagnostics runtime about" },
+	{ id: "about", section: "about", title: "About & diagnostics", description: "Client runtime, desktop updates, server version, and terminal renderer", keywords: "version revision webgl diagnostics runtime about update auto-update desktop" },
 ];
 
 const NOTIFICATION_COPY: Readonly<Record<NotificationPermission | "unsupported", { desc: string; pill?: { tone: "green" | "neutral"; label: string } }>> = {
@@ -862,6 +870,37 @@ function DesktopLocalNodeSection({ bridge, onFeedback }: { bridge: PikaDesktopBr
 	);
 }
 
+function formatDesktopUpdateStatus(state: DesktopUpdateState | undefined): {
+	label: string;
+	pill?: { tone: "neutral" | "green" | "blue" | "yellow" | "red"; text: string };
+} {
+	if (!state) return { label: "Loading update status…" };
+	switch (state.status) {
+		case "unsupported":
+			return { label: "Automatic updates are unavailable in this build.", pill: { tone: "neutral", text: "Unavailable" } };
+		case "idle":
+			return { label: "Checks automatically on launch and every 4 hours." };
+		case "checking":
+			return { label: "Checking desktop-stable release channel…", pill: { tone: "blue", text: "Checking" } };
+		case "up-to-date":
+			return { label: "You are running the latest version.", pill: { tone: "green", text: "Up to date" } };
+		case "downloading":
+			return {
+				label: state.availableVersion ? `Downloading Pika Desktop v${state.availableVersion}…` : "Downloading update…",
+				pill: { tone: "blue", text: "Downloading" },
+			};
+		case "downloaded":
+			return {
+				label: state.availableVersion
+					? `Pika Desktop v${state.availableVersion} is ready to install.`
+					: "An update is ready to install.",
+				pill: { tone: "green", text: "Ready" },
+			};
+		case "error":
+			return { label: state.error ?? "Update check failed.", pill: { tone: "red", text: "Error" } };
+	}
+}
+
 function ClientAboutSection({
 	version,
 	revision,
@@ -882,8 +921,12 @@ function ClientAboutSection({
 	onFeedback?: (message: string) => void;
 }) {
 	const desktop = useDesktop();
+	const updater = useDesktopUpdater();
 	const { copied, copy } = useCopyFeedback();
 	const clientRuntime = desktop.bridge ? `Pika Desktop (${desktop.bridge.platform})` : "Pika Web Client";
+	const desktopVersionText = updater.state?.currentVersion
+		? `v${updater.state.currentVersion}${updater.state.currentBuildNumber !== undefined ? ` (build ${updater.state.currentBuildNumber})` : ""}`
+		: undefined;
 	const serverVersion = version ? `pika ${version}${revision ? ` (${revision.slice(0, 8)})` : ""}` : "—";
 	const connectionText = socket
 		? `${socket === "open" ? "Connected" : socket}${typeof totalNodes === "number" ? ` · ${onlineNodes ?? 0}/${totalNodes} nodes` : ""}`
@@ -892,13 +935,76 @@ function ClientAboutSection({
 
 	const aboutRows: { icon: IconName; label: string; value: string; mono?: boolean }[] = [
 		{ icon: "device", label: "Client runtime", value: clientRuntime, mono: true },
+		...(desktopVersionText ? [{ icon: "download" as const, label: "Desktop version", value: desktopVersionText, mono: true }] : []),
 		{ icon: "tag", label: "Server version", value: serverVersion, mono: true },
 		...(connectionText ? [{ icon: "wifi" as const, label: "Connection", value: connectionText }] : []),
 		{ icon: "terminal", label: "Terminal renderer", value: rendererText, mono: true },
 	];
 
+	const updateSummary = formatDesktopUpdateStatus(updater.state);
+	const updateBusy = updater.checking || updater.state?.status === "checking" || updater.state?.status === "downloading";
+
 	return (
-		<div className="space-y-6" data-client-settings-panel="about">
+		<div className="space-y-8" data-client-settings-panel="about">
+			{desktop.bridge?.updater && (
+				<section aria-labelledby="desktop-updates-title" data-desktop-updates-section="">
+					<h2 id="desktop-updates-title" className="text-ui font-semibold text-ink">
+						Desktop updates
+					</h2>
+					<div className="mt-3 border-t border-line">
+						<div className="flex flex-wrap items-center justify-between gap-3 border-b border-line py-3">
+							<div className="min-w-0 flex-1">
+								<div className="flex flex-wrap items-center gap-2">
+									<span className="text-ui font-medium text-ink">Pika Desktop</span>
+									{updateSummary.pill && (
+										<span data-desktop-update-pill="">
+											<Pill tone={updateSummary.pill.tone}>{updateSummary.pill.text}</Pill>
+										</span>
+									)}
+								</div>
+								<p className="mt-0.5 text-talk text-muted" data-desktop-update-status="">
+									{updateSummary.label}
+								</p>
+							</div>
+							<div className="flex shrink-0 flex-wrap items-center gap-1.5">
+								{updater.state?.status === "downloaded" ? (
+									<Button
+										type="button"
+										disabled={updater.restarting}
+										onClick={() => void updater.restart()}
+										data-desktop-update-restart=""
+									>
+										<Icon name="refresh" {...uiIcon(14)} />
+										<span>{updater.restarting ? "Restarting…" : "Restart to update"}</span>
+									</Button>
+								) : updater.state?.status !== "unsupported" ? (
+									<Button
+										type="button"
+										variant="outline"
+										disabled={updateBusy}
+										onClick={() => void updater.check()}
+										data-desktop-update-check=""
+									>
+										<Icon name="refresh" {...uiIcon(14)} />
+										<span>{updateBusy ? "Checking…" : "Check for updates"}</span>
+									</Button>
+								) : null}
+							</div>
+						</div>
+					</div>
+					{updater.restartError && (
+						<div className="mt-3" role="alert" data-desktop-update-error={updater.restartErrorKind ?? "error"}>
+							<Callout
+								tone={updater.restartErrorKind === "deferred" ? "yellow" : "red"}
+								title={updater.restartErrorKind === "deferred" ? "Restart deferred" : "Restart failed"}
+							>
+								<p className="text-talk text-muted">{updater.restartError}</p>
+							</Callout>
+						</div>
+					)}
+				</section>
+			)}
+
 			<section aria-labelledby="client-about-title">
 				<h2 id="client-about-title" className="text-ui font-semibold text-ink">
 					Runtime &amp; diagnostics
@@ -921,7 +1027,13 @@ function ClientAboutSection({
 						onClick={() => {
 							void copy(
 								JSON.stringify(
-									{ clientRuntime, serverVersion, ...(connectionText ? { connection: connectionText } : {}), terminalRenderer: rendererText },
+									{
+										clientRuntime,
+										...(desktopVersionText ? { desktopVersion: desktopVersionText } : {}),
+										serverVersion,
+										...(connectionText ? { connection: connectionText } : {}),
+										terminalRenderer: rendererText,
+									},
 									null,
 									2,
 								),

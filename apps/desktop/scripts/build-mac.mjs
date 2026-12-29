@@ -43,6 +43,18 @@ const DEFAULT_SCRIPT_PATH = fileURLToPath(import.meta.url);
 const DEFAULT_APP_ROOT = resolve(dirname(DEFAULT_SCRIPT_PATH), "..");
 const DEFAULT_REPO_ROOT = resolve(DEFAULT_APP_ROOT, "../..");
 const DEFAULT_RTC_HELPER_VERSION = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
+const BUILD_NUMBER_DECL_RE = /^export\s+const\s+BUILD_NUMBER\s*=\s*(\d+);/m;
+
+/** Reads monotonic `BUILD_NUMBER` from `packages/pika-node/src/paths.ts` for `CFBundleVersion`. */
+export function resolveDesktopBuildNumber(repoRoot = DEFAULT_REPO_ROOT) {
+	const pathsFile = resolve(repoRoot, "packages", "pika-node", "src", "paths.ts");
+	const src = readFileSync(pathsFile, "utf8");
+	const raw = BUILD_NUMBER_DECL_RE.exec(src)?.[1] ?? "";
+	if (!/^[1-9]\d*$/.test(raw) || !Number.isSafeInteger(Number(raw))) {
+		throw new Error(`Invalid or missing positive integer BUILD_NUMBER in ${pathsFile}.`);
+	}
+	return raw;
+}
 
 const hasEnv = (env, key) => typeof env[key] === "string" && env[key].trim().length > 0;
 const isTruthyFlag = (value) => typeof value === "string" && (value.trim().toLowerCase() === "true" || value.trim() === "1");
@@ -300,11 +312,14 @@ export function detectNotarizationConfig(env = process.env) {
 	return configured[0] ?? { mode: "none", label: "none", vars: [] };
 }
 
-export function buildElectronBuilderArgs({ mode, notarize, fast = false, arch = null, configFile = MAC_CONFIG_FILE }) {
+export function buildElectronBuilderArgs({ mode, notarize, fast = false, arch = null, configFile = MAC_CONFIG_FILE, buildVersion = null }) {
 	if (!VALID_MODES.has(mode)) throw new Error(`Invalid build mode: ${mode} (expected "dir" or "dist").`);
 	if (arch !== null && !VALID_ARCHES.has(arch)) throw new Error(`Invalid architecture: ${arch} (expected "arm64", "x64", or "universal").`);
 	if (fast && mode !== "dir") throw new Error("Cannot enable fast signing for --mode dist.");
 	if (fast && notarize) throw new Error("Cannot enable fast signing when notarization is enabled.");
+	if (buildVersion !== null && buildVersion !== undefined && !/^[1-9]\d*$/.test(String(buildVersion))) {
+		throw new Error(`Invalid buildVersion: ${buildVersion} (expected positive integer).`);
+	}
 	return [
 		"--mac",
 		...(mode === "dir" ? ["--dir"] : []),
@@ -312,6 +327,7 @@ export function buildElectronBuilderArgs({ mode, notarize, fast = false, arch = 
 		"never",
 		"-c",
 		configFile,
+		...(buildVersion !== null && buildVersion !== undefined ? [`-c.buildVersion=${String(buildVersion)}`] : []),
 		`-c.mac.notarize=${notarize ? "true" : "false"}`,
 		...(fast ? ["-c.mac.timestamp=none"] : []),
 		...(arch !== null ? [`--${arch}`] : []),
@@ -321,6 +337,7 @@ export function buildElectronBuilderArgs({ mode, notarize, fast = false, arch = 
 export function resolveBuildPlan(options, env = process.env) {
 	const { mode = "dist", requireNotarize = false, noNotarize = false, fast = false, arch = null } = options;
 	validateFlagCombos({ mode, requireNotarize, noNotarize, fast });
+	const buildVersion = options.buildVersion ?? resolveDesktopBuildNumber(options.repoRoot ?? DEFAULT_REPO_ROOT);
 
 	let notarize = false;
 	let notarizeMode = "none";
@@ -359,13 +376,14 @@ export function resolveBuildPlan(options, env = process.env) {
 		mode,
 		arch,
 		configFile: MAC_CONFIG_FILE,
+		buildVersion,
 		fast,
 		notarize,
 		notarizeMode,
 		apiKeySource,
 		reason,
 		credentialVars,
-		args: buildElectronBuilderArgs({ mode, notarize, fast, arch, configFile: MAC_CONFIG_FILE }),
+		args: buildElectronBuilderArgs({ mode, notarize, fast, arch, configFile: MAC_CONFIG_FILE, buildVersion }),
 	};
 }
 

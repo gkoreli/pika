@@ -9,6 +9,8 @@ import {
 	type DesktopPolicyResult,
 	type DesktopPolicySetOptions,
 	type DesktopPolicyState,
+	type DesktopUpdateRestartResult,
+	type DesktopUpdateState,
 	IPC_CHANNELS,
 	type LocalNodeActionResult,
 	type LocalNodeAdminBootstrapResult,
@@ -29,6 +31,7 @@ import type { MacOsIntegration } from "./macos";
 import type { WebSocketBridge } from "./network";
 import { formatServerUrl, isAllowedRendererUrl, openExternalWithEnv, parseServerUrl, resolveSafeUpdateOrigin } from "./security";
 import type { TokenStore } from "./tokenStore";
+import type { DesktopUpdater } from "./updater";
 
 export interface StartPairingOptions {
 	requestLocalJoinTicket?: boolean;
@@ -45,6 +48,7 @@ export interface DesktopStateControllerOptions {
 	dialog?: OpenDialogAdapter;
 	homeDir?: () => string;
 	devOrigin?: string | null;
+	updater?: Pick<DesktopUpdater, "getState" | "check" | "restart">;
 }
 
 export async function resolveSafeDefaultDirectory(rawPath: unknown, homeDir: string = homedir()): Promise<string | undefined> {
@@ -102,6 +106,7 @@ export class DesktopStateController {
 	private readonly dialogAdapter: OpenDialogAdapter;
 	private readonly getHomeDir: () => string;
 	private readonly devOrigin: string | null;
+	private readonly updater?: Pick<DesktopUpdater, "getState" | "check" | "restart">;
 
 	constructor(
 		private readonly tokenStore: TokenStore,
@@ -117,6 +122,7 @@ export class DesktopStateController {
 		this.dialogAdapter = options?.dialog ?? dialog;
 		this.getHomeDir = options?.homeDir ?? homedir;
 		this.devOrigin = options?.devOrigin ?? null;
+		this.updater = options?.updater;
 	}
 
 	private async probeAuthMode(origin: string, basePath: string, gen: number): Promise<boolean> {
@@ -224,6 +230,11 @@ export class DesktopStateController {
 	emitConfigChanged(): void {
 		const win = this.getMainWindow();
 		if (win && !win.isDestroyed()) win.webContents.send(IPC_CHANNELS.configChanged, this.getConfig());
+	}
+
+	emitUpdateStatus(state: DesktopUpdateState): void {
+		const win = this.getMainWindow();
+		if (win && !win.isDestroyed()) win.webContents.send(IPC_CHANNELS.updateStatus, state);
 	}
 
 	private resetAuthSession(closeCode: number, closeReason: string): void {
@@ -456,6 +467,14 @@ export class DesktopStateController {
 		this.requireLocalNode().trustLocalClientKey(publicKey, this.effectiveLabel(label));
 	getRtcHelperStatus = (): Promise<RtcHelperStatus> => this.requireLocalNode().getRtcHelperStatus();
 	installRtcHelper = (): Promise<RtcHelperInstallResult> => this.requireLocalNode().installRtcHelper();
+	getUpdaterState = (): DesktopUpdateState =>
+		this.updater ? this.updater.getState() : { status: "unsupported", currentVersion: "" };
+	checkForUpdates = (): Promise<DesktopUpdateState> =>
+		this.updater ? this.updater.check() : Promise.resolve({ status: "unsupported", currentVersion: "" });
+	restartToUpdate = (): Promise<DesktopUpdateRestartResult> =>
+		this.updater
+			? this.updater.restart()
+			: Promise.resolve({ ok: false, error: "Automatic updates are not supported in this build." });
 
 	async pickDirectory(options?: PickDirectoryOptions): Promise<PickDirectoryResult> {
 		if (this.pickDirectoryInFlight) return { canceled: true };
@@ -506,6 +525,9 @@ export class DesktopStateController {
 			],
 			[IPC_CHANNELS.localNodeGetRtcHelperStatus, () => this.getRtcHelperStatus()],
 			[IPC_CHANNELS.localNodeInstallRtcHelper, () => this.installRtcHelper()],
+			[IPC_CHANNELS.updaterGetState, () => this.getUpdaterState()],
+			[IPC_CHANNELS.updaterCheck, () => this.checkForUpdates()],
+			[IPC_CHANNELS.updaterRestart, () => this.restartToUpdate()],
 		];
 		for (const [channel, handler] of handles) ipcMain.handle(channel, handler as Parameters<typeof ipcMain.handle>[1]);
 

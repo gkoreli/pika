@@ -9,6 +9,7 @@ import { forgetDocuments, hasWorkspaceFeature, RELAY_BADGE_POLL_MS, useHealth, u
 import { useTheme, type Theme } from "../lib/theme";
 import { useWorkspaceMode } from "../lib/workspaceMode";
 import { useMe } from "./AuthGate";
+import { DesktopUpdateBanner } from "./DesktopUpdateBanner";
 import { PlainInput } from "./PlainField";
 import { Icon, PikaLogo, type IconName } from "./icons";
 import { Keycap } from "./Keycap";
@@ -611,6 +612,7 @@ export function Layout({ children }: { children?: ReactNode }) {
 						</div>
 					</BandNav>
 				</SignBand>
+				<DesktopUpdateBanner />
 				<main ref={setScrollRoot} className="relative min-h-0 min-w-0 flex-1 overflow-y-auto" data-scroll-root="">
 					<ScrollRootContext.Provider value={scrollRoot}>{children ?? <Outlet />}</ScrollRootContext.Provider>
 				</main>

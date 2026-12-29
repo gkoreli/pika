@@ -1,6 +1,7 @@
 import { type ReactNode, useMemo, useState } from "react";
 import { CloudConversationCanvas } from "../../cloud/CloudConversationCanvas";
 import type { CloudConversationsController } from "../../cloud/useCloudConversations";
+import { DesktopUpdateBanner } from "../../components/DesktopUpdateBanner";
 import { Icon } from "../../components/icons";
 import { BUTTON, Callout, cx } from "../../components/ui";
 import { PortalContainer } from "../../components/ui-shadcn/portal";
@@ -129,6 +130,7 @@ export function WorkspaceFrame({
 					)}
 					<div className="ws-inset-sheet flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
 						{topStrip}
+						<DesktopUpdateBanner />
 						<div className="relative flex min-h-0 min-w-0 flex-1 flex-col">{children}</div>
 					</div>
 				</SidebarFrameProvider>

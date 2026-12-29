@@ -5,12 +5,14 @@ export const MAX_TRACKED_NOTIFICATIONS = 50;
 
 export interface MacOsIntegrationOptions {
 	maxNotifications?: number;
+	onCheckForUpdates?: () => void;
 }
 
 export class MacOsIntegration {
 	private readonly notifications = new Map<string, Notification>();
 	private readonly summonAccelerator = "CommandOrControl+Shift+P";
 	private readonly maxNotifications: number;
+	private readonly onCheckForUpdates?: () => void;
 
 	constructor(
 		private readonly getMainWindow: () => BrowserWindow | null,
@@ -18,6 +20,7 @@ export class MacOsIntegration {
 	) {
 		const rawMax = options?.maxNotifications ?? MAX_TRACKED_NOTIFICATIONS;
 		this.maxNotifications = Number.isSafeInteger(rawMax) && rawMax > 0 ? rawMax : MAX_TRACKED_NOTIFICATIONS;
+		this.onCheckForUpdates = options?.onCheckForUpdates;
 	}
 
 	get notificationCount(): number {
@@ -38,6 +41,14 @@ export class MacOsIntegration {
 							label: app.name,
 							submenu: [
 								{ role: "about" as const },
+								{
+									label: "Check for Updates…",
+									click: () => {
+										this.focusWindow();
+										this.sendToWindow(IPC_CHANNELS.navigate, "/settings/about");
+										this.onCheckForUpdates?.();
+									},
+								},
 								sep,
 								{
 									label: "Settings…",
