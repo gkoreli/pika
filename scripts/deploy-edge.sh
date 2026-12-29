@@ -27,6 +27,9 @@ verify_attempts="${PIKA_VERIFY_ATTEMPTS:-30}"
 verify_interval_sec="${PIKA_VERIFY_INTERVAL_SEC:-2}"
 
 sync_only=0
+build_only=0
+prebuilt_out=""
+prebuilt_dir=""
 skip_web_build=0
 skip_verify=0
 dry_run=0
@@ -81,6 +84,9 @@ Options:
   --verify-url <url>            Override live Edge base URL for /api/health verification
   --expected-health-version <v> Require /api/health .version to equal <v>
   --sync-only                   Only write wrangler.toml file(s); skip web build and wrangler deploy
+  --build-only                  Build workers/pika-edge (wasm32) + apps/web/dist into --prebuilt-out without Terraform/Cloudflare
+  --prebuilt-out <dir>          Output directory for --build-only (stores edge-build/, web-dist/, manifest.json)
+  --prebuilt-dir <dir>          Deploy using prebuilt edge-build/ + web-dist/ from <dir> (skips web build & worker-build)
   --skip-web-build              Skip `pnpm run build:web` (expects web dist dir to already exist)
   --skip-verify                 Skip post-deploy live /api/health verification
   --edge-only                   Deploy ONLY workers/pika-edge, leaving other Workers untouched
@@ -272,6 +278,30 @@ while (( $# > 0 )); do
       sync_only=1
       shift
       ;;
+    --build-only)
+      build_only=1
+      shift
+      ;;
+    --prebuilt-out)
+      require_arg "$1" "$#"
+      prebuilt_out="$2"
+      shift 2
+      ;;
+    --prebuilt-out=*)
+      prebuilt_out="${1#*=}"
+      [[ -n "$prebuilt_out" ]] || die "missing value for --prebuilt-out"
+      shift
+      ;;
+    --prebuilt-dir)
+      require_arg "$1" "$#"
+      prebuilt_dir="$2"
+      shift 2
+      ;;
+    --prebuilt-dir=*)
+      prebuilt_dir="${1#*=}"
+      [[ -n "$prebuilt_dir" ]] || die "missing value for --prebuilt-dir"
+      shift
+      ;;
     --skip-web-build)
       skip_web_build=1
       shift
@@ -357,8 +387,19 @@ tail_wrangler_toml="$tail_worker_dir/wrangler.toml"
 conv_wrangler_toml="$conv_worker_dir/wrangler.toml"
 docs_wrangler_toml="$docs_worker_dir/wrangler.toml"
 
+# Validate --build-only / --prebuilt-out / --prebuilt-dir combinations up front (fail closed).
+if (( build_only == 1 )); then
+  [[ -n "$prebuilt_out" ]] || die "--build-only requires --prebuilt-out <dir>"
+  [[ -z "$prebuilt_dir" ]] || die "--build-only and --prebuilt-dir cannot be combined"
+  if (( sync_only == 1 || sync_auth_secret == 1 || sync_turn_secret == 1 || sync_tail_secret == 1 || sync_cloud_conv_secret == 1 || sync_docs_secret == 1 )); then
+    die "--build-only cannot be combined with --sync-only or secret sync flags"
+  fi
+elif [[ -n "$prebuilt_out" ]]; then
+  die "--prebuilt-out requires --build-only"
+fi
+
 # Auto-wrap via `scripts/with-secrets.sh --scope cloudflare` locally when `.env.op` exists.
-if (( no_op == 0 )) \
+if (( build_only == 0 && no_op == 0 )) \
   && ! is_truthy "${PIKA_NO_OP:-}" \
   && ! is_truthy "${CI:-}" \
   && ! is_truthy "${GITHUB_ACTIONS:-}" \
@@ -367,6 +408,161 @@ if (( no_op == 0 )) \
   if [[ -f "$op_env_file" && -x "$with_secrets_bin" ]]; then
     exec "$with_secrets_bin" --scope cloudflare --env-file "$op_env_file" -- "$script_dir/deploy-edge.sh" ${orig_args[@]+"${orig_args[@]}"}
   fi
+fi
+
+# Resolve revision for Edge build metadata and prebuilt verification.
+resolve_pika_revision() {
+  local rev="${PIKA_REVISION:-}"
+  if [[ -z "$rev" ]]; then
+    rev="$(git -C "$worker_dir" rev-parse --verify HEAD 2>/dev/null || true)"
+    rev="${rev:-${GITHUB_SHA:-}}"
+  fi
+  printf '%s' "$rev"
+}
+
+read_cargo_pkg_version() {
+  local cargo_toml="$1"
+  if [[ -f "$cargo_toml" ]]; then
+    sed -n 's/^version = "\(.*\)"$/\1/p' "$cargo_toml" | head -1
+  fi
+}
+
+# Build-only path: compiles web UI (unless --skip-web-build) + workers/pika-edge wasm32 into
+# --prebuilt-out with zero Terraform or Cloudflare API access.
+if (( build_only == 1 )); then
+  [[ -d "$worker_dir" ]] || die "Worker directory not found: $worker_dir"
+  if (( dry_run == 1 )); then
+    echo "deploy-edge: [dry-run] --build-only would build web UI (skip=$skip_web_build) and workers/pika-edge into $prebuilt_out"
+    exit 0
+  fi
+  if (( skip_web_build == 0 )); then
+    command -v pnpm >/dev/null 2>&1 || die "'pnpm' not found in PATH (install pnpm >= 10 or pass --skip-web-build)"
+  fi
+  command -v worker-build >/dev/null 2>&1 || die "'worker-build' not found in PATH (install via 'cargo install worker-build')"
+  command -v node >/dev/null 2>&1 || die "'node' not found in PATH (required to write prebuilt manifest.json)"
+
+  resolved_rev="$(resolve_pika_revision)"
+  if [[ -n "$resolved_rev" ]]; then
+    export PIKA_REVISION="$resolved_rev"
+  else
+    unset PIKA_REVISION
+    echo "deploy-edge: no PIKA_REVISION, git commit, or GITHUB_SHA found; building the Worker without a revision"
+  fi
+
+  if (( skip_web_build == 0 )); then
+    echo "deploy-edge: building web UI (${web_dist_dir} from ${web_build_root})"
+    pnpm --dir "$web_build_root" run build:web
+  else
+    echo "deploy-edge: skipping web UI build (--skip-web-build)"
+  fi
+
+  if [[ ! -d "$web_dist_dir" || ! -s "$web_dist_dir/index.html" ]]; then
+    die "missing built web assets in $web_dist_dir (run 'pnpm --dir \"$web_build_root\" run build:web' or omit --skip-web-build)"
+  fi
+
+  echo "deploy-edge: building workers/pika-edge via worker-build --release (PIKA_REVISION=${PIKA_REVISION:-<unset>})"
+  (
+    cd "$worker_dir"
+    worker-build --release
+  )
+
+  for required_rel in worker/shim.mjs index.js index_bg.wasm package.json; do
+    if [[ ! -s "$worker_dir/build/$required_rel" ]]; then
+      die "worker-build --release did not produce required artifact: $worker_dir/build/$required_rel"
+    fi
+  done
+
+  prebuilt_out="${prebuilt_out%/}"
+  mkdir -p "$prebuilt_out"
+  rm -rf "$prebuilt_out/edge-build" "$prebuilt_out/web-dist"
+  cp -R "$worker_dir/build" "$prebuilt_out/edge-build"
+  cp -R "$web_dist_dir" "$prebuilt_out/web-dist"
+
+  edge_pkg_ver="$(read_cargo_pkg_version "$worker_dir/Cargo.toml")"
+  [[ -n "$edge_pkg_ver" ]] || die "failed to read version from $worker_dir/Cargo.toml"
+  backend_cargo_toml="$web_build_root/crates/pika-backend/Cargo.toml"
+  if [[ ! -f "$backend_cargo_toml" ]]; then
+    die "missing crates/pika-backend/Cargo.toml relative to edge checkout: $backend_cargo_toml"
+  fi
+  backend_pkg_ver="$(read_cargo_pkg_version "$backend_cargo_toml")"
+  [[ -n "$backend_pkg_ver" ]] || die "failed to read version from $backend_cargo_toml"
+  MANIFEST_PATH="$prebuilt_out/manifest.json" \
+  MANIFEST_REV="$resolved_rev" \
+  MANIFEST_EDGE_VER="$edge_pkg_ver" \
+  MANIFEST_BACKEND_VER="$backend_pkg_ver" \
+    node --input-type=module -e '
+      import fs from "node:fs";
+      const payload = {
+        formatVersion: 1,
+        revision: process.env.MANIFEST_REV || "",
+        edgeVersion: process.env.MANIFEST_EDGE_VER || "",
+        backendVersion: process.env.MANIFEST_BACKEND_VER || "",
+        builtAt: new Date().toISOString(),
+      };
+      fs.writeFileSync(process.env.MANIFEST_PATH, JSON.stringify(payload, null, 2) + "\n", "utf8");
+    '
+  echo "deploy-edge: staged prebuilt Cloudflare bundle in $prebuilt_out (revision=${resolved_rev:-<unset>}, backendVersion=${backend_pkg_ver:-<unset>})"
+  exit 0
+fi
+
+# Validate --prebuilt-dir strictly up front (fail closed before touching Cloudflare).
+if [[ -n "$prebuilt_dir" ]]; then
+  prebuilt_dir="${prebuilt_dir%/}"
+  [[ -d "$prebuilt_dir" ]] || die "--prebuilt-dir not found: $prebuilt_dir"
+  [[ -s "$prebuilt_dir/manifest.json" ]] || die "--prebuilt-dir is missing manifest.json: $prebuilt_dir/manifest.json"
+  for required_rel in edge-build/worker/shim.mjs edge-build/index.js edge-build/index_bg.wasm edge-build/package.json web-dist/index.html; do
+    if [[ ! -s "$prebuilt_dir/$required_rel" ]]; then
+      die "--prebuilt-dir is missing required artifact: $prebuilt_dir/$required_rel"
+    fi
+  done
+  command -v node >/dev/null 2>&1 || die "'node' not found in PATH (required to validate --prebuilt-dir manifest.json)"
+  current_rev="$(resolve_pika_revision)"
+  current_edge_ver="$(read_cargo_pkg_version "$worker_dir/Cargo.toml")"
+  MANIFEST_PATH="$prebuilt_dir/manifest.json" \
+  CURRENT_REV="$current_rev" \
+  CURRENT_EDGE_VER="$current_edge_ver" \
+  EXPECTED_HEALTH_VER="$expected_health_version" \
+    node --input-type=module -e '
+      import fs from "node:fs";
+      let manifest;
+      try {
+        manifest = JSON.parse(fs.readFileSync(process.env.MANIFEST_PATH, "utf8"));
+      } catch (err) {
+        console.error(`deploy-edge: invalid --prebuilt-dir manifest.json: ${err instanceof Error ? err.message : String(err)}`);
+        process.exit(1);
+      }
+      if (!manifest || typeof manifest !== "object" || manifest.formatVersion !== 1) {
+        console.error("deploy-edge: unsupported or missing formatVersion in --prebuilt-dir manifest.json (expected 1)");
+        process.exit(1);
+      }
+      const manifestRev = typeof manifest.revision === "string" ? manifest.revision : "";
+      const currentRev = process.env.CURRENT_REV || "";
+      if (!currentRev) {
+        console.error("deploy-edge: cannot validate --prebuilt-dir revision (no PIKA_REVISION, git HEAD, or GITHUB_SHA available)");
+        process.exit(1);
+      }
+      if (!manifestRev || manifestRev !== currentRev) {
+        console.error(`deploy-edge: --prebuilt-dir revision mismatch (manifest=${manifestRev || "<empty>"}, current=${currentRev})`);
+        process.exit(1);
+      }
+      const currentEdgeVer = process.env.CURRENT_EDGE_VER || "";
+      const manifestEdgeVer = typeof manifest.edgeVersion === "string" ? manifest.edgeVersion : "";
+      if (!currentEdgeVer) {
+        console.error("deploy-edge: cannot validate --prebuilt-dir edgeVersion (missing version in workers/pika-edge/Cargo.toml)");
+        process.exit(1);
+      }
+      if (!manifestEdgeVer || manifestEdgeVer !== currentEdgeVer) {
+        console.error(`deploy-edge: --prebuilt-dir edgeVersion mismatch (manifest=${manifestEdgeVer || "<empty>"}, current=${currentEdgeVer})`);
+        process.exit(1);
+      }
+      const expectedVer = process.env.EXPECTED_HEALTH_VER || "";
+      const backendVer = typeof manifest.backendVersion === "string" ? manifest.backendVersion : "";
+      if (expectedVer && backendVer !== expectedVer) {
+        console.error(`deploy-edge: --prebuilt-dir backendVersion mismatch (manifest=${backendVer || "<empty>"}, expected=${expectedVer})`);
+        process.exit(1);
+      }
+    '
+  skip_web_build=1
 fi
 
 # Map unified R2 credentials for Terraform remote state without overwriting explicit AWS_* vars.
@@ -427,7 +623,9 @@ if (( dry_run == 0 )); then
       command -v pnpm >/dev/null 2>&1 || die "'pnpm' not found in PATH (install pnpm >= 10 or pass --skip-web-build)"
     fi
     command -v "$wrangler_bin" >/dev/null 2>&1 || die "'$wrangler_bin' not found in PATH (install Wrangler or set WRANGLER_BIN)"
-    command -v worker-build >/dev/null 2>&1 || die "'worker-build' not found in PATH (install via 'cargo install worker-build')"
+    if [[ -z "$prebuilt_dir" ]]; then
+      command -v worker-build >/dev/null 2>&1 || die "'worker-build' not found in PATH (install via 'cargo install worker-build')"
+    fi
   elif (( sync_auth_secret == 1 || sync_turn_secret == 1 || sync_tail_secret == 1 || sync_cloud_conv_secret == 1 || sync_docs_secret == 1 )); then
     command -v "$wrangler_bin" >/dev/null 2>&1 || die "'$wrangler_bin' not found in PATH (install Wrangler or set WRANGLER_BIN)"
   fi
@@ -439,10 +637,11 @@ conv_tmp_file=""
 docs_tmp_file=""
 tail_log_tmp=""
 bootstrap_toml=""
+prebuilt_toml=""
 probe_body_tmp=""
 cleanup() {
   local f
-  for f in "$tmp_file" "$tail_tmp_file" "$conv_tmp_file" "$docs_tmp_file" "$tail_log_tmp" "$bootstrap_toml" "$probe_body_tmp"; do
+  for f in "$tmp_file" "$tail_tmp_file" "$conv_tmp_file" "$docs_tmp_file" "$tail_log_tmp" "$bootstrap_toml" "$prebuilt_toml" "$probe_body_tmp"; do
     if [[ -n "$f" && -f "$f" ]]; then
       rm -f "$f"
     fi
@@ -581,9 +780,9 @@ probe_cloudflare_worker_exists() {
   esac
 }
 
-# Helper: build temporary no-write E0 bootstrap wrangler.toml (strips tail_consumers and PIKA_CONV
-# service binding, and forces all 5 PIKA_CLOUD_CONV_* vars to "false").
-build_e0_bootstrap_toml() {
+# Helper: strip [build] section from a wrangler.toml copy so `wrangler deploy -c` uses
+# prebuilt workers/pika-edge/build/ artifacts instead of re-invoking `worker-build --release`.
+strip_wrangler_build_section() {
   local src_toml="$1"
   local dst_toml="$2"
   SRC_TOML="$src_toml" DST_TOML="$dst_toml" node --input-type=module -e '
@@ -593,7 +792,43 @@ build_e0_bootstrap_toml() {
     const out = [];
     let i = 0;
     while (i < lines.length) {
+      if (/^\s*\[build(?:\.|\])/.test(lines[i])) {
+        i++;
+        while (i < lines.length && !/^\s*\[/.test(lines[i])) {
+          i++;
+        }
+        continue;
+      }
+      out.push(lines[i]);
+      i++;
+    }
+    fs.writeFileSync(process.env.DST_TOML, out.join("\n"), "utf8");
+  '
+}
+
+# Helper: build temporary no-write E0 bootstrap wrangler.toml (strips tail_consumers and PIKA_CONV
+# service binding, and forces all 5 PIKA_CLOUD_CONV_* vars to "false"; also strips [build] when
+# deploying from --prebuilt-dir).
+build_e0_bootstrap_toml() {
+  local src_toml="$1"
+  local dst_toml="$2"
+  local strip_build="${3:-0}"
+  SRC_TOML="$src_toml" DST_TOML="$dst_toml" STRIP_BUILD="$strip_build" node --input-type=module -e '
+    import fs from "node:fs";
+    const src = fs.readFileSync(process.env.SRC_TOML, "utf8");
+    const stripBuild = process.env.STRIP_BUILD === "1";
+    const lines = src.split(/\r?\n/);
+    const out = [];
+    let i = 0;
+    while (i < lines.length) {
       const line = lines[i];
+      if (stripBuild && /^\s*\[build(?:\.|\])/.test(line)) {
+        i++;
+        while (i < lines.length && !/^\s*\[/.test(lines[i])) {
+          i++;
+        }
+        continue;
+      }
       if (/^\s*tail_consumers\s*=/.test(line)) {
         i++;
         continue;
@@ -1101,7 +1336,9 @@ if (( dry_run == 1 )); then
     echo "deploy-edge: [dry-run] verified docs_wrangler_toml output; would atomically write $docs_wrangler_toml"
   fi
   if (( sync_only == 0 )); then
-    if (( skip_web_build == 0 )); then
+    if [[ -n "$prebuilt_dir" ]]; then
+      echo "deploy-edge: [dry-run] using prebuilt Edge + web bundle from $prebuilt_dir (skipping web build & worker-build)"
+    elif (( skip_web_build == 0 )); then
       echo "deploy-edge: [dry-run] would run: pnpm --dir \"$web_build_root\" run build:web (dist=$web_dist_dir)"
     else
       echo "deploy-edge: [dry-run] skipping web UI build (--skip-web-build; dist=$web_dist_dir)"
@@ -1188,18 +1425,25 @@ if (( sync_only == 1 )); then
 fi
 
 # Every `wrangler deploy` below builds the Worker, which takes its revision from the environment.
-if [[ -z "${PIKA_REVISION:-}" ]]; then
-  PIKA_REVISION="$(git -C "$worker_dir" rev-parse --verify HEAD 2>/dev/null || true)"
-  PIKA_REVISION="${PIKA_REVISION:-${GITHUB_SHA:-}}"
-fi
-if [[ -n "$PIKA_REVISION" ]]; then
-  export PIKA_REVISION
+resolved_rev="$(resolve_pika_revision)"
+if [[ -n "$resolved_rev" ]]; then
+  export PIKA_REVISION="$resolved_rev"
 else
   unset PIKA_REVISION
   echo "deploy-edge: no PIKA_REVISION, git commit, or GITHUB_SHA found; building the Worker without a revision"
 fi
 
-if (( skip_web_build == 0 )); then
+use_prebuilt=0
+if [[ -n "$prebuilt_dir" ]]; then
+  use_prebuilt=1
+  echo "deploy-edge: staging prebuilt Edge Worker and web assets from $prebuilt_dir"
+  rm -rf "$worker_dir/build" "$web_dist_dir"
+  mkdir -p "$(dirname "$web_dist_dir")"
+  cp -R "$prebuilt_dir/edge-build" "$worker_dir/build"
+  cp -R "$prebuilt_dir/web-dist" "$web_dist_dir"
+  prebuilt_toml="$worker_dir/.wrangler.prebuilt.$$.toml"
+  strip_wrangler_build_section "$wrangler_toml" "$prebuilt_toml"
+elif (( skip_web_build == 0 )); then
   echo "deploy-edge: building web UI (${web_dist_dir} from ${web_build_root})"
   pnpm --dir "$web_build_root" run build:web
 else
@@ -1210,12 +1454,23 @@ if [[ ! -d "$web_dist_dir" || ! -f "$web_dist_dir/index.html" ]]; then
   die "missing built web assets in $web_dist_dir (run 'pnpm --dir \"$web_build_root\" run build:web' or omit --skip-web-build)"
 fi
 
+deploy_edge_worker() {
+  if (( use_prebuilt == 1 )); then
+    (
+      cd "$worker_dir"
+      "$wrangler_bin" deploy -c "$(basename "$prebuilt_toml")" ${wrangler_args[@]+"${wrangler_args[@]}"}
+    )
+  else
+    (
+      cd "$worker_dir"
+      "$wrangler_bin" deploy ${wrangler_args[@]+"${wrangler_args[@]}"}
+    )
+  fi
+}
+
 if (( edge_only == 1 )); then
   echo "deploy-edge: --edge-only: deploying ONLY workers/pika-edge via $wrangler_bin (leaving other Workers untouched)"
-  (
-    cd "$worker_dir"
-    "$wrangler_bin" deploy ${wrangler_args[@]+"${wrangler_args[@]}"}
-  )
+  deploy_edge_worker
   sync_requested_secrets
   if (( skip_verify == 0 )); then
     live_url="$(resolve_live_edge_url "$wrangler_toml" "$edge_worker_name" "$tf_custom_domain" "$tf_workers_dev")"
@@ -1257,10 +1512,10 @@ if (( cloud_conv_enabled == 1 )); then
     echo "deploy-edge: Edge Worker '${edge_worker_name}' not found (404 / 10007|10090); executing no-write E0 bootstrap"
     deploy_docs_worker
     bootstrap_toml="$worker_dir/.wrangler.bootstrap.$$.toml"
-    build_e0_bootstrap_toml "$wrangler_toml" "$bootstrap_toml"
+    build_e0_bootstrap_toml "$wrangler_toml" "$bootstrap_toml" "$use_prebuilt"
     (
       cd "$worker_dir"
-      "$wrangler_bin" deploy -c "$bootstrap_toml" ${wrangler_args[@]+"${wrangler_args[@]}"}
+      "$wrangler_bin" deploy -c "$(basename "$bootstrap_toml")" ${wrangler_args[@]+"${wrangler_args[@]}"}
     )
     rm -f "$bootstrap_toml"
     bootstrap_toml=""
@@ -1290,10 +1545,14 @@ if (( tail_enabled == 1 )); then
       if grep -qE 'code: 10143|was not found' "$tail_log_tmp"; then
         echo "deploy-edge: target edge Worker does not exist yet; bootstrapping workers/pika-edge without tail_consumers first"
         bootstrap_toml="$worker_dir/.wrangler.bootstrap.$$.toml"
-        grep -v '^tail_consumers = ' "$wrangler_toml" > "$bootstrap_toml"
+        if (( use_prebuilt == 1 )); then
+          grep -v '^tail_consumers = ' "$prebuilt_toml" > "$bootstrap_toml"
+        else
+          grep -v '^tail_consumers = ' "$wrangler_toml" > "$bootstrap_toml"
+        fi
         (
           cd "$worker_dir"
-          "$wrangler_bin" deploy -c "$bootstrap_toml" ${wrangler_args[@]+"${wrangler_args[@]}"}
+          "$wrangler_bin" deploy -c "$(basename "$bootstrap_toml")" ${wrangler_args[@]+"${wrangler_args[@]}"}
         )
         rm -f "$bootstrap_toml"
         bootstrap_toml=""
@@ -1320,10 +1579,7 @@ if (( cloud_conv_enabled == 1 )); then
 fi
 
 echo "deploy-edge: deploying workers/pika-edge via $wrangler_bin"
-(
-  cd "$worker_dir"
-  "$wrangler_bin" deploy ${wrangler_args[@]+"${wrangler_args[@]}"}
-)
+deploy_edge_worker
 
 sync_requested_secrets
 

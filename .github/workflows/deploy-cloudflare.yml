@@ -96,6 +96,16 @@ on:
         type: boolean
         required: false
         default: false
+      prebuilt_artifact:
+        description: Optional workflow artifact name containing prebuilt Edge Worker + web dist bundle from scripts/deploy-edge.sh --build-only
+        type: string
+        required: false
+        default: ""
+      expected_health_version:
+        description: Optional explicit version expected from /api/health (defaults to crates/pika-backend/Cargo.toml version)
+        type: string
+        required: false
+        default: ""
   workflow_dispatch:
     inputs:
       action:
@@ -123,6 +133,16 @@ on:
         type: boolean
         required: false
         default: false
+      prebuilt_artifact:
+        description: Optional workflow artifact name containing prebuilt Edge Worker + web dist bundle from scripts/deploy-edge.sh --build-only
+        type: string
+        required: false
+        default: ""
+      expected_health_version:
+        description: Optional explicit version expected from /api/health (defaults to crates/pika-backend/Cargo.toml version)
+        type: string
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -419,14 +439,18 @@ jobs:
 
       # Matches ci.yml (`stable` satisfies >= 1.92 MSRV in workers/pika-edge/Cargo.toml).
       - uses: dtolnay/rust-toolchain@stable
+        if: inputs.prebuilt_artifact == ''
         with:
           targets: wasm32-unknown-unknown
 
       - uses: Swatinem/rust-cache@v2
+        if: inputs.prebuilt_artifact == ''
         with:
           workspaces: workers/pika-edge
+          shared-key: pika-edge-release
 
       - name: Cache worker-build binary
+        if: inputs.prebuilt_artifact == ''
         id: cache-worker-build
         uses: actions/cache@v6
         with:
@@ -434,14 +458,26 @@ jobs:
           key: worker-build-${{ runner.os }}-${{ runner.arch }}-${{ env.WORKER_BUILD_VERSION }}
 
       - name: Install worker-build
-        if: steps.cache-worker-build.outputs.cache-hit != 'true'
+        if: inputs.prebuilt_artifact == '' && steps.cache-worker-build.outputs.cache-hit != 'true'
         run: cargo install --locked --version "$WORKER_BUILD_VERSION" worker-build
+
+      - name: Download prebuilt Edge Worker & web bundle
+        if: inputs.prebuilt_artifact != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.prebuilt_artifact }}
+          path: ${{ runner.temp }}/cloudflare-prebuilt
 
       - name: Install wrangler
         run: npm install --global "wrangler@${WRANGLER_VERSION}"
 
       - name: Install web and pika-docs dependencies
+        if: inputs.prebuilt_artifact == ''
         run: pnpm --filter @pika/web... --filter @pika/docs-worker... install --frozen-lockfile
+
+      - name: Install pika-docs dependencies (prebuilt deploy)
+        if: inputs.prebuilt_artifact != ''
+        run: pnpm --filter @pika/docs-worker... install --frozen-lockfile
 
       - name: Install pika-conv dependencies
         run: pnpm --dir workers/pika-conv install --ignore-workspace --frozen-lockfile
@@ -480,8 +516,13 @@ jobs:
           PIKA_DOCS_ENABLED: ${{ vars.PIKA_DOCS_ENABLED }}
           PIKA_DOCS_SECRET: ${{ secrets.PIKA_DOCS_SECRET }}
           SYNC_DOCS_SECRET: ${{ inputs.sync_docs_secret }}
+          PREBUILT_ARTIFACT: ${{ inputs.prebuilt_artifact }}
+          EXPECTED_HEALTH_VERSION_INPUT: ${{ inputs.expected_health_version }}
         run: |
           extra_flags=()
+          if [[ -n "${PREBUILT_ARTIFACT:-}" ]]; then
+            extra_flags+=(--prebuilt-dir "$RUNNER_TEMP/cloudflare-prebuilt")
+          fi
           if [[ -n "${PIKA_TURN_API_TOKEN:-}" ]]; then
             extra_flags+=(--sync-turn-secret)
           fi
@@ -498,7 +539,10 @@ jobs:
           if [[ "${SYNC_DOCS_SECRET:-false}" == "true" ]]; then
             extra_flags+=(--sync-docs-secret)
           fi
-          expected_health_ver=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/pika-backend/Cargo.toml | head -1)
+          expected_health_ver="${EXPECTED_HEALTH_VERSION_INPUT:-}"
+          if [[ -z "$expected_health_ver" ]]; then
+            expected_health_ver=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/pika-backend/Cargo.toml | head -1)
+          fi
           if [[ -n "$expected_health_ver" ]]; then
             extra_flags+=(--expected-health-version "$expected_health_ver")
           fi
@@ -512,8 +556,12 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           PIKA_EDGE_URL: ${{ vars.PIKA_EDGE_URL }}
           PIKA_CUSTOM_DOMAIN: ${{ vars.PIKA_CUSTOM_DOMAIN }}
+          EXPECTED_HEALTH_VERSION_INPUT: ${{ inputs.expected_health_version }}
         run: |
-          expected=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/pika-backend/Cargo.toml | head -1)
+          expected="${EXPECTED_HEALTH_VERSION_INPUT:-}"
+          if [[ -z "$expected" ]]; then
+            expected=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/pika-backend/Cargo.toml | head -1)
+          fi
           base_url=""
           if [[ -n "${PIKA_EDGE_URL:-}" ]]; then
             base_url="${PIKA_EDGE_URL%/}"

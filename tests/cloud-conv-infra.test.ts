@@ -959,6 +959,213 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, --edge-only, an
 		expect(res.status).not.toBe(0);
 		expect(res.stderr).toContain("version=0.9.0 expected=0.9.1");
 	});
+
+	it("stages prebuilt bundle via --build-only and deploys multi-worker stack via --prebuilt-dir without worker-build", async () => {
+		const { baseUrl } = await startMockServer((req, res) => {
+			if (req.url === CONV_SETTINGS) {
+				res.writeHead(200, { "content-type": "application/json" }).end(convSettings("1.10.0"));
+				return;
+			}
+			res.writeHead(200).end("// existing edge worker\n");
+		});
+		const fixture = createDeployFixture(renderedOutputs({ enable_cloud_conv: true, enable_tail_worker: true }));
+		// Replace mock worker-build with one that writes the expected wasm32 build layout.
+		writeFileSync(
+			path.join(fixture.binDir, "worker-build"),
+			`#!/usr/bin/env bash
+set -euo pipefail
+mkdir -p build/worker
+printf 'export * from "../index.js";\n' > build/worker/shim.mjs
+printf 'export default {};\n' > build/index.js
+printf 'wasm-bytes' > build/index_bg.wasm
+printf '{"type":"module"}\n' > build/package.json
+`,
+			"utf8",
+		);
+		chmodSync(path.join(fixture.binDir, "worker-build"), 0o755);
+		writeFileSync(path.join(fixture.edgeDir, "Cargo.toml"), '[package]\nname = "pika-edge"\nversion = "0.10.0"\n', "utf8");
+		mkdirSync(path.join(fixture.root, "crates", "pika-backend"), { recursive: true });
+		writeFileSync(
+			path.join(fixture.root, "crates", "pika-backend", "Cargo.toml"),
+			'[package]\nname = "pika-backend"\nversion = "0.10.0"\n',
+			"utf8",
+		);
+
+		const prebuiltOut = path.join(fixture.root, "prebuilt-out");
+		const buildRes = await spawnAsync(
+			deployEdgeScript,
+			[
+				"--no-op",
+				"--build-only",
+				"--skip-web-build",
+				"--edge-dir",
+				fixture.edgeDir,
+				"--web-dist-dir",
+				fixture.webDistDir,
+				"--prebuilt-out",
+				prebuiltOut,
+			],
+			{
+				env: {
+					...cleanProcessEnv,
+					CI: "1",
+					PIKA_REVISION: "1111111222222233333334444444555555566666",
+					PATH: `${fixture.binDir}:${process.env.PATH ?? ""}`,
+				},
+			},
+		);
+		expect(buildRes.status, buildRes.stdout + buildRes.stderr).toBe(0);
+		expect(existsSync(path.join(prebuiltOut, "edge-build", "worker", "shim.mjs"))).toBe(true);
+		expect(existsSync(path.join(prebuiltOut, "edge-build", "index_bg.wasm"))).toBe(true);
+		expect(existsSync(path.join(prebuiltOut, "edge-build", "package.json"))).toBe(true);
+		expect(existsSync(path.join(prebuiltOut, "web-dist", "index.html"))).toBe(true);
+		const manifest = JSON.parse(readFileSync(path.join(prebuiltOut, "manifest.json"), "utf8"));
+		expect(manifest.formatVersion).toBe(1);
+		expect(manifest.revision).toBe("1111111222222233333334444444555555566666");
+		expect(manifest.edgeVersion).toBe("0.10.0");
+		expect(manifest.backendVersion).toBe("0.10.0");
+
+		// Deploy full multi-worker stack (pika-tail -> pika-conv -> pika-edge) from --prebuilt-dir
+		// without worker-build on PATH and with empty edge build/web dist.
+		rmSync(path.join(fixture.binDir, "worker-build"));
+		rmSync(path.join(fixture.edgeDir, "build"), { recursive: true, force: true });
+		rmSync(fixture.webDistDir, { recursive: true, force: true });
+
+		const deployRes = await runDeploy(
+			fixture,
+			["--skip-verify", "--prebuilt-dir", prebuiltOut, "--expected-health-version", "0.10.0"],
+			{
+				CLOUDFLARE_API_BASE_URL: baseUrl,
+				PIKA_REVISION: "1111111222222233333334444444555555566666",
+			},
+		);
+		expect(deployRes.status, deployRes.stdout + deployRes.stderr).toBe(0);
+
+		const calls = readWranglerCalls(fixture.wranglerLog);
+		expect(calls.map((c) => `${c.worker}:${c.args[0]}`)).toEqual([
+			"pika-tail:deploy",
+			"pika-conv:deploy",
+			"pika-edge:deploy",
+		]);
+		const edgeCall = calls[2]!;
+		expect(edgeCall.args).toContain("-c");
+		expect(edgeCall.configContent).not.toContain("[build]");
+		expect(edgeCall.configContent).not.toContain("worker-build");
+		expect(edgeCall.configContent).toContain("[assets]");
+		expect(existsSync(path.join(fixture.edgeDir, "build", "index_bg.wasm"))).toBe(true);
+		expect(existsSync(path.join(fixture.webDistDir, "index.html"))).toBe(true);
+	});
+
+	it("fails closed on invalid --build-only / --prebuilt-dir flag combos, missing files, empty rev, or manifest mismatch", async () => {
+		const fixture = createDeployFixture(renderedOutputs({ enable_cloud_conv: false }));
+		writeFileSync(path.join(fixture.edgeDir, "Cargo.toml"), '[package]\nname = "pika-edge"\nversion = "0.10.0"\n', "utf8");
+
+		// --build-only without --prebuilt-out
+		const noOut = await spawnAsync(deployEdgeScript, ["--no-op", "--build-only"], {
+			env: { ...cleanProcessEnv, CI: "1" },
+		});
+		expect(noOut.status).not.toBe(0);
+		expect(noOut.stderr).toContain("--build-only requires --prebuilt-out");
+
+		// --build-only with custom --edge-dir missing crates/pika-backend/Cargo.toml fails closed
+		writeFileSync(
+			path.join(fixture.binDir, "worker-build"),
+			`#!/usr/bin/env bash
+set -euo pipefail
+mkdir -p build/worker
+printf 'export * from "../index.js";\n' > build/worker/shim.mjs
+printf 'export default {};\n' > build/index.js
+printf 'wasm-bytes' > build/index_bg.wasm
+printf '{"type":"module"}\n' > build/package.json
+`,
+			"utf8",
+		);
+		chmodSync(path.join(fixture.binDir, "worker-build"), 0o755);
+		const missingBackendCargo = await spawnAsync(
+			deployEdgeScript,
+			[
+				"--no-op",
+				"--build-only",
+				"--skip-web-build",
+				"--edge-dir",
+				fixture.edgeDir,
+				"--web-dist-dir",
+				fixture.webDistDir,
+				"--prebuilt-out",
+				path.join(fixture.root, "out-missing-backend"),
+			],
+			{
+				env: {
+					...cleanProcessEnv,
+					CI: "1",
+					PIKA_REVISION: "abc",
+					PATH: `${fixture.binDir}:${process.env.PATH ?? ""}`,
+				},
+			},
+		);
+		expect(missingBackendCargo.status).not.toBe(0);
+		expect(missingBackendCargo.stderr).toContain("missing crates/pika-backend/Cargo.toml");
+
+		// --prebuilt-dir missing required files
+		const incomplete = makeTempDir("pika-incomplete-prebuilt-");
+		writeFileSync(
+			path.join(incomplete, "manifest.json"),
+			JSON.stringify({ formatVersion: 1, revision: "abc", edgeVersion: "0.10.0", backendVersion: "0.10.0" }),
+			"utf8",
+		);
+		const missingFiles = await runDeploy(fixture, ["--edge-only", "--skip-verify", "--prebuilt-dir", incomplete], {
+			PIKA_REVISION: "abc",
+		});
+		expect(missingFiles.status).not.toBe(0);
+		expect(missingFiles.stderr).toContain("missing required artifact");
+
+		// Populate required files, then test empty current_rev, revision mismatch, edgeVersion mismatch, and backendVersion mismatch.
+		mkdirSync(path.join(incomplete, "edge-build", "worker"), { recursive: true });
+		mkdirSync(path.join(incomplete, "web-dist"), { recursive: true });
+		writeFileSync(path.join(incomplete, "edge-build", "worker", "shim.mjs"), "export default {};\n", "utf8");
+		writeFileSync(path.join(incomplete, "edge-build", "index.js"), "export default {};\n", "utf8");
+		writeFileSync(path.join(incomplete, "edge-build", "index_bg.wasm"), "wasm", "utf8");
+		writeFileSync(path.join(incomplete, "edge-build", "package.json"), '{"type":"module"}\n', "utf8");
+		writeFileSync(path.join(incomplete, "web-dist", "index.html"), "<html></html>\n", "utf8");
+
+		// Empty current_rev (non-git temp edgeDir with unset PIKA_REVISION & GITHUB_SHA) must fail closed.
+		const emptyRev = await runDeploy(fixture, ["--edge-only", "--skip-verify", "--prebuilt-dir", incomplete], {
+			PIKA_REVISION: "",
+			GITHUB_SHA: "",
+		});
+		expect(emptyRev.status).not.toBe(0);
+		expect(emptyRev.stderr).toContain("cannot validate --prebuilt-dir revision");
+
+		const revMismatch = await runDeploy(fixture, ["--edge-only", "--skip-verify", "--prebuilt-dir", incomplete], {
+			PIKA_REVISION: "def",
+		});
+		expect(revMismatch.status).not.toBe(0);
+		expect(revMismatch.stderr).toContain("revision mismatch");
+
+		const verMismatch = await runDeploy(
+			fixture,
+			["--edge-only", "--skip-verify", "--prebuilt-dir", incomplete, "--expected-health-version", "0.11.0"],
+			{ PIKA_REVISION: "abc" },
+		);
+		expect(verMismatch.status).not.toBe(0);
+		expect(verMismatch.stderr).toContain("backendVersion mismatch");
+
+		// edgeVersion mismatch against workers/pika-edge/Cargo.toml must fail closed.
+		writeFileSync(
+			path.join(incomplete, "manifest.json"),
+			JSON.stringify({ formatVersion: 1, revision: "abc", edgeVersion: "0.9.9", backendVersion: "0.10.0" }),
+			"utf8",
+		);
+		const edgeVerMismatch = await runDeploy(
+			fixture,
+			["--edge-only", "--skip-verify", "--prebuilt-dir", incomplete, "--expected-health-version", "0.10.0"],
+			{ PIKA_REVISION: "abc" },
+		);
+		expect(edgeVerMismatch.status).not.toBe(0);
+		expect(edgeVerMismatch.stderr).toContain("edgeVersion mismatch");
+
+		expect(readWranglerCalls(fixture.wranglerLog)).toEqual([]);
+	});
 });
 
 describe("CI/CD workflows and COMPATIBILITY.md RFC-010 contract", () => {
