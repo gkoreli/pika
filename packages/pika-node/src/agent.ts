@@ -539,6 +539,11 @@ interface ManagedSession {
 	runningTurnEpoch?: number;
 	/** True while a Cloud-dispatched turn is in flight. */
 	cloudTurnActive?: boolean;
+	/** Whether the in-flight Cloud turn carries an Owner Hint (`humanHinted: true`). */
+	cloudTurnHumanHinted?: boolean;
+	/** Immutable per-op attribution of the in-flight turn (never the mutable session binding). */
+	cloudTurnAdmissionId?: string;
+	cloudTurnOpId?: string;
 }
 
 function normalizeAgentKind(kind: unknown): AgentKind {
@@ -1537,14 +1542,16 @@ export class AgentManager {
 	}
 
 	/**
-	 * Reports live and hydrating agents whose root or child cwd lies inside `tree` (RFC-013 Step 1
-	 * `#releaseWorktree` busy check: live + hydrating + child-cwd).
+	 * Reports live and hydrating agents whose root or child (subagent/council) cwd lies inside
+	 * `tree` (RFC-013 Step 1 `#releaseWorktree` busy check: live + hydrating + child-cwd).
+	 * Child sessions share the root worker's process but run in their own cwd, tracked via the
+	 * session lineage (`session_lineage`) + `session_index` records by session id.
 	 */
 	worktreeUsage(tree: string): { live: number; hydrating: number } {
 		let live = 0;
 		let hydrating = 0;
 		const inTree = (session: ManagedSession) =>
-			inside(session.record.cwd, tree) || inside(session.record.realCwd, tree);
+			inside(session.record.cwd, tree) || inside(session.record.realCwd, tree) || this.#hasChildCwdInTree(session, tree);
 		for (const session of this.#sessions.values()) {
 			if (!inTree(session)) continue;
 			if (session.worker && !session.worker.hibernating && !session.worker.evicting) live++;
@@ -1557,6 +1564,23 @@ export class AgentManager {
 		return { live, hydrating };
 	}
 
+	/** True when any child session (subagent/council lineage) of `session` runs inside `tree`. */
+	#hasChildCwdInTree(session: ManagedSession, tree: string): boolean {
+		const rootSessionId = session.record.sessionId;
+		if (!rootSessionId) return false;
+		for (const other of this.#sessions.values()) {
+			if (other === session) continue;
+			if (!inside(other.record.cwd, tree) && !inside(other.record.realCwd, tree)) continue;
+			// Same worker lineage: child shares the root's worker (in-process subagents/council).
+			if (other.worker && session.worker && other.worker === session.worker) return true;
+			// Lineage-linked child: the child's index entry points back at this root session,
+			// or the child's record belongs to the same rootSessionId lineage.
+			if (other.record.sessionId && this.#sessionIndex.get(other.record.sessionId)?.agentId === session.record.agentId) return true;
+			if (other.record.rootSessionId && other.record.rootSessionId === rootSessionId) return true;
+		}
+		return false;
+	}
+
 	/**
 	 * Stops every live or hydrating agent inside `tree` gracefully (shutdown IPC/SIGTERM, then SIGKILL
 	 * after `timeoutMs`) so `worktree.remove({ force: true })` and `agent.delete` never SIGKILL a worker
@@ -1565,12 +1589,12 @@ export class AgentManager {
 	async releaseDirectory(tree: string, timeoutMs = 5_000): Promise<{ live: number; hydrating: number }> {
 		const matching: ManagedSession[] = [];
 		for (const session of this.#sessions.values()) {
-			if (inside(session.record.cwd, tree) || inside(session.record.realCwd, tree)) matching.push(session);
+			if (inside(session.record.cwd, tree) || inside(session.record.realCwd, tree) || this.#hasChildCwdInTree(session, tree)) matching.push(session);
 		}
 		for (const queued of [...this.#hydrationQueue]) {
 			const session = this.#sessions.get(queued.agentId);
 			if (!session) continue;
-			if (!inside(session.record.cwd, tree) && !inside(session.record.realCwd, tree)) continue;
+			if (!inside(session.record.cwd, tree) && !inside(session.record.realCwd, tree) && !this.#hasChildCwdInTree(session, tree)) continue;
 			const idx = this.#hydrationQueue.indexOf(queued);
 			if (idx >= 0) this.#hydrationQueue.splice(idx, 1);
 			queued.reject(new NodeError("exited", `agent ${queued.agentId} stopped while queued for worktree removal`));
@@ -2833,7 +2857,12 @@ export class AgentManager {
 			headers["X-Pika-Agent-Id"] = cloud.agentId;
 			headers["X-Pika-Controller-Gen"] = String(cloud.controllerGeneration);
 			if (cloud.issuingAdmissionId) headers["X-Pika-Issuing-Admission-Id"] = cloud.issuingAdmissionId;
-			if (typeof cloud.botEpoch === "number") headers["X-Pika-Bot-Epoch"] = String(cloud.botEpoch);
+			// Per-op immutable attribution wins over the mutable session binding (Astra 6.3 P1-4).
+			const turnAdmission = (session as { cloudTurnAdmissionId?: string }).cloudTurnAdmissionId;
+			if (turnAdmission) headers["X-Pika-Issuing-Admission-Id"] = turnAdmission;
+			const turnEpoch = (session as { runningTurnEpoch?: number }).runningTurnEpoch;
+			if (typeof turnEpoch === "number") headers["X-Pika-Bot-Epoch"] = String(turnEpoch);
+			else if (typeof cloud.botEpoch === "number") headers["X-Pika-Bot-Epoch"] = String(cloud.botEpoch);
 		}
 		let bodyText: string | undefined;
 		if (request.method !== "GET" && enrichedBody !== undefined) {
@@ -3054,6 +3083,12 @@ export class AgentManager {
 					}
 					this.#notifyRunWaitersIdle(session.record.agentId);
 					this.#checkDrainWaiters();
+					// P1-4: pump on EVERY idle transition (incl. idle->idle status repeats) so a
+					// Cloud Human follow-up queued while locally idle never stalls.
+					if ((next === "idle" || prev !== "idle" || session.cloudTurnActive) && this.#onSessionIdle) {
+						const idleAgentId = session.record.agentId;
+						queueMicrotask(() => this.#onSessionIdle?.(idleAgentId));
+					}
 				}
 				if (prev !== next || rotated || nameChanged) {
 					this.#persistSessionNow(session);
@@ -3293,6 +3328,14 @@ export class AgentManager {
 	}
 
 	#onWorkerExit(session: ManagedSession, worker: LiveWorker, code: number | null, signal: NodeJS.Signals | null): void {
+		if (session.cloudTurnActive) {
+			session.cloudTurnActive = false;
+			session.cloudTurnHumanHinted = undefined;
+			session.cloudTurnAdmissionId = undefined;
+			session.cloudTurnOpId = undefined;
+			session.runningTurnEpoch = undefined;
+			this.#onCloudTurnFailed?.(session.record.agentId);
+		}
 		for (const handleId of worker.relayHandleIds) {
 			this.#options.relayBridge?.onDisconnect(handleId);
 		}
@@ -3727,6 +3770,118 @@ export class AgentManager {
 		};
 	}
 
+	#onSessionIdle: ((agentId: string) => void) | undefined;
+	#onCloudTurnFailed: ((agentId: string) => void) | undefined;
+	#onOwnerHint:
+		| ((agentId: string, command: AgentCommand) => Promise<{ response: AgentCommandResponse; agent?: AgentInfo }>)
+		| undefined;
+
+	setOnSessionIdle(callback: ((agentId: string) => void) | undefined): void {
+		this.#onSessionIdle = callback;
+	}
+
+	setOnCloudTurnFailed(callback: ((agentId: string) => void) | undefined): void {
+		this.#onCloudTurnFailed = callback;
+	}
+
+	setOnOwnerHint(
+		callback:
+			| ((agentId: string, command: AgentCommand) => Promise<{ response: AgentCommandResponse; agent?: AgentInfo }>)
+			| undefined,
+	): void {
+		this.#onOwnerHint = callback;
+	}
+
+	/** Whether a session currently has an active or queued turn (idle dispatch must wait). */
+	isCloudTurnBusy(agentId: string): boolean {
+		const session = this.#sessions.get(agentId);
+		if (!session) return true;
+		if (session.cloudTurnActive) return true;
+		const rs = session.record.runState;
+		if (rs === "running" || rs === "waiting_input" || rs === "waiting_approval" || rs === "queued") return true;
+		if (session.worker?.inTurn) return true;
+		return false;
+	}
+
+	/** Consumes the completion marker for an in-flight Cloud turn (returns undefined for Human turns). */
+	consumeCloudTurn(agentId: string): { humanHinted: boolean; admissionId?: string; botEpoch?: number; opId?: string } | undefined {
+		const session = this.#sessions.get(agentId);
+		if (!session?.cloudTurnActive) return undefined;
+		const humanHinted = session.cloudTurnHumanHinted === true;
+		const admissionId = session.cloudTurnAdmissionId;
+		const botEpoch = session.runningTurnEpoch;
+		const opId = session.cloudTurnOpId;
+		session.cloudTurnActive = false;
+		session.cloudTurnHumanHinted = undefined;
+		session.cloudTurnAdmissionId = undefined;
+		session.cloudTurnOpId = undefined;
+		session.runningTurnEpoch = undefined;
+		return { humanHinted, ...(admissionId ? { admissionId } : {}), ...(botEpoch !== undefined ? { botEpoch } : {}), ...(opId ? { opId } : {}) };
+	}
+
+	/** Sends a data-only Cloud follow-up/Owner Hint prompt IPC (never a mid-turn SDK steer). */
+	async sendCloudPrompt(
+		agentId: string,
+		params: {
+			message: string;
+			images?: AgentImage[];
+			botEpoch?: number;
+			dataOnly?: boolean;
+			resetMaxTurns?: boolean;
+			humanHinted?: boolean;
+			admissionId?: string;
+			opId?: string;
+		},
+	): Promise<AgentCommandResponse> {
+		const session = this.#requireAgent(agentId);
+		// P1-4: reserve the single in-flight Cloud turn BEFORE awaiting hydration so a second
+		// concurrent dispatch during one cold wake cannot also enter this session.
+		if (session.cloudTurnActive) throw new NodeError("busy", `agent ${agentId} already has a Cloud turn in flight`);
+		session.cloudTurnActive = true;
+		session.cloudTurnAdmissionId = params.admissionId;
+		session.cloudTurnOpId = params.opId;
+		session.runningTurnEpoch = params.botEpoch ?? session.cloud?.botEpoch ?? 0;
+		session.cloudTurnHumanHinted = params.humanHinted === true;
+		if (session.hydrating) await session.hydrating.catch(() => {});
+		await this.#ensureHydrated(session, { queueIfFull: true });
+		const worker = session.worker;
+		if (!worker) {
+			session.cloudTurnActive = false;
+			session.cloudTurnAdmissionId = undefined;
+			session.cloudTurnOpId = undefined;
+			throw new NodeError("exited", `agent ${agentId} worker is not running`);
+		}
+		const command: AgentCommand = {
+			type: "prompt",
+			message: params.message,
+			...(params.images ? { images: params.images } : {}),
+		};
+		try {
+			return await this.#sendWorkerRequest<AgentCommandResponse>(
+				worker,
+				"cmd",
+				(reqId) => ({
+					type: "command",
+					reqId,
+					command,
+					cloudTurn: {
+						dataOnly: params.dataOnly !== false,
+						...(params.resetMaxTurns ? { resetMaxTurns: true } : {}),
+						...(params.botEpoch !== undefined ? { botEpoch: params.botEpoch } : {}),
+					},
+				}),
+				{ command: "prompt", timeoutError: "agent prompt timed out" },
+			);
+		} catch (error) {
+			session.cloudTurnActive = false;
+			session.cloudTurnHumanHinted = undefined;
+			session.cloudTurnAdmissionId = undefined;
+			session.cloudTurnOpId = undefined;
+			session.runningTurnEpoch = undefined;
+			throw error;
+		}
+	}
+
 	/** Sets/replaces the Cloud controller binding for a controlled session (daemon is the sole writer). */
 	setCloudBinding(agentId: string, binding: CloudAgentSessionBinding | undefined): void {
 		const session = this.#sessions.get(agentId);
@@ -3760,14 +3915,18 @@ export class AgentManager {
 			killChild(located.worker.child, signal);
 		}
 		located.cloudTurnActive = false;
+		located.cloudTurnHumanHinted = undefined;
+		located.cloudTurnAdmissionId = undefined;
+		located.cloudTurnOpId = undefined;
 		located.runningTurnEpoch = undefined;
 		return { agentId, stopped: true };
 	}
 
 	/** Stops active Bot-controlled turns whose immutable running turn epoch is `< minEpoch` (RFC-015 §4.1). */
-	stopBotTurnsBelowEpoch(botId: string, minEpoch: number): { stopped: number; preserved: number } {
+	stopBotTurnsBelowEpoch(botId: string, minEpoch: number): { stopped: number; preserved: number; stoppedAgentIds: string[] } {
 		let stopped = 0;
 		let preserved = 0;
+		const stoppedAgentIds: string[] = [];
 		for (const session of this.#sessions.values()) {
 			const cloud = session.cloud;
 			if (!cloud || cloud.botId !== botId) continue;
@@ -3778,13 +3937,15 @@ export class AgentManager {
 				session.worker!.stopping = true;
 				killChild(session.worker!.child, "SIGTERM");
 				session.cloudTurnActive = false;
+				session.cloudTurnHumanHinted = undefined;
 				session.runningTurnEpoch = undefined;
 				stopped++;
+				stoppedAgentIds.push(session.record.agentId);
 			} else {
 				preserved++;
 			}
 		}
-		return { stopped, preserved };
+		return { stopped, preserved, stoppedAgentIds };
 	}
 
 	/** Gracefully stops a session's worker and managed processes before a Bot re-assign restart. */
@@ -3850,6 +4011,8 @@ export class AgentManager {
 			deferHydration?: boolean;
 			maxTurns?: number;
 			cloud: CloudAgentSessionBinding;
+			/** Pre-allocated session id so the daemon can commit controller+receipt BEFORE hydration (P1-3). */
+			sessionId?: string;
 		},
 	): Promise<Results["agent.spawn"]> {
 		const spawnScope = { kind: "agent" as const };
@@ -3882,7 +4045,7 @@ export class AgentManager {
 				{
 					kind: "agent",
 					agentId: resolvedAgentId,
-					sessionId: `sess_${randomBytes(12).toString("hex")}`,
+					sessionId: params.sessionId ?? `sess_${randomBytes(12).toString("hex")}`,
 					cwd: params.cwd,
 					realCwd,
 					placed: this.#options.place(realCwd),
@@ -4513,6 +4676,29 @@ export class AgentManager {
 		command: AgentCommand,
 		messageId: string | undefined,
 	): Promise<{ response: AgentCommandResponse; agent?: AgentInfo }> {
+		const botControlled = session.cloud?.controllerActor?.startsWith("actor:bot:") === true;
+		if (botControlled) {
+			if (command.type === "prompt") {
+				if (this.#onOwnerHint) return await this.#onOwnerHint(agentId, command);
+				throw new NodeError("controller_active_takeover_required", "Bot-controlled agent requires explicit Take over");
+			}
+			const refused = new Set([
+				"follow_up",
+				"set_model",
+				"set_thinking_level",
+				"set_service_tier",
+				"new_session",
+				"fork",
+				"navigate_tree",
+				"orchestration",
+			]);
+			if (refused.has(command.type)) {
+				throw new NodeError(
+					"controller_active_takeover_required",
+					`Bot-controlled agent refuses ${command.type} until the owner explicitly takes over`,
+				);
+			}
+		}
 		session.cancelled = false;
 		const isConfigCommand =
 			command.type === "set_model" || command.type === "set_thinking_level" || command.type === "set_service_tier";
@@ -4716,6 +4902,9 @@ export class AgentManager {
 	async resume(sessionId: string): Promise<AgentInfo> {
 		const indexed = this.#sessionIndex.get(sessionId);
 		let session = this.#resolveSessionBySid(sessionId);
+		if (session?.cloud?.controllerActor?.startsWith("actor:bot:") || (indexed?.agentId && this.#sessions.get(indexed.agentId)?.cloud?.controllerActor?.startsWith("actor:bot:"))) {
+			throw new NodeError("controller_active_takeover_required", "Bot-controlled agent requires explicit Take over before resume");
+		}
 
 		// Resolve exact JSONL file for `sessionId` (never blindly using a newer rotated session's file!)
 		let sessionFile: string | undefined;

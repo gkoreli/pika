@@ -645,6 +645,128 @@ export function invalidatePriorPairing(db: DatabaseSync, newPairingGen: number, 
 	});
 }
 
+export interface CloudAgentEventFrame {
+	type: "cloud_agent.event";
+	nodeId: string;
+	sessionId: string;
+	controllerGen: number;
+	botEpoch?: number;
+	eventSeq: number;
+	handedOff?: boolean;
+	humanHinted?: boolean;
+	summary?: string;
+}
+
+export interface InsertCloudAgentOpInput {
+	opId: string;
+	pairingGen: number;
+	op: string;
+	runEpoch: number;
+	taskId: string;
+	payloadDigest: string;
+	expiresAt: number;
+	botEpoch?: number | null;
+	uniqueClaimId?: string | null;
+	status: "queued" | "dispatched" | "settled";
+	agentId?: string | null;
+	sessionId?: string | null;
+	controllerGeneration?: number | null;
+	allocationId?: string | null;
+	immutableCommandJson?: string | null;
+	responseJson?: string | null;
+}
+
+export function insertCloudAgentOp(db: DatabaseSync, input: InsertCloudAgentOpInput): CloudAgentOpRow {
+	db.prepare(
+		`INSERT INTO cloud_agent_ops (
+			op_id, pairing_gen, op, run_epoch, task_id, payload_digest, expires_at, bot_epoch,
+			unique_claim_id, status, agent_id, session_id, controller_generation, allocation_id,
+			immutable_command_json, response_json, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	).run(
+		input.opId,
+		input.pairingGen,
+		input.op,
+		input.runEpoch,
+		input.taskId,
+		input.payloadDigest,
+		input.expiresAt,
+		input.botEpoch ?? null,
+		input.uniqueClaimId ?? null,
+		input.status,
+		input.agentId ?? null,
+		input.sessionId ?? null,
+		input.controllerGeneration ?? null,
+		input.allocationId ?? null,
+		input.immutableCommandJson ?? null,
+		input.responseJson ?? null,
+		Date.now(),
+	);
+	return readCloudAgentOp(db, input.opId)!;
+}
+
+export function nextQueuedCloudOp(
+	db: DatabaseSync,
+	sessionId: string,
+	controllerGeneration: number,
+): CloudAgentOpRow | undefined {
+	return db
+		.prepare(
+			`SELECT * FROM cloud_agent_ops
+			 WHERE status = 'queued' AND session_id = ? AND controller_generation = ?
+			 ORDER BY created_at ASC, rowid ASC LIMIT 1`,
+		)
+		.get(sessionId, controllerGeneration) as CloudAgentOpRow | undefined;
+}
+
+export function settleCloudAgentOp(db: DatabaseSync, opId: string, response: Record<string, unknown>): void {
+	db.prepare("UPDATE cloud_agent_ops SET status = 'settled', response_json = ? WHERE op_id = ?").run(
+		JSON.stringify(response),
+		opId,
+	);
+}
+
+export function settleLatestDispatchedOp(
+	db: DatabaseSync,
+	sessionId: string,
+	controllerGeneration: number,
+	response: Record<string, unknown>,
+): CloudAgentOpRow | undefined {
+	const row = db
+		.prepare(
+			`SELECT * FROM cloud_agent_ops
+			 WHERE status = 'dispatched' AND session_id = ? AND controller_generation = ?
+			 ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+		)
+		.get(sessionId, controllerGeneration) as CloudAgentOpRow | undefined;
+	if (!row) return undefined;
+	settleCloudAgentOp(db, row.op_id, response);
+	return row;
+}
+
+/** Appends a bounded `source_transitions` row and increments `agent_controllers.event_seq` monotonically. */
+export function appendSourceTransition(
+	db: DatabaseSync,
+	sessionId: string,
+	controllerGeneration: number,
+	pairingGen: number,
+	payload: Record<string, unknown>,
+): number {
+	const row = db
+		.prepare("SELECT event_seq FROM agent_controllers WHERE session_id = ? AND controller_generation = ? LIMIT 1")
+		.get(sessionId, controllerGeneration) as { event_seq?: number } | undefined;
+	const nextSeq = (typeof row?.event_seq === "number" ? row.event_seq : 0) + 1;
+	db.prepare(
+		`UPDATE agent_controllers SET event_seq = ?, updated_at = ? WHERE session_id = ? AND controller_generation = ?`,
+	).run(nextSeq, Date.now(), sessionId, controllerGeneration);
+	db.prepare(
+		`INSERT OR REPLACE INTO source_transitions (
+			session_id, controller_generation, event_seq, pairing_gen, payload_json, acked, created_at
+		) VALUES (?, ?, ?, ?, ?, 0, ?)`,
+	).run(sessionId, controllerGeneration, nextSeq, pairingGen, JSON.stringify(payload), Date.now());
+	return nextSeq;
+}
+
 export function nodeCapabilitiesCheckoutFilter(
 	checkouts: readonly Checkout[],
 	mode: "off" | "propose-only" | "full",

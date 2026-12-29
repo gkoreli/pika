@@ -1169,6 +1169,7 @@ export function resolveInitialModel(
 	provider: string | undefined,
 	model: string | undefined,
 	injectFauxProvider = false,
+	allowBareModelFallback = true,
 ): ReturnType<ModelRuntime["getModel"]> {
 	const cleanProvider = provider?.trim() || undefined;
 	const cleanModel = model?.trim() || undefined;
@@ -1178,6 +1179,8 @@ export function resolveInitialModel(
 		return injectFauxProvider ? modelRuntime.getModel("pika-host-faux", "test") : undefined;
 	}
 	if (cleanModel) {
+		// RFC-016 §6.1: Cloud-controlled agents require an exact (provider, model) match; bare-ID fallback is disabled.
+		if (!allowBareModelFallback) return injectFauxProvider ? modelRuntime.getModel("pika-host-faux", "test") : undefined;
 		const slash = cleanModel.indexOf("/");
 		if (slash > 0 && slash < cleanModel.length - 1) {
 			const splitMatch = modelRuntime.getModel(cleanModel.slice(0, slash), cleanModel.slice(slash + 1));
@@ -2900,7 +2903,16 @@ async function runWorkerMain(): Promise<void> {
 				},
 			});
 
-			const selectedModel = resolveInitialModel(modelRuntime, init.provider, init.model, Boolean(init.injectFauxProvider));
+			const selectedModel = resolveInitialModel(
+				modelRuntime,
+				init.provider,
+				init.model,
+				Boolean(init.injectFauxProvider),
+				!cloudControl,
+			);
+			if (cloudControl && !selectedModel) {
+				throw new Error(`model_unavailable: ${init.provider ?? "?"}/${init.model ?? "?"} is not registered exactly`);
+			}
 
 			let excludedTools: string[] | undefined;
 			if (isBot || cloudControl) {

@@ -308,6 +308,12 @@ process.on("message", (msg) => {
 			);
 			leafId = null;
 		}
+		if (process.env.PIKA_MOCK_PROMPT_LOG) {
+			appendFileSync(
+				process.env.PIKA_MOCK_PROMPT_LOG,
+				`${JSON.stringify({ kind: "init", pid: process.pid, cloudControl: msg.cloudControl ?? null, maxTurns: msg.maxTurns ?? null })}\n`,
+			);
+		}
 		send({
 			type: "ready",
 			sessionId: currentSessionId,
@@ -324,6 +330,9 @@ process.on("message", (msg) => {
 		// As the relay module of a real worker does, so that a message of another agent can reach it.
 		if (process.env.PIKA_TEST_MOCK_RELAY) send({ type: "relay.connect", handleId: `relay-${process.pid}`, hello: {} });
 		if (msg.initialPrompt) {
+			if (process.env.PIKA_MOCK_PROMPT_LOG) {
+				appendFileSync(process.env.PIKA_MOCK_PROMPT_LOG, `${JSON.stringify({ kind: "initialPrompt", message: String(msg.initialPrompt.message || ""), cloudTurn: null })}\n`);
+			}
 			handlePrompt(String(msg.initialPrompt.message || ""), null);
 		} else {
 			armIdleHibernate();
@@ -341,6 +350,9 @@ process.on("message", (msg) => {
 		const cmd = msg.command;
 		const reqId = msg.reqId;
 		if (cmd.type === "prompt") {
+			if (process.env.PIKA_MOCK_PROMPT_LOG) {
+				appendFileSync(process.env.PIKA_MOCK_PROMPT_LOG, `${JSON.stringify({ kind: "prompt", message: String(cmd.message || ""), cloudTurn: msg.cloudTurn ?? null })}\n`);
+			}
 			handlePrompt(String(cmd.message || ""), reqId);
 			return;
 		}

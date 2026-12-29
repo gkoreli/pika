@@ -6,7 +6,7 @@
  * and unified allowlisted client privileges.
  */
 import { randomBytes } from "node:crypto";
-import { realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
 import { hostname } from "node:os";
 import { dirname, join } from "node:path";
@@ -24,6 +24,10 @@ import {
 	SETUP_ROLE,
 	timing,
 	utf8Length,
+	type AgentCommand,
+	type AgentCommandResponse,
+	type AgentImage,
+	type AgentInfo,
 	type ChannelCloseCode,
 	type Checkout,
 	type ClientKey,
@@ -42,18 +46,21 @@ import { AgentManager, type AgentManagerOptions } from "./agent.ts";
 import { AutoUpgradeManager, type AutoUpgradeManagerOptions } from "./auto-upgrade.ts";
 import { BotManager, type BotManagerOptions } from "./bot.ts";
 import { BrowserManager, type BrowserManagerOptions } from "./browser.ts";
-import { Checkouts, inside, place, type CheckoutList, type Placement } from "./checkouts.ts";
+import { Checkouts, cloudWorktreeTarget, inside, place, type CheckoutList, type Placement } from "./checkouts.ts";
 import {
 	allocateInactivePairing,
+	appendSourceTransition,
 	commitCloudControllerActivation,
 	computeCloudOpId,
 	computeCloudPayloadDigest,
 	currentPairingGen,
 	evaluateActivationGate,
+	insertCloudAgentOp,
 	invalidatePriorPairing,
 	isExecFloor,
 	minExecFloor,
 	modeExecFloorCeiling,
+	nextQueuedCloudOp,
 	nodeCapabilitiesCheckoutFilter,
 	pruneExpiredSettledOps,
 	readAgentController,
@@ -62,14 +69,20 @@ import {
 	readNodeBotMinEpoch,
 	recordWelcomePairing,
 	setNodeBotMinEpoch,
+	settleCloudAgentOp,
+	settleLatestDispatchedOp,
+	updateAgentControllerBotEpoch,
 	upsertAgentController,
+	type AgentControllerRow,
 	type BotEpochAckFrame,
+	type CloudAgentEventFrame,
 	type CloudAgentOp,
 	type CloudAgentResponseFrame,
 	type CloudAgentSessionBinding,
 	type CloudAuthorityContext,
 	type ConcreteNodeBounds,
 } from "./cloud-agent.ts";
+import { boundedSummary } from "./agent-summary.ts";
 import { collectDiagnostics } from "./diagnostics.ts";
 import { asNodeError, NodeError } from "./errors.ts";
 import { FffHost } from "./fff-host.ts";
@@ -81,7 +94,7 @@ import { LspInstaller, type LspInstallerOptions } from "./lsp-installer.ts";
 import { MemoryBudget } from "./memory.ts";
 import { ModelsManager, type ModelsManagerOptions } from "./models.ts";
 import { openNodeDb, readNodeDbUserVersion, runInTransaction } from "./node-db.ts";
-import { BUILD_NUMBER, LATEX_SUPPORTED, LSP_ENABLED, LSP_PLATFORM_SUPPORTED, projectCapabilities, VERSION, type Paths } from "./paths.ts";
+import { BUILD_NUMBER, LATEX_SUPPORTED, LSP_ENABLED, LSP_PLATFORM_SUPPORTED, projectCapabilities, VERSION, writeAtomic, type Paths } from "./paths.ts";
 import { PairTokens } from "./pair-tokens.ts";
 import { RtcManager, type RtcManagerOptions, type RtcPeer } from "./rtc.ts";
 import { checkLinuxLinger, detectServicePlatform, type LingerStatus } from "./service.ts";
@@ -213,11 +226,21 @@ function clampUtf8Text(text: string, maxBytes: number): string {
 	return buf.subarray(0, end).toString("utf8");
 }
 
+interface AgentControllerRowLike {
+	session_id: string;
+	agent_id: string;
+	controller_generation: number;
+	exec_floor: "read-only" | "propose-only" | "full";
+}
+
 /** True when the agent currently runs a turn (Assign must be idle-checked, RFC-015 §6.1). */
 function locatedBusy(agents: Daemon["agents"], agentId: string): boolean {
-	const diag = agents.workerDiagnostics().find((d) => d.agentId === agentId);
-	if (!diag) return false;
-	return diag.runState === "running" || diag.runState === "waiting_input" || diag.runState === "waiting_approval" || diag.runState === "queued";
+	return agents.isCloudTurnBusy(agentId);
+}
+/** Canonical `dev:ino:birthtimeNs` identity of a directory (allocation binding, P1-8). */
+function dirIdentityOf(path: string): string {
+	const st = lstatSync(path, { bigint: true });
+	return `${st.dev}:${st.ino}:${st.birthtimeNs}`;
 }
 
 function mapNotFound<T>(fn: () => T): T {
@@ -275,6 +298,8 @@ export class Daemon {
 	#cloudPairingGen = 1;
 	#cloudSnapshotRev = 0;
 	#cloudSnapshotLoaded = false;
+	#cloudLastMode: "off" | "propose-only" | "full";
+	#cloudModeTimer: NodeJS.Timeout | undefined;
 	onTerminalsChanged: () => void = () => {};
 
 	constructor(options: DaemonOptions) {
@@ -504,6 +529,12 @@ export class Daemon {
 			...options.autoUpgradeOptions,
 		});
 
+		this.#cloudLastMode = effectiveCloudControlConfig(this.config()).mode;
+		this.agents.setOnSessionIdle((agentId) => void this.#cloudOnTurnSettled(agentId));
+		this.agents.setOnCloudTurnFailed((agentId) => void this.#cloudOnTurnFailed(agentId));
+		this.agents.setOnOwnerHint((agentId, command) => this.#handleOwnerHint(agentId, command));
+		this.#cloudModeTimer = setInterval(() => this.#checkCloudModeTightening(), 1_000);
+		this.#cloudModeTimer.unref?.();
 		this.checkouts.poke();
 		this.#scheduleCwdPoll(timing.foregroundPollMs);
 
@@ -1090,18 +1121,27 @@ export class Daemon {
 			case "models.status":
 				return await this.models.status();
 			case "models.login_start":
-				return await this.models.loginStart(peer, request);
 			case "models.login_respond":
-				this.models.loginRespond(peer, request);
-				return {};
+			case "models.logout":
+			case "models.sync_magpie": {
+				// RFC-016 §6.1: paired nodes receive tenant providers from the Cloud Vault snapshot; local mutation is banned.
+				if (this.config().tenantId) {
+					throw new NodeError("forbidden", "provider credentials are managed by the Cloud Vault; local mutation is disabled while paired");
+				}
+				if (request.type === "models.login_start") return await this.models.loginStart(peer, request);
+				if (request.type === "models.login_respond") {
+					this.models.loginRespond(peer, request);
+					return {};
+				}
+				if (request.type === "models.logout") {
+					await this.models.logout(request.providerId);
+					return {};
+				}
+				return await this.models.syncMagpie(request);
+			}
 			case "models.login_cancel":
 				this.models.loginCancel(peer, request.loginId);
 				return {};
-			case "models.logout":
-				await this.models.logout(request.providerId);
-				return {};
-			case "models.sync_magpie":
-				return await this.models.syncMagpie(request);
 			case "magpie.quota":
 				return await this.models.magpieQuota(request);
 
@@ -2028,7 +2068,8 @@ export class Daemon {
 		} finally {
 			db.close();
 		}
-		this.agents.stopBotTurnsBelowEpoch(botId, minEpoch);
+		const stop = this.agents.stopBotTurnsBelowEpoch(botId, minEpoch);
+		if (stop.stoppedAgentIds.length > 0) void this.#resumeStoppedBotAgents(stop.stoppedAgentIds);
 		const ack: BotEpochAckFrame = { type: "bot_epoch_ack", botId, ackedEpoch };
 		this.#sendCloudFrame(ack);
 		return ack;
@@ -2215,6 +2256,10 @@ export class Daemon {
 							 WHERE status = 'queued' AND session_id = ? AND controller_generation = ?`,
 						).run(JSON.stringify({ outcome: "cancelled" }), row.session_id, row.controller_generation);
 						db.prepare(
+							`UPDATE cloud_agent_ops SET status = 'settled', response_json = ?
+							 WHERE status = 'dispatched' AND session_id = ? AND controller_generation = ?`,
+						).run(JSON.stringify({ outcome: "stopped" }), row.session_id, row.controller_generation);
+						db.prepare(
 							`INSERT OR REPLACE INTO cloud_agent_ops (
 								op_id, pairing_gen, op, run_epoch, task_id, payload_digest, expires_at, bot_epoch,
 								unique_claim_id, status, agent_id, session_id, controller_generation, allocation_id,
@@ -2302,30 +2347,27 @@ export class Daemon {
 							) VALUES (?, ?, 'agent.take_over', ?, ?, ?, ?, ?, NULL, 'settled', ?, ?, ?, ?, NULL, ?, ?)`,
 						).run(opId, this.#cloudPairingGen, runEpoch, taskId, payloadDigest, authority.expiresAt, null, row.agent_id, row.session_id, nextGeneration, row.allocation_id, JSON.stringify(takeOverReceipt), Date.now());
 					});
-					const session = this.agents.findBySessionId(row.session_id);
-					if (session) {
-						const binding: CloudAgentSessionBinding = {
-							pairingId: `${tenantId}:${this.#cloudPairingGen}`,
-							...(tenantId ? { tenantId } : {}),
-							pairingGen: this.#cloudPairingGen,
-							sessionId: row.session_id,
-							agentId: row.agent_id,
-							controllerActor: "actor:human:owner",
-							controllerGeneration: nextGeneration,
-							trustClass: row.trust_class,
-							projectId: row.project_id,
-							execFloor: "full",
-							allowedTools: [],
-							allowedMemoryScopes: [],
-						};
-						this.agents.setCloudBinding(row.agent_id, binding);
-					}
+					this.agents.setCloudBinding(row.agent_id, undefined);
 					this.agents.stopCloudSession(row.session_id, "SIGTERM");
+					await this.agents.restartWorkerForCloud(row.agent_id).catch(() => {});
+					const eventSeq = this.#recordCloudTransition(row.session_id, nextGeneration, {
+						type: "handed_off",
+						controllerActor: "actor:human:owner",
+					});
+					this.#sendCloudFrame({
+						type: "cloud_agent.event",
+						nodeId: this.#options.nodeId?.() ?? "local",
+						sessionId: row.session_id,
+						controllerGen: nextGeneration,
+						eventSeq,
+						handedOff: true,
+					} satisfies CloudAgentEventFrame);
 					return this.#cloudOk(opId, connGen, takeOverReceipt);
 				}
 				case "worktree.create":
+					return await this.#cloudWorktreeCreate(opId, connGen, authority, params, mode, db, runEpoch, taskId, payloadDigest);
 				case "agent.send":
-					return this.#cloudError(opId, connGen, "unsupported", `${op} is not available yet`, true);
+					return await this.#cloudAgentSend(opId, connGen, authority, params, mode, db, runEpoch, taskId, payloadDigest);
 				default:
 					return this.#cloudError(opId, connGen, "unsupported", `unknown cloud_agent op ${String(op)}`);
 			}
@@ -2451,27 +2493,20 @@ export class Daemon {
 			allowedMemoryScopes: [...(bounds.allowedMemoryScopes ?? [])],
 			...(bounds.maxTurns !== undefined ? { maxTurns: bounds.maxTurns } : {}),
 		};
-		const spawned = await this.agents.spawnCloudControlled({
-			...(requestedAgentId ? { agentId: requestedAgentId } : {}),
-			...(name ? { name } : {}),
-			cwd,
-			allowManagedRoot,
-			...(provider ? { provider } : {}),
-			...(model ? { model } : {}),
-			...(thinking ? { thinking } : {}),
-			...(bounds.maxTurns !== undefined ? { maxTurns: bounds.maxTurns } : {}),
-			cloud: binding,
-		});
-		const agentId = spawned.agent.agentId;
-		const sessionId = spawned.agent.sessionId;
 		const initialPrompt =
 			params.initialPrompt && typeof params.initialPrompt === "object"
 				? (params.initialPrompt as Record<string, unknown>)
 				: params.message && typeof params.message === "string"
 					? { message: params.message }
 					: undefined;
+		// P1-3: pre-allocate ids and commit controller+receipt BEFORE hydration. If the pool
+		// returns busy_queued the session is queued FIFO with its durable binding already
+		// committed — never persisted-without-controller (orphaned).
+		const agentId = requestedAgentId ?? `a${randomBytes(8).toString("hex")}`;
+		const sessionId = `sess_${randomBytes(12).toString("hex")}`;
+		let committed: AgentControllerRow;
 		try {
-			const committed = commitCloudControllerActivation(
+			committed = commitCloudControllerActivation(
 				this.paths,
 				(tx) => {
 					const row = upsertAgentController(tx, {
@@ -2517,25 +2552,51 @@ export class Daemon {
 				},
 				{ entryPath: this.#options.cloudEntryPath, db },
 			);
-			const session = this.agents.findBySessionId(sessionId);
-			const fullBinding: CloudAgentSessionBinding = {
-				...binding,
-				sessionId,
-				agentId,
-				controllerGeneration: committed.controller_generation,
-			};
-			this.agents.setCloudBinding(agentId, fullBinding);
-			return this.#cloudOk(opId, connGen, {
+		} catch (error) {
+			// Commit failed before any spawn: nothing to roll back.
+			throw error;
+		}
+		let spawned: Awaited<ReturnType<AgentManager["spawnCloudControlled"]>> | undefined;
+		try {
+			spawned = await this.agents.spawnCloudControlled({
 				agentId,
 				sessionId,
-				controllerGeneration: committed.controller_generation,
-				runState: session?.runState ?? "hibernated",
+				...(name ? { name } : {}),
+				cwd,
+				allowManagedRoot,
+				...(provider ? { provider } : {}),
+				...(model ? { model } : {}),
+				...(thinking ? { thinking } : {}),
+				...(bounds.maxTurns !== undefined ? { maxTurns: bounds.maxTurns } : {}),
+				cloud: binding,
 			});
 		} catch (error) {
-			// Activation race / commit failure: roll back the spawned catalog row.
+			// busy_queued (pool full) is NOT an orphan: controller+receipt are already durable
+			// and the session waits FIFO. Only a hard failure rolls the catalog row back.
+			if (error instanceof NodeError && error.code === "busy_queued") {
+				const fullBinding: CloudAgentSessionBinding = { ...binding, sessionId, agentId, controllerGeneration: committed.controller_generation };
+				this.agents.setCloudBinding(agentId, fullBinding);
+				return this.#cloudOk(opId, connGen, { agentId, sessionId, controllerGeneration: committed.controller_generation, runState: "queued" });
+			}
 			await this.agents.delete(sessionId).catch(() => {});
 			throw error;
 		}
+		const session = this.agents.findBySessionId(sessionId);
+		const fullBinding: CloudAgentSessionBinding = {
+			...binding,
+			sessionId,
+			agentId,
+			controllerGeneration: committed.controller_generation,
+		};
+		this.agents.setCloudBinding(agentId, fullBinding);
+		// P1-3: pump the durable initial-prompt op (queued at spawn commit) through idle dispatch.
+		void this.#cloudDispatchIdle(agentId).catch(() => {});
+		return this.#cloudOk(opId, connGen, {
+			agentId,
+			sessionId,
+			controllerGeneration: committed.controller_generation,
+			runState: session?.runState ?? spawned.agent.runState ?? "hibernated",
+		});
 	}
 
 	async #cloudAgentAssign(
@@ -2580,6 +2641,19 @@ export class Daemon {
 		if (authority.trustClass !== "owner_trusted") {
 			return this.#cloudError(opId, connGen, "forbidden", "assignment requires owner_trusted trust class");
 		}
+		// Serialized against Bot Pause + generation CAS (RFC-015 §4.2/§6.1): reject a stale
+		// botEpoch behind max(nodeBotMinEpoch, sessionBotEpoch) and a stale expectedGen.
+		{
+			const minEpoch = Math.max(readNodeBotMinEpoch(db, botId), existingRow?.bot_epoch ?? 0);
+			const assignEpoch = authority.controller?.botEpoch ?? 0;
+			if (assignEpoch < minEpoch) {
+				return this.#cloudError(opId, connGen, "stale_bot_epoch", "botEpoch is behind max(minEpoch, sessionBotEpoch)");
+			}
+			const expectedGen = typeof params.expectedControllerGeneration === "number" ? params.expectedControllerGeneration : undefined;
+			if (expectedGen !== undefined && existingRow && expectedGen !== existingRow.controller_generation) {
+				return this.#cloudError(opId, connGen, "stale_controller", "controllerGeneration mismatch");
+			}
+		}
 		// Stop any live unrestricted Human worker & processes FIRST (graceful shutdown before restart).
 		const located = this.agents.findBySessionId(resolvedSessionId);
 		if (located) {
@@ -2587,6 +2661,11 @@ export class Daemon {
 			if (!existingSession || existingSession.controllerActor === "actor:human:owner") {
 				await this.agents.quiesceSessionForReassign(located.agentId);
 			}
+		}
+		// Idle-checked at commit (RFC-015 §6.1): never upsert over a still-live turn. A Human
+		// worker was just quiesced above; a live Bot turn (not quiesced) rejects as busy.
+		if (locatedBusy(this.agents, resolvedAgentId)) {
+			return this.#cloudError(opId, connGen, "busy", "agent is busy; stop the active turn before assigning");
 		}
 		const bounds = authority.bounds ?? ({} as ConcreteNodeBounds);
 		const execFloor = this.#cloudExecFloor(bounds, mode) ?? "propose-only";
@@ -2679,8 +2758,552 @@ export class Daemon {
 		});
 	}
 
+	// -----------------------------------------------------------------------------------------------------------
+	// RFC-015 Phase 2 — daemon-owned follow-up queue, single-TX worktree.create, 3-action collaboration
+
+	#cloudResolveCheckout(params: Record<string, unknown>): Checkout {
+		const checkouts = this.checkouts.list.checkouts;
+		const checkoutId = typeof params.checkoutId === "string" ? params.checkoutId : undefined;
+		if (checkoutId) {
+			const found = checkouts.find((c) => c.id === checkoutId);
+			if (!found) throw new NodeError("not_found", `no checkout ${checkoutId}`);
+			return found;
+		}
+		const repoKey = typeof params.repoKey === "string" ? params.repoKey : undefined;
+		if (repoKey) {
+			const found = checkouts.find((c) => c.repository === repoKey || c.project === repoKey);
+			if (!found) throw new NodeError("not_found", `no checkout for repo ${repoKey}`);
+			return found;
+		}
+		const path = typeof params.path === "string" ? params.path : typeof params.sourcePath === "string" ? params.sourcePath : undefined;
+		if (path) {
+			const real = (() => {
+				try {
+					return realpathSync(path);
+				} catch {
+					return path;
+				}
+			})();
+			const found = checkouts.find((c) => c.path === real || inside(real, c.path));
+			if (found) return found;
+		}
+		throw new NodeError("not_found", "no checkout matches worktree.create source");
+	}
+
+	async #cloudWorktreeCreate(
+		opId: string,
+		connGen: number,
+		authority: CloudAuthorityContext,
+		params: Record<string, unknown>,
+		mode: "off" | "propose-only" | "full",
+		db: DatabaseSync,
+		runEpoch: number,
+		taskId: string,
+		payloadDigest: string,
+	): Promise<CloudAgentResponseFrame> {
+		if (mode === "off") return this.#cloudError(opId, connGen, "cloud_control_disabled", "cloud control is off");
+		const checkout = this.#cloudResolveCheckout(params);
+		const uniqueClaimId =
+			typeof params.uniqueClaimId === "string" && params.uniqueClaimId.length > 0
+				? params.uniqueClaimId
+				: opId.replace(/^op_/, "").slice(0, 48);
+		const commonDir = checkout.commonDir ?? checkout.path;
+		const targetPath = cloudWorktreeTarget(commonDir, uniqueClaimId);
+		const markerPath = join(commonDir, "pika", "worktrees", "cloud", `${uniqueClaimId}.claim.json`);
+		let pinnedBaseSha: string | undefined;
+		let reuse = false;
+		let markerDirIdentity: string | undefined;
+		if (existsSync(markerPath) && existsSync(targetPath)) {
+			try {
+				const marker = JSON.parse(readFileSync(markerPath, "utf8")) as Record<string, unknown>;
+				if (
+					marker.opId === opId &&
+					marker.payloadDigest === payloadDigest &&
+					marker.uniqueClaimId === uniqueClaimId &&
+					typeof marker.pinnedBaseSha === "string"
+				) {
+					pinnedBaseSha = marker.pinnedBaseSha;
+					if (typeof marker.dirIdentity === "string") markerDirIdentity = marker.dirIdentity;
+					reuse = true;
+				} else {
+					return this.#cloudError(opId, connGen, "conflict", "worktree claim marker belongs to another operation");
+				}
+			} catch {
+				return this.#cloudError(opId, connGen, "io", "unreadable worktree claim marker");
+			}
+		}
+		const branch = reuse
+			? undefined
+			: typeof params.branch === "string"
+				? params.branch
+				: typeof params.name === "string"
+					? params.name
+					: undefined;
+		const base = reuse ? pinnedBaseSha : typeof params.base === "string" ? params.base : undefined;
+		const created = await this.checkouts.createCloudWorktree(checkout.id, {
+			uniqueClaimId,
+			...(base ? { base } : {}),
+			...(branch ? { branch } : {}),
+			reuseExisting: reuse,
+			...(markerDirIdentity ? { expectedDirIdentity: markerDirIdentity } : {}),
+		});
+		if (reuse && pinnedBaseSha && created.pinnedBaseSha !== pinnedBaseSha) {
+			return this.#cloudError(opId, connGen, "conflict", "existing worktree HEAD does not match claim marker");
+		}
+		const createdStat = lstatSync(created.targetPath, { bigint: true });
+		const markerPayload = {
+			opId,
+			payloadDigest,
+			pinnedBaseSha: created.pinnedBaseSha,
+			uniqueClaimId,
+			dirIdentity: `${createdStat.dev}:${createdStat.ino}:${createdStat.birthtimeNs}`,
+		};
+		if (!reuse) writeAtomic(markerPath, `${JSON.stringify(markerPayload, null, 2)}\n`, 0o600);
+		// Re-verify immutable marker before committing.
+		let verifiedMarker: Record<string, unknown> | undefined;
+		try {
+			verifiedMarker = JSON.parse(readFileSync(markerPath, "utf8")) as Record<string, unknown>;
+		} catch {
+			verifiedMarker = undefined;
+		}
+		if (
+			!verifiedMarker ||
+			verifiedMarker.opId !== opId ||
+			verifiedMarker.payloadDigest !== payloadDigest ||
+			verifiedMarker.pinnedBaseSha !== created.pinnedBaseSha ||
+			verifiedMarker.uniqueClaimId !== uniqueClaimId ||
+			(reuse && typeof verifiedMarker.dirIdentity === "string" && verifiedMarker.dirIdentity !== dirIdentityOf(created.targetPath))
+		) {
+			return this.#cloudError(opId, connGen, "io", "worktree claim marker verification failed");
+		}
+		// Re-verify `!localOptOut && botEpoch >= minEpoch` (NO post-arrival expiry recheck — NodeControlTakeover.tla).
+		const currentMode = effectiveCloudControlConfig(this.config()).mode;
+		if (currentMode === "off") return this.#cloudError(opId, connGen, "fenced", "local cloudControl.mode opted out after reservation");
+		if (authority.actor?.kind === "bot") {
+			const botId = authority.actor.id;
+			const requestedEpoch = authority.controller?.botEpoch ?? 0;
+			const sessionId = typeof params.sessionId === "string" ? params.sessionId : undefined;
+			const agentId = typeof params.agentId === "string" ? params.agentId : undefined;
+			const row = sessionId
+				? readAgentController(db, sessionId, agentId)
+				: agentId
+					? readAgentControllerByAgentId(db, agentId)
+					: undefined;
+			const minEpoch = Math.max(readNodeBotMinEpoch(db, botId), row?.bot_epoch ?? 0);
+			if (requestedEpoch < minEpoch) {
+				return this.#cloudError(opId, connGen, "stale_bot_epoch", "botEpoch is behind minEpoch after worktree reservation");
+			}
+		}
+		const allocationId = `alloc_${uniqueClaimId}`;
+		const stat = lstatSync(created.targetPath, { bigint: true });
+		const dirIdentity = `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
+		const result: Record<string, unknown> = {
+			allocationId,
+			uniqueClaimId,
+			path: created.targetPath,
+			checkoutId: created.checkout.id,
+			pinnedBaseSha: created.pinnedBaseSha,
+			...(created.worktree.branch ? { branch: created.worktree.branch } : {}),
+			checkout: created.checkout,
+			worktree: created.worktree,
+		};
+		runInTransaction(db, () => {
+			db.prepare(
+				`INSERT OR REPLACE INTO node_allocations (
+					allocation_id, unique_claim_id, kind, canonical_source, canonical_dest, parent_identity, dir_identity,
+					checkout_id, branch, created_by_json, controller_json, controller_generation,
+					protected_root_exception, status, created_at
+				) VALUES (?, ?, 'worktree', ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'active', ?)`,
+			).run(
+				allocationId,
+				uniqueClaimId,
+				created.main,
+				created.targetPath,
+				commonDir,
+				dirIdentity,
+				created.checkout.id,
+				created.worktree.branch ?? null,
+				JSON.stringify(authority.actor),
+				JSON.stringify(authority.controller),
+				authority.controller?.controllerGeneration ?? 1,
+				Date.now(),
+			);
+			insertCloudAgentOp(db, {
+				opId,
+				pairingGen: this.#cloudPairingGen,
+				op: "worktree.create",
+				runEpoch,
+				taskId,
+				payloadDigest,
+				expiresAt: authority.expiresAt,
+				botEpoch: authority.actor?.kind === "bot" ? (authority.controller?.botEpoch ?? 0) : null,
+				uniqueClaimId,
+				status: "settled",
+				agentId: typeof params.agentId === "string" ? params.agentId : null,
+				sessionId: typeof params.sessionId === "string" ? params.sessionId : null,
+				controllerGeneration: authority.controller?.controllerGeneration ?? 1,
+				allocationId,
+				responseJson: JSON.stringify(result),
+			});
+		});
+		return this.#cloudOk(opId, connGen, result);
+	}
+
+	async #cloudAgentSend(
+		opId: string,
+		connGen: number,
+		authority: CloudAuthorityContext,
+		params: Record<string, unknown>,
+		mode: "off" | "propose-only" | "full",
+		db: DatabaseSync,
+		runEpoch: number,
+		taskId: string,
+		payloadDigest: string,
+	): Promise<CloudAgentResponseFrame> {
+		if (mode === "off") return this.#cloudError(opId, connGen, "cloud_control_disabled", "cloud control is off");
+		const sessionId = typeof params.sessionId === "string" ? params.sessionId : undefined;
+		const agentId = typeof params.agentId === "string" ? params.agentId : undefined;
+		const row = sessionId
+			? readAgentController(db, sessionId, agentId)
+			: agentId
+				? readAgentControllerByAgentId(db, agentId)
+				: undefined;
+		if (!row) return this.#cloudError(opId, connGen, "not_found", "no controller row for agent.send");
+		if (authority.controller?.controllerGeneration !== undefined && row.controller_generation !== authority.controller.controllerGeneration) {
+			return this.#cloudError(opId, connGen, "stale_controller", "controllerGeneration mismatch");
+		}
+		if (authority.actor?.kind === "bot" && row.bot_id !== authority.actor.id) {
+			return this.#cloudError(opId, connGen, "stale_controller", "bot controller mismatch");
+		}
+		const ceiling = modeExecFloorCeiling(mode);
+		if (!ceiling || minExecFloor(ceiling, row.exec_floor) !== row.exec_floor) {
+			return this.#cloudError(opId, connGen, "fenced", "local cloudControl.mode fences this execFloor");
+		}
+		const located = this.agents.findBySessionId(row.session_id);
+		if (!located) return this.#cloudError(opId, connGen, "not_found", `no agent for session ${row.session_id}`);
+		const message =
+			typeof params.message === "string"
+				? params.message
+				: params.command && typeof params.command === "object" && typeof (params.command as Record<string, unknown>).message === "string"
+					? ((params.command as Record<string, unknown>).message as string)
+					: "";
+		if (!message.trim()) return this.#cloudError(opId, connGen, "invalid", "agent.send requires a non-empty message");
+		const images = Array.isArray(params.images) ? (params.images as AgentImage[]) : undefined;
+		const requestedEpoch = authority.controller?.botEpoch ?? row.bot_epoch ?? 0;
+		runInTransaction(db, () => {
+			const fresh = readAgentController(db, row.session_id, row.agent_id);
+			if (!fresh || fresh.controller_generation !== row.controller_generation) {
+				throw new NodeError("stale_controller", "controllerGeneration changed while enqueueing");
+			}
+			const minEpoch = Math.max(fresh.bot_id ? readNodeBotMinEpoch(db, fresh.bot_id) : 0, fresh.bot_epoch ?? 0);
+			if (authority.actor?.kind === "bot" && requestedEpoch < minEpoch) {
+				throw new NodeError("stale_bot_epoch", "botEpoch is behind max(minEpoch, sessionBotEpoch)");
+			}
+			insertCloudAgentOp(db, {
+				opId,
+				pairingGen: currentPairingGen(this.config()),
+				op: "agent.send",
+				runEpoch,
+				taskId,
+				payloadDigest,
+				expiresAt: authority.expiresAt,
+				botEpoch: requestedEpoch,
+				status: "queued",
+				agentId: fresh.agent_id,
+				sessionId: fresh.session_id,
+				controllerGeneration: fresh.controller_generation,
+				immutableCommandJson: JSON.stringify({ message, ...(images ? { images } : {}), admissionId: authority.admissionId, botEpoch: requestedEpoch }),
+			});
+			if (requestedEpoch > (fresh.bot_epoch ?? 0)) {
+				updateAgentControllerBotEpoch(db, fresh.session_id, fresh.agent_id, requestedEpoch);
+			}
+		});
+		const binding = this.agents.getCloudBinding(row.agent_id);
+		if (binding && requestedEpoch > (binding.botEpoch ?? 0)) {
+			this.agents.setCloudBinding(row.agent_id, { ...binding, botEpoch: requestedEpoch });
+		}
+		void this.#cloudDispatchIdle(row.agent_id);
+		return this.#cloudOk(opId, connGen, {
+			agentId: row.agent_id,
+			sessionId: row.session_id,
+			controllerGeneration: row.controller_generation,
+			status: "queued",
+		});
+	}
+
+	async #resumeStoppedBotAgents(agentIds: readonly string[]): Promise<void> {
+		for (const agentId of agentIds) {
+			try {
+				await this.agents.restartWorkerForCloud(agentId);
+			} catch {
+				/* worker may have been deleted */
+			}
+			await this.#cloudDispatchIdle(agentId).catch(() => {});
+		}
+	}
+
+	/** Idle after-turn dispatch: ONE `node.sqlite` TX `queued -> dispatched` + data-only prompt IPC. */
+	async #cloudDispatchIdle(agentId: string): Promise<boolean> {
+		const initialBinding = this.agents.getCloudBinding(agentId);
+		if (!initialBinding) return false; // P1-3: pump Bot AND Cloud Human controllers (epoch fence below is bot-scoped)
+		const db = openNodeDb(this.paths.db);
+		try {
+			for (let attempt = 0; attempt < 8; attempt++) {
+				if (this.agents.isCloudTurnBusy(agentId)) return false;
+				const config = this.config();
+				const mode = effectiveCloudControlConfig(config).mode;
+				const pairingGen = currentPairingGen(config);
+				const outcome = runInTransaction(db, () => {
+					const row = readAgentController(db, initialBinding.sessionId, initialBinding.agentId);
+					if (!row) return undefined;
+					const ceiling = modeExecFloorCeiling(mode);
+					const fenced = !ceiling || minExecFloor(ceiling, row.exec_floor) !== row.exec_floor;
+					if (fenced || row.controller_generation !== initialBinding.controllerGeneration) {
+						db.prepare(
+							`UPDATE cloud_agent_ops SET status = 'settled', response_json = ?
+							 WHERE status = 'queued' AND session_id = ? AND controller_generation = ?`,
+						).run(JSON.stringify({ outcome: "fenced" }), row.session_id, row.controller_generation);
+						return { kind: "settled" as const };
+					}
+					const next = nextQueuedCloudOp(db, row.session_id, row.controller_generation);
+					if (!next) return undefined;
+					if (next.pairing_gen !== pairingGen) {
+						settleCloudAgentOp(db, next.op_id, { outcome: "fenced" });
+						return { kind: "settled" as const };
+					}
+					const minEpoch = Math.max(row.bot_id ? readNodeBotMinEpoch(db, row.bot_id) : 0, row.bot_epoch ?? 0);
+					const itemEpoch = next.bot_epoch ?? 0;
+					if (itemEpoch < minEpoch) {
+						settleCloudAgentOp(db, next.op_id, { outcome: "cancelled" });
+						return { kind: "settled" as const };
+					}
+					db.prepare("UPDATE cloud_agent_ops SET status = 'dispatched' WHERE op_id = ?").run(next.op_id);
+					if (itemEpoch > (row.bot_epoch ?? 0)) {
+						updateAgentControllerBotEpoch(db, row.session_id, row.agent_id, itemEpoch);
+					}
+					return { kind: "dispatched" as const, op: { ...next, status: "dispatched" as const, bot_epoch: itemEpoch }, row: { ...row, bot_epoch: itemEpoch } };
+				});
+				if (!outcome) return false;
+				if (outcome.kind === "settled") continue;
+				const op = outcome.op;
+				let command: Record<string, unknown> = {};
+				try {
+					command = op.immutable_command_json ? (JSON.parse(op.immutable_command_json) as Record<string, unknown>) : {};
+				} catch {
+					command = {};
+				}
+				const message = typeof command.message === "string" ? command.message : "";
+				if (!message) {
+					runInTransaction(db, () => settleCloudAgentOp(db, op.op_id, { outcome: "error", reason: "empty_command" }));
+					return false;
+				}
+				const images = Array.isArray(command.images) ? (command.images as AgentImage[]) : undefined;
+				const epoch = op.bot_epoch ?? outcome.row.bot_epoch ?? 0;
+				this.agents.setCloudBinding(agentId, {
+					...initialBinding,
+					controllerGeneration: outcome.row.controller_generation,
+					botEpoch: epoch,
+				});
+				try {
+					await this.agents.sendCloudPrompt(agentId, {
+						message,
+						...(images ? { images } : {}),
+						botEpoch: epoch,
+						dataOnly: true,
+						resetMaxTurns: true,
+						humanHinted: command.humanHinted === true,
+						admissionId: typeof command.admissionId === "string" ? command.admissionId : undefined,
+						opId: op.op_id,
+					});
+					return true;
+				} catch (error) {
+					runInTransaction(db, () => settleCloudAgentOp(db, op.op_id, { outcome: "error", reason: error instanceof Error ? error.message : String(error) }));
+					return false;
+				}
+			}
+			return false;
+		} finally {
+			db.close();
+		}
+	}
+
+	#recordCloudTransition(sessionId: string, controllerGen: number, payload: Record<string, unknown>): number {
+		const db = openNodeDb(this.paths.db);
+		try {
+			return runInTransaction(db, () => appendSourceTransition(db, sessionId, controllerGen, this.#cloudPairingGen, payload));
+		} finally {
+			db.close();
+		}
+	}
+
+	async #cloudOnTurnSettled(agentId: string): Promise<void> {
+		const turn = this.agents.consumeCloudTurn(agentId);
+		if (!turn) return;
+		const binding = this.agents.getCloudBinding(agentId);
+		if (!binding) return;
+		const summary = boundedSummary(await this.agents.readLatestAssistantTextAsync(agentId).catch(() => undefined));
+		let eventSeq = 0;
+		const db = openNodeDb(this.paths.db);
+		try {
+			runInTransaction(db, () => {
+				// P1-4: settle strictly by the turn's own opId (never latest-dispatched guess).
+				if (turn.opId) {
+					settleCloudAgentOp(db, turn.opId, { outcome: "ok", humanHinted: turn.humanHinted, ...(turn.admissionId ? { admissionId: turn.admissionId } : {}), ...(turn.botEpoch !== undefined ? { botEpoch: turn.botEpoch } : {}), ...(summary ? { summary } : {}) });
+				} else {
+					settleLatestDispatchedOp(db, binding.sessionId, binding.controllerGeneration, { outcome: "ok", humanHinted: turn.humanHinted, ...(summary ? { summary } : {}) });
+				}
+				eventSeq = appendSourceTransition(db, binding.sessionId, binding.controllerGeneration, this.#cloudPairingGen, {
+					type: "turn_settled",
+					humanHinted: turn.humanHinted,
+					...(turn.admissionId ? { admissionId: turn.admissionId } : {}),
+					...(turn.botEpoch !== undefined ? { botEpoch: turn.botEpoch } : {}),
+					...(turn.opId ? { opId: turn.opId } : {}),
+					...(summary ? { summary } : {}),
+				});
+			});
+		} finally {
+			db.close();
+		}
+		if (eventSeq > 0) {
+			this.#sendCloudFrame({
+				type: "cloud_agent.event",
+				nodeId: this.#options.nodeId?.() ?? "local",
+				sessionId: binding.sessionId,
+				controllerGen: binding.controllerGeneration,
+				...(turn.botEpoch !== undefined ? { botEpoch: turn.botEpoch } : binding.botEpoch !== undefined ? { botEpoch: binding.botEpoch } : {}),
+				eventSeq,
+				humanHinted: turn.humanHinted,
+				...(summary ? { summary } : {}),
+			} satisfies CloudAgentEventFrame);
+		}
+		await this.#cloudDispatchIdle(agentId).catch(() => {});
+	}
+
+	async #cloudOnTurnFailed(agentId: string): Promise<void> {
+		const binding = this.agents.getCloudBinding(agentId);
+		if (!binding) return;
+		const db = openNodeDb(this.paths.db);
+		try {
+			runInTransaction(db, () => {
+				// Worker crash while dispatched settles `"unknown"` without auto-replay.
+				settleLatestDispatchedOp(db, binding.sessionId, binding.controllerGeneration, { outcome: "unknown" });
+			});
+		} finally {
+			db.close();
+		}
+	}
+
+	/** Default direct Human typing in a Bot's Agent = Owner Hint / Nudge (data-only, keeps Bot controller). */
+	async #handleOwnerHint(
+		agentId: string,
+		command: AgentCommand,
+	): Promise<{ response: AgentCommandResponse; agent?: AgentInfo }> {
+		const binding = this.agents.getCloudBinding(agentId);
+		if (!binding || !binding.controllerActor.startsWith("actor:bot:")) {
+			throw new NodeError("controller_active_takeover_required", "only Bot-controlled agents use Owner Hint");
+		}
+		if (command.type !== "prompt") throw new NodeError("invalid", "Owner Hint requires a prompt command");
+		const config = this.config();
+		const mode = effectiveCloudControlConfig(config).mode;
+		const pairingGen = currentPairingGen(config);
+		const message = command.message;
+		if (typeof message !== "string" || !message.trim()) throw new NodeError("invalid", "empty Owner Hint message");
+		const db = openNodeDb(this.paths.db);
+		try {
+			runInTransaction(db, () => {
+				const row = readAgentController(db, binding.sessionId, binding.agentId);
+				if (!row || row.controller_generation !== binding.controllerGeneration || row.controller_actor !== binding.controllerActor) {
+					throw new NodeError("controller_active_takeover_required", "controller binding is stale");
+				}
+				if (row.trust_class !== "owner_trusted") {
+					throw new NodeError("controller_active_takeover_required", "Bot controller is untrusted");
+				}
+				const ceiling = modeExecFloorCeiling(mode);
+				if (!ceiling || minExecFloor(ceiling, row.exec_floor) !== row.exec_floor) {
+					throw new NodeError("controller_active_takeover_required", "Bot controller is fenced by local cloudControl.mode");
+				}
+				const botEpoch = binding.botEpoch ?? row.bot_epoch ?? 0;
+				const minEpoch = Math.max(row.bot_id ? readNodeBotMinEpoch(db, row.bot_id) : 0, row.bot_epoch ?? 0);
+				if (botEpoch < minEpoch) {
+					throw new NodeError("controller_active_takeover_required", "Bot controller is stale/fenced");
+				}
+				insertCloudAgentOp(db, {
+					opId: `hint_${randomBytes(12).toString("hex")}`,
+					pairingGen,
+					op: "agent.send",
+					runEpoch: 0,
+					taskId: "owner_hint",
+					payloadDigest: "owner_hint",
+					expiresAt: Date.now() + 7 * 24 * 60 * 60_000,
+					botEpoch,
+					status: "queued",
+					agentId: row.agent_id,
+					sessionId: row.session_id,
+					controllerGeneration: row.controller_generation,
+					immutableCommandJson: JSON.stringify({
+						message,
+						...(command.images ? { images: command.images } : {}),
+						humanHinted: true,
+					}),
+				});
+			});
+		} finally {
+			db.close();
+		}
+		const dispatched = await this.#cloudDispatchIdle(agentId);
+		return {
+			response: {
+				command: "prompt",
+				data: { disposition: dispatched ? "started" : "queued", humanHinted: true },
+			},
+		};
+	}
+
+	#checkCloudModeTightening(): void {
+		let mode: "off" | "propose-only" | "full";
+		try {
+			mode = effectiveCloudControlConfig(this.config()).mode;
+		} catch {
+			return;
+		}
+		if (mode === this.#cloudLastMode) return;
+		const rank = { off: 0, "propose-only": 1, full: 2 } as const;
+		const prev = this.#cloudLastMode;
+		this.#cloudLastMode = mode;
+		if (rank[mode] >= rank[prev]) return;
+		void this.#cloudEnforceModeTightening(mode);
+	}
+
+	async #cloudEnforceModeTightening(mode: "off" | "propose-only" | "full"): Promise<void> {
+		const db = openNodeDb(this.paths.db);
+		try {
+			const rows = db.prepare("SELECT * FROM agent_controllers WHERE controller_actor LIKE 'actor:bot:%'").all() as unknown as AgentControllerRowLike[];
+			for (const row of rows) {
+				const ceiling = modeExecFloorCeiling(mode);
+				const fenced = !ceiling || minExecFloor(ceiling, row.exec_floor) !== row.exec_floor;
+				if (!fenced) continue;
+				const nextGeneration = row.controller_generation + 1;
+				runInTransaction(db, () => {
+					db.prepare(
+						"UPDATE agent_controllers SET controller_generation = ?, updated_at = ? WHERE session_id = ? AND agent_id = ?",
+					).run(nextGeneration, Date.now(), row.session_id, row.agent_id);
+					db.prepare(
+						`UPDATE cloud_agent_ops SET status = 'settled', response_json = ?
+						 WHERE status = 'queued' AND session_id = ? AND controller_generation = ?`,
+					).run(JSON.stringify({ outcome: "fenced" }), row.session_id, row.controller_generation);
+				});
+				const binding = this.agents.getCloudBinding(row.agent_id);
+				if (binding) this.agents.setCloudBinding(row.agent_id, { ...binding, controllerGeneration: nextGeneration });
+				this.agents.stopCloudSession(row.session_id, "SIGTERM");
+			}
+		} finally {
+			db.close();
+		}
+	}
+
 	async shutdown(): Promise<void> {
 		this.#cwdDisposed = true;
+		if (this.#cloudModeTimer) clearInterval(this.#cloudModeTimer);
 		this.pairTokens.clear();
 		this.autoUpgrade.stop();
 		if (this.#cwdTimer) clearTimeout(this.#cwdTimer);
