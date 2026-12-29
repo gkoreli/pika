@@ -554,8 +554,9 @@ describe("pair-v2 end-to-end Link & Daemon flows", () => {
 			timing.pairTokenTtlMs = prevTtl;
 		});
 
-		const { home, hub, nodeFpHex, nodeFpB64 } = await startTestDaemon();
+		const { home, hub, running, nodeFpHex, nodeFpB64 } = await startTestDaemon();
 		const approver = await generateIdentity();
+		const phone = await generateIdentity();
 		upsertClient(home, {
 			fingerprint: approver.fingerprint,
 			publicKey: toBase64Url(approver.spki),
@@ -567,7 +568,6 @@ describe("pair-v2 end-to-end Link & Daemon flows", () => {
 		await approverCh.nextEvent("welcome");
 
 		const invite = await approverCh.client.request<Results["clients.pair_create"]>("clients.pair_create", {});
-		const phone = await generateIdentity();
 		const phoneCh = openBrowserChannel(hub, phone, {
 			label: "Phone",
 			pair: { pid: invite.pid, secret: invite.secret, expectedNodeFingerprintB64: nodeFpB64 },
@@ -582,7 +582,62 @@ describe("pair-v2 end-to-end Link & Daemon flows", () => {
 			pid: invite.pid,
 			outcome: "expired",
 		});
+		expect(running.daemon.pairTokens.getStatus(invite.pid)?.state).toBe("expired");
 		expect(readClients(home).clients.some((c) => c.fingerprint === phone.fingerprint)).toBe(false);
+	});
+
+	it("re-arms pair wait expiry timer instead of cancelling if setTimeout fires early relative to performance.now()", async () => {
+		const prevTtl = timing.pairTokenTtlMs;
+		timing.pairTokenTtlMs = 300;
+		cleanups.push(() => {
+			timing.pairTokenTtlMs = prevTtl;
+		});
+
+		const { home, hub, running, nodeFpHex, nodeFpB64 } = await startTestDaemon();
+		const approver = await generateIdentity();
+		const phone = await generateIdentity();
+		upsertClient(home, {
+			fingerprint: approver.fingerprint,
+			publicKey: toBase64Url(approver.spki),
+			label: "Owner",
+			addedAt: Date.now(),
+			role: "admin",
+		});
+		const approverCh = openBrowserChannel(hub, approver, { label: "Owner", pinned: nodeFpHex });
+		await approverCh.nextEvent("welcome");
+
+		// Simulate Linux/libuv timer firing early before performance.now() reaches expiresMono.
+		const realSetTimeout = globalThis.setTimeout;
+		let shortenedOnce = false;
+		const wrappedSetTimeout = ((fn: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
+			if (!shortenedOnce && typeof delay === "number" && delay >= 100 && delay <= 350) {
+				shortenedOnce = true;
+				return realSetTimeout(fn, Math.max(1, delay - 50), ...args);
+			}
+			return realSetTimeout(fn, delay, ...args);
+		}) as typeof setTimeout;
+		globalThis.setTimeout = wrappedSetTimeout;
+		cleanups.push(() => {
+			globalThis.setTimeout = realSetTimeout;
+		});
+
+		const invite = await approverCh.client.request<Results["clients.pair_create"]>("clients.pair_create", {});
+		const phoneCh = openBrowserChannel(hub, phone, {
+			label: "Phone",
+			pair: { pid: invite.pid, secret: invite.secret, expectedNodeFingerprintB64: nodeFpB64 },
+		});
+		await phoneCh.hsWait;
+		await approverCh.nextEvent("clients.pair_requested");
+
+		expect(shortenedOnce).toBe(true);
+		expect(await phoneCh.hsError).toMatchObject({ code: "pair_token_expired" });
+		expect(await phoneCh.closed).toMatchObject({ code: "pair_token_expired" });
+		expect(await approverCh.nextEvent("clients.pair_resolved")).toEqual({
+			type: "clients.pair_resolved",
+			pid: invite.pid,
+			outcome: "expired",
+		});
+		expect(running.daemon.pairTokens.getStatus(invite.pid)?.state).toBe("expired");
 	});
 
 	it("ends all in-memory pair tokens on a node daemon restart while preserving enrolled clients", async () => {

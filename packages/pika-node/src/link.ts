@@ -542,12 +542,34 @@ export class Link {
 		this.#daemon.addPeer(channel);
 	}
 
-	#onPairWaitExpired(channel: Channel, pid: string): void {
+	#schedulePairWaitExpiry(channel: Channel, pid: string, expiresMono: number): void {
+		clearTimeout(channel.timer);
+		channel.timer = setTimeout(
+			() => this.#onPairWaitExpired(channel, pid, expiresMono),
+			Math.max(1, Math.ceil(expiresMono - performance.now())),
+		);
+		channel.timer.unref?.();
+	}
+
+	#onPairWaitExpired(channel: Channel, pid: string, expiresMono: number): void {
 		if (channel.closed || channel.phase !== "awaiting_approval" || channel.pairPid !== pid) return;
+		if (performance.now() < expiresMono) {
+			// Node/libuv timers can fire <=1 ms before `performance.now()` reaches `expiresMono`.
+			// Re-arm until the monotonic deadline has passed so `#drop()` cannot cancel the still-active token.
+			this.#schedulePairWaitExpiry(channel, pid, expiresMono);
+			return;
+		}
 		this.#daemon.pairTokens.expire(pid);
+		const status = this.#daemon.pairTokens.getStatus(pid);
+		if (status && (status.state === "waiting_approval" || status.state === "open")) {
+			this.#schedulePairWaitExpiry(channel, pid, expiresMono);
+			return;
+		}
 		this.sendRaw({ type: "frame", channel: channel.id, body: { t: "hs_error", code: "pair_token_expired" } });
 		this.closeChannel(channel, "pair_token_expired");
-		this.#daemon.broadcastPairEvent({ type: "clients.pair_resolved", pid, outcome: "expired" });
+		if (status?.state === "expired") {
+			this.#daemon.broadcastPairEvent({ type: "clients.pair_resolved", pid, outcome: "expired" });
+		}
 	}
 
 	async #onBody(channel: Channel, body: Body): Promise<void> {
@@ -617,11 +639,7 @@ export class Link {
 						channel.clientLabel = result.label;
 						channel.pairPid = result.pid;
 						channel.phase = "awaiting_approval";
-						channel.timer = setTimeout(
-							() => this.#onPairWaitExpired(channel, result.pid),
-							Math.max(1, Math.ceil(result.expiresMono - performance.now())),
-						);
-						channel.timer.unref?.();
+						this.#schedulePairWaitExpiry(channel, result.pid, result.expiresMono);
 						this.#log(`${channel.name}: awaiting approval for pair ${result.pid} (${result.label})`);
 						// Send `hs_wait` strictly as an AES-256-GCM encrypted record of the verified session
 						// (record n = 0; subsequent `welcome` after approval seals as n = 1 in strict order).
