@@ -71,4 +71,5 @@ it("of Typst is the same in a version, and after it, and when the document is op
 	live.use()();
 	expect(live.state.get().view).toBe("source");
 	expect(open().state.get().view).toBe("source");
+	await vi.waitFor(() => expect(live.engine).toBeUndefined());
 });

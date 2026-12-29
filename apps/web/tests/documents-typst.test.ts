@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ModeShell } from "../src/documents/mode";
 import type { SourceMark } from "../src/documents/modes/source/SourceEditor";
 import { TypstCanvas } from "../src/documents/modes/typst";
-import { missingProblems, TypstController } from "../src/documents/modes/typst/controller";
+import { missingProblems, TypstController, typstControllerOf } from "../src/documents/modes/typst/controller";
 import { createDownloads, LoadError } from "../src/documents/modes/typst/engine/download";
 import type { EngineInput, EngineResult, TypesetEngine } from "../src/documents/modes/typst/engine/engine";
 import { FONTS, fontsFor, missingCharacters } from "../src/documents/modes/typst/engine/fonts";
@@ -316,7 +316,7 @@ describe("the files of the compiler", () => {
 });
 
 describe("a comment in the source", () => {
-	it("stays marked at its words after an edit elsewhere in the text", () => {
+	it("stays marked at its words after an edit elsewhere in the text", async () => {
 		vi.stubGlobal("Worker", FakeWorker);
 		const doc = new Y.Doc();
 		typstModule.initialize(doc, { title: "", source: "Alpha. Changed.\n\nGamma sentence here." });
@@ -332,13 +332,16 @@ describe("a comment in the source", () => {
 			notify: () => {},
 			askAgent: () => {},
 		} as unknown as ModeShell;
-		const view = render(createElement(TypstCanvas, { session: { doc, localOrigin: {} } as unknown as DocumentSession, shell }));
+		const session = { doc, localOrigin: {} } as unknown as DocumentSession;
+		const view = render(createElement(TypstCanvas, { session, shell }));
 		const marked = () => shownMarks.map((mark) => text!.toString().slice(mark.from, mark.to));
 		expect(marked()).toEqual(["Gamma sentence"]);
 		act(() => text!.delete(6, 9));
 		expect(text!.toString()).toBe("Alpha.\n\nGamma sentence here.");
 		expect(marked()).toEqual(["Gamma sentence"]);
 		view.unmount();
+		// The controller closes a moment after the last view stops using it; wait for that before the page goes away.
+		await vi.waitFor(() => expect(typstControllerOf(session)?.engine).toBeUndefined());
 		vi.unstubAllGlobals();
 	});
 });

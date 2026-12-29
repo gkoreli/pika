@@ -87,11 +87,11 @@ const waiting = new Set<() => void>();
 
 /** Calls `listener` when the browser is online again, or Workspace's connection to the server is open again. */
 export function onConnectionBack(listener: () => void): () => void {
-	if (waiting.size === 0) window.addEventListener("online", connectionIsBack);
+	if (waiting.size === 0 && typeof window !== "undefined") window.addEventListener("online", connectionIsBack);
 	waiting.add(listener);
 	return () => {
-		waiting.delete(listener);
-		if (waiting.size === 0) window.removeEventListener("online", connectionIsBack);
+		if (!waiting.delete(listener)) return;
+		if (waiting.size === 0 && typeof window !== "undefined") window.removeEventListener("online", connectionIsBack);
 	};
 }
 

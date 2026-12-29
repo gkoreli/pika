@@ -2,7 +2,7 @@
 import { act, cleanup } from "@testing-library/react";
 import { useEffect } from "react";
 import { afterEach, expect, it, vi } from "vitest";
-import { onConnectionBack } from "../src/lib/late";
+import { connectionIsBack, onConnectionBack } from "../src/lib/late";
 import type { NodesClient, NodesSnapshot } from "../src/nodes/client";
 import { NodesClientFactory, useWorkspaceRuntime, WorkspaceRuntimeProvider } from "../src/nodes/runtime";
 import { renderWithApi } from "./support/render";
@@ -50,4 +50,19 @@ it("says so once each time the connection opens", async () => {
 	become("open");
 	expect(back).toHaveBeenCalledTimes(1);
 	stop();
+});
+
+it("waits and stops waiting without a window, as after the page is gone", () => {
+	const back = vi.fn();
+	const stopWithWindow = onConnectionBack(back);
+	vi.stubGlobal("window", undefined);
+	try {
+		expect(() => stopWithWindow()).not.toThrow();
+		const stopWithoutWindow = onConnectionBack(back);
+		connectionIsBack();
+		expect(back).toHaveBeenCalledTimes(1);
+		expect(() => stopWithoutWindow()).not.toThrow();
+	} finally {
+		vi.unstubAllGlobals();
+	}
 });
