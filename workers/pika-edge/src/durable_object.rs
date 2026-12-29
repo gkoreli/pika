@@ -955,6 +955,177 @@ pub fn settle_schedule_after_admit_tx<M: pika_core::traits::Meta>(
     })
 }
 
+/// Resolves the optional `projectId` for a `bot_webhook_outbox` row from its frozen envelope,
+/// falling back to the stored `bot_webhooks.project_id` column.
+pub fn resolve_webhook_outbox_project_id(
+    r: &dyn pika_core::traits::MetaRead,
+    row: &pika_core::catalog::BotWebhookOutboxRow,
+) -> anyhow::Result<Option<String>> {
+    if let Some(pid) = crate::cloud_edge::extract_webhook_envelope_project_id(&row.serialized_envelope)
+    {
+        return Ok(Some(pid));
+    }
+    Ok(pika_core::catalog::get_bot_webhook_by_id(r, &row.webhook_id)?.and_then(|h| h.project_id))
+}
+
+/// Resolves an optional logical `projectId` bound to a `#room` (`relay_rooms.project_key`),
+/// supporting both direct logical `projects.id` values and legacy physical `repo:*`/`local:*` keys.
+pub fn resolve_room_logical_project_id(
+    r: &dyn pika_core::traits::MetaRead,
+    room_name: &str,
+) -> anyhow::Result<Option<String>> {
+    use pika_core::traits::MetaReadExt;
+    let Some(raw_key) = r
+        .query_scalar::<Option<String>>(
+            "SELECT project_key FROM relay_rooms WHERE name = ?1 LIMIT 1",
+            pika_core::sql_params!(room_name),
+        )?
+        .flatten()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    if pika_core::catalog::get_project(r, &raw_key)?.is_some() {
+        return Ok(Some(raw_key));
+    }
+    pika_core::catalog::resolve_legacy_physical_project_id(r, &raw_key)
+}
+
+/// Prepares the `ConversationDO POST /__internal/admit` payload for an isolated
+/// `untrusted_external` `hook:<receiptId>` webhook delivery, attaching resolved Rust IAM
+/// `toolEffects` + `allowedMemoryScopes` for `TriggerKind::ExternalWebhook` (`RFC-016` §3.4).
+pub fn prepare_webhook_outbox_admit_body(
+    r: &dyn pika_core::traits::MetaRead,
+    row: &pika_core::catalog::BotWebhookOutboxRow,
+    conv: &pika_core::catalog::CloudConversationRow,
+    bot_epoch: i64,
+) -> anyhow::Result<Option<serde_json::Value>> {
+    use pika_core::catalog::{CloudLifecycleState, CloudTrustClass};
+    use pika_core::policy::TriggerKind;
+    if conv.lifecycle_state != CloudLifecycleState::Active
+        || conv.trust_class != CloudTrustClass::UntrustedExternal
+        || conv.bot_id.as_deref() != Some(row.bot_id.as_str())
+    {
+        return Ok(None);
+    }
+    let turn_policy = pika_backend::split_rpc::resolve_bot_turn_policy_for_trigger(
+        r,
+        conv,
+        TriggerKind::ExternalWebhook,
+        None,
+        None,
+    )?;
+    Ok(Some(crate::cloud_edge::build_webhook_admit_body(
+        row,
+        conv,
+        bot_epoch,
+        turn_policy.as_ref(),
+    )))
+}
+
+/// Settles a `bot_webhook_outbox` row after a `ConversationDO POST /__internal/admit` attempt:
+/// `Delivered` -> `"settled"`, `PermanentReject` -> `"dead_letter"`, `TransientRetry` ->
+/// `"expired"` once `now_ms >= row.expires_at` (otherwise keeps retrying until `expires_at`).
+pub fn settle_webhook_outbox_after_admit_tx<M: pika_core::traits::Meta>(
+    meta: &M,
+    row: &pika_core::catalog::BotWebhookOutboxRow,
+    outcome: crate::cloud_edge::InternalAdmitSendOutcome,
+    now_ms: i64,
+) -> anyhow::Result<bool> {
+    let terminal = match outcome {
+        crate::cloud_edge::InternalAdmitSendOutcome::Delivered => "settled",
+        crate::cloud_edge::InternalAdmitSendOutcome::PermanentReject => "dead_letter",
+        crate::cloud_edge::InternalAdmitSendOutcome::TransientRetry => {
+            if now_ms >= row.expires_at {
+                "expired"
+            } else {
+                return Ok(false);
+            }
+        }
+    };
+    meta.tx(|tx| pika_core::catalog::settle_webhook_outbox_tx(tx, &row.receipt_id, terminal, now_ms))
+}
+
+/// Prepares the `ConversationDO POST /__internal/admit` payload for a `#room` Bot mention
+/// (`relay_cloud_deliveries`), validating immutable `trustClass` match and attaching per-turn
+/// `toolEffects` + `allowedMemoryScopes` scoped to `targetRoom` (`RFC-016` §5.1).
+pub fn prepare_room_delivery_admit_body(
+    r: &dyn pika_core::traits::MetaRead,
+    delivery: &pika_core::catalog::RelayCloudDeliveryRow,
+    conv: &pika_core::catalog::CloudConversationRow,
+) -> anyhow::Result<Option<serde_json::Value>> {
+    use pika_core::catalog::CloudLifecycleState;
+    use pika_core::policy::TriggerKind;
+    if conv.lifecycle_state != CloudLifecycleState::Active
+        || conv.trust_class.as_str() != delivery.trust_class
+        || conv.bot_id.as_deref() != Some(delivery.bot_id.as_str())
+    {
+        return Ok(None);
+    }
+    let trigger_kind = match delivery.trigger_kind.as_str() {
+        "room_mention_owner" => TriggerKind::RoomMentionOwner,
+        "room_mention_non_owner" => TriggerKind::RoomMentionNonOwner,
+        _ => return Ok(None),
+    };
+    let turn_policy = pika_backend::split_rpc::resolve_bot_turn_policy_for_trigger(
+        r,
+        conv,
+        trigger_kind,
+        None,
+        Some(&delivery.room),
+    )?;
+    Ok(Some(crate::cloud_edge::build_room_mention_admit_body(
+        delivery,
+        conv,
+        turn_policy.as_ref(),
+    )))
+}
+
+/// Settles or schedules retry backoff for a `relay_cloud_deliveries` row after a
+/// `ConversationDO POST /__internal/admit` attempt (`RFC-016` §5.1).
+pub fn settle_room_delivery_after_admit_tx<M: pika_core::traits::Meta>(
+    meta: &M,
+    delivery: &pika_core::catalog::RelayCloudDeliveryRow,
+    outcome: crate::cloud_edge::InternalAdmitSendOutcome,
+    now_ms: i64,
+) -> anyhow::Result<bool> {
+    match outcome {
+        crate::cloud_edge::InternalAdmitSendOutcome::Delivered => meta.tx(|tx| {
+            pika_core::catalog::settle_relay_cloud_delivery_tx(
+                tx,
+                &delivery.delivery_id,
+                "delivered",
+                None,
+                now_ms,
+            )
+        }),
+        crate::cloud_edge::InternalAdmitSendOutcome::PermanentReject => meta.tx(|tx| {
+            pika_core::catalog::settle_relay_cloud_delivery_tx(
+                tx,
+                &delivery.delivery_id,
+                "dead_letter",
+                None,
+                now_ms,
+            )
+        }),
+        crate::cloud_edge::InternalAdmitSendOutcome::TransientRetry => {
+            let shift = u32::try_from(delivery.attempts.clamp(0, 5)).unwrap_or(5);
+            let retry_at =
+                now_ms.saturating_add(CONTROL_PLANE_ALARM_RETRY_MS.saturating_mul(1i64 << shift));
+            meta.tx(|tx| {
+                pika_core::catalog::settle_relay_cloud_delivery_tx(
+                    tx,
+                    &delivery.delivery_id,
+                    "dispatched",
+                    Some(retry_at),
+                    now_ms,
+                )
+            })
+        }
+    }
+}
+
 /// Re-pushes `bot_epoch_sync { botId, minEpoch }` to connected `"cloud_agent_v1"` nodes whose
 /// persisted `bot_node_epoch_acks.acked_epoch` still lags `bots.bot_epoch` (`RFC-015` §4.1,
 /// `RFC-016` §2.2). Returns the number of bots that still have at least one lagging connected
@@ -1021,14 +1192,33 @@ pub fn retry_lagging_bot_epoch_syncs<M: pika_core::traits::Meta>(
     Ok(lagging_entries.len())
 }
 
+/// Reads the earliest future (`> now_ms`) retry or schedule wakeup across
+/// `relay_cloud_deliveries`, `cloud_abort_outbox`, and `bot_automations` after an alarm
+/// drain pass so transient backoff retries and newly advanced schedules are never stranded
+/// without a follow-up `PikaDO` alarm (`P1-8`).
+pub fn next_control_plane_retry_alarm_ms(
+    r: &dyn pika_core::traits::MetaRead,
+    now_ms: i64,
+) -> anyhow::Result<Option<i64>> {
+    let next_room_retry = pika_core::catalog::next_relay_cloud_delivery_retry_after(r, now_ms)?;
+    let next_abort_retry = pika_core::catalog::next_cloud_abort_retry_after(r, now_ms)?;
+    let next_auto_run = pika_core::catalog::next_bot_automation_run_after(r, now_ms)?;
+    Ok([next_room_retry, next_abort_retry, next_auto_run]
+        .into_iter()
+        .flatten()
+        .min())
+}
+
 /// Computes the next `PikaDO` alarm timestamp across maintenance deadlines, pending WS hellos,
-/// disabled Cloud maintenance deferrals, failed queue sends, and remaining unsettled Bot/Wait/Pause
-/// control-plane work (`RFC-016` Phase A / P1 #4 — zero infinite 5 s spin!).
+/// disabled Cloud maintenance deferrals, scheduled future control-plane retries, failed queue
+/// sends, and remaining unsettled Bot/Wait/Pause control-plane work (`RFC-016` Phase A / P1 #4 /
+/// `P1-8` — zero infinite 5 s spin and zero stranded transient retries!).
 #[allow(clippy::too_many_arguments)]
 pub fn compute_alarm_next_ms(
     plan: &AlarmPlan,
     next_ws_ms: Option<i64>,
     defer_next_alarm_ms: Option<i64>,
+    next_retry_alarm_ms: Option<i64>,
     queue_send_failed: bool,
     lagging_epoch_syncs: usize,
     remaining_cloud_aborts_due: bool,
@@ -1051,10 +1241,19 @@ pub fn compute_alarm_next_ms(
         };
         now_ms.saturating_add(delay)
     });
+    let scheduled_retry_ms = next_retry_alarm_ms.map(|ts| {
+        let min_floor = if cloud_conv_dispatch_available {
+            now_ms.saturating_add(1_000)
+        } else {
+            now_ms.saturating_add(CLOUD_DISABLED_DEFER_MS)
+        };
+        ts.max(min_floor)
+    });
     [
         plan.next_alarm_ms,
         next_ws_ms,
         defer_next_alarm_ms,
+        scheduled_retry_ms,
         queue_retry_ms,
         epoch_sync_retry_ms,
         conv_control_retry_ms,
@@ -1151,10 +1350,14 @@ mod wasm_do {
         CONTROL_PLANE_ALARM_RETRY_MS, CloudAgentWakePrep, SETTING_WORKER_UID,
         compute_alarm_next_ms, compute_next_automation_run_at, do_cloud_agent_nodes,
         do_doc_batch_admit_resolve, format_cloud_agent_res_for_rpc, format_owner_assign_response,
-        plan_alarm_jobs, prepare_cloud_agent_wake_admit_body, prepare_wait_fired_admit_body,
-        request_search_busy_flush, retry_lagging_bot_epoch_syncs,
-        settle_cloud_agent_wake_after_admit_tx, settle_schedule_after_admit_tx,
-        settle_wait_after_admit_tx, validate_js_date_ms,
+        next_control_plane_retry_alarm_ms, plan_alarm_jobs, prepare_cloud_agent_wake_admit_body,
+        prepare_room_delivery_admit_body,
+        prepare_wait_fired_admit_body, prepare_webhook_outbox_admit_body,
+        request_search_busy_flush, resolve_room_logical_project_id,
+        resolve_webhook_outbox_project_id, retry_lagging_bot_epoch_syncs,
+        settle_cloud_agent_wake_after_admit_tx, settle_room_delivery_after_admit_tx,
+        settle_schedule_after_admit_tx, settle_wait_after_admit_tx,
+        settle_webhook_outbox_after_admit_tx, validate_js_date_ms,
     };
     use crate::do_meta::DoMeta;
     use crate::platform::{
@@ -1587,6 +1790,204 @@ mod wasm_do {
                         None
                     }
                 }
+            }
+        }
+
+        /// Resolves, retries-init on an existing `initializing` row, or creates+initializes+activates
+        /// a Bot Conversation keyed by `(bot_id, logical_key)` without ever creating duplicate
+        /// `logical_key` rows across transient retries (`RFC-016` §3.4 & §5.1).
+        #[allow(clippy::too_many_arguments)]
+        async fn ensure_active_bot_conversation(
+            &self,
+            meta: &CountedMeta<'_, DoMeta>,
+            worker_cfg: &pika_backend::auth::WorkerConfig,
+            engine_cfg: &EngineConfig,
+            uid: &str,
+            bot_id: &str,
+            logical_key: &str,
+            explicit_conv_id: Option<&str>,
+            owner_kind: catalog::CloudOwnerKind,
+            trust_class: catalog::CloudTrustClass,
+            project_id: Option<String>,
+            name: String,
+            trigger_kind: pika_core::policy::TriggerKind,
+            target_room: Option<String>,
+            init_req_id: &str,
+        ) -> std::result::Result<String, crate::cloud_edge::InternalAdmitSendOutcome> {
+            use crate::cloud_edge::InternalAdmitSendOutcome;
+            let clock = WasmClock;
+            let id_gen = WasmIdGen::default();
+
+            enum Lookup {
+                Active(String),
+                Initializing(Box<catalog::CloudConversationRow>),
+                NeedsCreate(Box<catalog::BotV2Row>),
+                Permanent,
+            }
+
+            let state = meta
+                .read(|r| -> anyhow::Result<Lookup> {
+                    if let Some(cid) = explicit_conv_id
+                        && let Some(existing) = catalog::get_cloud_conversation(r, cid)?
+                        && existing.lifecycle_state == catalog::CloudLifecycleState::Active
+                    {
+                        if existing.trust_class != trust_class
+                            || existing.bot_id.as_deref() != Some(bot_id)
+                        {
+                            return Ok(Lookup::Permanent);
+                        }
+                        return Ok(Lookup::Active(existing.id));
+                    }
+                    if let Some(existing) =
+                        catalog::get_active_bot_conversation_by_logical_key(r, bot_id, logical_key)?
+                    {
+                        if existing.trust_class != trust_class {
+                            return Ok(Lookup::Permanent);
+                        }
+                        return Ok(match existing.lifecycle_state {
+                            catalog::CloudLifecycleState::Active => Lookup::Active(existing.id),
+                            catalog::CloudLifecycleState::Initializing => {
+                                Lookup::Initializing(Box::new(existing))
+                            }
+                            _ => Lookup::Permanent,
+                        });
+                    }
+                    match catalog::get_bot_by_id(r, bot_id)? {
+                        Some(bot) if bot.enabled && !bot.paused => Ok(Lookup::NeedsCreate(Box::new(bot))),
+                        _ => Ok(Lookup::Permanent),
+                    }
+                })
+                .map_err(|_| InternalAdmitSendOutcome::TransientRetry)?;
+
+            let (conv_id, init_nonce, mut init_body) = match state {
+                Lookup::Active(id) => return Ok(id),
+                Lookup::Permanent => return Err(InternalAdmitSendOutcome::PermanentReject),
+                Lookup::Initializing(conv) => {
+                    let now_ms = clock.now_ms();
+                    if !conv.init_deadline_ms.is_some_and(|d| d > now_ms) {
+                        return Err(InternalAdmitSendOutcome::TransientRetry);
+                    }
+                    let tools = catalog::CloudToolsConfig::parse_json(&conv.tools_json);
+                    let raw_init_body = serde_json::json!({
+                        "uid": uid,
+                        "conversationId": conv.id,
+                        "initNonce": conv.init_nonce,
+                        "sessionId": conv.session_id,
+                        "archiveEpoch": conv.archive_epoch,
+                        "configRevision": conv.config_revision,
+                        "dataAccessMode": conv.data_access_mode.as_str(),
+                        "provider": conv.provider,
+                        "model": conv.model,
+                        "thinking": conv.thinking,
+                        "serviceTier": conv.service_tier,
+                        "language": conv.language,
+                        "tools": tools,
+                        "modelMeta": serde_json::Value::Null,
+                        "projectId": conv.project_id,
+                        "ownerKind": conv.owner_kind.as_str(),
+                        "botId": conv.bot_id,
+                        "trustClass": conv.trust_class.as_str(),
+                        "logicalKey": conv.logical_key,
+                        "releaseAfterMs": conv.release_after_ms,
+                    });
+                    (conv.id, conv.init_nonce, raw_init_body)
+                }
+                Lookup::NeedsCreate(bot) => {
+                    let create_req = CloudConvCreateRpcReq {
+                        uid: uid.to_owned(),
+                        name: Some(name),
+                        project_id,
+                        owner_kind: Some(owner_kind),
+                        bot_id: Some(bot.bot_id),
+                        trust_class: Some(trust_class),
+                        logical_key: Some(logical_key.to_owned()),
+                        model: bot.default_model,
+                        thinking: bot.default_thinking,
+                        ..Default::default()
+                    };
+                    match do_cloud_conv_create(
+                        meta,
+                        worker_cfg,
+                        &clock,
+                        &id_gen,
+                        Some(cached_default_model_catalog()),
+                        &create_req,
+                    )
+                    .into_result()
+                    {
+                        Ok(CloudConvCreateRpcResp::Existing { conversation }) => {
+                            return Ok(conversation.id);
+                        }
+                        Ok(CloudConvCreateRpcResp::NeedsInit {
+                            conversation,
+                            init_nonce,
+                            init_deadline_ms,
+                            init_body,
+                        }) => {
+                            let _ = self.schedule_alarm_at(init_deadline_ms).await;
+                            (conversation.id, init_nonce, init_body)
+                        }
+                        Err(api) if matches!(api.status, 400 | 404 | 409 | 410 | 422) => {
+                            return Err(InternalAdmitSendOutcome::PermanentReject);
+                        }
+                        Err(_) => return Err(InternalAdmitSendOutcome::TransientRetry),
+                    }
+                }
+            };
+
+            if let Ok(cfg_val) = do_cloud_conv_config(
+                meta,
+                worker_cfg,
+                Some(cached_default_model_catalog()),
+                &CloudConvConfigRpcReq {
+                    uid: uid.to_owned(),
+                    conversation_id: conv_id.clone(),
+                    trigger_kind: Some(trigger_kind),
+                    target_doc_id: None,
+                    target_room,
+                },
+            )
+            .into_result()
+            {
+                if let Some(model_meta) = cfg_val.get("modelMeta")
+                    && !model_meta.is_null()
+                    && init_body
+                        .get("modelMeta")
+                        .is_none_or(serde_json::Value::is_null)
+                {
+                    init_body["modelMeta"] = model_meta.clone();
+                }
+                crate::cloud_edge::merge_bot_config_into_init_body(&mut init_body, &cfg_val);
+            }
+
+            if crate::cloud_edge::wasm::send_init_to_conv(
+                &self.env,
+                worker_cfg,
+                uid,
+                &conv_id,
+                &init_nonce,
+                &init_body,
+                init_req_id,
+            )
+            .await
+                && matches!(
+                    do_cloud_conv_activate(
+                        meta,
+                        engine_cfg,
+                        &clock,
+                        &CloudConvActivateRpcReq {
+                            uid: uid.to_owned(),
+                            id: conv_id.clone(),
+                            init_nonce,
+                        },
+                    )
+                    .into_result(),
+                    Ok(CloudConvActivateRpcResp::Activated { .. })
+                )
+            {
+                Ok(conv_id)
+            } else {
+                Err(InternalAdmitSendOutcome::TransientRetry)
             }
         }
 
@@ -3309,17 +3710,260 @@ mod wasm_do {
                     .unwrap_or(true);
             }
 
+            // Drain due `bot_webhook_outbox` rows into isolated `BotAutomated` `untrusted_external`
+            // `hook:<receiptId>` Conversations (`RFC-016` §3.4 & §4.1).
+            let mut remaining_webhook_outbox_due = plan.webhook_outbox_due;
+            if plan.webhook_outbox_due && cloud_conv_dispatch_available {
+                let due_webhooks = counted_meta
+                    .read(|r| catalog::list_due_bot_webhook_outbox(r, now_ms, 8))
+                    .unwrap_or_default();
+                for wh_row in due_webhooks {
+                    let (dispatched_row, bot_epoch) = match counted_meta.tx(|tx| {
+                        catalog::transition_webhook_outbox_to_dispatched_tx(
+                            tx,
+                            &wh_row.receipt_id,
+                            clock.now_ms(),
+                        )
+                    }) {
+                        Ok(catalog::DispatchWebhookOutboxOutcome::Dispatched {
+                            row,
+                            bot_epoch,
+                        }) => (*row, bot_epoch),
+                        _ => continue,
+                    };
+
+                    let logical_key = format!("hook:{}", dispatched_row.receipt_id);
+                    let project_id = counted_meta
+                        .read(|r| resolve_webhook_outbox_project_id(r, &dispatched_row))
+                        .ok()
+                        .flatten();
+                    let conv_id = match self
+                        .ensure_active_bot_conversation(
+                            &counted_meta,
+                            &worker_cfg,
+                            &cfg,
+                            &uid,
+                            &dispatched_row.bot_id,
+                            &logical_key,
+                            Some(&dispatched_row.conv_id),
+                            catalog::CloudOwnerKind::BotAutomated,
+                            catalog::CloudTrustClass::UntrustedExternal,
+                            project_id,
+                            format!("Webhook {}", dispatched_row.receipt_id),
+                            pika_core::policy::TriggerKind::ExternalWebhook,
+                            None,
+                            "alarm_webhook_init",
+                        )
+                        .await
+                    {
+                        Ok(cid) => cid,
+                        Err(outcome) => {
+                            let _ = settle_webhook_outbox_after_admit_tx(
+                                &counted_meta,
+                                &dispatched_row,
+                                outcome,
+                                clock.now_ms(),
+                            );
+                            continue;
+                        }
+                    };
+                    if dispatched_row.conv_id != conv_id {
+                        let _ = counted_meta.tx(|tx| {
+                            catalog::update_bot_webhook_outbox_conv_id_tx(
+                                tx,
+                                &dispatched_row.receipt_id,
+                                &conv_id,
+                                clock.now_ms(),
+                            )
+                        });
+                    }
+
+                    let admit_body = counted_meta
+                        .read(|r| {
+                            let Some(conv) = catalog::get_cloud_conversation(r, &conv_id)? else {
+                                return Ok(None);
+                            };
+                            prepare_webhook_outbox_admit_body(r, &dispatched_row, &conv, bot_epoch)
+                        })
+                        .ok()
+                        .flatten();
+                    let outcome = match admit_body {
+                        Some(body) => {
+                            crate::cloud_edge::wasm::send_internal_admit_to_conv(
+                                &self.env,
+                                &worker_cfg,
+                                &uid,
+                                &conv_id,
+                                &body,
+                                "alarm_webhook_admit",
+                            )
+                            .await
+                        }
+                        None => crate::cloud_edge::InternalAdmitSendOutcome::PermanentReject,
+                    };
+                    let _ = settle_webhook_outbox_after_admit_tx(
+                        &counted_meta,
+                        &dispatched_row,
+                        outcome,
+                        clock.now_ms(),
+                    );
+                }
+                remaining_webhook_outbox_due = counted_meta
+                    .read(|r| Ok(!catalog::list_due_bot_webhook_outbox(r, clock.now_ms(), 1)?.is_empty()))
+                    .unwrap_or(true);
+            }
+
+            // Drain due `relay_cloud_deliveries` `#room` Bot mentions into deterministic persistent
+            // `room:<roomName>:<trustClass>` Conversations (`RFC-016` §4.1 & §5.1).
+            let mut remaining_room_deliveries_due = plan.room_deliveries_due;
+            if plan.room_deliveries_due && cloud_conv_dispatch_available {
+                let due_deliveries = counted_meta
+                    .read(|r| catalog::list_due_relay_cloud_deliveries(r, now_ms, 8))
+                    .unwrap_or_default();
+                for deliv in due_deliveries {
+                    let dispatched = match counted_meta.tx(|tx| {
+                        catalog::transition_relay_cloud_delivery_to_dispatched_tx(
+                            tx,
+                            &deliv.delivery_id,
+                            clock.now_ms(),
+                        )
+                    }) {
+                        Ok(catalog::DispatchRelayCloudDeliveryOutcome::Dispatched(d)) => *d,
+                        _ => continue,
+                    };
+
+                    let Ok(trust_class) = catalog::CloudTrustClass::parse(&dispatched.trust_class)
+                    else {
+                        let _ = settle_room_delivery_after_admit_tx(
+                            &counted_meta,
+                            &dispatched,
+                            crate::cloud_edge::InternalAdmitSendOutcome::PermanentReject,
+                            clock.now_ms(),
+                        );
+                        continue;
+                    };
+                    let trigger_kind = match dispatched.trigger_kind.as_str() {
+                        "room_mention_owner" => pika_core::policy::TriggerKind::RoomMentionOwner,
+                        "room_mention_non_owner" => {
+                            pika_core::policy::TriggerKind::RoomMentionNonOwner
+                        }
+                        _ => {
+                            let _ = settle_room_delivery_after_admit_tx(
+                                &counted_meta,
+                                &dispatched,
+                                crate::cloud_edge::InternalAdmitSendOutcome::PermanentReject,
+                                clock.now_ms(),
+                            );
+                            continue;
+                        }
+                    };
+                    let logical_key =
+                        format!("room:{}:{}", dispatched.room, dispatched.trust_class);
+                    let project_id = counted_meta
+                        .read(|r| resolve_room_logical_project_id(r, &dispatched.room))
+                        .ok()
+                        .flatten();
+                    let conv_id = match self
+                        .ensure_active_bot_conversation(
+                            &counted_meta,
+                            &worker_cfg,
+                            &cfg,
+                            &uid,
+                            &dispatched.bot_id,
+                            &logical_key,
+                            None,
+                            catalog::CloudOwnerKind::BotPersistent,
+                            trust_class,
+                            project_id,
+                            format!("#{}", dispatched.room),
+                            trigger_kind,
+                            Some(dispatched.room.clone()),
+                            "alarm_room_init",
+                        )
+                        .await
+                    {
+                        Ok(cid) => cid,
+                        Err(outcome) => {
+                            let _ = settle_room_delivery_after_admit_tx(
+                                &counted_meta,
+                                &dispatched,
+                                outcome,
+                                clock.now_ms(),
+                            );
+                            continue;
+                        }
+                    };
+
+                    let admit_body = counted_meta
+                        .read(|r| {
+                            let Some(conv) = catalog::get_cloud_conversation(r, &conv_id)? else {
+                                return Ok(None);
+                            };
+                            prepare_room_delivery_admit_body(r, &dispatched, &conv)
+                        })
+                        .ok()
+                        .flatten();
+                    let outcome = match admit_body {
+                        Some(body) => {
+                            crate::cloud_edge::wasm::send_internal_admit_to_conv(
+                                &self.env,
+                                &worker_cfg,
+                                &uid,
+                                &conv_id,
+                                &body,
+                                "alarm_room_mention",
+                            )
+                            .await
+                        }
+                        None => crate::cloud_edge::InternalAdmitSendOutcome::PermanentReject,
+                    };
+                    let _ = settle_room_delivery_after_admit_tx(
+                        &counted_meta,
+                        &dispatched,
+                        outcome,
+                        clock.now_ms(),
+                    );
+                }
+                remaining_room_deliveries_due = counted_meta
+                    .read(|r| Ok(!catalog::list_due_relay_cloud_deliveries(r, clock.now_ms(), 1)?.is_empty()))
+                    .unwrap_or(true);
+            }
+
+            // Re-read due flags and earliest future retry/schedule timestamp in ONE consistent
+            // snapshot at `post_drain_now_ms` so transient backoff retries (e.g. `#room` delivery
+            // or pause-cutoff abort `next_retry_at > now`) are never stranded without a follow-up
+            // alarm (`P1-8`).
+            let post_drain_now_ms = clock.now_ms();
+            let next_retry_alarm_ms = counted_meta
+                .read(|r| {
+                    if plan.cloud_aborts_due && cloud_conv_dispatch_available {
+                        remaining_cloud_aborts_due =
+                            !catalog::list_due_cloud_aborts(r, post_drain_now_ms, 1)?.is_empty();
+                    }
+                    if plan.room_deliveries_due && cloud_conv_dispatch_available {
+                        remaining_room_deliveries_due =
+                            !catalog::list_due_relay_cloud_deliveries(r, post_drain_now_ms, 1)?
+                                .is_empty();
+                    }
+                    next_control_plane_retry_alarm_ms(r, post_drain_now_ms)
+                })
+                .ok()
+                .flatten();
+
             let next_combined = compute_alarm_next_ms(
                 &plan,
                 next_ws_ms,
                 defer_next_alarm_ms,
+                next_retry_alarm_ms,
                 queue_send_failed,
                 lagging_epoch_syncs,
                 remaining_cloud_aborts_due,
                 remaining_waking_waits_due || remaining_cloud_agent_wakes_due,
-                remaining_bot_automations_due,
+                remaining_bot_automations_due
+                    || remaining_webhook_outbox_due
+                    || remaining_room_deliveries_due,
                 cloud_conv_dispatch_available,
-                now_ms,
+                post_drain_now_ms,
             );
             if let Some(next_ms) = next_combined {
                 self.schedule_alarm_at(next_ms).await?;
@@ -3338,6 +3982,8 @@ mod wasm_do {
                     "wakingWaitsDue": remaining_waking_waits_due,
                     "cloudAgentWakesDue": remaining_cloud_agent_wakes_due,
                     "botAutomationsDue": remaining_bot_automations_due,
+                    "webhookOutboxDue": remaining_webhook_outbox_due,
+                    "roomDeliveriesDue": remaining_room_deliveries_due,
                 }),
             )
         }
@@ -3424,6 +4070,8 @@ mod wasm_do {
                 && att.has_cloud_agent_v1()
                 && text.contains("\"cloud_agent.event\"");
             let is_node_hello = att.kind == WsKind::Node && text.contains("\"hello\"");
+            let is_relay_send =
+                att.kind == WsKind::Node && att.hello_done && text.contains("\"send\"");
 
             let _ = crate::ws_hub::on_ws_message(
                 &counted_meta,
@@ -3434,8 +4082,8 @@ mod wasm_do {
                 &text,
             );
 
-            // Arm immediate alarm when `cloud_agent.event` commits a pending wake or when `hello`
-            // wakes a `node_online` Wait.
+            // Arm immediate alarm when `cloud_agent.event` commits a pending wake, when `hello`
+            // wakes a `node_online` Wait, or when a `#room` `send` enqueues a Bot delivery.
             let should_arm_alarm = (is_cloud_agent_event
                 && counted_meta
                     .read(|r| Ok(!catalog::list_pending_cloud_agent_wakes(r, 1)?.is_empty()))
@@ -3443,6 +4091,13 @@ mod wasm_do {
                 || (is_node_hello
                     && counted_meta
                         .read(|r| Ok(!catalog::list_waking_waits(r, 1)?.is_empty()))
+                        .unwrap_or(false))
+                || (is_relay_send
+                    && counted_meta
+                        .read(|r| {
+                            Ok(!catalog::list_due_relay_cloud_deliveries(r, clock.now_ms(), 1)?
+                                .is_empty())
+                        })
                         .unwrap_or(false));
             if should_arm_alarm {
                 let _ = self.schedule_alarm_at(clock.now_ms()).await;

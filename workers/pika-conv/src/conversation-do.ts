@@ -132,6 +132,7 @@ import {
 	type InitRequestBody,
 	type InternalAdmitRequestBody,
 	MAX_ACTIVE_CONTEXT_BYTES,
+	MAX_ADMISSION_HOPS,
 	MAX_COMMAND_BODY_BYTES,
 	MAX_COMPACTION_SUMMARY_BYTES,
 	MAX_INBOX_ITEMS,
@@ -247,7 +248,9 @@ const HOST_SCHEMA_STATEMENTS = [
 		allowed_memory_scopes_json TEXT,
 		active_trigger_kind TEXT,
 		active_target_doc_id TEXT,
-		active_target_room TEXT
+		active_target_room TEXT,
+		active_turn_hops INTEGER NOT NULL DEFAULT 0,
+		active_admission_id TEXT
 	) STRICT`,
 	`CREATE TABLE IF NOT EXISTS host_entry_times (
 		entry_id INTEGER PRIMARY KEY,
@@ -706,6 +709,16 @@ export class ConversationDO extends DurableObject<Env> {
 			active_trigger_kind: (row.active_trigger_kind as TriggerKind | null | undefined) ?? null,
 			active_target_doc_id: row.active_target_doc_id ?? null,
 			active_target_room: row.active_target_room ?? null,
+			active_turn_hops:
+				typeof row.active_turn_hops === "number" &&
+				Number.isSafeInteger(row.active_turn_hops) &&
+				row.active_turn_hops >= 0
+					? row.active_turn_hops
+					: 0,
+			active_admission_id:
+				typeof row.active_admission_id === "string" && row.active_admission_id.trim().length > 0
+					? row.active_admission_id.trim()
+					: null,
 		};
 		return this.#metaCache;
 	}
@@ -839,6 +852,14 @@ export class ConversationDO extends DurableObject<Env> {
 			{
 				name: "active_target_room",
 				ddl: `ALTER TABLE host_meta ADD COLUMN active_target_room TEXT`,
+			},
+			{
+				name: "active_turn_hops",
+				ddl: `ALTER TABLE host_meta ADD COLUMN active_turn_hops INTEGER NOT NULL DEFAULT 0`,
+			},
+			{
+				name: "active_admission_id",
+				ddl: `ALTER TABLE host_meta ADD COLUMN active_admission_id TEXT`,
 			},
 		];
 		const pending = additions.filter((a) => !names.has(a.name));
@@ -1181,6 +1202,10 @@ export class ConversationDO extends DurableObject<Env> {
 					getTriggerKind: () => this.#metaCache?.active_trigger_kind ?? null,
 					getTargetDocId: () => this.#metaCache?.active_target_doc_id ?? null,
 					getTargetRoom: () => this.#metaCache?.active_target_room ?? null,
+					getHops: () => Math.max(0, Math.trunc(this.#metaCache?.active_turn_hops ?? 0)),
+					getAdmissionId: () => this.#metaCache?.active_admission_id ?? null,
+					getProjectId: () => this.#metaCache?.project_id ?? null,
+					getTrustClass: () => this.#metaCache?.trust_class ?? "owner_trusted",
 					getSoulMd: () => this.#metaCache?.soul_md ?? null,
 					getToolEffect: (toolName) => {
 						const map = parseToolEffectsJson(this.#metaCache?.tool_effects_json);
@@ -1194,7 +1219,14 @@ export class ConversationDO extends DurableObject<Env> {
 					resolveActiveTurnContext: async () => {
 						const m = await this.#readHostMeta();
 						if (!m) {
-							return { botEpoch: 1, triggerKind: "owner_chat", targetDocId: null, targetRoom: null };
+							return {
+								botEpoch: 1,
+								triggerKind: "owner_chat",
+								targetDocId: null,
+								targetRoom: null,
+								hops: 0,
+								admissionId: null,
+							};
 						}
 						return this.#resolveActiveTurnContext(m);
 					},
@@ -1600,6 +1632,10 @@ export class ConversationDO extends DurableObject<Env> {
 		triggerKind: TriggerKind;
 		targetDocId: string | null;
 		targetRoom: string | null;
+		hops: number;
+		admissionId: string | null;
+		projectId: string | null;
+		trustClass: TrustClass;
 	}> {
 		const defaultTrigger: TriggerKind =
 			meta.trust_class === "untrusted_external" ? "external_webhook" : "owner_chat";
@@ -1607,6 +1643,9 @@ export class ConversationDO extends DurableObject<Env> {
 		let triggerKind: TriggerKind | null = null;
 		let targetDocId: string | null = null;
 		let targetRoom: string | null = null;
+		let hops: number | null = null;
+		let admissionId: string | null = null;
+		let admissionIdHops = -1;
 
 		if (this.#harness) {
 			try {
@@ -1635,6 +1674,22 @@ export class ConversationDO extends DurableObject<Env> {
 						if (targetRoom === null && subCtx.targetRoom) {
 							targetRoom = subCtx.targetRoom;
 						}
+						const subHops =
+							typeof subCtx.hops === "number" &&
+							Number.isSafeInteger(subCtx.hops) &&
+							subCtx.hops >= 0
+								? subCtx.hops
+								: null;
+						if (subHops !== null) {
+							hops = hops === null ? subHops : Math.max(hops, subHops);
+						}
+						if (typeof subCtx.admissionId === "string" && subCtx.admissionId.trim().length > 0) {
+							const rank = subHops ?? 0;
+							if (admissionId === null || rank > admissionIdHops) {
+								admissionId = subCtx.admissionId.trim();
+								admissionIdHops = rank;
+							}
+						}
 					}
 				}
 			} catch {
@@ -1645,11 +1700,21 @@ export class ConversationDO extends DurableObject<Env> {
 		// P1 Finding #7: ALWAYS prefer running turn's `submissionEpochs` -> `meta.active_turn_bot_epoch`,
 		// NEVER silently upgrading an active pre-Pause turn to a newer `meta.conv_min_epoch`!
 		const resolvedEpoch = botEpoch ?? meta.active_turn_bot_epoch ?? meta.conv_min_epoch;
+		const fallbackHops =
+			typeof meta.active_turn_hops === "number" &&
+			Number.isSafeInteger(meta.active_turn_hops) &&
+			meta.active_turn_hops >= 0
+				? meta.active_turn_hops
+				: 0;
 		return {
 			botEpoch: resolvedEpoch,
 			triggerKind: triggerKind ?? meta.active_trigger_kind ?? defaultTrigger,
 			targetDocId: targetDocId ?? meta.active_target_doc_id ?? null,
 			targetRoom: targetRoom ?? meta.active_target_room ?? null,
+			hops: hops ?? fallbackHops,
+			admissionId: admissionId ?? meta.active_admission_id ?? null,
+			projectId: meta.project_id,
+			trustClass: meta.trust_class,
 		};
 	}
 
@@ -1686,6 +1751,7 @@ export class ConversationDO extends DurableObject<Env> {
 			if (meta.project_id !== null && base.projectId === undefined) {
 				base.projectId = meta.project_id;
 			}
+			base.hops = turnCtx.hops;
 			enrichedTarget = base;
 		}
 
@@ -1931,6 +1997,40 @@ export class ConversationDO extends DurableObject<Env> {
 		}
 
 		if (isCloudAgentApprovalTool(row.tool_name)) {
+			let frozenHops: number | undefined;
+			let frozenTriggerKind: TriggerKind | undefined;
+			let frozenTargetDocId: string | null | undefined;
+			let frozenTargetRoom: string | null | undefined;
+			try {
+				const parsed = JSON.parse(row.frozen_policy_target_json) as unknown;
+				if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+					const frozenObj = parsed as Record<string, unknown>;
+					if (
+						typeof frozenObj.hops === "number" &&
+						Number.isSafeInteger(frozenObj.hops) &&
+						frozenObj.hops >= 0 &&
+						frozenObj.hops <= MAX_ADMISSION_HOPS
+					) {
+						frozenHops = frozenObj.hops;
+					}
+					if (typeof frozenObj.triggerKind === "string" && frozenObj.triggerKind.trim()) {
+						frozenTriggerKind = frozenObj.triggerKind.trim() as TriggerKind;
+					}
+					if (typeof frozenObj.contextDocId === "string" && frozenObj.contextDocId.trim()) {
+						frozenTargetDocId = frozenObj.contextDocId.trim();
+					} else if (typeof frozenObj.targetDocId === "string" && frozenObj.targetDocId.trim()) {
+						frozenTargetDocId = frozenObj.targetDocId.trim();
+					}
+					if (typeof frozenObj.contextRoom === "string" && frozenObj.contextRoom.trim()) {
+						frozenTargetRoom = frozenObj.contextRoom.trim();
+					} else if (typeof frozenObj.targetRoom === "string" && frozenObj.targetRoom.trim()) {
+						frozenTargetRoom = frozenObj.targetRoom.trim();
+					}
+				}
+			} catch {
+				// fallback to host_meta below
+			}
+			const resolvedHops = frozenHops ?? Math.max(0, Math.trunc(meta.active_turn_hops ?? 0));
 			return executeApprovedCloudAgentTool({
 				env: this.env,
 				uid: meta.uid,
@@ -1942,6 +2042,12 @@ export class ConversationDO extends DurableObject<Env> {
 				nowMs: this.#now(),
 				botId: meta.bot_id,
 				botEpoch: row.bot_epoch,
+				hops: resolvedHops,
+				triggerKind: frozenTriggerKind ?? meta.active_trigger_kind ?? undefined,
+				trustClass: meta.trust_class,
+				projectId: meta.project_id,
+				targetDocId: frozenTargetDocId !== undefined ? frozenTargetDocId : meta.active_target_doc_id,
+				targetRoom: frozenTargetRoom !== undefined ? frozenTargetRoom : meta.active_target_room,
 				resolveFrozenCloudOpExpiresAt: (opKey, defaultExpiresAt, nowMs) =>
 					this.#resolveFrozenCloudOpExpiresAt(opKey, defaultExpiresAt, nowMs),
 			});
@@ -2166,6 +2272,7 @@ export class ConversationDO extends DurableObject<Env> {
 		let frozenTriggerKind: TriggerKind | undefined;
 		let frozenContextDocId: string | undefined;
 		let frozenTargetRoom: string | undefined;
+		let frozenHops: number | undefined;
 		try {
 			const parsedTarget = JSON.parse(row.frozen_policy_target_json) as Record<string, unknown>;
 			if (typeof parsedTarget.triggerKind === "string") {
@@ -2180,6 +2287,14 @@ export class ConversationDO extends DurableObject<Env> {
 				frozenTargetRoom = parsedTarget.contextRoom.trim();
 			} else if (typeof parsedTarget.targetRoom === "string" && parsedTarget.targetRoom.trim()) {
 				frozenTargetRoom = parsedTarget.targetRoom.trim();
+			}
+			if (
+				typeof parsedTarget.hops === "number" &&
+				Number.isSafeInteger(parsedTarget.hops) &&
+				parsedTarget.hops >= 0 &&
+				parsedTarget.hops <= MAX_ADMISSION_HOPS
+			) {
+				frozenHops = parsedTarget.hops;
 			}
 		} catch {
 			// fallback to meta below
@@ -2204,6 +2319,7 @@ export class ConversationDO extends DurableObject<Env> {
 				...(frozenTargetRoom ?? meta.active_target_room
 					? { targetRoom: frozenTargetRoom ?? meta.active_target_room ?? undefined }
 					: {}),
+				...(frozenHops !== undefined ? { hops: frozenHops } : {}),
 				botEpoch: row.bot_epoch,
 				text: messageText,
 			});
@@ -2812,6 +2928,9 @@ export class ConversationDO extends DurableObject<Env> {
 		let nextActiveTrigger: TriggerKind | null | undefined = undefined;
 		let nextActiveTargetDoc: string | null | undefined = undefined;
 		let nextActiveTargetRoom: string | null | undefined = undefined;
+		let nextActiveHops: number | undefined = undefined;
+		let nextActiveAdmissionId: string | null | undefined = undefined;
+		let nextActiveAdmissionHops = -1;
 		if (this.#harness) {
 			try {
 				const live = await this.#harness.snapshot(LiveDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
@@ -2854,6 +2973,26 @@ export class ConversationDO extends DurableObject<Env> {
 						if (nextActiveTrigger === undefined) nextActiveTrigger = subCtx.triggerKind;
 						if (nextActiveTargetDoc === undefined) nextActiveTargetDoc = subCtx.targetDocId;
 						if (nextActiveTargetRoom === undefined) nextActiveTargetRoom = subCtx.targetRoom;
+						if (
+							typeof subCtx.hops === "number" &&
+							Number.isSafeInteger(subCtx.hops) &&
+							subCtx.hops >= 0
+						) {
+							nextActiveHops =
+								nextActiveHops === undefined ? subCtx.hops : Math.max(nextActiveHops, subCtx.hops);
+						}
+						if (typeof subCtx.admissionId === "string" && subCtx.admissionId.trim().length > 0) {
+							const rank =
+								typeof subCtx.hops === "number" && Number.isSafeInteger(subCtx.hops) && subCtx.hops >= 0
+									? subCtx.hops
+									: 0;
+							if (nextActiveAdmissionId === undefined || rank > nextActiveAdmissionHops) {
+								nextActiveAdmissionId = subCtx.admissionId.trim();
+								nextActiveAdmissionHops = rank;
+							}
+						} else if (nextActiveAdmissionId === undefined && subCtx.admissionId === null) {
+							nextActiveAdmissionId = null;
+						}
 					}
 				}
 			} catch {
@@ -2873,6 +3012,8 @@ export class ConversationDO extends DurableObject<Env> {
 					     active_trigger_kind = CASE WHEN ? = 1 THEN ? ELSE active_trigger_kind END,
 					     active_target_doc_id = CASE WHEN ? = 1 THEN ? ELSE active_target_doc_id END,
 					     active_target_room = CASE WHEN ? = 1 THEN ? ELSE active_target_room END,
+					     active_turn_hops = CASE WHEN ? = 1 THEN ? ELSE active_turn_hops END,
+					     active_admission_id = CASE WHEN ? = 1 THEN ? ELSE active_admission_id END,
 					     last_error = CASE
 					         WHEN ? IS NOT NULL THEN ?
 					         WHEN exec_paused = 1 THEN last_error
@@ -2887,6 +3028,10 @@ export class ConversationDO extends DurableObject<Env> {
 					nextActiveTargetDoc ?? null,
 					nextActiveTargetRoom !== undefined ? 1 : 0,
 					nextActiveTargetRoom ?? null,
+					nextActiveHops !== undefined ? 1 : 0,
+					nextActiveHops ?? 0,
+					nextActiveAdmissionId !== undefined ? 1 : 0,
+					nextActiveAdmissionId ?? null,
 					failureDetail,
 					failureDetail ? failureDetail.slice(0, 256) : null,
 				);
@@ -5098,6 +5243,13 @@ export class ConversationDO extends DurableObject<Env> {
 				Math.trunc(nowMs),
 			);
 			if (!admitRes.deduplicated && admitRes.admitted) {
+				const preservesHopsWhenOmitted =
+					normalized.kind === "approval_result" || normalized.kind === "wait_fired";
+				const shouldStampHops =
+					!admitRes.queued && (normalized.hops !== undefined || !preservesHopsWhenOmitted);
+				const stampedHops = normalized.hops !== undefined ? Math.trunc(normalized.hops) : 0;
+				const shouldStampAdmissionId =
+					!admitRes.queued && (normalized.admissionId !== null || !preservesHopsWhenOmitted);
 				await tx.run(
 					`UPDATE host_meta
 					 SET state = 'active',
@@ -5118,6 +5270,14 @@ export class ConversationDO extends DurableObject<Env> {
 					         WHEN ? = 0 THEN ?
 					         ELSE COALESCE(active_target_room, ?)
 					     END,
+					     active_turn_hops = CASE
+					         WHEN ? = 1 THEN ?
+					         ELSE active_turn_hops
+					     END,
+					     active_admission_id = CASE
+					         WHEN ? = 1 THEN ?
+					         ELSE active_admission_id
+					     END,
 					     meta_dirty = 1,
 					     meta_dirty_gen = meta_dirty_gen + 1,
 					     last_turn_at = MAX(COALESCE(last_turn_at, 0), ?)
@@ -5134,6 +5294,10 @@ export class ConversationDO extends DurableObject<Env> {
 					admitRes.queued ? 1 : 0,
 					normalized.targetRoom,
 					normalized.targetRoom,
+					shouldStampHops ? 1 : 0,
+					stampedHops,
+					shouldStampAdmissionId ? 1 : 0,
+					normalized.admissionId,
 					Math.trunc(nowMs),
 				);
 			}
@@ -5950,9 +6114,15 @@ export class ConversationDO extends DurableObject<Env> {
 				`UPDATE host_meta
 				 SET meta_dirty = 1,
 				     meta_dirty_gen = meta_dirty_gen + 1,
+				     active_turn_hops = CASE WHEN ? = 0 AND ? = 0 THEN 0 ELSE active_turn_hops END,
+				     active_admission_id = CASE WHEN ? = 0 AND ? = 0 THEN NULL ELSE active_admission_id END,
 				     auto_name = COALESCE(auto_name, ?),
 				     last_turn_at = CASE WHEN ? = 0 THEN MAX(COALESCE(last_turn_at, 0), ?) ELSE last_turn_at END
 				 WHERE singleton = 1`,
+				admitted.deduplicated ? 1 : 0,
+				admitted.queued ? 1 : 0,
+				admitted.deduplicated ? 1 : 0,
+				admitted.queued ? 1 : 0,
 				derivedAutoName,
 				admitted.deduplicated ? 1 : 0,
 				turnAt,

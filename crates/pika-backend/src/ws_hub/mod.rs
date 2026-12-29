@@ -186,8 +186,8 @@ pub use projects::{
     http_workspace_project_keys, valid_canonical_repo_key, valid_logical_project_id,
 };
 pub use relay_http::{
-    PostRelayMessageInput, http_relay_events, http_relay_post_message, http_relay_remembered,
-    http_relay_sessions,
+    CloudBotRoomPostInput, PostRelayMessageInput, http_relay_events, http_relay_post_message,
+    http_relay_remembered, http_relay_sessions, post_cloud_bot_room_message,
 };
 pub(crate) use rooms::{RoomMemberError, check_room_member_tx, member_rooms_tx};
 pub use rooms::{

@@ -4152,4 +4152,165 @@ describe("RFC-016 Phase A & RFC-015 §5: ApprovalToolPark, InternalAdmissionInbo
 		expect(admitOversize.status).toBe(400);
 		expect(await admitOversize.json()).toMatchObject({ error: "prompt_budget_exceeded" });
 	});
+
+	it("P1-7: admits quote/backslash-heavy webhook envelopes whose doubly-escaped queued item fits <= 524,288 B and rejects > 524,288 B with 413 queued_message_too_large", async () => {
+		const uid = "alice";
+		const seenPrompts: string[] = [];
+		setTestProviderStreamFactory((model, ctx) => {
+			const lastUser = [...ctx.messages].reverse().find((m) => m.role === "user");
+			if (lastUser?.role === "user") {
+				seenPrompts.push(typeof lastUser.content === "string" ? lastUser.content : JSON.stringify(lastUser.content));
+			}
+			const s = createAssistantMessageEventStream();
+			queueMicrotask(() => {
+				const msg = makeAssistant(model, [{ type: "text", text: "Webhook envelope processed." }]);
+				s.push({ type: "done", reason: "stop", message: msg });
+				s.end(msg);
+			});
+			return s;
+		});
+
+		const buildWebhookEnvelope = (payloadPreview: string, payloadTruncated: boolean): string =>
+			JSON.stringify({
+				kind: "webhook",
+				triggerKind: "external_webhook",
+				trustClass: "untrusted_external",
+				receiptId: "rcpt_p1_7_esc",
+				webhookId: "wh_p1_7",
+				botId: "bot_wh_p1_7",
+				automationId: "auto_wh_p1_7",
+				projectId: null,
+				provider: "github",
+				eventName: "push",
+				deliveryId: "deliv_p1_7_1",
+				headers: { "x-github-event": "push", "content-type": "application/json" },
+				payloadPreview,
+				payloadTruncated,
+				receivedAt: 1_770_000_000_000,
+			});
+
+		const measureQueuedItemBytes = (serializedEnvelope: string): number =>
+			utf8ByteLength(
+				JSON.stringify({
+					id: 1,
+					mode: "followUp",
+					content: serializedEnvelope,
+					onAbort: "keep",
+				}),
+			);
+
+		// Binary-search the largest adversarial `\"`-pair preview (tens of thousands of quotes & backslashes!)
+		// whose doubly-escaped `{ id: 1, mode: "followUp", content: serializedEnvelope, onAbort: "keep" }` fits <= 524,288 B.
+		let lo = 0;
+		let hi = 200_000;
+		while (lo < hi) {
+			const mid = Math.ceil((lo + hi) / 2);
+			const candidate = buildWebhookEnvelope('\\"'.repeat(mid), true);
+			if (measureQueuedItemBytes(candidate) <= MAX_QUEUED_ITEM_BYTES) {
+				lo = mid;
+			} else {
+				hi = mid - 1;
+			}
+		}
+		expect(lo).toBeGreaterThan(60_000); // > 60,000 `\` and > 60,000 `"` characters!
+
+		const boundedEnvelope = buildWebhookEnvelope('\\"'.repeat(lo), true);
+		const boundedEnvelopeBytes = utf8ByteLength(boundedEnvelope);
+		const boundedQueuedBytes = measureQueuedItemBytes(boundedEnvelope);
+		expect(boundedQueuedBytes).toBeLessThanOrEqual(MAX_QUEUED_ITEM_BYTES);
+		expect(boundedQueuedBytes).toBeGreaterThan(MAX_QUEUED_ITEM_BYTES - 32);
+		// Confirm single-encoded size is ~half of doubly-escaped size due to `\"` -> `\\\"` expansion!
+		expect(boundedEnvelopeBytes).toBeLessThan(300_000);
+
+		// Exact boundary: pad boundedEnvelope preview with ASCII 'a' bytes to hit exact 524,288 B and 524,289 B!
+		const padToExact = MAX_QUEUED_ITEM_BYTES - boundedQueuedBytes;
+		const exactLimitEnvelope = buildWebhookEnvelope(`${'\\"'.repeat(lo)}${"a".repeat(padToExact)}`, true);
+		expect(measureQueuedItemBytes(exactLimitEnvelope)).toBe(MAX_QUEUED_ITEM_BYTES);
+
+		const overByOneEnvelope = buildWebhookEnvelope(`${'\\"'.repeat(lo)}${"a".repeat(padToExact + 1)}`, true);
+		expect(utf8ByteLength(overByOneEnvelope)).toBeLessThan(MAX_QUEUED_ITEM_BYTES);
+		expect(measureQueuedItemBytes(overByOneEnvelope)).toBe(MAX_QUEUED_ITEM_BYTES + 1);
+
+		// Case 1: Unbounded quote/backslash envelope (< 512 KiB singly encoded, > 512 KiB doubly escaped)
+		// AND exact +1 byte over cap BOTH fail cleanly with 413 queued_message_too_large and commit ZERO receipts!
+		const convReject = "cc_p1_7_wh_rej";
+		const stubReject = await initConv(uid, convReject, {
+			ownerKind: "bot_automated",
+			botId: "bot_wh_p1_7",
+			trustClass: "untrusted_external",
+			botEpoch: 1,
+		});
+
+		const massiveEscapedEnvelope = buildWebhookEnvelope('\\"'.repeat(lo + 5_000), false);
+		expect(utf8ByteLength(massiveEscapedEnvelope)).toBeLessThan(MAX_QUEUED_ITEM_BYTES);
+		expect(measureQueuedItemBytes(massiveEscapedEnvelope)).toBeGreaterThan(MAX_QUEUED_ITEM_BYTES);
+
+		for (const [occ, envelope] of [
+			["hook:p1_7_massive", massiveEscapedEnvelope],
+			["hook:p1_7_over_by_1", overByOneEnvelope],
+		] as const) {
+			const res413 = await signedFetch(uid, convReject, "POST", "/__internal/admit", {
+				body: {
+					producer: "webhook",
+					occurrenceId: occ,
+					admissionId: `adm_${occ}`,
+					kind: "webhook",
+					triggerKind: "external_webhook",
+					trustClass: "untrusted_external",
+					botEpoch: 1,
+					content: envelope,
+					whenBusy: "followUp",
+				},
+			});
+			expect(res413.status).toBe(413);
+			expect(await res413.json()).toMatchObject({ error: "queued_message_too_large" });
+		}
+
+		const rejectReceiptCount = await runInDurableObject(stubReject, (_i, state) => {
+			const row = state.storage.sql
+				.exec(`SELECT COUNT(*) AS c FROM host_internal_receipts`)
+				.one() as { c: number };
+			return row.c;
+		});
+		expect(rejectReceiptCount).toBe(0);
+
+		// Case 2: Quote/backslash-heavy webhook envelope bounded to exact 524,288 B queued item is admitted cleanly (200)!
+		const convAdmit = "cc_p1_7_wh_ok";
+		await initConv(uid, convAdmit, {
+			ownerKind: "bot_automated",
+			botId: "bot_wh_p1_7",
+			trustClass: "untrusted_external",
+			botEpoch: 1,
+		});
+		const res200 = await signedFetch(uid, convAdmit, "POST", "/__internal/admit", {
+			body: {
+				producer: "webhook",
+				occurrenceId: "hook:p1_7_exact_limit",
+				admissionId: "adm_hook_p1_7_ok",
+				kind: "webhook",
+				triggerKind: "external_webhook",
+				trustClass: "untrusted_external",
+				botEpoch: 1,
+				content: exactLimitEnvelope,
+				whenBusy: "followUp",
+			},
+		});
+		expect(res200.status).toBe(200);
+		expect(await res200.json()).toMatchObject({
+			ok: true,
+			admitted: true,
+			deduplicated: false,
+			discardedStaleEpoch: false,
+		});
+		await waitForStatus(uid, convAdmit, "idle");
+
+		expect(seenPrompts).toHaveLength(1);
+		expect(seenPrompts[0]).toBe(exactLimitEnvelope);
+		const parsedPrompt = JSON.parse(seenPrompts[0]!) as {
+			payloadPreview: string;
+			payloadTruncated: boolean;
+		};
+		expect(parsedPrompt.payloadTruncated).toBe(true);
+		expect(parsedPrompt.payloadPreview).toBe(`${'\\"'.repeat(lo)}${"a".repeat(padToExact)}`);
+	});
 });

@@ -21,9 +21,10 @@ use pika_backend::split_rpc::{
     CloudLatchSource, parse_conv_do_upstream_error,
 };
 use pika_core::catalog::{
-    BotAutomationV2Row, BotV2Row, CloudAgentInboxRow, CloudAgentTurnBindingRow,
-    CloudConversationRow, CloudDataAccessMode, CloudLifecycleState, CloudOwnerKind,
-    CloudTrustClass, WAIT_ONLINE_BODY, WAIT_TIMEOUT_BODY, WaitRow, WaitState,
+    BotAutomationV2Row, BotV2Row, BotWebhookOutboxRow, CloudAgentInboxRow,
+    CloudAgentTurnBindingRow, CloudConversationRow, CloudDataAccessMode, CloudLifecycleState,
+    CloudOwnerKind, CloudTrustClass, RelayCloudDeliveryRow, WAIT_ONLINE_BODY, WAIT_TIMEOUT_BODY,
+    WaitRow, WaitState,
 };
 use pika_core::policy::{NodeCloudControlMode, PolicyEffect, TriggerKind, TrustClass};
 use pika_core::util::{constant_time_eq, local_project_key, sha256_hex};
@@ -928,6 +929,95 @@ pub fn build_schedule_admit_body(
     });
     if let Some(ref pid) = auto.project_id {
         body["projectId"] = Value::String(pid.clone());
+    }
+    body
+}
+
+/// Extracts optional `projectId` from a frozen `bot_webhook_outbox.serialized_envelope` JSON blob.
+pub fn extract_webhook_envelope_project_id(serialized_envelope: &str) -> Option<String> {
+    serde_json::from_str::<Value>(serialized_envelope)
+        .ok()
+        .and_then(|v| {
+            v.get("projectId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+}
+
+/// Builds the `ConversationDO POST /__internal/admit` payload for an unexpired
+/// `bot_webhook_outbox` row targeting its isolated `untrusted_external` `hook:<receiptId>`
+/// Conversation (`RFC-016` §3.4 & §4.1).
+pub fn build_webhook_admit_body(
+    row: &BotWebhookOutboxRow,
+    conv: &CloudConversationRow,
+    bot_epoch: i64,
+    turn_policy: Option<&(BTreeMap<String, PolicyEffect>, Vec<String>)>,
+) -> Value {
+    let mut body = json!({
+        "producer": "webhook",
+        "occurrenceId": format!("hook:{}", row.receipt_id),
+        "recipient": conv.id,
+        "admissionId": row.frozen_admission_id,
+        "kind": "webhook",
+        "triggerKind": TriggerKind::ExternalWebhook.as_str(),
+        "trustClass": CloudTrustClass::UntrustedExternal.as_str(),
+        "botEpoch": bot_epoch.max(1),
+        "content": row.serialized_envelope,
+        "whenBusy": "followUp",
+    });
+    if let Some(pid) = conv
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        body["projectId"] = Value::String(pid.to_owned());
+    }
+    if let Some((tool_effects, allowed_memory_scopes)) = turn_policy {
+        body["toolEffects"] = json!(tool_effects);
+        body["allowedMemoryScopes"] = json!(allowed_memory_scopes);
+    }
+    body
+}
+
+/// Builds the `ConversationDO POST /__internal/admit` payload for a durable
+/// `relay_cloud_deliveries` `#room` Bot mention targeting deterministic persistent
+/// Conversation `room:<roomName>:<trustClass>` (`RFC-016` §4.1 & §5.1).
+pub fn build_room_mention_admit_body(
+    delivery: &RelayCloudDeliveryRow,
+    conv: &CloudConversationRow,
+    turn_policy: Option<&(BTreeMap<String, PolicyEffect>, Vec<String>)>,
+) -> Value {
+    let sender_val: Value =
+        serde_json::from_str(&delivery.sender_json).unwrap_or_else(|_| json!({}));
+    let mut body = json!({
+        "producer": "relay_room",
+        "occurrenceId": format!("room:{}:{}", delivery.room, delivery.msg_id),
+        "recipient": conv.id,
+        "admissionId": format!("adm_room_{}", delivery.delivery_id),
+        "kind": "room_mention",
+        "triggerKind": delivery.trigger_kind,
+        "trustClass": delivery.trust_class,
+        "targetRoom": delivery.room,
+        "hops": delivery.hops,
+        "botEpoch": delivery.bot_epoch.max(1),
+        "sender": sender_val,
+        "content": delivery.text,
+        "whenBusy": "followUp",
+    });
+    if let Some(pid) = conv
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        body["projectId"] = Value::String(pid.to_owned());
+    }
+    if let Some((tool_effects, allowed_memory_scopes)) = turn_policy {
+        body["toolEffects"] = json!(tool_effects);
+        body["allowedMemoryScopes"] = json!(allowed_memory_scopes);
     }
     body
 }

@@ -28,6 +28,7 @@ export interface CloudAgentTurnContext {
 	triggerKind: TriggerKind;
 	targetDocId: string | null;
 	targetRoom: string | null;
+	hops?: number;
 	projectId?: string | null;
 	trustClass?: TrustClass;
 	admissionId?: string | null;
@@ -553,13 +554,21 @@ async function enforceCloudToolGate(opts: {
 				};
 			}
 			const runEpoch = await resolveRunEpoch(opts.api, opts.context);
-			const ctxTrigger = opts.host.getTriggerKind?.() ?? null;
-			const ctxDoc = opts.host.getTargetDocId?.() ?? null;
-			const ctxRoom = opts.host.getTargetRoom?.() ?? null;
+			const agentHost = opts.host as CloudAgentToolHost;
+			const resolvedCtx = agentHost.resolveActiveTurnContext ? await agentHost.resolveActiveTurnContext() : null;
+			const ctxTrigger = resolvedCtx?.triggerKind ?? opts.host.getTriggerKind?.() ?? null;
+			const ctxDoc = resolvedCtx ? resolvedCtx.targetDocId : (opts.host.getTargetDocId?.() ?? null);
+			const ctxRoom = resolvedCtx ? resolvedCtx.targetRoom : (opts.host.getTargetRoom?.() ?? null);
+			const rawCtxHops = resolvedCtx?.hops ?? opts.host.getHops?.();
+			const ctxHops =
+				typeof rawCtxHops === "number" && Number.isSafeInteger(rawCtxHops) && rawCtxHops >= 0
+					? rawCtxHops
+					: undefined;
 			const enrichedTarget: Record<string, unknown> = {
 				...(ctxTrigger ? { triggerKind: ctxTrigger } : {}),
 				...(ctxDoc ? { contextDocId: ctxDoc, targetDocId: ctxDoc } : {}),
 				...(ctxRoom ? { targetRoom: ctxRoom } : {}),
+				...(ctxHops !== undefined ? { hops: ctxHops } : {}),
 				...opts.frozenPolicyTarget,
 			};
 			try {
@@ -673,6 +682,8 @@ async function buildCloudAgentEnvelope(opts: {
 		resolvedCtx?.projectId !== undefined ? resolvedCtx.projectId : (opts.host.getProjectId?.() ?? null);
 	const targetDocId = resolvedCtx !== null ? resolvedCtx.targetDocId : (opts.host.getTargetDocId?.() ?? null);
 	const targetRoom = resolvedCtx !== null ? resolvedCtx.targetRoom : (opts.host.getTargetRoom?.() ?? null);
+	const rawHops = resolvedCtx?.hops ?? opts.host.getHops?.() ?? 0;
+	const hops = typeof rawHops === "number" && Number.isSafeInteger(rawHops) && rawHops >= 0 ? rawHops : 0;
 	const hostAdmissionId = opts.host.getAdmissionId?.();
 	const rawAdmissionId =
 		(typeof resolvedCtx?.admissionId === "string" && resolvedCtx.admissionId.trim()) ||
@@ -697,6 +708,7 @@ async function buildCloudAgentEnvelope(opts: {
 			trustClass,
 			targetDocId,
 			targetRoom,
+			hops,
 			params: opts.params,
 		},
 	};
@@ -1477,6 +1489,12 @@ export async function executeApprovedCloudAgentTool(opts: {
 	nowMs: number;
 	botId?: string | null;
 	botEpoch?: number | null;
+	hops?: number;
+	triggerKind?: TriggerKind | null;
+	trustClass?: TrustClass | null;
+	projectId?: string | null;
+	targetDocId?: string | null;
+	targetRoom?: string | null;
 	resolveFrozenCloudOpExpiresAt?: (opKey: string, defaultExpiresAt: number, nowMs: number) => Promise<number>;
 }): Promise<{ externalReceipt: boolean; result: unknown }> {
 	const spec = APPROVED_CLOUD_AGENT_OP_MAP[opts.toolName];
@@ -1499,6 +1517,9 @@ export async function executeApprovedCloudAgentTool(opts: {
 		throw new CloudAgentOpExpiredError(opId, expiresAt, nowMs);
 	}
 
+	const hops =
+		typeof opts.hops === "number" && Number.isSafeInteger(opts.hops) && opts.hops >= 0 ? opts.hops : 0;
+
 	const res = await executeCloudAgentRpc({
 		env: opts.env,
 		uid: opts.uid,
@@ -1513,6 +1534,12 @@ export async function executeApprovedCloudAgentTool(opts: {
 			conversationId: opts.conversationId,
 			botId: opts.botId ?? null,
 			botEpoch: opts.botEpoch ?? null,
+			hops,
+			...(opts.triggerKind ? { triggerKind: opts.triggerKind } : {}),
+			...(opts.trustClass ? { trustClass: opts.trustClass } : {}),
+			...(opts.projectId !== undefined ? { projectId: opts.projectId } : {}),
+			...(opts.targetDocId !== undefined ? { targetDocId: opts.targetDocId } : {}),
+			...(opts.targetRoom !== undefined ? { targetRoom: opts.targetRoom } : {}),
 			params: opts.args,
 		},
 	});

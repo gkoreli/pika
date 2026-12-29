@@ -84,11 +84,16 @@ where
             features.push(flag);
         }
     }
-    let cloud_mode_visible = env.worker_cfg.cloud_conv_enabled
+    let cloud_mode_visible = env.worker_cfg.cloud_conv_bound
+        || env.worker_cfg.cloud_conv_enabled
         || env.worker_cfg.cloud_conv_drain_mode
-        || env.worker_cfg.cloud_conv_pause_exec;
+        || env.worker_cfg.cloud_conv_pause_exec
+        || env.worker_cfg.cloud_emergency_drain;
     if cloud_mode_visible {
         features.push("cloud_conversations");
+    }
+    if env.worker_cfg.cloud_bots_available() {
+        features.push("cloud_bots");
     }
     if env.worker_cfg.documents_enabled {
         features.push("documents");
@@ -119,6 +124,8 @@ where
             "acceptNew": env.worker_cfg.cloud_conv_accept_new,
             "drainMode": env.worker_cfg.cloud_conv_drain_mode,
             "pauseExec": env.worker_cfg.cloud_conv_pause_exec,
+            "emergencyDrain": env.worker_cfg.cloud_emergency_drain,
+            "bound": env.worker_cfg.cloud_conv_bound,
         });
     }
     if let Some(rev) = env

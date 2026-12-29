@@ -204,6 +204,7 @@ export interface CloudToolHost {
 	getTriggerKind?: () => TriggerKind | null;
 	getTargetDocId?: () => string | null;
 	getTargetRoom?: () => string | null;
+	getHops?: () => number;
 	getSoulMd?: () => string | null;
 	getToolEffect?: (toolName: string) => PolicyEffect;
 	getModelConfig?: () => { provider: string | null; model: string | null; snapshotRev?: number };
@@ -212,6 +213,7 @@ export interface CloudToolHost {
 		triggerKind: TriggerKind;
 		targetDocId: string | null;
 		targetRoom: string | null;
+		hops?: number;
 	}>;
 	requestToolApproval?: (req: ToolApprovalRequest) => Promise<ToolApprovalOpened>;
 	requestBotPolicyDecision?: (req: BotPolicyDecisionRequest) => Promise<BotPolicyDecision>;
@@ -551,12 +553,18 @@ async function resolveBotToolPolicy(opts: {
 			const ctxTrigger = opts.host.getTriggerKind?.() ?? null;
 			const ctxDoc = opts.host.getTargetDocId?.() ?? null;
 			const ctxRoom = opts.host.getTargetRoom?.() ?? null;
+			const rawCtxHops = opts.host.getHops?.();
+			const ctxHops =
+				typeof rawCtxHops === "number" && Number.isSafeInteger(rawCtxHops) && rawCtxHops >= 0
+					? rawCtxHops
+					: undefined;
 			const enrichedTarget =
 				opts.frozenPolicyTarget && typeof opts.frozenPolicyTarget === "object" && !Array.isArray(opts.frozenPolicyTarget)
 					? {
 							...(ctxTrigger ? { triggerKind: ctxTrigger } : {}),
 							...(ctxDoc ? { contextDocId: ctxDoc, targetDocId: ctxDoc } : {}),
 							...(ctxRoom ? { targetRoom: ctxRoom } : {}),
+							...(ctxHops !== undefined ? { hops: ctxHops } : {}),
 							...(opts.frozenPolicyTarget as Record<string, unknown>),
 						}
 					: opts.frozenPolicyTarget;

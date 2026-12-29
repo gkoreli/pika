@@ -1,6 +1,9 @@
 use std::collections::{BTreeSet, HashSet};
 
-use pika_core::catalog::upsert_relay_presence;
+use pika_core::catalog::{
+    CloudTrustClass, get_cloud_agent_turn_binding_by_admission, get_latest_cloud_agent_turn_binding,
+    upsert_relay_presence,
+};
 use pika_core::sql_params;
 use pika_core::traits::{IdGen, Meta, MetaReadExt};
 use pika_core::ws_state::RelayPresenceRow;
@@ -12,8 +15,8 @@ use super::agents::{
 use super::delivery::{
     DirectSendOutcome, RejectedRelayEvent, RelayMessageSpec, RoomDeliveryTarget, RoomSendOutcome,
     deliver_direct_message, deliver_room_message, extract_mentions, handle_relay_ack,
-    load_mailbox_rows_tx, record_rejected_relay_event, resolve_direct_target_or_handle_tx,
-    send_mailbox_item,
+    is_direct_bot_dm_target_tx, load_mailbox_rows_tx, record_rejected_relay_event,
+    resolve_direct_target_or_handle_tx, send_mailbox_item,
 };
 use super::handles::{
     assign_handles_tx, handle_of_tx, load_session_handles_tx, session_by_handle_tx,
@@ -596,7 +599,35 @@ fn handle_relay_v2_send<M: Meta>(
     let room_name = val_str(val, &["room"]).map(str::to_owned);
     let urgent = val.get("urgent").and_then(Value::as_bool).unwrap_or(false);
     let reply_to = val.get("replyTo").and_then(Value::as_str).map(str::to_owned);
-    let hops = val.get("hops").and_then(Value::as_i64).unwrap_or(1);
+    // RFC-016 §5.1: NEVER trust client-supplied `hops`! Compute authoritative `(hops, trust_class,
+    // sender_bot_id)` strictly on the server from `cloud_agent_turn_bindings` (preferring an
+    // explicit `issuingAdmissionId` owned by `(node_id, from_session_id)`, falling back to the
+    // latest binding for `(node_id, from_session_id)`). Interactive human local sessions without
+    // a cloud turn binding stay `hops = 1`, `owner_trusted`.
+    let issuing_admission_id = val_str(val, &["issuingAdmissionId"]);
+    let (hops, sender_trust_class, sender_bot_id) = meta.read(|tx| {
+        let by_adm = if let Some(adm_id) = issuing_admission_id {
+            get_cloud_agent_turn_binding_by_admission(tx, adm_id)?.filter(|b| {
+                b.node_id == node_id && from_session_id.is_none_or(|sid| b.session_id == sid)
+            })
+        } else {
+            None
+        };
+        let binding = match by_adm {
+            Some(b) => Some(b),
+            None => match from_session_id {
+                Some(sid) => get_latest_cloud_agent_turn_binding(tx, node_id, sid, i64::MAX)?,
+                None => None,
+            },
+        };
+        if let Some(b) = binding {
+            let trust = CloudTrustClass::parse(&b.trust_class)
+                .unwrap_or(CloudTrustClass::UntrustedExternal);
+            Ok((b.parent_hops.max(0).saturating_add(1), trust, b.bot_id))
+        } else {
+            Ok((1i64, CloudTrustClass::OwnerTrusted, None))
+        }
+    })?;
     let payload_val = val.get("payload").cloned().unwrap_or_else(|| val.clone());
     let text_str = val
         .get("text")
@@ -647,6 +678,37 @@ fn handle_relay_v2_send<M: Meta>(
         json!({ "kind": "web" })
     };
     let from_json = from_val.to_string();
+
+    // RFC-014 §3.1: Unconditionally refuse direct DMs targeting a Bot (`actor:bot:<id>`,
+    // `bot:<id>`, `bot_<id>`, or active Bot slug) — Bots coordinate strictly via `#room`.
+    if room_name.is_none()
+        && let Some(ref raw_to) = target_sid
+        && meta.read(|tx| is_direct_bot_dm_target_tx(tx, raw_to))?
+    {
+        let bot_to_json = json!({ "target": raw_to }).to_string();
+        record_rejected_relay_event(
+            meta,
+            id_gen,
+            now,
+            &RejectedRelayEvent {
+                from_json: &from_json,
+                to_json: &bot_to_json,
+                room: None,
+                reason: "bot_dm_not_supported",
+                urgent,
+                reply_to: reply_to.as_deref(),
+                hops,
+                text: &text_str,
+            },
+        )?;
+        send_sent_rejected(
+            transport,
+            conn_id,
+            client_id.as_deref(),
+            "bot_dm_not_supported",
+        );
+        return Ok(());
+    }
 
     // Resolve a 1:1 `to` handle to its session id before checking `self` or building `to_val`.
     let resolved_direct: Option<(String, Value)> = if room_name.is_none()
@@ -796,6 +858,8 @@ fn handle_relay_v2_send<M: Meta>(
             room: &rname,
             to_json: &room_to_json,
             sender_sid: from_session_id,
+            sender_bot_id: sender_bot_id.as_deref(),
+            sender_trust_class,
             record_reject_events: true,
             tokens: &tokens,
         };
@@ -814,6 +878,9 @@ fn handle_relay_v2_send<M: Meta>(
             }
             RoomSendOutcome::Delivered {
                 notified,
+                woken_bots,
+                suppressed_bots,
+                enqueued_bot_deliveries: _,
                 unmatched,
                 ambiguous,
             } => {
@@ -827,6 +894,12 @@ fn handle_relay_v2_send<M: Meta>(
                         "to": room_to_val,
                         "notified": notified,
                     });
+                    if !woken_bots.is_empty() {
+                        sent_frame["wokenBots"] = json!(woken_bots);
+                    }
+                    if !suppressed_bots.is_empty() {
+                        sent_frame["suppressedBots"] = json!(suppressed_bots);
+                    }
                     if !unmatched.is_empty() {
                         sent_frame["unmatched"] = json!(unmatched);
                     }

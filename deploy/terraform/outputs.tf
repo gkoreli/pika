@@ -28,8 +28,8 @@ output "wrangler_toml" {
     conv_worker_name           = var.conv_worker_name
     cloud_queue_name           = var.enable_cloud_conv ? cloudflare_queue.cloud_jobs[0].queue_name : null
     cloud_dlq_name             = var.enable_cloud_conv ? cloudflare_queue.cloud_jobs_dlq[0].queue_name : null
-    pika_cloud_conv_enabled    = var.pika_cloud_conv_enabled
-    pika_cloud_conv_accept_new = var.pika_cloud_conv_accept_new
+    pika_cloud_conv_enabled    = local.effective_cloud_conv_active
+    pika_cloud_conv_accept_new = local.effective_cloud_conv_active
     pika_cloud_conv_pause_exec = var.pika_cloud_conv_pause_exec
     pika_cloud_conv_drain_mode = var.pika_cloud_conv_drain_mode
     pika_cloud_conv_insecure   = var.pika_cloud_conv_insecure

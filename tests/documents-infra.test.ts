@@ -30,13 +30,21 @@ function render(name: string, vars: Vars): string {
 		if (!Object.hasOwn(vars, key)) throw new Error(`missing template variable ${key}`);
 		return vars[key];
 	};
+	const evalBoolExpr = (expr: string) =>
+		expr.split(" && ").every((rawTerm) => {
+			const term = rawTerm.trim();
+			return term.startsWith("!") ? !value(term.slice(1)) : Boolean(value(term));
+		});
 	return readFileSync(path.join(tfDir, "templates", name), "utf8")
 		.replace(/%\{ if (\w+)( != null| != "")? \}([\s\S]*?)%\{ endif \}/g, (_all, key: string, _test, body: string) => (value(key) ? body : ""))
 		.replace(/\$\{([^}]+)\}/g, (_all, expression: string) => {
-			const match = /^(jsonencode\()?(\w+)( \? "true" : "false")?\)?$/.exec(expression);
-			if (!match) throw new Error(`unsupported template expression ${expression}`);
-			const result = match[3] ? String(Boolean(value(match[2]!))) : value(match[2]!);
-			return match[1] ? JSON.stringify(result) : String(result);
+			const ternary = /^jsonencode\((!?\w+(?: && !?\w+)*) \? "true" : "false"\)$/.exec(expression);
+			if (ternary) return JSON.stringify(String(evalBoolExpr(ternary[1]!)));
+			const encoded = /^jsonencode\((\w+)\)$/.exec(expression);
+			if (encoded) return JSON.stringify(value(encoded[1]!));
+			const plain = /^(\w+)$/.exec(expression);
+			if (plain) return String(value(plain[1]!));
+			throw new Error(`unsupported template expression ${expression}`);
 		});
 }
 
@@ -174,6 +182,173 @@ describe("documents in Terraform", () => {
 			expect(plan({ enable_documents: "true", documents_bucket_name }).stderr).toContain("documents_bucket_name must differ from");
 		}
 		expect(plan({ docs_worker_name: "Pika_Docs" }).stderr).toContain("docs_worker_name must be 1-63");
+	}, 120_000);
+
+	it("derives Cloud Conversations enabled & accept_new truthfully from enable_cloud_conv and emergency drain/pause flags", () => {
+		const unbound = render("wrangler.toml.tftpl", edgeVars);
+		expect(unbound).not.toContain('binding = "PIKA_CONV"');
+		expect(unbound).toContain('PIKA_CLOUD_CONV_ENABLED = "false"');
+		expect(unbound).toContain('PIKA_CLOUD_CONV_ACCEPT_NEW = "false"');
+		expect(unbound).toContain('PIKA_CLOUD_CONV_PAUSE_EXEC = "false"');
+		expect(unbound).toContain('PIKA_CLOUD_CONV_DRAIN_MODE = "false"');
+
+		// Setting only enable_cloud_conv = true (with legacy flags at default false) must enable bound Cloud dispatch.
+		const boundDefault = render("wrangler.toml.tftpl", {
+			...edgeVars,
+			enable_cloud_conv: true,
+			pika_cloud_conv_enabled: false,
+			pika_cloud_conv_accept_new: false,
+		});
+		expect(boundDefault).toContain('binding = "PIKA_CONV"');
+		expect(boundDefault).toContain('PIKA_CLOUD_CONV_ENABLED = "true"');
+		expect(boundDefault).toContain('PIKA_CLOUD_CONV_ACCEPT_NEW = "true"');
+		expect(boundDefault).toContain('PIKA_CLOUD_CONV_PAUSE_EXEC = "false"');
+		expect(boundDefault).toContain('PIKA_CLOUD_CONV_DRAIN_MODE = "false"');
+
+		// Emergency drain or pause disables enabled & accept_new while keeping PIKA_CONV bound.
+		const boundDrain = render("wrangler.toml.tftpl", {
+			...edgeVars,
+			enable_cloud_conv: true,
+			pika_cloud_conv_drain_mode: true,
+		});
+		expect(boundDrain).toContain('binding = "PIKA_CONV"');
+		expect(boundDrain).toContain('PIKA_CLOUD_CONV_ENABLED = "false"');
+		expect(boundDrain).toContain('PIKA_CLOUD_CONV_ACCEPT_NEW = "false"');
+		expect(boundDrain).toContain('PIKA_CLOUD_CONV_DRAIN_MODE = "true"');
+		expect(boundDrain).toContain('PIKA_CLOUD_CONV_PAUSE_EXEC = "false"');
+
+		const boundPause = render("wrangler.toml.tftpl", {
+			...edgeVars,
+			enable_cloud_conv: true,
+			pika_cloud_conv_pause_exec: true,
+		});
+		expect(boundPause).toContain('binding = "PIKA_CONV"');
+		expect(boundPause).toContain('PIKA_CLOUD_CONV_ENABLED = "false"');
+		expect(boundPause).toContain('PIKA_CLOUD_CONV_ACCEPT_NEW = "false"');
+		expect(boundPause).toContain('PIKA_CLOUD_CONV_PAUSE_EXEC = "true"');
+		expect(boundPause).toContain('PIKA_CLOUD_CONV_DRAIN_MODE = "false"');
+
+		const boundInsecure = render("wrangler.toml.tftpl", {
+			...edgeVars,
+			enable_cloud_conv: true,
+			pika_cloud_conv_insecure: true,
+		});
+		expect(boundInsecure).toContain('PIKA_CLOUD_CONV_ENABLED = "true"');
+		expect(boundInsecure).toContain('PIKA_CLOUD_CONV_ACCEPT_NEW = "true"');
+		expect(boundInsecure).toContain('PIKA_CLOUD_CONV_INSECURE = "true"');
+
+		// Validate Terraform variable rules do not require legacy pika_cloud_conv_enabled = true for pause/insecure/accept_new.
+		const variablesTf = read("deploy", "terraform", "variables.tf");
+		expect(variablesTf).toContain("!var.pika_cloud_conv_pause_exec || var.enable_cloud_conv");
+		expect(variablesTf).toContain("!var.pika_cloud_conv_insecure || var.enable_cloud_conv");
+		expect(variablesTf).toContain(
+			"!var.pika_cloud_conv_accept_new || (var.enable_cloud_conv && !var.pika_cloud_conv_drain_mode && !var.pika_cloud_conv_pause_exec)",
+		);
+
+		const terraform = ["terraform", "tofu"].find((bin) => spawnSync(bin, ["version"]).error === undefined);
+		if (!terraform) return;
+
+		const verOut = spawnSync(terraform, ["version"], { encoding: "utf8" }).stdout;
+		const verMatch = /(?:Terraform|OpenTofu) v(\d+)\.(\d+)/.exec(verOut);
+		const supportsCrossVarValidation =
+			verMatch !== null && (Number(verMatch[1]) > 1 || (Number(verMatch[1]) === 1 && Number(verMatch[2]) >= 9));
+
+		const dir = makeTempDir();
+		const mainTf = read("deploy", "terraform", "main.tf");
+		const outputsTf = read("deploy", "terraform", "outputs.tf");
+		const localsBlock = /^locals \{[\s\S]*?\n\}\n/m.exec(mainTf)?.[0] ?? "";
+		const objectsBlock = /resource "cloudflare_r2_bucket" "objects" \{[\s\S]*?\n\}\n/.exec(mainTf)?.[0] ?? "";
+		const wranglerOutputBlock = /output "wrangler_toml" \{[\s\S]*?\n\}\n/.exec(outputsTf)?.[0] ?? "";
+		expect(localsBlock).not.toBe("");
+		expect(objectsBlock).not.toBe("");
+		expect(wranglerOutputBlock).not.toBe("");
+
+		const varsSource = supportsCrossVarValidation
+			? variablesTf
+			: variablesTf.replace(
+					/(variable "pika_cloud_conv_(?:enabled|accept_new|pause_exec|drain_mode|insecure)" \{[\s\S]*?)\n\s*validation \{[\s\S]*?\n {2}\}\n\}/g,
+					"$1\n}",
+				);
+		writeFileSync(path.join(dir, "variables.tf"), varsSource);
+		writeFileSync(
+			path.join(dir, "main.tf"),
+			`${localsBlock}\n${objectsBlock
+				.replace('"cloudflare_r2_bucket"', '"terraform_data"')
+				.replace(/^ {2}(account_id|name|location) .*\n/gm, "")
+				.replace(/^ {4}ignore_changes.*\n/m, "")}`,
+		);
+		writeFileSync(
+			path.join(dir, "outputs.tf"),
+			wranglerOutputBlock
+				.replace(/\$\{path\.module\}\/templates\/wrangler\.toml\.tftpl/, path.join(tfDir, "templates", "wrangler.toml.tftpl"))
+				.replace("cloudflare_r2_bucket.objects.name", "var.r2_bucket_name")
+				.replace("cloudflare_r2_bucket.objects_preview[0].name", "var.r2_preview_bucket_name")
+				.replace("cloudflare_queue.jobs.queue_name", "var.queue_name")
+				.replace("cloudflare_queue.jobs_dlq.queue_name", "var.dlq_name")
+				.replace("cloudflare_queue.cloud_jobs[0].queue_name", "var.cloud_queue_name")
+				.replace("cloudflare_queue.cloud_jobs_dlq[0].queue_name", "var.cloud_dlq_name"),
+		);
+
+		execFileSync(terraform, [`-chdir=${dir}`, "init", "-backend=false", "-input=false"], { stdio: "pipe" });
+		const tfArgs = (vars: Record<string, string>) =>
+			Object.entries({ account_id: "0".repeat(32), ...vars }).map(([key, value]) => `-var=${key}=${value}`);
+		const plan = (vars: Record<string, string>) => {
+			const { status, stderr } = spawnSync(terraform, [`-chdir=${dir}`, "plan", "-input=false", "-no-color", ...tfArgs(vars)], {
+				encoding: "utf8",
+			});
+			return { status, stderr: stderr.replace(/[│\s]+/g, " ") };
+		};
+		const renderWithTerraform = (vars: Record<string, string>) => {
+			const apply = spawnSync(
+				terraform,
+				[`-chdir=${dir}`, "apply", "-auto-approve", "-input=false", "-no-color", ...tfArgs(vars)],
+				{ encoding: "utf8" },
+			);
+			expect(apply.status, apply.stderr).toBe(0);
+			return execFileSync(terraform, [`-chdir=${dir}`, "output", "-raw", "wrangler_toml"], { encoding: "utf8" });
+		};
+
+		expect(plan({})).toEqual({ status: 0, stderr: "" });
+		expect(plan({ enable_cloud_conv: "true" })).toEqual({ status: 0, stderr: "" });
+		expect(plan({ enable_cloud_conv: "true", enable_documents: "true", enable_tail_worker: "true" })).toEqual({ status: 0, stderr: "" });
+		expect(plan({ enable_cloud_conv: "true", pika_cloud_conv_drain_mode: "true" })).toEqual({ status: 0, stderr: "" });
+		expect(plan({ enable_cloud_conv: "true", pika_cloud_conv_pause_exec: "true" })).toEqual({ status: 0, stderr: "" });
+		expect(plan({ enable_cloud_conv: "true", pika_cloud_conv_insecure: "true" })).toEqual({ status: 0, stderr: "" });
+		expect(plan({ enable_cloud_conv: "true", pika_cloud_conv_enabled: "false", pika_cloud_conv_accept_new: "false" })).toEqual({
+			status: 0,
+			stderr: "",
+		});
+
+		// Invalid combinations must still fail closed.
+		expect(plan({ enable_cloud_conv: "false", pika_cloud_conv_enabled: "true" }).status).not.toBe(0);
+		expect(plan({ enable_cloud_conv: "false", pika_cloud_conv_pause_exec: "true" }).status).not.toBe(0);
+		expect(plan({ enable_cloud_conv: "true", pika_cloud_conv_accept_new: "true", pika_cloud_conv_drain_mode: "true" }).status).not.toBe(0);
+		expect(plan({ enable_cloud_conv: "true", pika_cloud_conv_accept_new: "true", pika_cloud_conv_pause_exec: "true" }).status).not.toBe(0);
+
+		// Verify real Terraform `templatefile()` output matches derived semantics.
+		const tfDefault = renderWithTerraform({});
+		expect(tfDefault).not.toContain('binding = "PIKA_CONV"');
+		expect(tfDefault).toContain('PIKA_CLOUD_CONV_ENABLED = "false"');
+		expect(tfDefault).toContain('PIKA_CLOUD_CONV_ACCEPT_NEW = "false"');
+
+		const tfEnabled = renderWithTerraform({ enable_cloud_conv: "true" });
+		expect(tfEnabled).toContain('binding = "PIKA_CONV"');
+		expect(tfEnabled).toContain('PIKA_CLOUD_CONV_ENABLED = "true"');
+		expect(tfEnabled).toContain('PIKA_CLOUD_CONV_ACCEPT_NEW = "true"');
+		expect(tfEnabled).toContain('PIKA_CLOUD_CONV_PAUSE_EXEC = "false"');
+		expect(tfEnabled).toContain('PIKA_CLOUD_CONV_DRAIN_MODE = "false"');
+
+		const tfPaused = renderWithTerraform({ enable_cloud_conv: "true", pika_cloud_conv_pause_exec: "true" });
+		expect(tfPaused).toContain('binding = "PIKA_CONV"');
+		expect(tfPaused).toContain('PIKA_CLOUD_CONV_ENABLED = "false"');
+		expect(tfPaused).toContain('PIKA_CLOUD_CONV_ACCEPT_NEW = "false"');
+		expect(tfPaused).toContain('PIKA_CLOUD_CONV_PAUSE_EXEC = "true"');
+
+		const tfDrained = renderWithTerraform({ enable_cloud_conv: "true", pika_cloud_conv_drain_mode: "true" });
+		expect(tfDrained).toContain('binding = "PIKA_CONV"');
+		expect(tfDrained).toContain('PIKA_CLOUD_CONV_ENABLED = "false"');
+		expect(tfDrained).toContain('PIKA_CLOUD_CONV_ACCEPT_NEW = "false"');
+		expect(tfDrained).toContain('PIKA_CLOUD_CONV_DRAIN_MODE = "true"');
 	}, 120_000);
 });
 

@@ -136,9 +136,15 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for PatchField<T> {
 }
 
 /// Validates a Bot slug (`1..=64` chars of `[a-z0-9_-]`, starting with `[a-z0-9]`),
-/// explicitly reserving `"all"` and `"everyone"` (`RFC-016` §2.1).
+/// explicitly reserving `"all"` and `"everyone"` (both lowercase and mixed-case inputs,
+/// `RFC-016` §2.1).
 pub fn valid_bot_slug(slug: &str) -> bool {
-    if slug.is_empty() || slug.len() > 64 || RESERVED_BOT_SLUGS.contains(&slug) {
+    if slug.is_empty()
+        || slug.len() > 64
+        || RESERVED_BOT_SLUGS
+            .iter()
+            .any(|reserved| reserved.eq_ignore_ascii_case(slug))
+    {
         return false;
     }
     let bytes = slug.as_bytes();

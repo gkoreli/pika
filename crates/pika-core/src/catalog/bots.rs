@@ -52,6 +52,31 @@ pub const WAIT_ONLINE_BODY: &str = "wait_online_body";
 /// Verbatim wake body when deadline wins (`WaitLifecycle.tla`).
 pub const WAIT_TIMEOUT_BODY: &str = "wait_timeout_body";
 
+/// Reserved Bot slugs that MUST never be claimed or resolved to a Bot (`RFC-016` §2.1 & §5.1).
+pub const RESERVED_BOT_SLUGS: &[&str] = &["all", "everyone"];
+
+/// Maximum server-computed hop count that may wake Cloud Bots in `#room` (`RFC-016` §5.1).
+/// Messages at `hops > MAX_BOT_ROOM_HOPS` still post visibly and notify Humans, waking ZERO Bots.
+pub const MAX_BOT_ROOM_HOPS: i64 = 3;
+
+/// Maximum `#room` Cloud Bot wakes allowed per `(bot_id, room)` within [`BOT_ROOM_RATE_WINDOW_MS`].
+pub const MAX_BOT_ROOM_WAKES_PER_MIN: i64 = 5;
+
+/// Sliding window for per-Bot-per-Room wake rate limiting (`60 s`, `RFC-016` §5.1).
+pub const BOT_ROOM_RATE_WINDOW_MS: i64 = 60_000;
+
+/// Maximum delivery retry attempts before a `relay_cloud_deliveries` row dead-letters.
+pub const MAX_RELAY_CLOUD_DELIVERY_ATTEMPTS: i64 = 12;
+
+/// Returns `true` when `slug` matches a reserved broadcast token (`all` or `everyone`,
+/// case-insensitively after trimming).
+pub fn is_reserved_bot_slug(slug: &str) -> bool {
+    let trimmed = slug.trim();
+    RESERVED_BOT_SLUGS
+        .iter()
+        .any(|reserved| reserved.eq_ignore_ascii_case(trimmed))
+}
+
 // ============================================================================
 // 1. Bots, Slugs, & Bot-Project Membership
 // ============================================================================
@@ -104,6 +129,9 @@ sql_table_row! {
 }
 
 fn validate_bot_row(bot: &BotV2Row) -> Result<()> {
+    if bot.slug.trim().is_empty() || is_reserved_bot_slug(&bot.slug) {
+        bail!("invalid_slug: bot slug {:?} is reserved or empty", bot.slug);
+    }
     if bot.soul_md.len() > MAX_BOT_SOUL_BYTES {
         bail!(
             "soul_too_large: soul_md {} bytes exceeds {MAX_BOT_SOUL_BYTES} byte cap",
@@ -186,8 +214,13 @@ pub fn get_bot_by_id(r: &dyn MetaRead, bot_id: &str) -> Result<Option<BotV2Row>>
     )
 }
 
-/// Resolves a Bot strictly via an `'active'` slug in `bot_slugs` (tombstoned slugs return `None`).
-pub fn get_bot_by_slug(r: &dyn MetaRead, slug: &str) -> Result<Option<BotV2Row>> {
+/// Resolves a Bot strictly via an `'active'` slug in `bot_slugs`, ignoring tombstones and
+/// reserved broadcast tokens (`all`, `everyone`, case-insensitively).
+pub fn resolve_active_bot_by_slug(r: &dyn MetaRead, slug: &str) -> Result<Option<BotV2Row>> {
+    let normalized = slug.trim().to_ascii_lowercase();
+    if normalized.is_empty() || is_reserved_bot_slug(&normalized) {
+        return Ok(None);
+    }
     r.query_opt_map(
         &format!(
             "SELECT {} FROM {} b \
@@ -197,9 +230,15 @@ pub fn get_bot_by_slug(r: &dyn MetaRead, slug: &str) -> Result<Option<BotV2Row>>
             BotV2Row::cols_as("b"),
             BotV2Row::TABLE,
         ),
-        sql_params!(slug),
+        sql_params!(&normalized),
         BotV2Row::from_row,
     )
+}
+
+/// Resolves a Bot strictly via an `'active'` slug in `bot_slugs` (tombstoned slugs and reserved
+/// `all`/`everyone` return `None`).
+pub fn get_bot_by_slug(r: &dyn MetaRead, slug: &str) -> Result<Option<BotV2Row>> {
+    resolve_active_bot_by_slug(r, slug)
 }
 
 pub fn list_bots(r: &dyn MetaRead, limit: usize) -> Result<Vec<BotV2Row>> {
@@ -236,6 +275,7 @@ pub fn delete_bot_cascade(tx: &mut dyn MetaTx, bot_id: &str, now_ms: i64) -> Res
         "DELETE FROM bot_node_epoch_acks WHERE bot_id = ?1",
         "DELETE FROM attention_items WHERE bot_id = ?1",
         "DELETE FROM cloud_agent_turn_bindings WHERE bot_id = ?1",
+        "DELETE FROM relay_cloud_deliveries WHERE bot_id = ?1",
     ] {
         tx.execute(sql, p)?;
     }
@@ -279,6 +319,9 @@ pub fn upsert_bot_slug_active(
     bot_id: &str,
     now_ms: i64,
 ) -> Result<BotSlugRow> {
+    if slug.trim().is_empty() || is_reserved_bot_slug(slug) {
+        bail!("invalid_slug: bot slug {slug:?} is reserved or empty");
+    }
     if let Some(existing) = get_bot_slug(tx, slug)? {
         if existing.status == "active" && existing.bot_id != bot_id {
             bail!("bot slug {slug:?} is already active for another bot");
@@ -568,6 +611,19 @@ pub fn record_cloud_abort_attempt_tx(
          WHERE conv_id = ?1 AND abort_epoch = ?2 AND status = 'pending'",
         sql_params!(conv_id, abort_epoch, next_retry_at),
     )? > 0)
+}
+
+/// Returns the earliest future (`> after_ms`) `next_retry_at` among pending `cloud_abort_outbox`
+/// rows using partial covering index `idx_cloud_abort_outbox_pending_retry`.
+pub fn next_cloud_abort_retry_after(r: &dyn MetaRead, after_ms: i64) -> Result<Option<i64>> {
+    r.query_opt(
+        "SELECT MIN(next_retry_at) FROM cloud_abort_outbox \
+         WHERE status = 'pending' AND next_retry_at > ?1",
+        sql_params!(after_ms),
+    )?
+    .map(|row| row.get_opt_i64(0))
+    .transpose()
+    .map(Option::flatten)
 }
 
 pub fn list_due_cloud_aborts(
@@ -1096,6 +1152,19 @@ pub struct ClaimScheduleSlotParams {
     pub retry_until_ms: i64,
 }
 
+/// Returns the earliest future (`> after_ms`) `next_run_at` among enabled, unrevoked
+/// `bot_automations` using partial covering index `idx_bot_automations_next_run`.
+pub fn next_bot_automation_run_after(r: &dyn MetaRead, after_ms: i64) -> Result<Option<i64>> {
+    r.query_opt(
+        "SELECT MIN(next_run_at) FROM bot_automations \
+         WHERE enabled = 1 AND revoked = 0 AND next_run_at IS NOT NULL AND next_run_at > ?1",
+        sql_params!(after_ms),
+    )?
+    .map(|row| row.get_opt_i64(0))
+    .transpose()
+    .map(Option::flatten)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClaimScheduleSlotOutcome {
     Claimed(Box<BotScheduleClaimRow>),
@@ -1525,13 +1594,140 @@ pub fn list_pending_bot_webhook_outbox(
         &format!(
             "SELECT {} FROM {} \
              WHERE status IN ('pending', 'dispatched') AND expires_at > ?1 \
-             ORDER BY created_at ASC, receipt_id ASC LIMIT ?2",
+             ORDER BY expires_at ASC, receipt_id ASC LIMIT ?2",
             BotWebhookOutboxRow::COLS,
             BotWebhookOutboxRow::TABLE,
         ),
         sql_params!(now_ms, limit.clamp(1, 200) as i64),
         BotWebhookOutboxRow::from_row,
     )
+}
+
+/// Lists unexpired `bot_webhook_outbox` rows due for `PikaDO.alarm()` dispatch or retry
+/// (`status IN ('pending', 'dispatched') AND expires_at > now_ms`), oldest first (`RFC-016` §3.4).
+pub fn list_due_bot_webhook_outbox(
+    r: &dyn MetaRead,
+    now_ms: i64,
+    limit: usize,
+) -> Result<Vec<BotWebhookOutboxRow>> {
+    list_pending_bot_webhook_outbox(r, now_ms, limit)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DispatchWebhookOutboxOutcome {
+    Dispatched {
+        row: Box<BotWebhookOutboxRow>,
+        bot_epoch: i64,
+    },
+    DeadLettered {
+        reason: &'static str,
+    },
+    Expired,
+    AlreadyTerminal(String),
+    NotFound,
+}
+
+/// Serialized `pending -> dispatched` (or `dispatched` reconciliation) gate for `bot_webhook_outbox`
+/// (`RFC-016` §3.1 & §3.4): re-checks `bots.enabled && !bots.paused` WITHOUT re-evaluating
+/// ingest-time webhook filters!
+pub fn transition_webhook_outbox_to_dispatched_tx(
+    tx: &mut dyn MetaTx,
+    receipt_id: &str,
+    now_ms: i64,
+) -> Result<DispatchWebhookOutboxOutcome> {
+    let Some(mut row) = get_bot_webhook_outbox(tx, receipt_id)? else {
+        return Ok(DispatchWebhookOutboxOutcome::NotFound);
+    };
+    if !matches!(row.status.as_str(), "pending" | "dispatched") {
+        return Ok(DispatchWebhookOutboxOutcome::AlreadyTerminal(row.status));
+    }
+    if row.expires_at <= now_ms {
+        tx.execute(
+            "UPDATE bot_webhook_outbox SET status = 'expired', updated_at = ?2 \
+             WHERE receipt_id = ?1 AND status IN ('pending', 'dispatched')",
+            sql_params!(receipt_id, now_ms),
+        )?;
+        return Ok(DispatchWebhookOutboxOutcome::Expired);
+    }
+    let bot = match get_bot_by_id(tx, &row.bot_id)? {
+        None => {
+            tx.execute(
+                "UPDATE bot_webhook_outbox SET status = 'dead_letter', updated_at = ?2 \
+                 WHERE receipt_id = ?1 AND status IN ('pending', 'dispatched')",
+                sql_params!(receipt_id, now_ms),
+            )?;
+            return Ok(DispatchWebhookOutboxOutcome::DeadLettered {
+                reason: "bot_not_found",
+            });
+        }
+        Some(bot) if !bot.enabled => {
+            tx.execute(
+                "UPDATE bot_webhook_outbox SET status = 'dead_letter', updated_at = ?2 \
+                 WHERE receipt_id = ?1 AND status IN ('pending', 'dispatched')",
+                sql_params!(receipt_id, now_ms),
+            )?;
+            return Ok(DispatchWebhookOutboxOutcome::DeadLettered {
+                reason: "bot_disabled",
+            });
+        }
+        Some(bot) if bot.paused => {
+            tx.execute(
+                "UPDATE bot_webhook_outbox SET status = 'dead_letter', updated_at = ?2 \
+                 WHERE receipt_id = ?1 AND status IN ('pending', 'dispatched')",
+                sql_params!(receipt_id, now_ms),
+            )?;
+            return Ok(DispatchWebhookOutboxOutcome::DeadLettered {
+                reason: "bot_paused",
+            });
+        }
+        Some(bot) => bot,
+    };
+    if row.status == "pending" {
+        tx.execute(
+            "UPDATE bot_webhook_outbox SET status = 'dispatched', updated_at = ?2 \
+             WHERE receipt_id = ?1 AND status = 'pending'",
+            sql_params!(receipt_id, now_ms),
+        )?;
+        row.status = "dispatched".to_owned();
+        row.updated_at = now_ms;
+    }
+    Ok(DispatchWebhookOutboxOutcome::Dispatched {
+        row: Box::new(row),
+        bot_epoch: bot.bot_epoch.max(1),
+    })
+}
+
+/// Binds the materialized `cc_*` conversation ID onto a `bot_webhook_outbox` row so transient
+/// retries always reconcile against the exact original `ConversationDO`.
+pub fn update_bot_webhook_outbox_conv_id_tx(
+    tx: &mut dyn MetaTx,
+    receipt_id: &str,
+    conv_id: &str,
+    now_ms: i64,
+) -> Result<bool> {
+    Ok(tx.execute(
+        "UPDATE bot_webhook_outbox SET conv_id = ?2, updated_at = ?3 \
+         WHERE receipt_id = ?1 AND status IN ('pending', 'dispatched')",
+        sql_params!(receipt_id, conv_id, now_ms),
+    )? > 0)
+}
+
+/// Settles a `pending` or `dispatched` `bot_webhook_outbox` row into a terminal status
+/// (`'settled'`, `'expired'`, or `'dead_letter'`).
+pub fn settle_webhook_outbox_tx(
+    tx: &mut dyn MetaTx,
+    receipt_id: &str,
+    terminal_status: &str,
+    now_ms: i64,
+) -> Result<bool> {
+    if !matches!(terminal_status, "settled" | "expired" | "dead_letter") {
+        bail!("invalid terminal bot_webhook_outbox status {terminal_status:?}");
+    }
+    Ok(tx.execute(
+        "UPDATE bot_webhook_outbox SET status = ?2, updated_at = ?3 \
+         WHERE receipt_id = ?1 AND status IN ('pending', 'dispatched')",
+        sql_params!(receipt_id, terminal_status, now_ms),
+    )? > 0)
 }
 
 pub fn update_bot_webhook_outbox_status(
@@ -3090,5 +3286,261 @@ pub fn settle_cloud_agent_wake_tx(
             next_status,
             now_ms,
         ),
+    )? > 0)
+}
+
+// ============================================================================
+// 10. Durable `#room` Cloud Bot Deliveries (`relay_cloud_deliveries`, RFC-016 §5.1)
+// ============================================================================
+
+sql_table_row! {
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct RelayCloudDeliveryRow => "relay_cloud_deliveries" {
+        pub delivery_id: String,
+        pub room: String,
+        pub msg_id: String,
+        pub bot_id: String,
+        pub trust_class: String,
+        pub trigger_kind: String,
+        pub hops: i64,
+        pub sender_json: String,
+        pub text: String,
+        pub bot_epoch: i64,
+        pub status: String,
+        pub attempts: i64,
+        pub next_retry_at: i64,
+        pub created_at: i64,
+        pub updated_at: i64,
+    }
+}
+
+/// Inserts a durable `#room` Cloud Bot mention delivery atomically inside the room message TX
+/// (`INSERT OR IGNORE` keyed by `UNIQUE (room, msg_id, bot_id)`). Survives `relay_room_messages`
+/// history trimming (`RFC-016` §5.1).
+pub fn insert_relay_cloud_delivery_tx(
+    tx: &mut dyn MetaTx,
+    row: &RelayCloudDeliveryRow,
+) -> Result<bool> {
+    assert_row_bound(
+        "relay_cloud_deliveries",
+        row.sender_json.len() + row.text.len() + 512,
+    )?;
+    Ok(tx.execute(
+        "INSERT OR IGNORE INTO relay_cloud_deliveries ( \
+            delivery_id, room, msg_id, bot_id, trust_class, trigger_kind, hops, \
+            sender_json, text, bot_epoch, status, attempts, next_retry_at, \
+            created_at, updated_at \
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+        sql_params!(
+            &row.delivery_id,
+            &row.room,
+            &row.msg_id,
+            &row.bot_id,
+            &row.trust_class,
+            &row.trigger_kind,
+            row.hops,
+            &row.sender_json,
+            &row.text,
+            row.bot_epoch,
+            &row.status,
+            row.attempts,
+            row.next_retry_at,
+            row.created_at,
+            row.updated_at,
+        ),
+    )? > 0)
+}
+
+/// Counts recent Cloud Bot wakes for `(bot_id, room)` strictly after `since_ms` (`now - 60_000`)
+/// to enforce the `5 wakes / 60 s` per-Bot-per-Room sliding-window rate limit (`RFC-016` §5.1).
+pub fn count_recent_bot_room_deliveries(
+    r: &dyn MetaRead,
+    bot_id: &str,
+    room: &str,
+    since_ms: i64,
+) -> Result<i64> {
+    r.query_count(
+        "SELECT COUNT(*) FROM relay_cloud_deliveries \
+         WHERE bot_id = ?1 AND room = ?2 AND created_at > ?3",
+        sql_params!(bot_id, room, since_ms),
+    )
+}
+
+pub fn get_relay_cloud_delivery(
+    r: &dyn MetaRead,
+    delivery_id: &str,
+) -> Result<Option<RelayCloudDeliveryRow>> {
+    r.query_opt_map(
+        &format!(
+            "SELECT {} FROM {} WHERE delivery_id = ?1 LIMIT 1",
+            RelayCloudDeliveryRow::COLS,
+            RelayCloudDeliveryRow::TABLE,
+        ),
+        sql_params!(delivery_id),
+        RelayCloudDeliveryRow::from_row,
+    )
+}
+
+pub fn list_due_relay_cloud_deliveries(
+    r: &dyn MetaRead,
+    now_ms: i64,
+    limit: usize,
+) -> Result<Vec<RelayCloudDeliveryRow>> {
+    r.query_map(
+        &format!(
+            "SELECT {} FROM {} \
+             WHERE status IN ('pending', 'dispatched') AND next_retry_at <= ?1 \
+             ORDER BY next_retry_at ASC, created_at ASC, delivery_id ASC LIMIT ?2",
+            RelayCloudDeliveryRow::COLS,
+            RelayCloudDeliveryRow::TABLE,
+        ),
+        sql_params!(now_ms, limit.clamp(1, 200) as i64),
+        RelayCloudDeliveryRow::from_row,
+    )
+}
+
+/// Returns the earliest `next_retry_at` among active (`'pending'` or `'dispatched'`)
+/// `#room` Cloud Bot deliveries using covering partial index `idx_relay_cloud_deliveries_due`
+/// with ZERO table scan and ZERO temp B-tree (`RFC-016` §5.1).
+pub fn next_relay_cloud_delivery_retry_at(r: &dyn MetaRead) -> Result<Option<i64>> {
+    r.query_opt(
+        "SELECT MIN(next_retry_at) FROM relay_cloud_deliveries \
+         WHERE status IN ('pending', 'dispatched') AND next_retry_at >= ?1",
+        sql_params!(i64::MIN),
+    )?
+    .map(|row| row.get_opt_i64(0))
+    .transpose()
+    .map(Option::flatten)
+}
+
+/// Returns the earliest future (`> after_ms`) `next_retry_at` among active (`'pending'` or
+/// `'dispatched'`) `#room` Cloud Bot deliveries using covering partial index
+/// `idx_relay_cloud_deliveries_due` (`RFC-016` §5.1).
+pub fn next_relay_cloud_delivery_retry_after(
+    r: &dyn MetaRead,
+    after_ms: i64,
+) -> Result<Option<i64>> {
+    r.query_opt(
+        "SELECT MIN(next_retry_at) FROM relay_cloud_deliveries \
+         WHERE status IN ('pending', 'dispatched') AND next_retry_at > ?1",
+        sql_params!(after_ms),
+    )?
+    .map(|row| row.get_opt_i64(0))
+    .transpose()
+    .map(Option::flatten)
+}
+
+pub fn list_relay_cloud_deliveries_for_room(
+    r: &dyn MetaRead,
+    room: &str,
+    limit: usize,
+) -> Result<Vec<RelayCloudDeliveryRow>> {
+    r.query_map(
+        &format!(
+            "SELECT {} FROM {} \
+             WHERE room = ?1 \
+             ORDER BY created_at ASC, delivery_id ASC LIMIT ?2",
+            RelayCloudDeliveryRow::COLS,
+            RelayCloudDeliveryRow::TABLE,
+        ),
+        sql_params!(room, limit.clamp(1, 200) as i64),
+        RelayCloudDeliveryRow::from_row,
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DispatchRelayCloudDeliveryOutcome {
+    Dispatched(Box<RelayCloudDeliveryRow>),
+    Cancelled { reason: &'static str },
+    AlreadyTerminal(String),
+    NotFound,
+}
+
+/// Serialized `pending -> dispatched` (or retry reconciliation) gate for `relay_cloud_deliveries`:
+/// enforces `bots.enabled && !bots.paused && bot.bot_epoch <= delivery.bot_epoch` before dispatch,
+/// cancelling cleanly if the Bot was disabled, paused, deleted, or epoch-fenced.
+pub fn transition_relay_cloud_delivery_to_dispatched_tx(
+    tx: &mut dyn MetaTx,
+    delivery_id: &str,
+    now_ms: i64,
+) -> Result<DispatchRelayCloudDeliveryOutcome> {
+    let Some(mut row) = get_relay_cloud_delivery(tx, delivery_id)? else {
+        return Ok(DispatchRelayCloudDeliveryOutcome::NotFound);
+    };
+    if !matches!(row.status.as_str(), "pending" | "dispatched") {
+        return Ok(DispatchRelayCloudDeliveryOutcome::AlreadyTerminal(row.status));
+    }
+    let cancel_reason: Option<&'static str> = match get_bot_by_id(tx, &row.bot_id)? {
+        None => Some("bot_not_found"),
+        Some(bot) if !bot.enabled => Some("bot_disabled"),
+        Some(bot) if bot.paused => Some("bot_paused"),
+        Some(bot) if row.bot_epoch < bot.bot_epoch => Some("bot_epoch_stale"),
+        Some(_) => None,
+    };
+    if let Some(reason) = cancel_reason {
+        tx.execute(
+            "UPDATE relay_cloud_deliveries SET status = 'cancelled', updated_at = ?2 \
+             WHERE delivery_id = ?1 AND status IN ('pending', 'dispatched')",
+            sql_params!(delivery_id, now_ms),
+        )?;
+        return Ok(DispatchRelayCloudDeliveryOutcome::Cancelled { reason });
+    }
+    if row.status == "pending" {
+        tx.execute(
+            "UPDATE relay_cloud_deliveries SET status = 'dispatched', updated_at = ?2 \
+             WHERE delivery_id = ?1 AND status = 'pending'",
+            sql_params!(delivery_id, now_ms),
+        )?;
+        row.status = "dispatched".to_owned();
+        row.updated_at = now_ms;
+    }
+    Ok(DispatchRelayCloudDeliveryOutcome::Dispatched(Box::new(row)))
+}
+
+/// Settles or schedules retry backoff for a `relay_cloud_deliveries` row.
+/// Passing `next_status == "dispatched"` increments `attempts` and sets `next_retry_at`,
+/// automatically transitioning to `"dead_letter"` once [`MAX_RELAY_CLOUD_DELIVERY_ATTEMPTS`] is reached.
+pub fn settle_relay_cloud_delivery_tx(
+    tx: &mut dyn MetaTx,
+    delivery_id: &str,
+    next_status: &str,
+    next_retry_at: Option<i64>,
+    now_ms: i64,
+) -> Result<bool> {
+    if !matches!(
+        next_status,
+        "dispatched" | "delivered" | "dead_letter" | "cancelled"
+    ) {
+        bail!("invalid relay_cloud_deliveries settlement status {next_status:?}");
+    }
+    if next_status == "dispatched" {
+        let Some(row) = get_relay_cloud_delivery(tx, delivery_id)? else {
+            return Ok(false);
+        };
+        if !matches!(row.status.as_str(), "pending" | "dispatched") {
+            return Ok(false);
+        }
+        let next_attempts = row.attempts.saturating_add(1);
+        if next_attempts >= MAX_RELAY_CLOUD_DELIVERY_ATTEMPTS {
+            return Ok(tx.execute(
+                "UPDATE relay_cloud_deliveries \
+                 SET status = 'dead_letter', attempts = ?2, updated_at = ?3 \
+                 WHERE delivery_id = ?1 AND status IN ('pending', 'dispatched')",
+                sql_params!(delivery_id, next_attempts, now_ms),
+            )? > 0);
+        }
+        let retry_at = next_retry_at.unwrap_or_else(|| now_ms.saturating_add(5_000));
+        return Ok(tx.execute(
+            "UPDATE relay_cloud_deliveries \
+             SET status = 'dispatched', attempts = ?2, next_retry_at = ?3, updated_at = ?4 \
+             WHERE delivery_id = ?1 AND status IN ('pending', 'dispatched')",
+            sql_params!(delivery_id, next_attempts, retry_at, now_ms),
+        )? > 0);
+    }
+    Ok(tx.execute(
+        "UPDATE relay_cloud_deliveries SET status = ?2, updated_at = ?3 \
+         WHERE delivery_id = ?1 AND status IN ('pending', 'dispatched')",
+        sql_params!(delivery_id, next_status, now_ms),
     )? > 0)
 }

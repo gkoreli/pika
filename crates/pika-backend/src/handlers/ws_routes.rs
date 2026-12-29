@@ -389,6 +389,7 @@ pub(super) fn dispatch_owner_hub_routes<M, O, Z, T>(
     req: &HttpRequest,
     qp: &QueryParams,
     subpath: &str,
+    effects: &mut DispatchEffects,
 ) -> Option<HttpResponse>
 where
     M: Meta,
@@ -478,13 +479,22 @@ where
         }
         ("POST", "/relay/messages") => {
             let body: PostRelayMessageInput = or_ret_some!(parse_json_body(req));
-            Some(resp_hub(http_relay_post_message(
+            let res = http_relay_post_message(
                 env.meta,
                 env.ws_transport,
                 env.clock,
                 env.id_gen,
                 body,
-            )))
+            );
+            if let Ok(ref val) = res
+                && val
+                    .get("wokenBots")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty())
+            {
+                effects.push_alarm(env.clock.now_ms());
+            }
+            Some(resp_hub(res))
         }
         ("GET", "/relay/rooms") => {
             let include_archived = or_ret_some!(

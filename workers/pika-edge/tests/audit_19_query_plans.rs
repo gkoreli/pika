@@ -1385,7 +1385,7 @@ fn audit_19_v011_control_plane_query_plans() {
         &[
             (
                 "UPDATE bot_webhook_outbox SET status = 'expired'",
-                "SEARCH bot_webhook_outbox USING INDEX idx_bot_webhook_outbox_pending (status=? AND expires_at<?)",
+                "SEARCH bot_webhook_outbox USING INDEX idx_bot_webhook_outbox_pending (expires_at<?)",
             ),
             (
                 "FROM cloud_conversations WHERE lifecycle_state = 'released' AND archive_expires_at_ms <= ?1",
@@ -1409,4 +1409,70 @@ fn audit_19_v011_control_plane_query_plans() {
         &[bot_maint],
         &["0.11.0 outbox & released archive maintenance"],
     );
+
+    // 4. `#room` delivery retry alarm & admission-bound hop reads (P1-6 / P1-8).
+    rec.read(|r| {
+        let _ = catalog::get_relay_cloud_delivery(r, "rcd_1")?;
+        let _ = catalog::get_cloud_agent_turn_binding_by_admission(r, "adm_room_rcd_1")?;
+        let _ = catalog::count_recent_bot_room_deliveries(r, "bot_1", "eng", 0)?;
+        let _ = catalog::next_relay_cloud_delivery_retry_at(r)?;
+        let _ = catalog::next_relay_cloud_delivery_retry_after(r, NOW_MS)?;
+        let _ = catalog::next_cloud_abort_retry_after(r, NOW_MS)?;
+        let _ = catalog::next_bot_automation_run_after(r, NOW_MS)?;
+        Ok(())
+    })
+    .unwrap();
+    let room_retry_reads = case(
+        "0.11.0 room admission-hop & retry alarm reads",
+        rec.take(),
+        &[
+            (
+                "FROM relay_cloud_deliveries WHERE delivery_id = ?1",
+                "SEARCH relay_cloud_deliveries USING PRIMARY KEY (delivery_id=?)",
+            ),
+            (
+                "FROM cloud_agent_turn_bindings WHERE issuing_admission_id = ?1",
+                "SEARCH cloud_agent_turn_bindings USING INDEX idx_cloud_agent_turn_bindings_admission (issuing_admission_id=?)",
+            ),
+            (
+                "SELECT COUNT(*) FROM relay_cloud_deliveries WHERE bot_id = ?1 AND room = ?2 AND created_at > ?3",
+                "SEARCH relay_cloud_deliveries USING COVERING INDEX idx_relay_cloud_deliveries_rate (bot_id=? AND room=? AND created_at>?)",
+            ),
+            (
+                "SELECT MIN(next_retry_at) FROM relay_cloud_deliveries WHERE status IN ('pending', 'dispatched') AND next_retry_at >= ?1",
+                "SEARCH relay_cloud_deliveries USING INDEX idx_relay_cloud_deliveries_due (next_retry_at>?)",
+            ),
+            (
+                "SELECT MIN(next_retry_at) FROM relay_cloud_deliveries WHERE status IN ('pending', 'dispatched') AND next_retry_at > ?1",
+                "SEARCH relay_cloud_deliveries USING INDEX idx_relay_cloud_deliveries_due (next_retry_at>?)",
+            ),
+            (
+                "SELECT MIN(next_retry_at) FROM cloud_abort_outbox WHERE status = 'pending' AND next_retry_at > ?1",
+                "SEARCH cloud_abort_outbox USING COVERING INDEX idx_cloud_abort_outbox_pending_retry (next_retry_at>?)",
+            ),
+            (
+                "SELECT MIN(next_run_at) FROM bot_automations WHERE enabled = 1 AND revoked = 0 AND next_run_at IS NOT NULL AND next_run_at > ?1",
+                "SEARCH bot_automations USING INDEX idx_bot_automations_next_run (next_run_at>?)",
+            ),
+        ],
+        &[&[allow(
+            "FROM cloud_agent_turn_bindings WHERE issuing_admission_id = ?1",
+            "USE TEMP B-TREE FOR ORDER BY",
+            "searches idx_cloud_agent_turn_bindings_admission for one admissionId (1-2 rows), then picks newest",
+        )]],
+    );
+    room_retry_reads.check(&h.meta);
+    for idx in [
+        "idx_cloud_agent_turn_bindings_admission",
+        "idx_relay_cloud_deliveries_rate",
+        "idx_relay_cloud_deliveries_due",
+        "idx_cloud_abort_outbox_pending_retry",
+        "idx_bot_automations_next_run",
+    ] {
+        assert_broken_without(
+            idx,
+            std::slice::from_ref(&room_retry_reads),
+            &["0.11.0 room admission-hop & retry alarm reads"],
+        );
+    }
 }

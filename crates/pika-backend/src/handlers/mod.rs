@@ -1044,7 +1044,7 @@ where
         return resp;
     }
 
-    if let Some(resp) = ws_routes::dispatch_owner_hub_routes(env, req, qp, subpath) {
+    if let Some(resp) = ws_routes::dispatch_owner_hub_routes(env, req, qp, subpath, effects) {
         return resp;
     }
 

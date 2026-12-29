@@ -1,4 +1,6 @@
-use pika_core::catalog::list_relay_remembered;
+use pika_core::catalog::{
+    CloudTrustClass, get_bot_by_id, get_cloud_conversation, list_relay_remembered,
+};
 use pika_core::traits::{Clock, IdGen, Meta, MetaReadExt, SqlRow};
 use pika_core::util::format_iso_ms;
 use serde::Deserialize;
@@ -6,7 +8,7 @@ use serde_json::{Value, json};
 
 use super::delivery::{
     DirectSendOutcome, RelayMessageSpec, RoomDeliveryTarget, RoomSendOutcome,
-    deliver_direct_message, deliver_room_message, extract_mentions,
+    deliver_direct_message, deliver_room_message, extract_mentions, is_direct_bot_dm_target_tx,
     resolve_direct_target_or_handle_tx,
 };
 use super::handles::load_session_handles_tx;
@@ -250,18 +252,23 @@ pub fn http_relay_post_message<M: Meta>(
             room: &rname,
             to_json: &to_json,
             sender_sid: None,
+            sender_bot_id: None,
+            sender_trust_class: CloudTrustClass::OwnerTrusted,
             record_reject_events: false,
             tokens: &tokens,
         };
-        let (notified, unmatched, ambiguous) =
+        let (notified, woken_bots, suppressed_bots, unmatched, ambiguous) =
             match deliver_room_message(meta, transport, id_gen, &target, &spec)
                 .map_err(HubHttpError::from_err)?
             {
                 RoomSendOutcome::Delivered {
                     notified,
+                    woken_bots,
+                    suppressed_bots,
+                    enqueued_bot_deliveries: _,
                     unmatched,
                     ambiguous,
-                } => (notified, unmatched, ambiguous),
+                } => (notified, woken_bots, suppressed_bots, unmatched, ambiguous),
                 RoomSendOutcome::RoomArchived => {
                     return Err(HubHttpError::new(403, "room_archived"));
                 }
@@ -280,6 +287,12 @@ pub fn http_relay_post_message<M: Meta>(
             "to": to_val,
             "notified": notified,
         });
+        if !woken_bots.is_empty() {
+            resp["wokenBots"] = json!(woken_bots);
+        }
+        if !suppressed_bots.is_empty() {
+            resp["suppressedBots"] = json!(suppressed_bots);
+        }
         if !unmatched.is_empty() {
             resp["unmatched"] = json!(unmatched);
         }
@@ -290,6 +303,14 @@ pub fn http_relay_post_message<M: Meta>(
     }
 
     let target = target_sid.expect("checked above");
+    // RFC-014 §3.1: Unconditionally refuse direct DMs targeting a Bot (`actor:bot:<id>`,
+    // `bot:<id>`, `bot_<id>`, or active Bot slug) — coordinate strictly via `#room`.
+    if meta
+        .read(|tx| is_direct_bot_dm_target_tx(tx, &target))
+        .map_err(HubHttpError::from_err)?
+    {
+        return Err(HubHttpError::new(403, "bot_dm_not_supported"));
+    }
     let Some((resolved_sid, to_val)) = meta
         .read(|tx| resolve_direct_target_or_handle_tx(tx, &target))
         .map_err(HubHttpError::from_err)?
@@ -330,4 +351,187 @@ pub fn http_relay_post_message<M: Meta>(
         "status": status,
         "to": to_val,
     }))
+}
+
+/// Server-authoritative input for a Cloud Bot / `ConversationDO` posting into a `#room`
+/// (`RFC-016` §5.1, `RFC-014` §2.1): server computes `hops = parent_hops + 1` and enforces
+/// sender `trustClass` inheritance without trusting any client-supplied hop count.
+#[derive(Debug, Clone)]
+pub struct CloudBotRoomPostInput {
+    pub conv_id: Option<String>,
+    pub bot_id: String,
+    pub room: String,
+    pub text: String,
+    pub parent_hops: i64,
+    pub sender_trust_class: CloudTrustClass,
+    pub urgent: bool,
+    pub reply_to: Option<String>,
+    pub mentions: Vec<String>,
+    pub id: Option<String>,
+}
+
+/// Posts a `#room` message on behalf of a server-authenticated Cloud Bot / `ConversationDO`,
+/// computing `hops = parent_hops.max(0) + 1`, propagating `sender_trust_class` to any downstream
+/// `@<slug>` Cloud Bot mentions, preventing self-mention loops, and atomically committing
+/// `relay_cloud_deliveries` in the same SQLite TX as `relay_room_messages`.
+pub fn post_cloud_bot_room_message<M: Meta>(
+    meta: &M,
+    transport: &dyn WsTransport,
+    clock: &dyn Clock,
+    id_gen: &dyn IdGen,
+    input: CloudBotRoomPostInput,
+) -> Result<Value, HubHttpError> {
+    if input.text.trim().is_empty() {
+        return Err(HubHttpError::new(400, "empty_message"));
+    }
+    if input.text.len() > 32 * 1024 {
+        return Err(HubHttpError::new(413, "too_large"));
+    }
+    if input.mentions.len() > 64 {
+        return Err(HubHttpError::new(400, "invalid"));
+    }
+    let rname = normalize_room_name(&input.room).to_owned();
+    if !valid_room_name(&rname) {
+        return Err(HubHttpError::new(400, "invalid_room_name"));
+    }
+
+    let (bot, effective_trust) = meta
+        .read(|tx| -> anyhow::Result<Result<_, HubHttpError>> {
+            let Some(bot) = get_bot_by_id(tx, &input.bot_id)? else {
+                return Ok(Err(HubHttpError::new(404, "bot_not_found")));
+            };
+            let mut trust = input.sender_trust_class;
+            if let Some(ref cid) = input.conv_id {
+                let Some(conv) = get_cloud_conversation(tx, cid)? else {
+                    return Ok(Err(HubHttpError::new(404, "conversation_not_found")));
+                };
+                if conv.bot_id.as_deref() != Some(bot.bot_id.as_str()) {
+                    return Ok(Err(HubHttpError::new(403, "forbidden")));
+                }
+                // Never escalate trustClass above the originating Conversation's immutable trustClass.
+                if conv.trust_class == CloudTrustClass::UntrustedExternal {
+                    trust = CloudTrustClass::UntrustedExternal;
+                }
+            }
+            Ok(Ok((bot, trust)))
+        })
+        .map_err(HubHttpError::from_err)??;
+
+    let now = clock.now_ms();
+    let (msg_id, client_supplied_id) = match input.id {
+        Some(raw) => {
+            if !valid_relay_message_id(&raw) {
+                return Err(HubHttpError::new(400, "invalid_id"));
+            }
+            (raw, true)
+        }
+        None => (id_gen.next_ulid(now), false),
+    };
+
+    let mut tokens: Vec<String> = Vec::new();
+    for raw_m in &input.mentions {
+        let trimmed = raw_m.trim();
+        let token = trimmed.strip_prefix('@').unwrap_or(trimmed);
+        if token.is_empty() || token.len() > 128 {
+            return Err(HubHttpError::new(400, "invalid"));
+        }
+        if !tokens.iter().any(|t| t.eq_ignore_ascii_case(token)) {
+            tokens.push(token.to_owned());
+        }
+    }
+    for token in extract_mentions(&input.text) {
+        if !tokens.iter().any(|t| t.eq_ignore_ascii_case(&token)) {
+            tokens.push(token);
+        }
+    }
+
+    let hops = input.parent_hops.max(0).saturating_add(1);
+    let mut from_val = json!({
+        "kind": "bot",
+        "botId": bot.bot_id,
+        "slug": bot.slug,
+        "name": bot.name,
+        "trustClass": effective_trust.as_str(),
+    });
+    if let Some(ref cid) = input.conv_id {
+        from_val["conversationId"] = json!(cid);
+    }
+    let from_json = from_val.to_string();
+    let to_val = room_target_val(&rname);
+    let to_json = to_val.to_string();
+
+    let spec = RelayMessageSpec {
+        msg_id: &msg_id,
+        client_supplied_id,
+        from_val: &from_val,
+        from_json: &from_json,
+        text: &input.text,
+        urgent: input.urgent,
+        reply_to: input.reply_to.as_deref(),
+        hops,
+        now,
+    };
+    let target = RoomDeliveryTarget {
+        room: &rname,
+        to_json: &to_json,
+        sender_sid: None,
+        sender_bot_id: Some(&bot.bot_id),
+        sender_trust_class: effective_trust,
+        record_reject_events: false,
+        tokens: &tokens,
+    };
+
+    let (notified, woken_bots, suppressed_bots, enqueued_bot_deliveries, unmatched, ambiguous) =
+        match deliver_room_message(meta, transport, id_gen, &target, &spec)
+            .map_err(HubHttpError::from_err)?
+        {
+            RoomSendOutcome::Delivered {
+                notified,
+                woken_bots,
+                suppressed_bots,
+                enqueued_bot_deliveries,
+                unmatched,
+                ambiguous,
+            } => (
+                notified,
+                woken_bots,
+                suppressed_bots,
+                enqueued_bot_deliveries,
+                unmatched,
+                ambiguous,
+            ),
+            RoomSendOutcome::RoomArchived => {
+                return Err(HubHttpError::new(403, "room_archived"));
+            }
+            RoomSendOutcome::IdConflict => {
+                return Err(HubHttpError::new(409, "id_conflict"));
+            }
+            RoomSendOutcome::UnknownRoom | RoomSendOutcome::NotMember => {
+                return Err(HubHttpError::new(404, "unknown_room"));
+            }
+        };
+
+    let mut resp = json!({
+        "id": msg_id,
+        "status": "delivered",
+        "room": rname,
+        "hops": hops,
+        "trustClass": effective_trust.as_str(),
+        "to": to_val,
+        "notified": notified,
+        "enqueuedBotDeliveries": enqueued_bot_deliveries,
+    });
+    if !woken_bots.is_empty() {
+        resp["wokenBots"] = json!(woken_bots);
+    }
+    if !suppressed_bots.is_empty() {
+        resp["suppressedBots"] = json!(suppressed_bots);
+    }
+    if !unmatched.is_empty() {
+        resp["unmatched"] = json!(unmatched);
+    }
+    if !ambiguous.is_empty() {
+        resp["ambiguous"] = json!(ambiguous);
+    }
+    Ok(resp)
 }

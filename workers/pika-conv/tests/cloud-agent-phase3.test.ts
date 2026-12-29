@@ -1768,4 +1768,539 @@ describe("RFC-015 Phase 3: Cloud↔Node Dispatch Envelopes, Handles, Structured 
 		expect(appr2Final.external_receipt).toBe(0);
 		expect(appr2Final.last_result_json ?? "").toContain("op_expired");
 	});
+
+	it("P1-6: propagates parent hops across room_mention, DO SQLite reload, wait_fired, agent_event, schedule reset, and approved cloud-agent execution", async () => {
+		const uid = "alice";
+		const convId = "cc_p3_hops_prop";
+		const stub = await initBotConv(uid, convId, {
+			ownerKind: "bot_persistent",
+			botId: "bot_p3_hops",
+			projectId: "proj_hops",
+			botEpoch: 2,
+			toolEffects: {
+				worktree_create: "allow",
+				agent_spawn: "allow",
+				agent_send: "allow",
+			},
+		});
+
+		// 1. Validation: reject negative, non-integer, and out-of-range hops cleanly with 400 invalid_hops
+		for (const badHops of [-1, 1.5, 65]) {
+			const badRes = await signedFetch(uid, convId, "POST", "/__internal/admit", {
+				body: {
+					producer: "relay_room",
+					occurrenceId: `room:eng:bad-hops-${String(badHops)}`,
+					kind: "room_mention",
+					triggerKind: "room_mention_owner",
+					trustClass: "owner_trusted",
+					projectId: "proj_hops",
+					targetRoom: "eng",
+					hops: badHops,
+					botEpoch: 2,
+					text: "invalid hop count",
+				} satisfies InternalAdmitRequestBody,
+			});
+			expect(badRes.status).toBe(400);
+			expect(await badRes.json()).toMatchObject({ error: "invalid_hops" });
+		}
+
+		await configureMockEdge({
+			cloudAgentResponses: [
+				{ status: 200, body: { ok: true, allocationId: "alloc_h1", worktreePath: "/wt/h1" } },
+				{ status: 200, body: { ok: true, agentId: "ag_h1", sessionId: "sess_h1", controllerGeneration: 1 } },
+				{ status: 200, body: { ok: true, agentId: "ag_h1", sessionId: "sess_h1", controllerGeneration: 1 } },
+				{ status: 200, body: { ok: true, agentId: "ag_h1", sessionId: "sess_h1", controllerGeneration: 1 } },
+				{ status: 200, body: { ok: true, agentId: "ag_h1", sessionId: "sess_h1", controllerGeneration: 1 } },
+				{ status: 200, body: { ok: true, agentId: "ag_h2", sessionId: "sess_h2", controllerGeneration: 1 } },
+			],
+		});
+
+		let phase = 0;
+		setTestProviderStreamFactory((model, ctx) => {
+			const s = createAssistantMessageEventStream();
+			queueMicrotask(() => {
+				const last = ctx.messages.at(-1);
+				if (last?.role === "toolResult") {
+					const msg = makeAssistant(model, [{ type: "text", text: `Done phase ${phase}` }]);
+					s.push({ type: "done", reason: "stop", message: msg });
+					s.end(msg);
+					return;
+				}
+				phase++;
+				if (phase === 1) {
+					// room_mention (hops: 2) -> worktree_create + agent_spawn + agent_send
+					const msg = makeAssistant(
+						model,
+						[
+							toolCall("h1", "worktree_create", { nodeId: "node_h", repoKey: "repo:github.com/acme/pika" }),
+							toolCall("h2", "agent_spawn", { nodeId: "node_h", prompt: "hop 2 spawn" }),
+							toolCall("h3", "agent_send", {
+								nodeId: "node_h",
+								agentId: "ag_h1",
+								controllerGeneration: 1,
+								prompt: "hop 2 send",
+							}),
+						],
+						"toolUse",
+					);
+					s.push({ type: "done", reason: "toolUse", message: msg });
+					s.end(msg);
+				} else if (phase === 2) {
+					// wait_fired (no hops field) after DO SQLite reload -> should preserve active_turn_hops = 2!
+					const msg = makeAssistant(
+						model,
+						[
+							toolCall("h4", "agent_send", {
+								nodeId: "node_h",
+								agentId: "ag_h1",
+								controllerGeneration: 1,
+								prompt: "after reload wait_fired",
+							}),
+						],
+						"toolUse",
+					);
+					s.push({ type: "done", reason: "toolUse", message: msg });
+					s.end(msg);
+				} else if (phase === 3) {
+					// agent_event (hops: 3) -> should propagate hops: 3!
+					const msg = makeAssistant(
+						model,
+						[
+							toolCall("h5", "agent_send", {
+								nodeId: "node_h",
+								agentId: "ag_h1",
+								controllerGeneration: 1,
+								prompt: "hop 3 wake send",
+							}),
+						],
+						"toolUse",
+					);
+					s.push({ type: "done", reason: "toolUse", message: msg });
+					s.end(msg);
+				} else {
+					// owner_schedule (omits hops) -> should reset hops back to 0!
+					const msg = makeAssistant(
+						model,
+						[toolCall("h6", "agent_spawn", { nodeId: "node_h", prompt: "fresh schedule spawn" })],
+						"toolUse",
+					);
+					s.push({ type: "done", reason: "toolUse", message: msg });
+					s.end(msg);
+				}
+			});
+			return s;
+		});
+
+		// 2. Admit room_mention with hops: 2 -> verify all 3 cloud-agent ops carry hops: 2
+		const roomAdmit = await signedFetch(uid, convId, "POST", "/__internal/admit", {
+			body: {
+				producer: "relay_room",
+				occurrenceId: "room:eng:msg-hop-2",
+				kind: "room_mention",
+				triggerKind: "room_mention_owner",
+				trustClass: "owner_trusted",
+				projectId: "proj_hops",
+				targetRoom: "eng",
+				hops: 2,
+				botEpoch: 2,
+				text: "@bot please check tests",
+			} satisfies InternalAdmitRequestBody,
+		});
+		expect(roomAdmit.status).toBe(200);
+		await waitForStatus(uid, convId, "idle");
+
+		const persistedHops1 = await runInDurableObject(stub, (_i, state) => {
+			const row = state.storage.sql
+				.exec(`SELECT active_turn_hops FROM host_meta WHERE singleton = 1`)
+				.one() as { active_turn_hops: number };
+			return row.active_turn_hops;
+		});
+		expect(persistedHops1).toBe(2);
+
+		// 3. Simulate cold DO SQLite reload, then admit wait_fired without hops -> preserves active_turn_hops = 2!
+		await runInDurableObject(stub, (instance: ConversationDO) => {
+			instance._configureForTest({ resetOpenHandlesForTest: true });
+		});
+		const waitAdmit = await signedFetch(uid, convId, "POST", "/__internal/admit", {
+			body: {
+				producer: "pika_control",
+				occurrenceId: "wait:hops-preserve-1",
+				kind: "wait_fired",
+				triggerKind: "room_mention_owner",
+				trustClass: "owner_trusted",
+				projectId: "proj_hops",
+				targetRoom: "eng",
+				botEpoch: 2,
+				text: "Node came online after wait",
+			} satisfies InternalAdmitRequestBody,
+		});
+		expect(waitAdmit.status).toBe(200);
+		await waitForStatus(uid, convId, "idle");
+
+		// 4. Admit agent_event with hops: 3 -> propagates hops: 3 and persists active_turn_hops = 3!
+		const eventAdmit = await signedFetch(uid, convId, "POST", "/__internal/admit", {
+			body: {
+				producer: "cloud_agent",
+				occurrenceId: "agent_ev:node_h:sess_h1:1:1",
+				kind: "agent_event",
+				triggerKind: "room_mention_owner",
+				trustClass: "owner_trusted",
+				projectId: "proj_hops",
+				targetRoom: "eng",
+				hops: 3,
+				botEpoch: 2,
+				text: "Local agent finished hop-3 task",
+			} satisfies InternalAdmitRequestBody,
+		});
+		expect(eventAdmit.status).toBe(200);
+		await waitForStatus(uid, convId, "idle");
+
+		const persistedHops3 = await runInDurableObject(stub, (_i, state) => {
+			const row = state.storage.sql
+				.exec(`SELECT active_turn_hops FROM host_meta WHERE singleton = 1`)
+				.one() as { active_turn_hops: number };
+			return row.active_turn_hops;
+		});
+		expect(persistedHops3).toBe(3);
+
+		// 5. Admit schedule without hops -> resets active_turn_hops back to 0 (no stale leakage)!
+		const schedAdmit = await signedFetch(uid, convId, "POST", "/__internal/admit", {
+			body: {
+				producer: "schedule",
+				occurrenceId: "sched:hops-reset-1",
+				kind: "schedule",
+				triggerKind: "owner_schedule",
+				trustClass: "owner_trusted",
+				projectId: "proj_hops",
+				botEpoch: 2,
+				text: "Scheduled maintenance run",
+			} satisfies InternalAdmitRequestBody,
+		});
+		expect(schedAdmit.status).toBe(200);
+		await waitForStatus(uid, convId, "idle");
+
+		const persistedHopsReset = await runInDurableObject(stub, (_i, state) => {
+			const row = state.storage.sql
+				.exec(`SELECT active_turn_hops FROM host_meta WHERE singleton = 1`)
+				.one() as { active_turn_hops: number };
+			return row.active_turn_hops;
+		});
+		expect(persistedHopsReset).toBe(0);
+
+		const edgeBodies = (await getMockEdgeRequests())
+			.filter((r) => r.url.endsWith("/__internal/cloud-agent"))
+			.map((r) => JSON.parse(r.body) as Record<string, unknown>);
+		expect(edgeBodies).toHaveLength(6);
+		expect(edgeBodies.map((b) => ({ op: b.op, hops: b.hops }))).toEqual([
+			{ op: "worktree.create", hops: 2 },
+			{ op: "agent.spawn", hops: 2 },
+			{ op: "agent.send", hops: 2 },
+			{ op: "agent.send", hops: 2 },
+			{ op: "agent.send", hops: 3 },
+			{ op: "agent.spawn", hops: 0 },
+		]);
+	});
+
+	it("P1-6 (approvals): freezes hops on open approval and forwards exact hops through executeApprovedCloudAgentTool & approval_result even after intervening hop-0 turns and cold reload", async () => {
+		const uid = "alice";
+		const convId = "cc_p3_hops_appr";
+		const stub = await initBotConv(uid, convId, {
+			ownerKind: "bot_persistent",
+			botId: "bot_p3_hops_ap",
+			projectId: "proj_hops_ap",
+			botEpoch: 2,
+			toolEffects: {
+				agent_spawn: "ask",
+				agent_send: "allow",
+			},
+		});
+
+		await configureMockEdge({
+			cloudAgentResponses: [
+				{ status: 200, body: { ok: true, agentId: "ag_ap_1", sessionId: "sess_ap_1", controllerGeneration: 1 } },
+				{ status: 200, body: { ok: true, agentId: "ag_ap_1", sessionId: "sess_ap_1", controllerGeneration: 1 } },
+			],
+		});
+
+		let turnStep = 0;
+		let openedApprovalId = "";
+		setTestProviderStreamFactory((model, ctx) => {
+			const s = createAssistantMessageEventStream();
+			queueMicrotask(() => {
+				const last = ctx.messages.at(-1);
+				if (last?.role === "toolResult" && last.content[0]?.type === "text") {
+					try {
+						const parsed = JSON.parse(last.content[0].text) as { status?: string; approvalId?: string };
+						if (parsed.status === "waiting_for_owner" && parsed.approvalId) {
+							openedApprovalId = parsed.approvalId;
+						}
+					} catch {
+						// ignore
+					}
+					const msg = makeAssistant(model, [{ type: "text", text: "Completed step." }]);
+					s.push({ type: "done", reason: "stop", message: msg });
+					s.end(msg);
+					return;
+				}
+				turnStep++;
+				if (turnStep === 1) {
+					// room_mention (hops: 2) requests agent_spawn (policy: ask)
+					const msg = makeAssistant(
+						model,
+						[toolCall("ap_h1", "agent_spawn", { nodeId: "node_ap", prompt: "approved hop-2 spawn" })],
+						"toolUse",
+					);
+					s.push({ type: "done", reason: "toolUse", message: msg });
+					s.end(msg);
+				} else if (turnStep === 2) {
+					// Intervening schedule turn (hops: 0) completes without tools
+					const msg = makeAssistant(model, [{ type: "text", text: "Schedule check ok." }]);
+					s.push({ type: "done", reason: "stop", message: msg });
+					s.end(msg);
+				} else {
+					// approval_result follow-up turn calls agent_send -> must still carry hops: 2!
+					const msg = makeAssistant(
+						model,
+						[
+							toolCall("ap_h2", "agent_send", {
+								nodeId: "node_ap",
+								agentId: "ag_ap_1",
+								controllerGeneration: 1,
+								prompt: "follow-up after approval_result",
+							}),
+						],
+						"toolUse",
+					);
+					s.push({ type: "done", reason: "toolUse", message: msg });
+					s.end(msg);
+				}
+			});
+			return s;
+		});
+
+		// 1. Admit room_mention with hops: 2 -> opens approval freezing hops: 2
+		expect(
+			(
+				await signedFetch(uid, convId, "POST", "/__internal/admit", {
+					body: {
+						producer: "relay_room",
+						occurrenceId: "room:ops:msg-ap-hop-2",
+						kind: "room_mention",
+						triggerKind: "room_mention_owner",
+						trustClass: "owner_trusted",
+						projectId: "proj_hops_ap",
+						targetRoom: "ops",
+						hops: 2,
+						botEpoch: 2,
+						text: "@bot deploy via local agent",
+					} satisfies InternalAdmitRequestBody,
+				})
+			).status,
+		).toBe(200);
+		await waitForStatus(uid, convId, "idle");
+		expect(openedApprovalId).toMatch(/^apr_/);
+
+		const frozenRow = await runInDurableObject(stub, (_i, state) =>
+			state.storage.sql
+				.exec(`SELECT frozen_policy_target_json FROM host_approvals WHERE approval_id = ?`, openedApprovalId)
+				.one() as { frozen_policy_target_json: string },
+		);
+		const frozenTarget = JSON.parse(frozenRow.frozen_policy_target_json) as Record<string, unknown>;
+		expect(frozenTarget.hops).toBe(2);
+
+		// 2. Intervening schedule turn resets host_meta.active_turn_hops to 0, followed by cold DO reload
+		expect(
+			(
+				await signedFetch(uid, convId, "POST", "/__internal/admit", {
+					body: {
+						producer: "schedule",
+						occurrenceId: "sched:intervening-hop-0",
+						kind: "schedule",
+						triggerKind: "owner_schedule",
+						trustClass: "owner_trusted",
+						projectId: "proj_hops_ap",
+						botEpoch: 2,
+						text: "Intervening hop-0 check",
+					} satisfies InternalAdmitRequestBody,
+				})
+			).status,
+		).toBe(200);
+		await waitForStatus(uid, convId, "idle");
+
+		await runInDurableObject(stub, (instance: ConversationDO) => {
+			instance._configureForTest({ resetOpenHandlesForTest: true });
+		});
+
+		// 3. Owner approves -> executeApprovedCloudAgentTool forwards hops: 2 AND approval_result turn carries hops: 2!
+		const apprResp = await signedFetch(uid, convId, "POST", "/commands", {
+			body: {
+				type: "approval_approve",
+				approvalId: openedApprovalId,
+				snapshot: {
+					approvalId: openedApprovalId,
+					frozenPolicyTarget: frozenTarget,
+					snapPaused: false,
+					snapEpoch: 2,
+					snapPolicyEffect: "ask",
+				},
+			},
+		});
+		expect(apprResp.status).toBe(200);
+		expect(await apprResp.json()).toMatchObject({ ok: true, state: "completed", externalReceipt: true });
+		await waitForStatus(uid, convId, "idle");
+
+		const edgeBodies = (await getMockEdgeRequests())
+			.filter((r) => r.url.endsWith("/__internal/cloud-agent"))
+			.map((r) => JSON.parse(r.body) as Record<string, unknown>);
+		expect(edgeBodies).toHaveLength(2);
+		expect(edgeBodies[0]).toMatchObject({
+			op: "agent.spawn",
+			approvalId: openedApprovalId,
+			hops: 2,
+			triggerKind: "room_mention_owner",
+			targetRoom: "ops",
+		});
+		expect(edgeBodies[1]).toMatchObject({
+			op: "agent.send",
+			hops: 2,
+			triggerKind: "room_mention_owner",
+			targetRoom: "ops",
+		});
+	});
+
+	it("binds admissionId and hops strictly to the running turn while a hop-3 follow-up is queued", async () => {
+		const uid = "alice";
+		const convId = "cc_p16_overlap_1";
+		await initBotConv(uid, convId, {
+			ownerKind: "bot_persistent",
+			botId: "bot_overlap",
+			projectId: "proj_ov",
+			botEpoch: 1,
+			toolEffects: { agent_spawn: "allow" },
+		});
+		await configureMockEdge({
+			cloudAgentResponses: [
+				{
+					status: 200,
+					body: { ok: true, agentId: "ag_t1", sessionId: "sess_t1", controllerGeneration: 1 },
+				},
+				{
+					status: 200,
+					body: { ok: true, agentId: "ag_t2", sessionId: "sess_t2", controllerGeneration: 1 },
+				},
+			],
+		});
+
+		let releaseTurn1!: () => void;
+		const turn1Gate = new Promise<void>((resolve) => {
+			releaseTurn1 = resolve;
+		});
+		let turn1Started!: () => void;
+		const turn1Running = new Promise<void>((resolve) => {
+			turn1Started = resolve;
+		});
+
+		let step = 0;
+		setTestProviderStreamFactory((model) => {
+			const s = createAssistantMessageEventStream();
+			const myStep = ++step;
+			if (myStep === 1) {
+				turn1Started();
+				void turn1Gate.then(() => {
+					const msg = makeAssistant(
+						model,
+						[toolCall("ov_t1", "agent_spawn", { nodeId: "node_ov", prompt: "turn 1" })],
+						"toolUse",
+					);
+					s.push({ type: "done", reason: "toolUse", message: msg });
+					s.end(msg);
+				});
+			} else if (myStep === 2) {
+				queueMicrotask(() => {
+					const msg = makeAssistant(model, [{ type: "text", text: "Turn 1 done." }]);
+					s.push({ type: "done", reason: "stop", message: msg });
+					s.end(msg);
+				});
+			} else if (myStep === 3) {
+				queueMicrotask(() => {
+					const msg = makeAssistant(
+						model,
+						[toolCall("ov_t2", "agent_spawn", { nodeId: "node_ov", prompt: "turn 2" })],
+						"toolUse",
+					);
+					s.push({ type: "done", reason: "toolUse", message: msg });
+					s.end(msg);
+				});
+			} else {
+				queueMicrotask(() => {
+					const msg = makeAssistant(model, [{ type: "text", text: "Turn 2 done." }]);
+					s.push({ type: "done", reason: "stop", message: msg });
+					s.end(msg);
+				});
+			}
+			return s;
+		});
+
+		// 1. Start Turn 1 with `adm_room_rcd_hop1`, `hops: 1`.
+		const admit1 = await signedFetch(uid, convId, "POST", "/__internal/admit", {
+			body: {
+				producer: "relay_room",
+				occurrenceId: "ov-room-1",
+				admissionId: "adm_room_rcd_hop1",
+				kind: "room_mention",
+				triggerKind: "room_mention_owner",
+				trustClass: "owner_trusted",
+				projectId: "proj_ov",
+				targetRoom: "overlap-room",
+				hops: 1,
+				botEpoch: 1,
+				whenBusy: "followUp",
+				text: "@bot-a handle hop 1",
+			} satisfies InternalAdmitRequestBody,
+		});
+		expect(admit1.status).toBe(200);
+		expect(await admit1.json()).toMatchObject({ ok: true, admitted: true, queued: false });
+		await turn1Running;
+
+		// 2. While Turn 1 is STILL running, enqueue Turn 2 with `adm_room_rcd_hop3`, `hops: 3`.
+		const admit2 = await signedFetch(uid, convId, "POST", "/__internal/admit", {
+			body: {
+				producer: "relay_room",
+				occurrenceId: "ov-room-2",
+				admissionId: "adm_room_rcd_hop3",
+				kind: "room_mention",
+				triggerKind: "room_mention_owner",
+				trustClass: "owner_trusted",
+				projectId: "proj_ov",
+				targetRoom: "overlap-room",
+				hops: 3,
+				botEpoch: 1,
+				whenBusy: "followUp",
+				text: "@bot-a handle hop 3 follow-up",
+			} satisfies InternalAdmitRequestBody,
+		});
+		expect(admit2.status).toBe(200);
+		expect(await admit2.json()).toMatchObject({ ok: true, admitted: true, queued: true });
+
+		// 3. Release Turn 1 and wait for both turns to finish.
+		releaseTurn1();
+		await waitForStatus(uid, convId, "idle");
+
+		const edgeBodies = (await getMockEdgeRequests())
+			.filter((r) => r.url.endsWith("/__internal/cloud-agent"))
+			.map((r) => JSON.parse(r.body) as Record<string, unknown>);
+		expect(edgeBodies).toHaveLength(2);
+		expect(edgeBodies[0]).toMatchObject({
+			op: "agent.spawn",
+			admissionId: "adm_room_rcd_hop1",
+			hops: 1,
+			targetRoom: "overlap-room",
+		});
+		expect(edgeBodies[1]).toMatchObject({
+			op: "agent.spawn",
+			admissionId: "adm_room_rcd_hop3",
+			hops: 3,
+			targetRoom: "overlap-room",
+		});
+	});
 });

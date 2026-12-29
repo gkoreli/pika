@@ -1,4 +1,4 @@
-//! Schema initialization, guarded forward-only `0.11.0` migrations (`Migration 1..3`),
+//! Schema initialization, guarded forward-only `0.11.0` migrations (`Migration 1..4`),
 //! settings KV store, and logical `projects` + `project_repos` (`M:N`) helpers.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -32,6 +32,10 @@ pub const SETTING_MIGRATION_BOTS_V2_CUTOVER: &str = "migration:bots_v2_cutover";
 pub const SETTING_MIGRATION_PROJECTS_MN_BACKFILL: &str = "migration:projects_mn_backfill";
 /// Migration 3 (`RFC-016` §4.2 & §7.1): `cloud_conversations` `'released'` state & Bot columns.
 pub const SETTING_MIGRATION_CLOUD_CONV_RELEASED_STATE: &str = "migration:cloud_conv_released_state";
+/// Migration 4 (`RFC-016` §5.1 & §7.1): drop `UNIQUE(project_key)` on `relay_rooms` so N rooms
+/// may bind to one logical `Project`.
+pub const SETTING_MIGRATION_ROOMS_DROP_PROJECT_KEY_UNIQUE: &str =
+    "migration:rooms_drop_project_key_unique";
 /// Set once `waits` frozen context columns (`trigger_kind`, `target_doc_id`, `target_room`,
 /// `bot_epoch`) are present.
 const SETTING_WAITS_CONTEXT_COLS_ADDED: &str = "migration:waits_context_cols";
@@ -154,6 +158,23 @@ pub fn init_schema(tx: &mut dyn MetaTx) -> Result<()> {
         set_u64_setting(tx, SETTING_MIGRATION_CLOUD_CONV_RELEASED_STATE, 1)?;
     }
     tx.execute_batch(CLOUD_CONVERSATIONS_V2_SCHEMA_SQL)?;
+
+    // Migration 4 (`migration:rooms_drop_project_key_unique`): drop legacy UNIQUE index on
+    // `relay_rooms(project_key)` and recreate it as a non-unique index so N logical `#room`s
+    // may bind to the same logical `Project` (`RFC-016` §5.1 & §7.1). Also refreshes
+    // `idx_bot_webhook_outbox_pending` so due-outbox queries require zero TEMP B-TREE sorting.
+    if get_u64_setting(tx, SETTING_MIGRATION_ROOMS_DROP_PROJECT_KEY_UNIQUE)?.is_none() {
+        tx.execute_batch(
+            "DROP INDEX IF EXISTS idx_relay_rooms_project;\n\
+             CREATE INDEX IF NOT EXISTS idx_relay_rooms_project \
+             ON relay_rooms (project_key) WHERE project_key IS NOT NULL;\n\
+             DROP INDEX IF EXISTS idx_bot_webhook_outbox_pending;\n\
+             CREATE INDEX IF NOT EXISTS idx_bot_webhook_outbox_pending \
+             ON bot_webhook_outbox(expires_at ASC, receipt_id ASC) \
+             WHERE status IN ('pending', 'dispatched');",
+        )?;
+        set_u64_setting(tx, SETTING_MIGRATION_ROOMS_DROP_PROJECT_KEY_UNIQUE, 1)?;
+    }
 
     Ok(())
 }

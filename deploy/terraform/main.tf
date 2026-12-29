@@ -1,10 +1,11 @@
 locals {
-  r2_bucket_location     = var.r2_bucket_location == null ? null : (trimspace(var.r2_bucket_location) == "" ? null : lower(trimspace(var.r2_bucket_location)))
-  custom_domain          = var.custom_domain == null ? "" : trimspace(var.custom_domain)
-  has_custom_domain      = local.custom_domain != ""
-  zone_id                = var.zone_id == null ? "" : trimspace(var.zone_id)
-  effective_workers_dev  = var.workers_dev != null ? var.workers_dev : !local.has_custom_domain
-  cloudflare_turn_key_id = var.cloudflare_turn_key_id == null ? "" : trimspace(var.cloudflare_turn_key_id)
+  r2_bucket_location          = var.r2_bucket_location == null ? null : (trimspace(var.r2_bucket_location) == "" ? null : lower(trimspace(var.r2_bucket_location)))
+  custom_domain               = var.custom_domain == null ? "" : trimspace(var.custom_domain)
+  has_custom_domain           = local.custom_domain != ""
+  zone_id                     = var.zone_id == null ? "" : trimspace(var.zone_id)
+  effective_workers_dev       = var.workers_dev != null ? var.workers_dev : !local.has_custom_domain
+  cloudflare_turn_key_id      = var.cloudflare_turn_key_id == null ? "" : trimspace(var.cloudflare_turn_key_id)
+  effective_cloud_conv_active = var.enable_cloud_conv && !var.pika_cloud_conv_drain_mode && !var.pika_cloud_conv_pause_exec
 }
 
 resource "cloudflare_r2_bucket" "objects" {
@@ -21,13 +22,8 @@ resource "cloudflare_r2_bucket" "objects" {
     }
 
     precondition {
-      condition     = !var.pika_cloud_conv_accept_new || (var.pika_cloud_conv_enabled && !var.pika_cloud_conv_drain_mode && !var.pika_cloud_conv_pause_exec)
-      error_message = "pika_cloud_conv_accept_new = true requires pika_cloud_conv_enabled = true, pika_cloud_conv_drain_mode = false, and pika_cloud_conv_pause_exec = false."
-    }
-
-    precondition {
-      condition     = !(var.pika_cloud_conv_pause_exec || var.pika_cloud_conv_insecure) || (var.pika_cloud_conv_enabled || var.pika_cloud_conv_drain_mode)
-      error_message = "pika_cloud_conv_pause_exec and pika_cloud_conv_insecure require pika_cloud_conv_enabled = true or pika_cloud_conv_drain_mode = true."
+      condition     = !var.pika_cloud_conv_accept_new || (var.enable_cloud_conv && !var.pika_cloud_conv_drain_mode && !var.pika_cloud_conv_pause_exec)
+      error_message = "pika_cloud_conv_accept_new = true requires enable_cloud_conv = true, pika_cloud_conv_drain_mode = false, and pika_cloud_conv_pause_exec = false."
     }
   }
 }

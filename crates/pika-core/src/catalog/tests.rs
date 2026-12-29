@@ -52,6 +52,7 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "relay_rooms",
         "relay_room_members",
         "relay_room_messages",
+        "relay_cloud_deliveries",
         "relay_events",
         "relay_mailbox",
         "relay_boards",
@@ -119,8 +120,8 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "object_intents",
         "retired_objects",
     ];
-    assert_eq!(expected.len(), 84);
-    assert_eq!(NON_DERIVED_TABLES.len(), 57);
+    assert_eq!(expected.len(), 85);
+    assert_eq!(NON_DERIVED_TABLES.len(), 58);
     for name in expected {
         assert!(tables.contains(name), "missing table {name}");
     }
@@ -146,7 +147,7 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
     ] {
         assert!(!tables.contains(removed), "legacy table {removed} must be removed");
     }
-    assert_eq!(tables.len(), 84);
+    assert_eq!(tables.len(), 85);
     // Non-derived and reindex-clear manifests must be strictly disjoint.
     let non_derived_set: BTreeSet<&str> = NON_DERIVED_TABLES.iter().copied().collect();
     for derived in REINDEX_CLEAR_TABLES {
@@ -165,6 +166,7 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "rate_limits",
         "relay_presence",
         "relay_handles",
+        "relay_cloud_deliveries",
         "bots",
         "bot_slugs",
         "bot_projects",
@@ -225,6 +227,8 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "idx_relay_rooms_workspace",
         "idx_relay_rooms_project",
         "idx_relay_rooms_kind_archived",
+        "idx_relay_cloud_deliveries_due",
+        "idx_relay_cloud_deliveries_rate",
         "search_hot_doc",
         "retired_objects_due",
         "node_channels_token",
@@ -1674,6 +1678,240 @@ fn cloud_agent_event_fallback_promotes_pending_binding_and_blocks_cross_node_spo
         assert_eq!(by_adm.row.conversation_id.as_deref(), Some("cc_fb_2"));
         assert!(get_pending_cloud_agent_turn_binding(tx, "node_good", "pending:op_spawn_2")?.is_none());
         assert!(get_cloud_agent_turn_binding(tx, "node_good", "sess_promoted_adm", 1)?.is_some());
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn migration_4_drops_relay_rooms_project_key_unique_and_allows_n_rooms_per_project() {
+    let meta = RusqliteMeta::in_memory().unwrap();
+
+    // Simulate a pre-Migration 4 database with a UNIQUE index on `relay_rooms(project_key)`.
+    meta.tx(|tx| {
+        tx.execute_batch(
+            "CREATE TABLE relay_rooms (
+                name TEXT PRIMARY KEY,
+                topic TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                representative TEXT,
+                next_seq INTEGER NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'custom' CHECK (kind IN ('workspace', 'project', 'custom')),
+                workspace_id TEXT,
+                project_key TEXT,
+                archived_at INTEGER
+            ) WITHOUT ROWID;
+            CREATE UNIQUE INDEX idx_relay_rooms_project
+                ON relay_rooms (project_key) WHERE project_key IS NOT NULL;
+            INSERT INTO relay_rooms (name, created_at, updated_at, next_seq, kind, project_key)
+                VALUES ('room-one', 100, 100, 1, 'custom', 'proj_shared');",
+        )?;
+        // Before Migration 4, inserting a second room for the same `project_key` fails UNIQUE.
+        assert!(
+            tx.execute(
+                "INSERT INTO relay_rooms (name, created_at, updated_at, next_seq, kind, project_key)
+                 VALUES ('room-two', 100, 100, 1, 'custom', 'proj_shared')",
+                &[],
+            )
+            .is_err()
+        );
+        Ok(())
+    })
+    .unwrap();
+
+    // Run `init_schema` (executes Migration 4 idempotently).
+    meta.tx(|tx| init_schema(tx)).unwrap();
+    meta.tx(|tx| init_schema(tx)).unwrap();
+
+    meta.tx(|tx| {
+        assert_eq!(
+            get_u64_setting(tx, SETTING_MIGRATION_ROOMS_DROP_PROJECT_KEY_UNIQUE)?,
+            Some(1)
+        );
+        let idx_sql = tx
+            .query_scalar::<String>(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_relay_rooms_project' LIMIT 1",
+                &[],
+            )?
+            .expect("idx_relay_rooms_project must exist");
+        assert!(
+            !idx_sql.to_ascii_uppercase().contains("UNIQUE"),
+            "idx_relay_rooms_project must be non-unique after Migration 4: {idx_sql}"
+        );
+        // Multiple rooms sharing the exact same logical project_key now succeed!
+        tx.execute(
+            "INSERT INTO relay_rooms (name, created_at, updated_at, next_seq, kind, project_key)
+             VALUES ('room-two', 200, 200, 1, 'custom', 'proj_shared'),
+                    ('room-three', 300, 300, 1, 'custom', 'proj_shared')",
+            &[],
+        )?;
+        let count = tx.query_count(
+            "SELECT COUNT(*) FROM relay_rooms WHERE project_key = 'proj_shared'",
+            &[],
+        )?;
+        assert_eq!(count, 3);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn bot_slugs_active_lookup_reserved_rejection_and_tombstone_coexistence() {
+    let meta = RusqliteMeta::in_memory().unwrap();
+    meta.tx(|tx| init_schema(tx)).unwrap();
+    meta.tx(|tx| {
+        for reserved in ["all", "ALL", "everyone", "Everyone"] {
+            assert!(is_reserved_bot_slug(reserved));
+            let bad = BotV2Row {
+                bot_id: "bot_bad".into(),
+                slug: reserved.into(),
+                name: "Bad".into(),
+                description: String::new(),
+                avatar: String::new(),
+                soul_md: String::new(),
+                preset: "proposer".into(),
+                enabled: true,
+                paused: false,
+                bot_epoch: 1,
+                default_model: None,
+                default_thinking: None,
+                budget_cap_usd_micros: None,
+                budget_cap_tokens: None,
+                budget_period: "monthly".into(),
+                block_unpriced_models: false,
+                created_at: 100,
+                updated_at: 100,
+            };
+            assert!(insert_bot(tx, &bad).is_err(), "reserved slug {reserved} must fail");
+            assert!(upsert_bot_slug_active(tx, reserved, "bot_bad", 100).is_err());
+            assert_eq!(resolve_active_bot_by_slug(tx, reserved)?, None);
+        }
+
+        let bot = BotV2Row {
+            bot_id: "bot_s1".into(),
+            slug: "gardener".into(),
+            name: "Gardener".into(),
+            description: String::new(),
+            avatar: String::new(),
+            soul_md: String::new(),
+            preset: "proposer".into(),
+            enabled: true,
+            paused: false,
+            bot_epoch: 1,
+            default_model: None,
+            default_thinking: None,
+            budget_cap_usd_micros: None,
+            budget_cap_tokens: None,
+            budget_period: "monthly".into(),
+            block_unpriced_models: false,
+            created_at: 100,
+            updated_at: 100,
+        };
+        insert_bot(tx, &bot)?;
+        assert_eq!(
+            resolve_active_bot_by_slug(tx, "Gardener")?.map(|b| b.bot_id),
+            Some("bot_s1".into())
+        );
+
+        let _ = rename_bot_slug_tx(tx, "bot_s1", "caretaker", 200)?;
+        let slugs = list_bot_slugs(tx, "bot_s1")?;
+        assert_eq!(slugs.len(), 2);
+        assert!(slugs.iter().any(|s| s.slug == "gardener" && s.status == "tombstone"));
+        assert!(slugs.iter().any(|s| s.slug == "caretaker" && s.status == "active"));
+
+        assert_eq!(resolve_active_bot_by_slug(tx, "gardener")?, None);
+        assert_eq!(
+            resolve_active_bot_by_slug(tx, "caretaker")?.map(|b| b.bot_id),
+            Some("bot_s1".into())
+        );
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn webhook_outbox_and_relay_cloud_deliveries_dispatch_lifecycle() {
+    let meta = RusqliteMeta::in_memory().unwrap();
+    meta.tx(|tx| init_schema(tx)).unwrap();
+    meta.tx(|tx| {
+        let bot = BotV2Row {
+            bot_id: "bot_d1".into(),
+            slug: "helper".into(),
+            name: "Helper".into(),
+            description: String::new(),
+            avatar: String::new(),
+            soul_md: String::new(),
+            preset: "proposer".into(),
+            enabled: true,
+            paused: false,
+            bot_epoch: 1,
+            default_model: None,
+            default_thinking: None,
+            budget_cap_usd_micros: None,
+            budget_cap_tokens: None,
+            budget_period: "monthly".into(),
+            block_unpriced_models: false,
+            created_at: 1_000,
+            updated_at: 1_000,
+        };
+        insert_bot(tx, &bot)?;
+
+        let wh_row = BotWebhookOutboxRow {
+            receipt_id: "whr_1".into(),
+            webhook_id: "whk_1".into(),
+            bot_id: "bot_d1".into(),
+            dedup_key: "p:abc".into(),
+            conv_id: "hook:whr_1".into(),
+            frozen_admission_id: "adm_wh_1".into(),
+            serialized_envelope: r#"{"kind":"webhook"}"#.into(),
+            content_digest: "deadbeef".into(),
+            status: "pending".into(),
+            expires_at: 1_000 + 3_600_000,
+            created_at: 1_000,
+            updated_at: 1_000,
+        };
+        let (_, inserted) = insert_bot_webhook_outbox_idempotent(tx, &wh_row)?;
+        assert!(inserted);
+        assert_eq!(list_due_bot_webhook_outbox(tx, 1_000, 10)?.len(), 1);
+        match transition_webhook_outbox_to_dispatched_tx(tx, "whr_1", 1_100)? {
+            DispatchWebhookOutboxOutcome::Dispatched { row, bot_epoch } => {
+                assert_eq!(row.status, "dispatched");
+                assert_eq!(bot_epoch, 1);
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        assert!(update_bot_webhook_outbox_conv_id_tx(tx, "whr_1", "cc_hook_1", 1_150)?);
+        assert!(settle_webhook_outbox_tx(tx, "whr_1", "settled", 1_200)?);
+        assert!(list_due_bot_webhook_outbox(tx, 1_200, 10)?.is_empty());
+
+        let deliv = RelayCloudDeliveryRow {
+            delivery_id: "rcd_1".into(),
+            room: "eng".into(),
+            msg_id: "m1".into(),
+            bot_id: "bot_d1".into(),
+            trust_class: "owner_trusted".into(),
+            trigger_kind: "room_mention_owner".into(),
+            hops: 1,
+            sender_json: r#"{"kind":"web"}"#.into(),
+            text: "@helper check this".into(),
+            bot_epoch: 1,
+            status: "pending".into(),
+            attempts: 0,
+            next_retry_at: 2_000,
+            created_at: 2_000,
+            updated_at: 2_000,
+        };
+        assert!(insert_relay_cloud_delivery_tx(tx, &deliv)?);
+        assert!(!insert_relay_cloud_delivery_tx(tx, &deliv)?); // UNIQUE(room, msg_id, bot_id)
+        assert_eq!(count_recent_bot_room_deliveries(tx, "bot_d1", "eng", 0)?, 1);
+        assert_eq!(list_due_relay_cloud_deliveries(tx, 2_000, 10)?.len(), 1);
+        assert!(matches!(
+            transition_relay_cloud_delivery_to_dispatched_tx(tx, "rcd_1", 2_100)?,
+            DispatchRelayCloudDeliveryOutcome::Dispatched(_)
+        ));
+        assert!(settle_relay_cloud_delivery_tx(tx, "rcd_1", "delivered", None, 2_200)?);
+        assert!(list_due_relay_cloud_deliveries(tx, 2_200, 10)?.is_empty());
         Ok(())
     })
     .unwrap();

@@ -1,13 +1,16 @@
+use std::collections::BTreeMap;
+
 use pika_core::util::hmac_sha256;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
+use super::webhooks::{build_bounded_webhook_envelope, webhook_queued_item_bytes};
 use super::{
-    MAX_BOT_SOUL_BYTES, PatchField, bot_budget_period_key, matches_webhook_event_filter,
-    normalize_bot_slug, truncate_utf8, valid_bot_slug, validate_automation_trigger_kind,
-    validate_bot_event_filter, validate_budget_period, validate_conversation_mode,
-    validate_default_model_opt, validate_default_thinking_opt, validate_overlap_policy,
-    validate_preset, validate_soul_md_bytes, verify_webhook_signature,
+    MAX_BOT_SOUL_BYTES, MAX_WEBHOOK_QUEUED_ITEM_BYTES, PatchField, bot_budget_period_key,
+    matches_webhook_event_filter, normalize_bot_slug, truncate_utf8, valid_bot_slug,
+    validate_automation_trigger_kind, validate_bot_event_filter, validate_budget_period,
+    validate_conversation_mode, validate_default_model_opt, validate_default_thinking_opt,
+    validate_overlap_policy, validate_preset, validate_soul_md_bytes, verify_webhook_signature,
 };
 
 fn sign_hex(secret: &str, body: &[u8]) -> String {
@@ -104,10 +107,15 @@ fn bot_slug_validation_reserves_all_and_everyone() {
     assert!(!valid_bot_slug("UpperCase"));
     assert!(!valid_bot_slug("has space"));
     assert!(!valid_bot_slug("all"));
+    assert!(!valid_bot_slug("ALL"));
+    assert!(!valid_bot_slug("All"));
     assert!(!valid_bot_slug("everyone"));
+    assert!(!valid_bot_slug("Everyone"));
+    assert!(!valid_bot_slug("EVERYONE"));
 
     assert_eq!(normalize_bot_slug("Repo Gardener!"), "repo-gardener");
     assert_eq!(normalize_bot_slug("all"), "bot");
+    assert_eq!(normalize_bot_slug("ALL"), "bot");
     assert_eq!(normalize_bot_slug("Everyone"), "bot");
     assert_eq!(normalize_bot_slug("   !!!   "), "bot");
 }
@@ -202,4 +210,69 @@ fn bot_v2_validators_match_rfc014_and_rfc016_contract() {
     assert!(validate_bot_event_filter(&json!({ "events": [123] })).is_err());
 
     assert_eq!(truncate_utf8("你好世界", 7), "你好");
+}
+
+#[test]
+fn webhook_envelope_bounds_second_pass_json_escaping_and_pinned_memory_headroom() {
+    // 400 KiB adversarial payload packed with `"`, `\`, `\n`, and `\u0000` (worst-case 2nd-pass
+    // JSON string-escaping amplification when embedded inside ConversationDO's queued item).
+    let adversarial = "\"\\\n\u{0000}".repeat(100 * 1024);
+    assert_eq!(adversarial.len(), 400 * 1024);
+
+    let mut headers = BTreeMap::new();
+    headers.insert("content-type".to_owned(), "application/json".to_owned());
+    headers.insert("x-pika-event".to_owned(), "push".to_owned());
+    headers.insert("x-pika-delivery".to_owned(), "del_adv_1".to_owned());
+
+    let envelope = build_bounded_webhook_envelope(
+        "whr_adv_1",
+        "whk_adv_1",
+        "bot_adv_1",
+        Some("auto_adv_1"),
+        Some("proj_adv_1"),
+        "generic",
+        "push",
+        "del_adv_1",
+        &headers,
+        &adversarial,
+        1_780_000_000_000,
+    );
+
+    let parsed: Value = serde_json::from_str(&envelope).expect("bounded envelope is valid JSON");
+    assert_eq!(parsed["payloadTruncated"], true);
+    assert!(envelope.len() < MAX_WEBHOOK_QUEUED_ITEM_BYTES);
+
+    // Exact ConversationDO queued-item JSON size (`admission.ts:1165, 1294`) must fit <= 512 KiB.
+    let queued_exact = serde_json::to_string(&json!({
+        "id": 1,
+        "mode": "followUp",
+        "content": envelope,
+        "onAbort": "keep",
+    }))
+    .unwrap();
+    assert!(
+        queued_exact.len() <= MAX_WEBHOOK_QUEUED_ITEM_BYTES,
+        "queued item {} B exceeds {} B",
+        queued_exact.len(),
+        MAX_WEBHOOK_QUEUED_ITEM_BYTES
+    );
+    assert!(webhook_queued_item_bytes(&envelope) <= MAX_WEBHOOK_QUEUED_ITEM_BYTES);
+
+    // Even with a worst-case 12,288 B first-turn `<pinned_memory>` prefix, the queued item must
+    // still remain strictly <= 524,288 B.
+    let pinned_memory = "m".repeat(12_288);
+    let content_with_pinned = format!("<pinned_memory>\n{pinned_memory}\n</pinned_memory>\n\n{envelope}");
+    let queued_with_pinned = serde_json::to_string(&json!({
+        "id": 1,
+        "mode": "followUp",
+        "content": content_with_pinned,
+        "onAbort": "keep",
+    }))
+    .unwrap();
+    assert!(
+        queued_with_pinned.len() <= MAX_WEBHOOK_QUEUED_ITEM_BYTES,
+        "queued item with 12,288 B pinned memory ({} B) exceeds {} B",
+        queued_with_pinned.len(),
+        MAX_WEBHOOK_QUEUED_ITEM_BYTES
+    );
 }

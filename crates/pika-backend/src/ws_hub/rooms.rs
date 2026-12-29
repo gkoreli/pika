@@ -47,6 +47,10 @@ pub(super) fn room_rep_tx(tx: &dyn MetaRead, room: &str) -> anyhow::Result<Optio
 
 pub(super) fn delete_room_cascade_tx(tx: &mut dyn MetaTx, room: &str) -> anyhow::Result<usize> {
     tx.execute(
+        "DELETE FROM relay_cloud_deliveries WHERE room = ?1",
+        sql_params!(room),
+    )?;
+    tx.execute(
         "DELETE FROM relay_room_messages WHERE room = ?1",
         sql_params!(room),
     )?;
@@ -598,6 +602,10 @@ pub struct CreateRelayRoomInput {
     pub representative: Option<String>,
     #[serde(default)]
     pub members: Vec<String>,
+    #[serde(default)]
+    pub project_key: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
 }
 
 pub fn http_relay_room_create<M: Meta>(
@@ -629,6 +637,21 @@ pub fn http_relay_room_create<M: Meta>(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let bound_project: Option<String> = match input
+        .project_id
+        .as_deref()
+        .or(input.project_key.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            if !super::projects::valid_logical_project_id(raw) && !util::valid_project_key(raw) {
+                return Err(HubHttpError::new(400, "invalid_project"));
+            }
+            Some(raw.to_owned())
+        }
+        None => None,
+    };
     let now = clock.now_ms();
     meta.tx(|tx| -> anyhow::Result<Result<Value, HubHttpError>> {
         let existing_kind = room_kind_tx(tx, &clean)?;
@@ -683,12 +706,19 @@ pub fn http_relay_room_create<M: Meta>(
 
         let initial_topic = topic_update.clone().flatten();
         tx.execute(
-            "INSERT INTO relay_rooms (name, topic, created_at, updated_at, representative, next_seq, kind) \
-             VALUES (?1, ?2, ?3, ?3, ?4, 1, 'custom') \
+            "INSERT INTO relay_rooms (name, topic, created_at, updated_at, representative, next_seq, kind, project_key) \
+             VALUES (?1, ?2, ?3, ?3, ?4, 1, 'custom', ?5) \
              ON CONFLICT(name) DO UPDATE SET \
              representative = COALESCE(excluded.representative, relay_rooms.representative), \
+             project_key = COALESCE(excluded.project_key, relay_rooms.project_key), \
              updated_at = excluded.updated_at",
-            sql_params!(&clean, initial_topic, now, representative.as_deref()),
+            sql_params!(
+                &clean,
+                initial_topic,
+                now,
+                representative.as_deref(),
+                bound_project.as_deref(),
+            ),
         )?;
         if let Some(new_topic) = topic_update {
             tx.execute(

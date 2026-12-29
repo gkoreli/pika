@@ -73,6 +73,7 @@ export const WORKTREE_CREATE_RPC_TIMEOUT_MS = 30_000;
 export const WAIT_RPC_TIMEOUT_MS = 10_000;
 export const CLOUD_AGENT_MUTATING_OP_EXPIRES_MS = 60_000;
 export const CLOUD_AGENT_READ_OP_EXPIRES_MS = 15_000;
+export const MAX_ADMISSION_HOPS = 64;
 
 export type AgentExecFloor = "read-only" | "propose-only" | "full";
 export type CloudOwnerKind = "human" | "bot_persistent" | "bot_automated";
@@ -263,6 +264,7 @@ export interface InternalAdmitRequestBody {
 	allowedMemoryScopes?: string[] | null;
 	targetDocId?: string;
 	targetRoom?: string;
+	hops?: number;
 	humanHinted?: boolean;
 }
 
@@ -337,6 +339,8 @@ export interface SubmissionTurnContext {
 	triggerKind: TriggerKind;
 	targetDocId: string | null;
 	targetRoom: string | null;
+	hops: number | null;
+	admissionId: string | null;
 }
 
 export interface PikaAdmissionState {
@@ -443,6 +447,8 @@ export interface HostMetaRow {
 	active_trigger_kind: TriggerKind | null;
 	active_target_doc_id: string | null;
 	active_target_room: string | null;
+	active_turn_hops: number;
+	active_admission_id: string | null;
 }
 
 export interface HostApprovalRow {

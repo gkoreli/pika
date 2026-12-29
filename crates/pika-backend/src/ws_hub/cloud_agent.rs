@@ -417,6 +417,17 @@ fn clean_opt_str(raw: Option<&str>) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn room_name_from_logical_key(logical_key: Option<&str>) -> Option<&str> {
+    let key = logical_key?.trim();
+    let rest = key.strip_prefix("room:")?;
+    let room = rest
+        .strip_suffix(":owner_trusted")
+        .or_else(|| rest.strip_suffix(":untrusted_external"))
+        .unwrap_or(rest)
+        .trim();
+    (!room.is_empty()).then_some(room)
+}
+
 fn map_policy_error(err: PolicyError) -> ApiError {
     match err {
         PolicyError::NodeCloudControlOff => {
@@ -644,6 +655,7 @@ pub fn prepare_cloud_agent_dispatch<M: Meta>(
         project_id: Option<String>,
         target_doc_id: Option<String>,
         target_room: Option<String>,
+        admission_server_hops: i64,
         bounds: ConcreteNodeBounds,
     }
 
@@ -812,6 +824,7 @@ pub fn prepare_cloud_agent_dispatch<M: Meta>(
                         project_id: effective_project_id,
                         target_doc_id: None,
                         target_room: None,
+                        admission_server_hops: 0,
                         bounds,
                     }))
                 }
@@ -839,6 +852,7 @@ pub fn prepare_cloud_agent_dispatch<M: Meta>(
                         project_id: None,
                         target_doc_id: None,
                         target_room: None,
+                        admission_server_hops: 0,
                         bounds,
                     }))
                 }
@@ -865,6 +879,7 @@ pub fn prepare_cloud_agent_dispatch<M: Meta>(
                         project_id: None,
                         target_doc_id: None,
                         target_room: None,
+                        admission_server_hops: 0,
                         bounds,
                     }))
                 }
@@ -1067,6 +1082,34 @@ pub fn prepare_cloud_agent_dispatch<M: Meta>(
                         }
                     };
 
+                    // Authoritative triggering-admission `#room` hop count (`RFC-016` §5.1 / `P1-6`):
+                    // bind strictly to THIS triggering admission (`adm_room_<delivery_id>` primary-key
+                    // lookup in `relay_cloud_deliveries`, or an existing `cloud_agent_turn_bindings`
+                    // row for this exact `issuing_admission_id` on this conversation). NEVER query
+                    // room-wide latest deliveries, so a queued later hop-3 follow-up cannot corrupt
+                    // a currently running hop-1 turn or mutate `payloadDigest` on op replay!
+                    let mut admission_server_hops = 0i64;
+                    if let Some(req_adm_id) = clean_opt_str(req.admission_id.as_deref()) {
+                        let conv_room = room_name_from_logical_key(conv.logical_key.as_deref());
+                        if let Some(delivery_id) = req_adm_id.strip_prefix("adm_room_")
+                            && !delivery_id.is_empty()
+                            && let Some(ref bid) = bot_id
+                            && let Some(delivery) = catalog::get_relay_cloud_delivery(r, delivery_id)?
+                            && delivery.bot_id == *bid
+                            && delivery.trust_class == conv.trust_class.as_str()
+                            && conv_room.is_none_or(|rm| rm == delivery.room)
+                        {
+                            admission_server_hops = admission_server_hops.max(delivery.hops.max(0));
+                        }
+                        if let Some(existing_binding) =
+                            catalog::get_cloud_agent_turn_binding_by_admission(r, &req_adm_id)?
+                            && existing_binding.conversation_id == conv.id
+                        {
+                            admission_server_hops =
+                                admission_server_hops.max(existing_binding.parent_hops.max(0));
+                        }
+                    }
+
                     Ok(Ok(ResolvedDispatchContext {
                         tenant_id: stored_tenant_id,
                         conversation_id: conv.id,
@@ -1081,6 +1124,7 @@ pub fn prepare_cloud_agent_dispatch<M: Meta>(
                         project_id: conv.project_id,
                         target_doc_id,
                         target_room,
+                        admission_server_hops,
                         bounds,
                     }))
                 }
@@ -1177,6 +1221,17 @@ pub fn prepare_cloud_agent_dispatch<M: Meta>(
         params_map.insert("botId".to_owned(), Value::String(bid.clone()));
     }
 
+    let effective_parent_hops = req
+        .hops
+        .map(i64::from)
+        .unwrap_or(0)
+        .max(resolved.admission_server_hops);
+    let authority_hops = if effective_parent_hops > 0 {
+        Some(u32::try_from(effective_parent_hops).unwrap_or(u32::MAX))
+    } else {
+        req.hops
+    };
+
     let authority = CloudAuthorityContext {
         admission_id: admission_id.clone(),
         origin: resolved.wire_origin,
@@ -1190,7 +1245,7 @@ pub fn prepare_cloud_agent_dispatch<M: Meta>(
         trust_class: resolved.trust_class,
         project_id: resolved.project_id.clone(),
         trigger_kind: resolved.trigger_kind,
-        hops: req.hops,
+        hops: authority_hops,
         bounds: resolved.bounds.clone(),
         expires_at,
     };
@@ -1255,7 +1310,7 @@ pub fn prepare_cloud_agent_dispatch<M: Meta>(
             project_id: resolved.project_id,
             target_doc_id: resolved.target_doc_id,
             target_room: resolved.target_room,
-            parent_hops: i64::from(req.hops.unwrap_or(0)),
+            parent_hops: effective_parent_hops,
             allowed_memory_scopes_json: scopes_json,
             created_at: now_ms,
             updated_at: now_ms,

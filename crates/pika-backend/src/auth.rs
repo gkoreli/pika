@@ -176,6 +176,10 @@ pub struct WorkerConfig {
     pub vault_key: Option<String>,
     pub telemetry_net_usd_enabled: bool,
     pub allowed_uids: Option<BTreeSet<String>>,
+    /// True when Cloudflare `PIKA_CONV` Service Binding is present (`RFC-016` §7.2).
+    pub cloud_conv_bound: bool,
+    /// Single consolidated operator emergency drain/pause knob (`RFC-016` §7.2).
+    pub cloud_emergency_drain: bool,
     pub cloud_conv_enabled: bool,
     pub cloud_conv_accept_new: bool,
     pub cloud_conv_pause_exec: bool,
@@ -188,15 +192,24 @@ pub struct WorkerConfig {
 }
 
 impl WorkerConfig {
+    /// Returns `true` when Cloud Bots are available (either because `PIKA_CONV` is bound or
+    /// because Cloud Conversations are explicitly enabled).
+    pub const fn cloud_bots_available(&self) -> bool {
+        self.cloud_conv_bound || self.cloud_conv_enabled
+    }
+
     /// Returns `true` when Cloud Conversations are active in normal or drain mode.
     pub const fn cloud_conv_any_active(&self) -> bool {
-        self.cloud_conv_enabled || self.cloud_conv_drain_mode
+        self.cloud_conv_enabled || self.cloud_conv_drain_mode || self.cloud_emergency_drain
     }
 
     /// Returns `true` when `CONTENT_SECURITY_POLICY` must be attached to UI & `/assets/*`
     /// responses (`RFC-010` §4.3.1).
     pub const fn csp_enabled(&self) -> bool {
-        self.nodes_enabled || self.cloud_conv_enabled || self.cloud_conv_drain_mode
+        self.nodes_enabled
+            || self.cloud_conv_enabled
+            || self.cloud_conv_drain_mode
+            || self.cloud_emergency_drain
     }
 
     /// Returns live HMAC secret configuration for dynamic `c2e`/`e2c` signing and verification.
@@ -252,6 +265,8 @@ impl Default for WorkerConfig {
             vault_key: None,
             telemetry_net_usd_enabled: false,
             allowed_uids: None,
+            cloud_conv_bound: false,
+            cloud_emergency_drain: false,
             cloud_conv_enabled: false,
             cloud_conv_accept_new: false,
             cloud_conv_pause_exec: false,

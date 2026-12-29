@@ -1965,6 +1965,8 @@ async fn astra_p1_10_p2_03_order_id_and_health_cloud_mode() {
             "acceptNew": false,
             "drainMode": true,
             "pauseExec": true,
+            "emergencyDrain": false,
+            "bound": false,
         })
     );
 }
@@ -3168,6 +3170,8 @@ async fn astra_p1_07_p1_11_p2_03_p2_05_and_opus_p2_6_p2_9_p2_11_status_defer_aut
             "acceptNew": false,
             "drainMode": false,
             "pauseExec": true,
+            "emergencyDrain": false,
+            "bound": false,
         })
     );
 

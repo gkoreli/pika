@@ -77,6 +77,46 @@ pub fn e0_bootstrap_health_body(uid: &str, base_path: &str) -> serde_json::Value
     })
 }
 
+/// Derives Cloud Conversations / Cloud Bots availability from whether the `PIKA_CONV`
+/// Service Binding is present (`RFC-016` §7.2 / `P1-9`).
+///
+/// - When `pika_conv_bound == true`, Cloud Conversations & Cloud Bots derive availability
+///   truthfully from the `PIKA_CONV` binding + emergency drain/pause flags ONLY (ignoring stale
+///   legacy `PIKA_CLOUD_CONV_ENABLED = "false"` / `PIKA_CLOUD_CONV_ACCEPT_NEW = "false"` vars).
+/// - When `pika_conv_bound == false` (E0 bootstrap or unbound/standalone deploys), legacy flags
+///   all default to `false` so Cloud Bots stay off automatically.
+#[allow(clippy::too_many_arguments)]
+pub fn derive_cloud_conv_config(
+    cfg: &mut auth::WorkerConfig,
+    pika_conv_bound: bool,
+    legacy_enabled: Option<bool>,
+    legacy_accept_new: Option<bool>,
+    legacy_pause_exec: Option<bool>,
+    legacy_drain_mode: Option<bool>,
+    emergency_drain: bool,
+    insecure: bool,
+) {
+    if pika_conv_bound {
+        cfg.cloud_conv_bound = true;
+        cfg.cloud_emergency_drain = emergency_drain
+            || legacy_drain_mode.unwrap_or(false)
+            || legacy_pause_exec.unwrap_or(false);
+        cfg.cloud_conv_drain_mode = cfg.cloud_emergency_drain;
+        cfg.cloud_conv_pause_exec = cfg.cloud_emergency_drain;
+        cfg.cloud_conv_enabled = !cfg.cloud_emergency_drain;
+        cfg.cloud_conv_accept_new = cfg.cloud_conv_enabled;
+        cfg.cloud_conv_insecure = insecure;
+    } else {
+        cfg.cloud_conv_bound = false;
+        cfg.cloud_emergency_drain = emergency_drain;
+        cfg.cloud_conv_enabled = legacy_enabled.unwrap_or(false);
+        cfg.cloud_conv_accept_new = legacy_accept_new.unwrap_or(false);
+        cfg.cloud_conv_pause_exec = legacy_pause_exec.unwrap_or(false);
+        cfg.cloud_conv_drain_mode = legacy_drain_mode.unwrap_or(false);
+        cfg.cloud_conv_insecure = insecure;
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 fn env_bool_default_true(env: &worker::Env, name: &str) -> bool {
     env.var(name)
@@ -94,8 +134,18 @@ fn env_opt_str(env: &worker::Env, name: &str) -> Option<String> {
 }
 
 #[cfg(target_arch = "wasm32")]
+fn env_opt_bool(env: &worker::Env, name: &str) -> Option<bool> {
+    let raw = env_opt_str(env, name)?;
+    match raw.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
 fn env_bool_default_false(env: &worker::Env, name: &str) -> bool {
-    env_opt_str(env, name).is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+    env_opt_bool(env, name).unwrap_or(false)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -144,12 +194,18 @@ pub fn worker_config_from_env(env: &worker::Env) -> auth::WorkerConfig {
     cfg.telemetry_net_usd_enabled = env_bool_default_false(env, "PIKA_TELEMETRY_NET_USD");
     cfg.allowed_uids = env_opt_str(env, "PIKA_ALLOWED_UIDS")
         .and_then(|raw| auth::parse_allowed_uids(&raw));
-    // RFC-010 §4.1.4: 5 orthogonal Cloud Conversation env flags (all defaulting `false`) + live HMAC secrets.
-    cfg.cloud_conv_enabled = env_bool_default_false(env, "PIKA_CLOUD_CONV_ENABLED");
-    cfg.cloud_conv_accept_new = env_bool_default_false(env, "PIKA_CLOUD_CONV_ACCEPT_NEW");
-    cfg.cloud_conv_pause_exec = env_bool_default_false(env, "PIKA_CLOUD_CONV_PAUSE_EXEC");
-    cfg.cloud_conv_drain_mode = env_bool_default_false(env, "PIKA_CLOUD_CONV_DRAIN_MODE");
-    cfg.cloud_conv_insecure = env_bool_default_false(env, "PIKA_CLOUD_CONV_INSECURE");
+    // RFC-016 §7.2: derive Cloud Conversations & Cloud Bots availability automatically from
+    // `PIKA_CONV` binding presence, consolidating drain/pause into `PIKA_CLOUD_EMERGENCY_DRAIN`.
+    derive_cloud_conv_config(
+        &mut cfg,
+        env.service("PIKA_CONV").is_ok(),
+        env_opt_bool(env, "PIKA_CLOUD_CONV_ENABLED"),
+        env_opt_bool(env, "PIKA_CLOUD_CONV_ACCEPT_NEW"),
+        env_opt_bool(env, "PIKA_CLOUD_CONV_PAUSE_EXEC"),
+        env_opt_bool(env, "PIKA_CLOUD_CONV_DRAIN_MODE"),
+        env_bool_default_false(env, "PIKA_CLOUD_EMERGENCY_DRAIN"),
+        env_bool_default_false(env, "PIKA_CLOUD_CONV_INSECURE"),
+    );
     cfg.cloud_conv_secret = env_opt_str(env, "PIKA_CLOUD_CONV_SECRET");
     cfg.documents_enabled = env_bool_default_false(env, "PIKA_DOCS_ENABLED");
     cfg.documents_secret = env_opt_str(env, "PIKA_DOCS_SECRET");

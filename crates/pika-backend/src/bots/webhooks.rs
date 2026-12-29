@@ -88,6 +88,8 @@ pub struct WebhookIngestInput<'a> {
 pub struct WebhookIngestResult {
     pub status: u16,
     pub body: Value,
+    /// When an accepted `pending` outbox item needs immediate `PikaDO.alarm()` dispatch (`Some(now_ms)`).
+    pub dispatch_at_ms: Option<i64>,
     /// When maintenance has to expire or delete the stored outbox item if nothing happens to it.
     pub cleanup_at_ms: i64,
 }
@@ -294,12 +296,38 @@ fn sanitize_webhook_headers(headers: &[(String, String)]) -> BTreeMap<String, St
     map
 }
 
+/// Reserved headroom for worst-case first-turn `<pinned_memory>` prefix (`<= 12,288 B` + tags)
+/// plus conservative `id` digits so an accepted webhook NEVER fails `ConversationDO`'s `512 KiB`
+/// queued-item cap even after the second JSON string-escaping pass (`P1-7`).
+const WEBHOOK_PINNED_MEMORY_HEADROOM_BYTES: usize = 16 * 1024;
+
+/// Computes the exact UTF-8 byte size of `ConversationDO`'s queued-item JSON wrapper
+/// (`{ id, mode: "followUp", content: serialized_envelope, onAbort: "keep" }`), accounting for
+/// the second JSON string-escaping pass over `serialized_envelope`.
+pub(crate) fn webhook_queued_item_bytes(serialized_envelope: &str) -> usize {
+    serde_json::to_string(&json!({
+        "id": 999_999_999i64,
+        "mode": "followUp",
+        "content": serialized_envelope,
+        "onAbort": "keep",
+    }))
+    .map_or(usize::MAX, |s| s.len())
+}
+
+fn fits_webhook_queued_item_cap(serialized_envelope: &str) -> bool {
+    serialized_envelope.len() < MAX_WEBHOOK_QUEUED_ITEM_BYTES
+        && webhook_queued_item_bytes(serialized_envelope)
+            .saturating_add(WEBHOOK_PINNED_MEMORY_HEADROOM_BYTES)
+            <= MAX_WEBHOOK_QUEUED_ITEM_BYTES
+}
+
 /// Builds the final serialized queued-item envelope strictly beneath `MAX_WEBHOOK_QUEUED_ITEM_BYTES`
-/// (`512 KiB`, `RFC-016` §3.4 / `Astra n2`), retaining ONLY the sanitized forwarding header allowlist
-/// and truncating the payload preview with an explicit `payloadTruncated: true` marker if escaping
-/// or wrapper overhead would otherwise exceed the cap.
+/// (`512 KiB`, `RFC-016` §3.4 / `Astra n2` / `P1-7`) AFTER `ConversationDO`'s second JSON
+/// string-escaping pass and first-turn `<pinned_memory>` headroom, retaining ONLY the sanitized
+/// forwarding header allowlist and truncating the payload preview with an explicit
+/// `payloadTruncated: true` marker if escaping or wrapper overhead would otherwise exceed the cap.
 #[allow(clippy::too_many_arguments)]
-fn build_bounded_webhook_envelope(
+pub(crate) fn build_bounded_webhook_envelope(
     receipt_id: &str,
     webhook_id: &str,
     bot_id: &str,
@@ -334,12 +362,13 @@ fn build_bounded_webhook_envelope(
     };
 
     let full = build(payload_preview_raw, false);
-    if full.len() < MAX_WEBHOOK_QUEUED_ITEM_BYTES {
+    if fits_webhook_queued_item_cap(&full) {
         return full;
     }
 
-    // Binary-search largest UTF-8 prefix whose final serialized JSON envelope (including JSON
-    // escaping overhead for quotes/backslashes/control chars) fits strictly beneath the cap.
+    // Binary-search largest UTF-8 prefix whose doubly-serialized `ConversationDO` queued item
+    // (including second-pass JSON escaping for quotes/backslashes/control chars plus first-turn
+    // `<pinned_memory>` headroom) fits within `MAX_WEBHOOK_QUEUED_ITEM_BYTES`.
     let mut lo = 0usize;
     let mut hi = payload_preview_raw.len();
     let mut best = build("", true);
@@ -347,7 +376,7 @@ fn build_bounded_webhook_envelope(
         let mid = lo + (hi - lo).div_ceil(2);
         let cut = truncate_utf8(payload_preview_raw, mid);
         let candidate = build(&cut, true);
-        if candidate.len() < MAX_WEBHOOK_QUEUED_ITEM_BYTES {
+        if fits_webhook_queued_item_cap(&candidate) {
             best = candidate;
             lo = mid;
         } else {
@@ -750,30 +779,78 @@ pub fn ingest_signed_webhook<M: Meta>(
 
     let passes_hook_filter =
         matches_webhook_event_filter(&webhook.event_filter_json, &event_name, &payload_val);
+    let frozen_admission_id = format!("adm_wh_{}", ctx.id_gen.next_ulid(now_ms));
 
-    if !passes_hook_filter {
-        let row = BotWebhookOutboxRow {
-            receipt_id: receipt_id.clone(),
-            webhook_id: webhook.id.clone(),
-            bot_id: bot.bot_id.clone(),
-            dedup_key,
-            conv_id: format!("hook:{receipt_id}"),
-            frozen_admission_id: format!("adm_wh_{}", ctx.id_gen.next_ulid(now_ms)),
-            serialized_envelope: "{}".to_owned(),
-            content_digest: sha256_hex(b"{}"),
-            status: "filtered".to_owned(),
-            expires_at,
-            created_at: now_ms,
-            updated_at: now_ms,
-        };
-        let (stored, inserted) = meta
-            .tx(|tx| {
-                let pair = insert_bot_webhook_outbox_idempotent(tx, &row)?;
-                touch_bot_webhook_delivery(tx, &webhook.id, now_ms)?;
-                Ok(pair)
-            })
-            .map_err(BotError::internal)?;
+    // Evaluate bound automation status (`exists && enabled && !revoked`) and insert the
+    // idempotent outbox row synchronously inside ONE `PikaDO` transaction (`RFC-016` §3.4).
+    let (stored, inserted, was_filtered) = meta
+        .tx(|tx| {
+            let bound_auto = match webhook.automation_id.as_deref() {
+                Some(aid) => get_bot_automation(tx, &bot.bot_id, aid)?,
+                None => None,
+            };
+            let bound_auto_allowed = webhook.automation_id.is_none()
+                || bound_auto
+                    .as_ref()
+                    .is_some_and(|a| a.enabled && !a.revoked);
 
+            let row = if !passes_hook_filter || !bound_auto_allowed {
+                BotWebhookOutboxRow {
+                    receipt_id: receipt_id.clone(),
+                    webhook_id: webhook.id.clone(),
+                    bot_id: bot.bot_id.clone(),
+                    dedup_key: dedup_key.clone(),
+                    conv_id: format!("hook:{receipt_id}"),
+                    frozen_admission_id: frozen_admission_id.clone(),
+                    serialized_envelope: "{}".to_owned(),
+                    content_digest: sha256_hex(b"{}"),
+                    status: "filtered".to_owned(),
+                    expires_at,
+                    created_at: now_ms,
+                    updated_at: now_ms,
+                }
+            } else {
+                let effective_project_id = webhook
+                    .project_id
+                    .as_deref()
+                    .or_else(|| bound_auto.as_ref().and_then(|a| a.project_id.as_deref()));
+                let serialized_envelope = build_bounded_webhook_envelope(
+                    &receipt_id,
+                    &webhook.id,
+                    &bot.bot_id,
+                    webhook.automation_id.as_deref(),
+                    effective_project_id,
+                    &webhook.provider,
+                    &event_name,
+                    &delivery_id,
+                    &sanitized_headers,
+                    &payload_json,
+                    now_ms,
+                );
+                let content_digest = sha256_hex(serialized_envelope.as_bytes());
+                BotWebhookOutboxRow {
+                    receipt_id: receipt_id.clone(),
+                    webhook_id: webhook.id.clone(),
+                    bot_id: bot.bot_id.clone(),
+                    dedup_key: dedup_key.clone(),
+                    conv_id: format!("hook:{receipt_id}"),
+                    frozen_admission_id: frozen_admission_id.clone(),
+                    serialized_envelope,
+                    content_digest,
+                    status: "pending".to_owned(),
+                    expires_at,
+                    created_at: now_ms,
+                    updated_at: now_ms,
+                }
+            };
+            let (stored, inserted) = insert_bot_webhook_outbox_idempotent(tx, &row)?;
+            touch_bot_webhook_delivery(tx, &webhook.id, now_ms)?;
+            let is_filtered = stored.status == "filtered";
+            Ok((stored, inserted, is_filtered))
+        })
+        .map_err(BotError::internal)?;
+
+    if was_filtered {
         return Ok(WebhookIngestResult {
             status: 202,
             body: json!({
@@ -784,46 +861,10 @@ pub fn ingest_signed_webhook<M: Meta>(
                 "deliveryId": stored.receipt_id,
                 "deduplicated": !inserted,
             }),
+            dispatch_at_ms: None,
             cleanup_at_ms: now_ms.saturating_add(BOT_DELIVERY_RETENTION_MS),
         });
     }
-
-    let serialized_envelope = build_bounded_webhook_envelope(
-        &receipt_id,
-        &webhook.id,
-        &bot.bot_id,
-        webhook.automation_id.as_deref(),
-        webhook.project_id.as_deref(),
-        &webhook.provider,
-        &event_name,
-        &delivery_id,
-        &sanitized_headers,
-        &payload_json,
-        now_ms,
-    );
-    let content_digest = sha256_hex(serialized_envelope.as_bytes());
-    let row = BotWebhookOutboxRow {
-        receipt_id: receipt_id.clone(),
-        webhook_id: webhook.id.clone(),
-        bot_id: bot.bot_id.clone(),
-        dedup_key,
-        conv_id: format!("hook:{receipt_id}"),
-        frozen_admission_id: format!("adm_wh_{}", ctx.id_gen.next_ulid(now_ms)),
-        serialized_envelope,
-        content_digest,
-        status: "pending".to_owned(),
-        expires_at,
-        created_at: now_ms,
-        updated_at: now_ms,
-    };
-
-    let (stored, inserted) = meta
-        .tx(|tx| {
-            let pair = insert_bot_webhook_outbox_idempotent(tx, &row)?;
-            touch_bot_webhook_delivery(tx, &webhook.id, now_ms)?;
-            Ok(pair)
-        })
-        .map_err(BotError::internal)?;
 
     Ok(WebhookIngestResult {
         status: 202,
@@ -835,6 +876,7 @@ pub fn ingest_signed_webhook<M: Meta>(
             "status": stored.status,
             "deduplicated": !inserted,
         }),
+        dispatch_at_ms: (stored.status == "pending").then_some(now_ms),
         cleanup_at_ms: stored.expires_at.saturating_add(BOT_DELIVERY_EXPIRY_LAG_MS),
     })
 }
