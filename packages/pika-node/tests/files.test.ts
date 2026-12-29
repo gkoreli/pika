@@ -93,13 +93,16 @@ describe("files", () => {
     it("tells in both times whether a file was replaced, also by the same text with its old time", async () => {
         const path = join(root, "times.md");
         writeFileSync(path, "text");
+        // Use an exact whole-second timestamp so float64 seconds in `utimesSync` never truncate 1 ms on ext4.
+        const savedMtime = new Date(Math.floor(Date.now() / 1000) * 1000);
+        utimesSync(path, savedMtime, savedMtime);
         const { stat: first } = await files.read(path);
         expect(first).toMatchObject({ mtimeMs: Math.floor(statSync(path).mtimeMs), ctimeMs: Math.floor(statSync(path).ctimeMs) });
         await new Promise(resolve => setTimeout(resolve, 20));
         const written = await files.write(path, Buffer.from("other"), { hash: sha("text") });
         expect((await files.read(path)).stat).toEqual(written);
         writeFileSync(path, "text");
-        utimesSync(path, new Date(first.mtimeMs), new Date(first.mtimeMs));
+        utimesSync(path, savedMtime, savedMtime);
         const { stat: back } = await files.read(path);
         expect(back).toMatchObject({ mtimeMs: first.mtimeMs, hash: first.hash });
         expect(back.ctimeMs).toBeGreaterThan(first.ctimeMs!);
