@@ -1,4 +1,4 @@
-import { Terminal, type Ghostty, type ILink, type ITerminalOptions, type ITheme, type SearchResults } from "@gkoreli/ghostty-vt-js";
+import { isInitialized, Terminal, type ILink, type ITerminalOptions, type ITheme, type SearchResults } from "@gkoreli/ghostty-vt-js";
 import { ChevronDown, ChevronUp, X } from "lucide-react";
 import { useEffect, useImperativeHandle, useRef, useState, type DragEvent, type ReactNode, type Ref } from "react";
 import { PlainInput } from "../components/PlainField";
@@ -10,8 +10,8 @@ import { selectionGround, WORKSPACE_TOKENS } from "./chrome/tokens";
 import { tip } from "./chrome/Tooltips";
 import { homePath, paneCwd } from "./client";
 import { LIMITS, type TerminalInfo } from "./contract";
-import { documentFonts, followFonts, MONO_FONT_FAMILY } from "./fonts";
-import { applyTerminalTheme, ensureGhostty, getLoadedGhostty, rebuildFontAtlas } from "./ghostty";
+import { documentFonts, MONO_FONT_FAMILY, waitForTerminalFonts } from "./fonts";
+import { ensureGhostty } from "./ghostty";
 import { claimsSize, splitInput } from "./input";
 import { IS_MAC, isFindKey, LINK_MODIFIER } from "./keys";
 import { cellRange, findPaths, PathChecker, resolvePath, type CellText, type PathMatch } from "./links";
@@ -248,7 +248,6 @@ export function TerminalView({
 		let disposed = false;
 		let opened = false;
 		let term: Terminal | null = null;
-		let ghostty: Ghostty | null = getLoadedGhostty();
 		let fontsReady = false;
 		let pendingOps: ScreenOp[] = [];
 		let pendingResize: { cols: number; rows: number } | null = null;
@@ -411,16 +410,15 @@ export function TerminalView({
 		};
 
 		const openIfReady = () => {
-			if (disposed || opened || !ghostty || !fontsReady) return;
+			if (disposed || opened || !fontsReady || !isInitialized()) return;
 			const available = webgl2Available();
 			const startCols = pendingResize?.cols ?? owner.size.cols;
 			const startRows = pendingResize?.rows ?? owner.size.rows;
 			const t = new Terminal({
 				...TERMINAL_OPTIONS,
-				ghostty,
 				cols: startCols,
 				rows: startRows,
-				theme: { ...THEMES[latest.current.theme] },
+				theme: THEMES[latest.current.theme],
 				renderer: available ? "auto" : "canvas",
 				disableStdin: latest.current.terminal.exited !== undefined,
 				// Allow multi-line pastes even without bracketed paste (matching terminal expectations),
@@ -573,31 +571,15 @@ export function TerminalView({
 			}
 		});
 
-		// Opened once its fonts and Ghostty WASM load (at once when preloaded): rasterizes glyphs cleanly from frame 1.
-		const stopFonts = followFonts(documentFonts(), TERMINAL_OPTIONS.fontSize, {
-			ready: () => {
-				fontsReady = true;
-				openIfReady();
-			},
-			// A face that arrived after the terminal opened: icons drawn without it stay blank in the WebGL2 atlas.
-			changed: () => {
-				if (!term || !opened) return;
-				rebuildFontAtlas(term, TERMINAL_OPTIONS.fontFamily);
-				measure();
-			},
+		// Preload the first frame. VT.js watches the terminal's font families after open().
+		const stopFonts = waitForTerminalFonts(documentFonts(), TERMINAL_OPTIONS.fontSize, () => {
+			fontsReady = true;
+			openIfReady();
 		});
-		if (!ghostty) {
-			void ensureGhostty().then(
-				(loaded) => {
-					if (disposed) return;
-					ghostty = loaded;
-					openIfReady();
-				},
-				(error: unknown) => {
-					if (disposed) return;
-					setPhase({ kind: "failed", message: messageOf(error) });
-				},
-			);
+		if (!isInitialized()) {
+			void ensureGhostty().then(openIfReady, (error: unknown) => {
+				if (!disposed) setPhase({ kind: "failed", message: messageOf(error) });
+			});
 		}
 
 		const observer = new ResizeObserver(scheduleMeasure);
@@ -636,10 +618,10 @@ export function TerminalView({
 	useEffect(() => {
 		const term = termRef.current;
 		if (!term || !openedRef.current) return;
-		applyTerminalTheme(term, THEMES[theme]);
+		term.options.theme = THEMES[theme];
 	}, [theme]);
 
-	// Shown: sync renderer status, repaint, and fit once the box has its size. Hidden: watchHostSurface suspends WebGL.
+	// VT.js repaints on reveal. Sync the backend and fit once the box has its size.
 	useEffect(() => {
 		const tracker = rendererRef.current;
 		const term = termRef.current;
@@ -651,9 +633,6 @@ export function TerminalView({
 		tracker.sync(true, term.renderer?.backend);
 		let drop = () => {};
 		const frame = requestAnimationFrame(() => {
-			if (term.renderer && term.wasmTerm) {
-				term.renderer.render(term.wasmTerm, true, term.viewportY, term);
-			}
 			tracker.sync(true, term.renderer?.backend);
 			drop = whenSettled(() => measureRef.current());
 		});

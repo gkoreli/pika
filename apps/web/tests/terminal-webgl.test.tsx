@@ -106,6 +106,9 @@ describe("TerminalView WebGL2 probing", () => {
 		const term = open.mock.contexts[0] as Terminal;
 		view.rerender(<TerminalView channel={channel} terminal={info} theme="light" home={DEFAULT_HOME} onKill={() => {}} onOpenFile={() => {}} />);
 		expect(term.options.theme.background).toBe("#ffffff");
+		view.rerender(<TerminalView channel={channel} terminal={info} theme="dark" home={DEFAULT_HOME} onKill={() => {}} onOpenFile={() => {}} />);
+		expect(term.options.theme.background).toBe("#181816");
+		expect(open).toHaveBeenCalledTimes(1);
 		expect(warn).not.toHaveBeenCalled();
 		view.unmount();
 	});

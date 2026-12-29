@@ -54,8 +54,8 @@ describe("input frames", () => {
 		for (const report of ["", "\x1b[I", "\x1b[O", "\x1b[O\x1b[I", "\x1b[<35;10;4M", "\x1b[<0;120;40m", "\x1b[32;10;4M", "\x1b[M#!!"]) expect(claimsSize(report), JSON.stringify(report)).toBe(false);
 	});
 	it("matches the focus reports a real Ghostty terminal sends", async () => {
-		const ghostty = await ensureGhostty();
-		const host = document.createElement("div"), term = new Terminal({ ghostty, cols: 20, rows: 4, renderer: "canvas" }), sent: string[] = [];
+		await ensureGhostty();
+		const host = document.createElement("div"), term = new Terminal({ cols: 20, rows: 4, renderer: "canvas" }), sent: string[] = [];
 		document.body.append(host);
 		term.open(host);
 		term.onData((data) => sent.push(data));
