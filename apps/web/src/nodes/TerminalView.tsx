@@ -14,7 +14,7 @@ import { documentFonts, followFonts, MONO_FONT_FAMILY } from "./fonts";
 import { applyTerminalTheme, ensureGhostty, getLoadedGhostty, rebuildFontAtlas } from "./ghostty";
 import { claimsSize, splitInput } from "./input";
 import { IS_MAC, isFindKey, LINK_MODIFIER } from "./keys";
-import { cellRange, findPaths, PathChecker, resolvePath, type CellText, type PathMatch } from "./links";
+import { findPaths, PathChecker, resolvePath, type PathMatch } from "./links";
 import { RtcTransportBadge } from "./panes/DesktopTab";
 import type { TerminalHandle } from "./panes/slot-contract";
 import { clipboardImage, pasteText } from "./paste";
@@ -101,29 +101,6 @@ const MIN_FIT_PX = { width: 48, height: 32 };
 
 const messageOf = (error: unknown): string =>
 	error instanceof NodeRequestError ? `${error.code}: ${error.message}` : error instanceof Error ? error.message : String(error);
-
-/** One buffer line's text with the cell each character sits in, so a link's range covers wide characters right. */
-function readLine(term: Terminal, index: number): CellText | undefined {
-	const line = term.buffer.active.getLine(index);
-	if (!line) return undefined;
-	let text = "";
-	const cells: number[] = [];
-	const widths: number[] = [];
-	for (let x = 0; x < line.length; x++) {
-		const cell = line.getCell(x);
-		if (!cell) continue;
-		const width = cell.getWidth();
-		// The second half of a wide character.
-		if (width === 0) continue;
-		const chars = cell.getChars() || " ";
-		for (let i = 0; i < chars.length; i++) {
-			cells.push(x);
-			widths.push(width);
-		}
-		text += chars;
-	}
-	return { text, cells, widths };
-}
 
 /** The path in an OSC 7 (`file://host/path`) or OSC 9;9 (`/path`) working-directory report. */
 function osc7Path(data: string): string | undefined {
@@ -277,18 +254,18 @@ export function TerminalView({
 			return asked.cwd;
 		};
 		/** A link for a path the line names, if it is a file on the node. */
-		const linkFor = async (line: CellText, y: number, match: PathMatch, cwd: string): Promise<ILink | undefined> => {
+		const linkFor = async (line: import("@gkoreli/ghostty-vt-js").LineText, match: PathMatch, cwd: string): Promise<ILink | undefined> => {
 			const nodeHome = latest.current.home;
 			const path = resolvePath(match.path, cwd, nodeHome);
 			if (!path) return undefined;
 			const kind = await checker.kind(path);
 			if (kind !== "file" && kind !== "symlink") return undefined;
-			const { first, last } = cellRange(line, match.start, match.end);
+			const range = line.range(match.start, match.end);
+			if (!range) return undefined;
 			const at = match.line ? { line: match.line, ...(match.column ? { column: match.column } : {}) } : undefined;
 			const label = `${homePath(path, nodeHome)}${match.line ? `:${match.line}${match.column ? `:${match.column}` : ""}` : ""}`;
 			return {
-				// `@gkoreli/ghostty-vt-js` link ranges are 0-based inclusive buffer coordinates.
-				range: { start: { x: first - 1, y }, end: { x: last - 1, y } },
+				range,
 				text: line.text.slice(match.start, match.end),
 				activate: (event) => {
 					if (!event.metaKey && !event.ctrlKey) return;
@@ -450,12 +427,12 @@ export function TerminalView({
 			t.open(element);
 			t.registerLinkProvider({
 				provideLinks(y, callback) {
-					const line = readLine(t, y);
+					const line = t.lineText(y);
 					const matches = line ? findPaths(line.text) : [];
 					if (!line || matches.length === 0) return callback(undefined);
 					const relative = matches.some((match) => !match.path.startsWith("/") && !match.path.startsWith("~"));
 					void (relative ? cwdNow() : Promise.resolve("/"))
-						.then((cwd) => Promise.all(matches.map((match) => linkFor(line, y, match, cwd))))
+						.then((cwd) => Promise.all(matches.map((match) => linkFor(line, match, cwd))))
 						.then(
 							(found) => {
 								if (disposed) return callback(undefined);

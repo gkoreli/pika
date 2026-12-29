@@ -11,7 +11,7 @@ import { fuzzyScore, rankPaths } from "../src/nodes/fuzzy";
 import { ensureGhostty } from "../src/nodes/ghostty";
 import { clientIdentity, MemoryKeyStore } from "../src/nodes/identity";
 import { isFindKey } from "../src/nodes/keys";
-import { cellRange, findPaths, PathChecker, resolvePath } from "../src/nodes/links";
+import { findPaths, PathChecker, resolvePath } from "../src/nodes/links";
 import { clipboardImage, pasteText, shellQuote } from "../src/nodes/paste";
 import { QuickOpen } from "../src/nodes/QuickOpen";
 import { Sha256 } from "../src/nodes/sha256";
@@ -224,13 +224,6 @@ describe("findPaths", () => {
 		const [match] = findPaths(line).filter((x) => x.path === "src/a.ts");
 		expect(line.slice(match!.start, match!.end)).toBe("src/a.ts:12:3");
 		expect(findPaths("a ".repeat(100), 5)).toHaveLength(5);
-	});
-
-	it("maps a match to buffer cells, wide characters taking two", () => {
-		const line = { text: "文 a.ts", cells: [0, 2, 3, 4, 5, 6], widths: [2, 1, 1, 1, 1, 1] };
-		const [, match] = findPaths(line.text);
-		expect(cellRange(line, match!.start, match!.end)).toEqual({ first: 4, last: 7 });
-		expect(cellRange(line, 0, 1)).toEqual({ first: 1, last: 2 });
 	});
 });
 
@@ -495,7 +488,7 @@ describe("QuickOpen", () => {
 	});
 });
 
-describe("terminal search", () => {
+describe("terminal search and file links", () => {
 	async function openSearch(text: string) {
 		const ghostty = await ensureGhostty();
 		const t = new Terminal({ ...TERMINAL_OPTIONS, ghostty, cols: 40, rows: 5, renderer: "canvas" });
@@ -506,6 +499,19 @@ describe("terminal search", () => {
 		await new Promise<void>((resolve) => t.write(text, resolve));
 		return { t, host, results };
 	}
+
+	it("maps a file path and its location after a grapheme to the painted columns", async () => {
+		const { t, host } = await openSearch("🐝 e\u0301 src/文.ts:12:3");
+		try {
+			const line = t.lineText(0)!;
+			const match = findPaths(line.text).find((m) => m.path === "src/文.ts")!;
+			expect(line.range(match.start, match.end)).toMatchObject({ start: { x: 5, y: 0 }, end: { x: 18, y: 0 } });
+			expect(line.range(match.start + 4, match.start + 5)).toMatchObject({ start: { x: 9 }, end: { x: 10 } });
+		} finally {
+			t.dispose();
+			host.remove();
+		}
+	});
 
 	it("finds, steps, selects, and clears matches natively in WASM with the terminal's options", async () => {
 		const { t, host, results } = await openSearch("paste one\r\nno match\r\npaste two");
