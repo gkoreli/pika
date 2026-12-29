@@ -231,8 +231,8 @@ it("wires fff into Herder explorer/worker worktrees via child-session-hooks, res
 			const [exp1, exp2] = await explorerRun;
 			expect([exp1.status, exp2.status]).toEqual(["ok", "ok"]);
 			expect(explorerToolsSeen).toEqual([
-				["bash", "fffind", "ffgrep", "find", "grep", "ls", "read"],
-				["bash", "fffind", "ffgrep", "find", "grep", "ls", "read"],
+				["fffind", "ffgrep", "find", "grep", "ls", "read"],
+				["fffind", "ffgrep", "find", "grep", "ls", "read"],
 			]);
 			expect(outputs.explorerFind).toContain("src/alpha.ts");
 			expect(outputs.explorerGrep).toContain("src/alpha.ts");

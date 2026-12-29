@@ -13,13 +13,9 @@ import { filterValidGrants, type SandboxGrant } from "./sandbox-grants.ts";
  * verified layout and compiles the ordinary-checkout base policy that
  * `compileLaunchPolicy` refines.
  */
-export type VerifiedGitLayout =
-	| { kind: "checkout"; top: string; common: string; gitDir: string; owned: true }
-	| { kind: "linked_worktree"; top: string; gitDir: string; common: string; mainRepoRoot: string; owned: true }
-	| { kind: "submodule"; top: string; gitDir: string; common: string; owned: true }
-	| { kind: "subdirectory"; top: string; common: string; gitDir: string; owned: true }
-	| { kind: "separate_unverified"; gitDir: string; owned: false }
-	| { kind: "none"; owned: false };
+import type { VerifiedGitLayout } from "../shared/sandbox/git-layout.ts";
+
+export type { VerifiedGitLayout };
 
 function isDir(p: string): boolean {
 	try {

@@ -7,6 +7,8 @@ import {
 	type ChildSessionHook,
 } from "../host-context.ts";
 import { type GcResult, releaseAndCollectScratch, runScheduledSweep, runScratchGc, summarizeGc } from "./gc.ts";
+import { createSandboxSession, readPersistedSandboxSwitch } from "./sandbox-session.ts";
+import { SANDBOX_ENTRY as SANDBOX_SWITCH_ENTRY } from "../sandbox-contract.ts";
 import {
 	allowProjectPath,
 	containsPath,
@@ -386,6 +388,25 @@ export function createModule(host: AgentHostContext = defaultHost): ExtensionFac
 
 		pi.on("session_start", async (_event, ctx) => {
 			bound = true;
+			// Register the sandbox authority for this exact session object so
+			// processes' LaunchGate pairing (resolveLaunchGateForSession) finds
+			// it. Without this, required launches fail closed at the adapter.
+			try {
+				createSandboxSession({
+					host,
+					cwd: ctx.cwd,
+					pi,
+					sessionObject: (ctx as unknown as { sessionManager?: object }).sessionManager ?? ctx,
+					sessionId: ctx.sessionManager?.getSessionId?.() ?? "__default__",
+					agentDir: host.config.agentDir,
+					persistedSwitch: readPersistedSandboxSwitch(ctx.sessionManager?.getEntries?.() ?? []),
+					appendEntry: (enabled) => {
+						pi.appendEntry(SANDBOX_SWITCH_ENTRY, { enabled, source: "user", platform: process.platform });
+					},
+				});
+			} catch (error) {
+				console.error(`[scratch] sandbox authority registration failed:`, error);
+			}
 			if (ctx.sessionManager) sessionLinkCache.delete(ctx.sessionManager);
 			const sessionId = ctx.sessionManager?.getSessionId?.();
 			if (sessionId) {

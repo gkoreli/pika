@@ -1,0 +1,3 @@
+# exec-floor
+
+Core `kind: "agent"` execution floor (RFC-013 §7, RFC-014 §§6–7). Always loaded at root and in child sessions (even when `bash` is absent): publishes `host.proposeOnly` for fail-closed auto-land, enforces tool middleware for `read-only` (excluded mutating tools, zero-write policy) and `propose-only` (kernel read-only main checkout, verified leased-worktree `readonly`/`writable` slots under `<common>/pika/worktrees/<purpose>/<id>`, allocated-scratch/session-temp write parity, interactive grant exclusion, `unbash` `git push`/`merge`/`sudo` guard, sandboxed checks), and passes `full` through. The unified `compileLaunchPolicy` in `shared/sandbox/launch-policy.ts` is the sole normative floor/lease/temp meet table.

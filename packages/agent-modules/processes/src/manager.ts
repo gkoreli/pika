@@ -167,43 +167,10 @@ function createManagerCore(options: ManagerOptions) {
 	function launch(record: ProcessRecord): Promise<void> {
 		return trackInFlight(async () => {
 			assertNotShuttingDown();
-			const { options: start } = record;
-			// Unified launch path (RFC-013 §7.1): when a session requires the OS
-			// sandbox, EVERY launch goes prepare -> locked revalidation -> spawn
-			// of the prepared executable/argv. There is no parallel ad-hoc spawn.
-			const gate = start.launchGate ?? options.launchGate;
-			if (gate) {
-				const prepared = await gate.prepare(
-					{ kind: "restart", command: start.command, cwd: start.cwd },
-					{ file: options.shell.shell, args: [...options.shell.args, start.command], env: { ...process.env, ...start.env } },
-				);
-				record.info.sandboxKey = prepared.key;
-				await prepared.commit(async (hold) => {
-					const child = spawn(prepared.launch.file, prepared.launch.args, {
-						cwd: start.cwd, env: prepared.launch.env, detached: true, stdio: ["ignore", "pipe", "pipe"],
-					});
-					if (child.pid !== undefined) await hold?.started(child.pid);
-					await finishLaunch(record, child);
-					await hold?.finish("gone");
-				});
-				return;
-			}
-			if (options.sandboxRequired) {
-				throw new Error("OS sandbox is required for this session but no launch gate is registered; refusing unsandboxed launch.");
-			}
+			const { options: start, plan } = record;
 			const child = spawn(options.shell.shell, [...options.shell.args, start.command], {
 				cwd: start.cwd, env: { ...process.env, ...start.env }, detached: true, stdio: ["ignore", "pipe", "pipe"],
 			});
-			// fallthrough: ungated spawn continues below inside finishLaunch
-			await finishLaunch(record, child);
-			return;
-		});
-	}
-
-	async function finishLaunch(record: ProcessRecord, child: ChildProcessByStdio<null, Readable, Readable>): Promise<void> {
-		const start = record.options;
-		const plan = record.plan;
-		{
 			const initialPid = child.pid;
 			if (initialPid !== undefined) spawningPids.add(initialPid);
 			const releaseSpawn = (extraPid?: number, closePipes = true) => {
@@ -284,7 +251,7 @@ function createManagerCore(options: ManagerOptions) {
 				});
 			}
 			if (shuttingDown) { await stop(record, DEFAULTS.graceMs); throw new Error("Process manager is shutting down."); }
-		}
+		});
 	}
 
 	async function track(record: ProcessRecord, run: Run, exited: Promise<[number | null, NodeJS.Signals | null]>, closed: Promise<void>, splitters: LineSplitter[]): Promise<void> {

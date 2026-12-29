@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createAgentHostContext } from "../../host-context.ts";
 import { hashGoal, parseGoal, splitTableRow } from "../src/herder/artifacts.ts";
 import { baseRef, curatedRef, integrationRef } from "../src/herder/config.ts";
+import { runChecksInWorktree } from "../src/herder/checks.ts";
 import { createIntegrator, deliver, runHerderDag } from "../src/herder/engine.ts";
 import { openRun, registerHerder } from "../src/herder/index.ts";
 import {
@@ -391,6 +392,29 @@ describe("Herder unified engine on WorkerRuntime", () => {
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
+	});
+
+	it("forwards sandbox policy to runCheck and fails closed instead of running unsandboxed", async () => {
+		const repo = fixtures.create({ "README.md": "# sandbox\n" });
+		const vcs = await openVcs(repo.dir);
+		const base = repo.head();
+		const run = createRun(vcs.commonDir(), { title: "Sandbox check", base, repo: repo.dir, goal: SAMPLE_GOAL });
+		const marker = join(repo.dir, "should-not-exist.txt");
+		const results = await runChecksInWorktree([{ id: "sandboxed", command: `touch ${marker}`, timeoutMs: 30_000, integrate: true }], {
+			runId: run.runId,
+			vcs,
+			store: run,
+			slot: "sandbox-check",
+			commit: base,
+			purpose: "manual",
+			sandbox: { execFloor: "propose-only", deniedRoots: [], sessionTmpDir: join(repo.dir, "tmp") },
+		});
+		// Fail-closed: the check never ran unsandboxed (126 + unavailable message).
+		expect(results).toHaveLength(1);
+		expect(results[0]!.passed).toBe(false);
+		expect(results[0]!.exitCode).toBe(126);
+		expect(results[0]!.tail).toMatch(/sandboxed check unavailable|propose-only ordinary checkout requires a private sessionTmpDir|Bubblewrap|Seatbelt|ENOENT/);
+		expect(existsSync(marker)).toBe(false);
 	});
 
 	it("preserves check table columns after unmatched backticks and keeps balanced code spans intact", () => {

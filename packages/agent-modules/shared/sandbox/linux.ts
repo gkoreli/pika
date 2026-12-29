@@ -86,17 +86,28 @@ const GIT_FILE_BASENAMES: ReadonlySet<string> = new Set(["config", "config.workt
  * - Absent known Git files (`config`, `HEAD`, `index`, `packed-refs`) and
  *   any path classified as a file (`writableFiles`) → `"skip"`: never
  *   create a directory where the caller expects an optional file.
- * - Absent `config.worktree` → `"create-file"` (empty 0600 regular file, so
- *   Git does not trip over a directory and later creates remain writable
- *   subjects of `--ro-bind`).
+ * - Absent `config.worktree` under a writable ancestor → `"create-file"`
+ *   (empty 0600 regular file, so Git does not trip over a directory and
+ *   later creates remain writable subjects of `--ro-bind`).
+ * - Absent `config.worktree` under a read-only parent → `"skip"`: the
+ *   parent mount already denies writes, so creating a file is impossible
+ *   (and must not happen) — the mount loop must emit no mount for it.
  * - Any other absent path → `"create-dir"` (the historical default for
  *   directory-shaped read-only/denied paths such as `hooks/`).
+ *
+ * `hasWritableAncestor` defaults to `true` so existing two/three-argument
+ * callers keep the writable-or-unknown behavior.
  */
-export function planLinuxMaterialization(file: string, exists: boolean, kind: LinuxMaterializationKind): LinuxMaterializationPlan {
+export function planLinuxMaterialization(
+	file: string,
+	exists: boolean,
+	kind: LinuxMaterializationKind,
+	hasWritableAncestor = true,
+): LinuxMaterializationPlan {
 	if (exists) return "mount";
 	if (kind === "writableFiles") return "skip";
 	const base = path.posix.basename(file);
-	if (base === "config.worktree") return "create-file";
+	if (base === "config.worktree") return hasWritableAncestor ? "create-file" : "skip";
 	if (GIT_FILE_BASENAMES.has(base)) return "skip";
 	return "create-dir";
 }
@@ -187,9 +198,11 @@ export function buildBwrapArgs(
 	// Missing optional files (known Git files, `writableFiles`) are SKIPPED —
 	// under a read-only parent they are already protected, and under a
 	// writable parent an absent optional file must never become a directory.
-	// Only `config.worktree` is created (as an empty 0600 regular file);
-	// directory-shaped paths keep the historical mkdir behavior. Denied
-	// roots are always materialized as directories (tmpfs needs a target).
+	// Only `config.worktree` under a writable ancestor is created (as an
+	// empty 0600 regular file); under a read-only parent it is skipped
+	// instead, so normal launches on repos without it succeed. Directory-
+	// shaped paths keep the historical mkdir behavior. Denied roots are
+	// always materialized as directories (tmpfs needs a target).
 	const writableSet = new Set([...directories, ...files]);
 	const nearestWritableAncestor = (file: string): string | undefined => {
 		let current = path.dirname(file);
@@ -200,12 +213,25 @@ export function buildBwrapArgs(
 			current = parent;
 		}
 	};
+	const hasReadOnlyAncestor = (file: string): boolean => {
+		let current = path.dirname(file);
+		for (;;) {
+			if (readOnly.has(current)) return true;
+			const parent = path.dirname(current);
+			if (parent === current) return false;
+			current = parent;
+		}
+	};
 	const skipped = new Set<string>();
 	const planKind = (file: string): LinuxMaterializationKind =>
 		files.has(file) ? "writableFiles" : readOnly.has(file) ? "readOnly" : denied.has(file) ? "deniedReadRoots" : directories.has(file) ? "writableDirectories" : "fixed";
 	for (const file of [...readOnly, ...denied]) {
 		if (nearestWritableAncestor(file) === undefined && !denied.has(file)) continue;
-		const plan = denied.has(file) ? (pathExists(file) ? "mount" : "create-dir") : planLinuxMaterialization(file, pathExists(file), planKind(file));
+		const plan = denied.has(file)
+			? pathExists(file)
+				? "mount"
+				: "create-dir"
+			: planLinuxMaterialization(file, pathExists(file), planKind(file), nearestWritableAncestor(file) !== undefined && !hasReadOnlyAncestor(file));
 		if (plan === "skip") {
 			skipped.add(file);
 		} else if (plan === "create-dir") {
@@ -216,6 +242,14 @@ export function buildBwrapArgs(
 	}
 
 	const args: string[] = ["--unshare-user", "--unshare-pid", "--ro-bind", "/", "/", "--dev-bind", "/dev", "/dev", "--proc", "/proc"];
+
+	// Fixed-only absent optional files (not also in readOnly/denied) were not
+	// visited by the materialization loop above — exclude them too so the
+	// mount loop never calls source() on a path that does not exist.
+	for (const file of policy.fixed) {
+		if (skipped.has(file) || pathExists(file)) continue;
+		if (planLinuxMaterialization(file, pathExists(file), planKind(file), nearestWritableAncestor(file) !== undefined && !hasReadOnlyAncestor(file)) === "skip") skipped.add(file);
+	}
 
 	// Skipped paths are absent optional files: emit no mount for them.
 	const allFiles = [...new Set([...directories, ...files, ...readOnly, ...policy.fixed])].filter((f) => !skipped.has(f)).sort((a, b) => a.length - b.length);

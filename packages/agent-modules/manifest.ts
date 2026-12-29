@@ -1,10 +1,10 @@
 /**
  * Canonical standalone Pika agent-module manifest & static typed factory resolver.
  *
- * - `AGENT_RUNTIME_MODULES` lists the 14 always-on runtime modules loaded by
+ * - `AGENT_RUNTIME_MODULES` lists the 15 always-on runtime modules loaded by
  *   `agent-host` for coding Agents in order, with `./pika/index.ts` strictly
  *   last so payload capture runs last.
- * - `AGENT_BOT_MODULES` lists the 12 default runtime modules loaded for
+ * - `AGENT_BOT_MODULES` lists the 13 default runtime modules loaded for
  *   `propose-only` and `full-access` Bots (`kind: "bot"`), with `./bot/index.ts`
  *   ahead of orchestration/file modules and `./pika/index.ts` strictly last.
  *   `resolveBotManifest()` selects the lightweight read-only profile (no
@@ -27,6 +27,7 @@ import { createModule as createAgentDesktopModule } from "./agent-desktop/index.
 import { createModule as createAgentsMdModule } from "./agents-md/index.ts";
 import { createModule as createBotModule } from "./bot/index.ts";
 import { createModule as createFffModule } from "./fff/index.ts";
+import { createModule as createExecFloorModule } from "./exec-floor/index.ts";
 import { createModule as createGoalModule } from "./goal/index.ts";
 import type { AgentHostContext, AgentModuleFactory } from "./host-context.ts";
 import { createModule as createLanguageModule } from "./language/index.ts";
@@ -52,6 +53,7 @@ export const AGENT_RUNTIME_MODULES = [
 	"./agent-desktop/index.ts",
 	"./agents-md/index.ts",
 	"./fff/index.ts",
+	"./exec-floor/index.ts",
 	"./scratch/index.ts",
 	"./processes/index.ts",
 	"./pika/index.ts",
@@ -65,6 +67,7 @@ export const AGENT_BOT_READ_ONLY_MODULES = [
 	"./bot/index.ts",
 	"./session-name/index.ts",
 	"./fff/index.ts",
+	"./exec-floor/index.ts",
 	"./pika/index.ts",
 ] as const;
 
@@ -78,6 +81,7 @@ export const AGENT_BOT_MODULES = [
 	"./session-name/index.ts",
 	"./agents-md/index.ts",
 	"./fff/index.ts",
+	"./exec-floor/index.ts",
 	"./scratch/index.ts",
 	"./processes/index.ts",
 	"./pika/index.ts",
@@ -97,6 +101,7 @@ export const AGENT_MODULE_FACTORIES: Readonly<Record<string, AgentModuleFactory>
 	"./agent-desktop/index.ts": createAgentDesktopModule,
 	"./agents-md/index.ts": createAgentsMdModule,
 	"./fff/index.ts": createFffModule,
+	"./exec-floor/index.ts": createExecFloorModule,
 	"./scratch/index.ts": createScratchModule,
 	"./processes/index.ts": createProcessesModule,
 	"./pika/index.ts": createPikaModule,

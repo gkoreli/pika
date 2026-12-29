@@ -18,6 +18,7 @@ const extensions = [
 	["language", "Language", "Choose the response language for current and future sessions."],
 	["spokesman", "Spokesman", "Optionally rewrite final replies with a secondary communicator model."],
 	["session-name", "Session Name", "Name unnamed sessions automatically and refresh titles as context grows."],
+	["exec-floor", "Exec Floor", "Execution-floor confinement for core agents: read-only and propose-only write boundaries."],
 	["scratch", "Scratch", "Keep side checkouts inside project closures, confirm external writes, and clean up with /scratch gc."],
 	["processes", "Processes", "Run dev servers and background jobs with readiness notifications, logs, and /ps."],
 	["fff", "FFF", "Search repository files and content with FFF-backed tools and @ file mentions."],

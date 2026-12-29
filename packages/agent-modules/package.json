@@ -17,7 +17,7 @@
 		"./sandbox-backend": "./sandbox-backend.ts"
 	},
 	"scripts": {
-		"test": "vitest run magpie-provider goal/tests molt language spokesman bot pika scratch agent-browser agents-md fff processes session-name agent-desktop commit continue-session recap quality writer && pnpm run test:orchestration",
+		"test": "vitest run magpie-provider goal/tests molt language spokesman bot pika scratch agent-browser agents-md fff exec-floor processes session-name agent-desktop commit continue-session recap quality writer && pnpm run test:orchestration",
 		"test:agent-browser": "vitest run agent-browser",
 		"test:agent-desktop": "vitest run agent-desktop",
 		"test:agents-md": "vitest run agents-md",
@@ -41,7 +41,8 @@
 		"test:pika": "vitest run pika/",
 		"test:relay": "vitest run pika/tests/relay",
 		"test:recall": "vitest run pika/tests/recall",
-		"typecheck": "tsc -p tsconfig.json"
+		"typecheck": "tsc -p tsconfig.json",
+		"test:exec-floor": "vitest run exec-floor"
 	},
 	"dependencies": {
 		"@ff-labs/fff-node": "0.11.0",

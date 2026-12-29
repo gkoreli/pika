@@ -285,6 +285,12 @@ describe("planLinuxMaterialization (pure, cross-platform)", () => {
 		expect(plan).not.toBe("create-dir");
 	});
 
+	it("missing optional config.worktree under read-only parent -> skip (no source(), no materialize)", () => {
+		expect(planLinuxMaterialization("/repo/.git/config.worktree", false, "readOnly", false)).toBe("skip");
+		// Explicit writable ancestor keeps the create-file behavior.
+		expect(planLinuxMaterialization("/repo/.git/config.worktree", false, "readOnly", true)).toBe("create-file");
+	});
+
 	it("missing known Git files -> skip (no dir created, no throw)", () => {
 		for (const base of ["config", "HEAD", "index", "packed-refs"]) {
 			expect(planLinuxMaterialization(`/repo/.git/${base}`, false, "readOnly")).toBe("skip");
@@ -353,6 +359,29 @@ describe.skipIf(process.platform !== "linux")("Linux materialization on disk (CI
 		}
 		expect(found).toBe(true);
 		expect(fs.lstatSync(config).isFile()).toBe(true);
+	});
+
+	it("normal repo layout: absent config.worktree under read-only common is excluded, never throws", () => {
+		const root = tempRoot("bwrap-normal-");
+		const project = path.join(root, "project");
+		const common = path.join(project, ".git");
+		fs.mkdirSync(path.join(common, "objects"), { recursive: true });
+		fs.mkdirSync(path.join(common, "refs"), { recursive: true });
+		fs.writeFileSync(path.join(common, "HEAD"), "ref: refs/heads/main\n");
+		fs.writeFileSync(path.join(common, "config"), "[core]\n");
+		// No config.worktree on disk (normal repo without extensions.worktreeConfig).
+		const configWorktree = path.join(common, "config.worktree");
+		expect(fs.existsSync(configWorktree)).toBe(false);
+		const policy: SandboxPolicy = {
+			writableDirectories: [project],
+			writableFiles: [],
+			readOnly: [common, path.join(common, "config"), configWorktree, path.join(common, "hooks")],
+			fixed: [path.join(common, "config"), path.join(common, "hooks")],
+		};
+		const plan = buildBwrapArgs(policy, { materialize: true });
+		// config.worktree was excluded from mounts entirely and stays absent.
+		expect(plan.args).not.toContain(configWorktree);
+		expect(fs.existsSync(configWorktree)).toBe(false);
 	});
 });
 

@@ -465,9 +465,9 @@ function diffCommandParity(actualCommands: Iterable<string>, documentedCommands:
 
 describe("agent-modules manifest contracts", () => {
 	it("points every manifest.ts entry at an existing path and keeps expected counts", () => {
-		expect(AGENT_RUNTIME_MODULES).toHaveLength(14);
-		expect(AGENT_BOT_READ_ONLY_MODULES).toHaveLength(8);
-		expect(AGENT_BOT_MODULES).toHaveLength(12);
+		expect(AGENT_RUNTIME_MODULES).toHaveLength(15);
+		expect(AGENT_BOT_READ_ONLY_MODULES).toHaveLength(9);
+		expect(AGENT_BOT_MODULES).toHaveLength(13);
 		expect(Object.keys(AGENT_OPTIONAL_MODULES)).toEqual(["council"]);
 		expect(AGENT_SKILL_DIRS).toHaveLength(5);
 		expect(AGENT_SKILLS.length).toBeGreaterThan(0);
@@ -599,7 +599,7 @@ describe("agent-modules manifest contracts", () => {
 
 	it("accounts for every module directory with a README.md and manifest entry", () => {
 		const moduleDirs = listModuleDirs();
-		expect(moduleDirs).toHaveLength(20);
+		expect(moduleDirs).toHaveLength(21);
 
 		const missingReadmes = moduleDirs.filter((dir) => !existsSync(path.join(modulesRoot, dir, "README.md")));
 		expect(

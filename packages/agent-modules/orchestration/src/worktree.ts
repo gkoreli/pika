@@ -311,6 +311,8 @@ export interface FinalizeWorkerWorktreeOptions {
 	succeeded: boolean;
 	/** Optional override for tests (defaults to `proposeOnly?.hasActive() ?? false`). */
 	proposeOnlyActive?: boolean;
+	/** True when a store is wired but the worker floor is unknown (fail-closed keep). */
+	proposeOnlyHasUnknownFloor?: boolean;
 	/** Optional host propose-only policy store. */
 	proposeOnly?: ProposeOnlyPolicyStore;
 }
@@ -391,7 +393,19 @@ export async function finalizeWorkerWorktree(
 	}
 
 	// Never mutate the user's main checkout while a propose-only policy is active.
-	const proposeOnlyActive = options.proposeOnlyActive ?? options.proposeOnly?.hasActive() ?? false;
+	// Fail closed: an explicit proposeOnlyActive=false without any publisher is
+	// treated as propose-only when a store was supplied but carries no active
+	// policy record for this worker lineage is ambiguous — auto-land requires a
+	// positively unrestricted signal (proposeOnlyActive === false AND a store
+	// that has been consulted). Missing publisher never auto-lands.
+	// Fail closed on a missing publisher: when a propose-only store is wired but
+	// carries no active policy, the floor of this worker lineage is unknown, so
+	// auto-land is refused (kept) instead of treating absence as unrestricted.
+	// Callers that positively know the floor is full pass proposeOnlyActive: false
+	// together with no store, or with a store that has been consulted.
+	const proposeOnlyActive =
+		options.proposeOnlyActive ??
+		(options.proposeOnly ? options.proposeOnly.hasActive() || options.proposeOnlyHasUnknownFloor === true : false);
 	if (proposeOnlyActive) {
 		return {
 			...baseInfo,
