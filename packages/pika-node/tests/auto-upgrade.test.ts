@@ -8,6 +8,7 @@ import { execFile, execFileSync } from "node:child_process";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
+import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -415,5 +416,77 @@ describe.skipIf(process.platform === "win32")("scripts/install-node.sh end-to-en
 			),
 		).rejects.toThrow(/downgrade/i);
 		expect(readlinkSync(join(homeDir, "runtime", "current"))).toBe(join(homeDir, "runtime", "releases", "b99-0.7.0"));
+	}, 30_000);
+
+	it("clears pre-existing run/pending-upgrade.json marker and refuses < 0.11.0 runtimes once node.sqlite is v2", async () => {
+		const platformKey = `${process.platform}-${process.arch}`;
+		const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+		const pubPem = publicKey.export({ type: "spki", format: "pem" }).toString();
+		const privPem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+		const routes: Record<string, { status?: number; body: Buffer | string; headers?: Record<string, string> }> = {};
+		const { baseUrl } = await startFixtureServer(routes);
+		const artifactPath = `/releases/pika-node-0.11.0-${platformKey}.tar.gz`;
+		const rel = makeSignedReleaseFixture({
+			version: "0.11.0",
+			buildNumber: 13,
+			platformKey,
+			artifactUrl: `${baseUrl}${artifactPath}`,
+			privateKeyPem: privPem,
+		});
+		routes["/pika-node-manifest.json"] = { body: JSON.stringify(rel.envelope), headers: { "content-type": "application/json" } };
+		routes[artifactPath] = { body: rel.tarballBytes };
+
+		const homeDir = makeTempDir("pika-install-v2-home-");
+		const binDir = makeTempDir("pika-install-v2-bin-");
+		mkdirSync(join(homeDir, "run"), { recursive: true });
+		writeFileSync(join(homeDir, "run", "pending-upgrade.json"), JSON.stringify({ targetVersion: "0.10.0", targetBuildNumber: 12 }));
+		writeFileSync(join(homeDir, "config.json"), JSON.stringify({ version: 1, buildNumber: 12 }), { mode: 0o600 });
+
+		await execFileAsync(
+			"bash",
+			[
+				installScript,
+				"--home", homeDir,
+				"--bin-dir", binDir,
+				"--release-url", `${baseUrl}/pika-node-manifest.json`,
+				"--publisher-key", pubPem,
+			],
+			{ encoding: "utf8", timeout: 30_000 },
+		);
+		// Astra final GO note: explicit legacy marker recovery clears pre-existing pending-upgrade.json.
+		expect(existsSync(join(homeDir, "run", "pending-upgrade.json"))).toBe(false);
+		expect(loadConfig(makePaths(homeDir)).buildNumber).toBe(13);
+		expect(readlinkSync(join(homeDir, "runtime", "current"))).toBe(join(homeDir, "runtime", "releases", "b13-0.11.0"));
+
+		// Mark node.sqlite as v2, then try installing a < 0.11.0 runtime with a higher buildNumber -> refused.
+		const db = new DatabaseSync(join(homeDir, "node.sqlite"));
+		try {
+			db.exec("PRAGMA user_version = 2");
+		} finally {
+			db.close();
+		}
+		const oldArtPath = `/releases/pika-node-0.10.0-${platformKey}.tar.gz`;
+		const oldRel = makeSignedReleaseFixture({
+			version: "0.10.0",
+			buildNumber: 20,
+			platformKey,
+			artifactUrl: `${baseUrl}${oldArtPath}`,
+			privateKeyPem: privPem,
+		});
+		routes["/pika-node-manifest-old.json"] = { body: JSON.stringify(oldRel.envelope), headers: { "content-type": "application/json" } };
+		routes[oldArtPath] = { body: oldRel.tarballBytes };
+		await expect(
+			execFileAsync(
+				"bash",
+				[
+					installScript,
+					"--home", homeDir,
+					"--bin-dir", binDir,
+					"--release-url", `${baseUrl}/pika-node-manifest-old.json`,
+					"--publisher-key", pubPem,
+				],
+				{ encoding: "utf8", timeout: 15_000 },
+			),
+		).rejects.toThrow(/refusing legacy runtime 0\.10\.0/i);
 	}, 30_000);
 });

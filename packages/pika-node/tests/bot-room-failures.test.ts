@@ -106,9 +106,9 @@ function node(room: Room, slug: string, serverUrl = "https://pika.example/base/u
 				paths: home,
 				getServer: () => undefined,
 				getCatalog: () => [],
-				getBotCatalog: () => daemon.bots.relayCatalogEntries(),
+				getBotCatalog: () => daemon.bots!.relayCatalogEntries(),
 				deliverMessage: async () => {},
-				handleBotRoomMessage: (message) => daemon.bots.handleChatroomMessage(message),
+				handleBotRoomMessage: (message) => daemon.bots!.handleChatroomMessage(message),
 				log: (line) => n.log.push(line),
 				sendRaw: (frame) => {
 					if (!n.online) return false;
@@ -121,9 +121,9 @@ function node(room: Room, slug: string, serverUrl = "https://pika.example/base/u
 				relay.stop();
 				return daemon.shutdown();
 			});
-			daemon.bots.setSessionUploadWait((id, ms) => n.uploaded(id, ms));
-			daemon.bots.setChatroomReplySender((reply) => relay.sendRoomMessage(reply));
-			const sync = () => daemon.bots.applyServerSyncSnapshot({ bots: [bot], automations: [], deliveries: [] });
+			daemon.bots!.setSessionUploadWait((id, ms) => n.uploaded(id, ms));
+			daemon.bots!.setChatroomReplySender((reply) => relay.sendRoomMessage(reply));
+			const sync = () => daemon.bots!.applyServerSyncSnapshot({ bots: [bot], automations: [], deliveries: [] });
 			await sync();
 			room.members.set(sessionId, { slug, receive: (frame) => relay.handleIncomingFrame(frame) });
 			for (const mail of [...room.mailbox.values()]) if (mail.to === sessionId) room.pushes.push(relay.handleIncomingFrame(mail.frame));
@@ -158,7 +158,7 @@ describe("a bot that is called in a room and fails", () => {
 		ops.run = stops;
 		room.post("owner", "@ops-bot wait");
 		await until(() => ops.ran === 3);
-		daemon.bots.stopRun({ botId: ops.bot.id, runId: daemon.bots.listRuns({ botId: ops.bot.id }).runs[0]!.id });
+		daemon.bots!.stopRun({ botId: ops.bot.id, runId: daemon.bots!.listRuns({ botId: ops.bot.id }).runs[0]!.id });
 		await room.quiet();
 		expect(room.posts).toHaveLength(before + 1);
 		expect(ops.ran).toBe(3);
@@ -204,7 +204,7 @@ describe("a bot that is called in a room and fails", () => {
 			ops.online = true;
 		}
 		// After a crash the first daemon is still there in this process, but nothing of it speaks any more.
-		else first.daemon.bots.setChatroomReplySender(() => { throw new Error("a dead daemon posted"); });
+		else first.daemon.bots!.setChatroomReplySender(() => { throw new Error("a dead daemon posted"); });
 		for (let start = 0; start < 2; start++) {
 			const { sync } = await ops.start();
 			await sync();

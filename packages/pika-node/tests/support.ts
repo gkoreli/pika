@@ -289,6 +289,8 @@ export interface DaemonTestEnvOptions {
     browserOptions?: DaemonOptions["browserOptions"];
     rtcOptions?: DaemonOptions["rtcOptions"];
     autoUpgradeOptions?: DaemonOptions["autoUpgradeOptions"];
+    cloudEntryPath?: string;
+    onHardReset?: (reason: string) => Promise<void> | void;
     fpChar?: string;
 }
 
@@ -331,6 +333,8 @@ export function createDaemonTestEnv(options: DaemonTestEnvOptions = {}): DaemonT
             ...(opts.browserOptions ? { browserOptions: opts.browserOptions } : {}),
             ...(opts.rtcOptions ? { rtcOptions: opts.rtcOptions } : {}),
             ...(opts.autoUpgradeOptions ? { autoUpgradeOptions: opts.autoUpgradeOptions } : {}),
+            ...(opts.cloudEntryPath ? { cloudEntryPath: opts.cloudEntryPath } : {}),
+            ...(opts.onHardReset ? { onHardReset: opts.onHardReset } : {}),
         });
 
     let daemon = makeDaemon(options);

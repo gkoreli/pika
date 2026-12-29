@@ -14,23 +14,38 @@ export const LSP_ENABLED: boolean = true;
 /** Phase 1 LSP watchdogs and process-group teardown are POSIX-only (macOS & Linux). */
 export const LSP_PLATFORM_SUPPORTED = process.platform === "darwin" || process.platform === "linux";
 
+/** RFC-013 Step 2 prep: compile-time opt-in gate; Wave 2 flips this once OS sandbox backends wire in. */
+export const SANDBOX_ENABLED: boolean = false;
+export const SANDBOX_PLATFORM_SUPPORTED = process.platform === "darwin" || process.platform === "linux";
+
 /** The machines the pinned LaTeX engine exists for. Whether it can be confined there, `latex.status` tells. */
 export const LATEX_SUPPORTED = ["darwin-arm64", "linux-x64", "linux-arm64"].includes(`${process.platform}-${process.arch}`);
 
 /**
- * Projects a capability list with or without `"lsp"` over widened `readonly string[]` so strict
- * TypeScript never triggers TS2367 before or after Step 4.
+ * Projects a capability list with or without `"lsp"` / `"sandbox"` over widened `readonly string[]`
+ * so strict TypeScript never triggers TS2367 before or after the opt-in gate flips. Accepts a
+ * backward-compatible boolean (`enableLsp`) or `{ enableLsp, enableSandbox }`.
  */
-export function projectCapabilities(base: readonly string[], enableLsp: boolean): string[] {
+export function projectCapabilities(
+	base: readonly string[],
+	enableLspOrOptions: boolean | { enableLsp?: boolean; enableSandbox?: boolean },
+): string[] {
+	const enableLsp = typeof enableLspOrOptions === "boolean" ? enableLspOrOptions : enableLspOrOptions.enableLsp === true;
+	const enableSandbox =
+		typeof enableLspOrOptions === "boolean"
+			? SANDBOX_ENABLED && SANDBOX_PLATFORM_SUPPORTED
+			: (enableLspOrOptions.enableSandbox ?? (SANDBOX_ENABLED && SANDBOX_PLATFORM_SUPPORTED));
 	const out: string[] = [];
 	const seen = new Set<string>();
 	for (const cap of base) {
 		if (!enableLsp && cap === "lsp") continue;
+		if (!enableSandbox && cap === "sandbox") continue;
 		if (seen.has(cap)) continue;
 		seen.add(cap);
 		out.push(cap);
 	}
 	if (enableLsp && !seen.has("lsp")) out.push("lsp");
+	if (enableSandbox && !seen.has("sandbox")) out.push("sandbox");
 	return out;
 }
 

@@ -7,7 +7,7 @@ import { createHash, randomBytes, type Hash } from "node:crypto";
 import { constants, existsSync, renameSync, statSync, watch as watchPath, type BigIntStats, type FSWatcher } from "node:fs";
 import { chmod, lstat, mkdir, open, readdir, readFile, readlink, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
-import { execGit, gitEnv, hardenedGitArgs } from "./checkouts.ts";
+import { configuredFilterArgs, execGit, gitEnv, hardenedGitArgs } from "./checkouts.ts";
 import type { Peer } from "./daemon.ts";
 import { asNodeError, NodeError } from "./errors.ts";
 import type { FffHost } from "./fff-host.ts";
@@ -842,8 +842,9 @@ export class Files {
         );
         const entriesByteBudget = Math.min(LIMITS.maxListBytes, Math.max(0, budget - envelopeBytes));
         const state: GitStatusParseState = { entries: [], bytes: 0, truncated: false };
+        const filterArgs = await configuredFilterArgs(top);
         const result = await streamGitNul(
-            ["--no-optional-locks", "-C", top, "status", "--porcelain=v2", "-z", "--branch", "--untracked-files=all"],
+            [...filterArgs, "--no-optional-locks", "-C", top, "status", "--porcelain=v2", "-z", "--branch", "--untracked-files=all"],
             {
                 timeoutMs: 10_000,
                 maxBytes: MAX_STREAM_GIT_STATUS_BYTES,
@@ -891,8 +892,9 @@ export class Files {
         };
         const collected = new Set<string>();
         let streamTruncated = false;
+        const filterArgs = await configuredFilterArgs(realRoot);
         const listed = await streamGitNul(
-            ["-C", realRoot, "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            [...filterArgs, "-C", realRoot, "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
             {
                 timeoutMs: 10_000,
                 maxBytes: MAX_STREAM_GIT_LIST_BYTES,

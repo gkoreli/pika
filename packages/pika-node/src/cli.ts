@@ -8,6 +8,8 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { StringDecoder } from "node:string_decoder";
 import { displayFingerprint, encodeLine, PROTOCOL_VERSION, type DesktopCapability } from "@pika/protocol/protocol";
+import { confirmPendingUpgrade } from "./cloud-agent.ts";
+import { beginAccountSwitch, isSameAccountRotation } from "./node-pairing.ts";
 import { confirmDaemonIdle } from "./drain-probe.ts";
 import { NodeError } from "./errors.ts";
 import { joinNode } from "./join.ts";
@@ -32,13 +34,16 @@ const USAGE = `pika-node ${VERSION}
   pika-node join <url> [--no-service] [--print-link]
                                            enroll with a hub (ticket on stdin), install background service, and start daemon
   pika-node service install [--dry-run]    install user-level OS background service (launchd/systemd/schtasks)
-  pika-node upgrade [--force]              download and verify a signed release from independent release origin
+  pika-node upgrade [--force|--stage-only|--confirm]
+                                           download/verify/stage a signed release; --confirm recovers a legacy stage-only marker
   pika-node config set desktop <off|view|control>
                                            configure opt-in remote desktop capability (default: off)
   pika-node config set auto-upgrade <on|off>
                                            enable or disable idle auto-upgrade for managed installs
   pika-node config set auto-upgrade-interval <minutes>
                                            set auto-upgrade check interval in minutes (15-10080)
+  pika-node config set cloud-control <off|propose-only|full>
+                                           set node-local Cloud Actor control ceiling (default: propose-only)
   pika-node clients [list]                 allowed and pending client keys
   pika-node clients add <prefix>           allow the pending client whose fingerprint starts with <prefix> (≥ 20 hex)
   pika-node clients remove <prefix>
@@ -321,6 +326,7 @@ async function server(p: Paths, args: string[]): Promise<void> {
 	ensureDirs(p);
 	const config = loadConfig(p);
 	if (url === "clear") {
+		beginAccountSwitch(p, config);
 		delete config.server;
 		saveConfig(p, config);
 		process.stdout.write("server cleared; restart the daemon to disconnect now\n");
@@ -333,7 +339,28 @@ async function server(p: Paths, args: string[]): Promise<void> {
 	}
 	credential = credential.trim();
 	if (!CREDENTIAL.test(credential)) fail("that is not a pkn_ node credential");
-	config.server = { url: url!.replace(/\/+$/, ""), credential };
+	const nextUrl = url!.replace(/\/+$/, "");
+	if (config.server && (config.server.url !== nextUrl || config.server.credential !== credential)) {
+		// Same-account credential rotation (same URL, new credential) hot-refreshes without a
+		// wipe; anything else stages through the running daemon's quiescence first.
+		// P1-1: when a daemon is live it OWNS the config commit + reconnect — the CLI must
+		// never overwrite its reset with the stale snapshot loaded above.
+		const rotation = isSameAccountRotation(config, nextUrl, credential);
+		if (await alive(p.socket)) {
+			try {
+				const staged = await localDaemonRequest<{ committed?: boolean }>(p.socket, "local.server_switch_prepare", { url: nextUrl, credential }, 30_000);
+				if (staged?.committed) {
+					process.stdout.write(`server set to ${nextUrl}; daemon committed the switch and is reconnecting\n`);
+					return;
+				}
+			} catch {
+				beginAccountSwitch(p, config);
+			}
+		} else if (!rotation) {
+			beginAccountSwitch(p, config);
+		}
+	}
+	config.server = { url: nextUrl, credential };
 	saveConfig(p, config);
 	process.stdout.write(`server set to ${config.server.url}; a running daemon connects within 5 s or at its next retry\n`);
 }
@@ -549,6 +576,17 @@ async function serviceCmd(p: Paths, args: string[]): Promise<void> {
 }
 
 async function upgradeCmd(p: Paths, args: string[]): Promise<void> {
+	const confirm = args.includes("--confirm");
+	if (confirm) {
+		const result = await confirmPendingUpgrade(p, {
+			runningVersion: VERSION,
+			runningBuildNumber: BUILD_NUMBER,
+			isDaemonLive: () => alive(p.socket),
+		});
+		process.stdout.write(`${JSON.stringify(result)}\n`);
+		if (!result.confirmed) fail(`could not confirm pending upgrade: ${result.reason ?? "unknown"}`);
+		return;
+	}
 	const force = args.includes("--force");
 	const stageOnly = args.includes("--stage-only");
 	const config = loadConfig(p);
@@ -581,6 +619,7 @@ async function upgradeCmd(p: Paths, args: string[]): Promise<void> {
 		activeRunsCount,
 		waitForDrain,
 		deferRuntimeSwitch: !stageOnly,
+		stageOnly,
 		...(!stageOnly
 			? {
 					activateTarget: async (ctx) => {
@@ -606,7 +645,7 @@ async function upgradeCmd(p: Paths, args: string[]): Promise<void> {
 function configCmd(p: Paths, args: string[]): void {
 	const [action, key, value] = args;
 	if (action !== "set") {
-		fail("usage: pika-node config set <desktop|auto-upgrade|auto-upgrade-interval> <value>");
+		fail("usage: pika-node config set <desktop|auto-upgrade|auto-upgrade-interval|cloud-control> <value>");
 	}
 	ensureDirs(p);
 	const config = loadConfig(p);
@@ -633,6 +672,21 @@ function configCmd(p: Paths, args: string[]): void {
 		process.stdout.write(`idle auto-upgrade set to ${value}\n`);
 		return;
 	}
+	if (key === "cloud-control") {
+		if (value !== "off" && value !== "propose-only" && value !== "full") {
+			fail("usage: pika-node config set cloud-control <off|propose-only|full>");
+		}
+		const prevCloud =
+			config.cloudControl && typeof config.cloudControl === "object" && !Array.isArray(config.cloudControl)
+				? { ...config.cloudControl }
+				: {};
+		const mode = value as "off" | "propose-only" | "full";
+		prevCloud.mode = mode;
+		config.cloudControl = prevCloud;
+		saveConfig(p, config);
+		process.stdout.write(`cloud control mode set to ${mode}\n`);
+		return;
+	}
 	if (key === "auto-upgrade-interval") {
 		const parsed = value ? Number.parseInt(value, 10) : Number.NaN;
 		if (!Number.isSafeInteger(parsed) || parsed < 15 || parsed > 10_080) {
@@ -648,7 +702,7 @@ function configCmd(p: Paths, args: string[]): void {
 		process.stdout.write(`auto-upgrade check interval set to ${parsed} minutes\n`);
 		return;
 	}
-	fail("usage: pika-node config set <desktop|auto-upgrade|auto-upgrade-interval> <value>");
+	fail("usage: pika-node config set <desktop|auto-upgrade|auto-upgrade-interval|cloud-control> <value>");
 }
 
 async function main(argv: string[]): Promise<void> {

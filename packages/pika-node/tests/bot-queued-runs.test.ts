@@ -77,12 +77,12 @@ function world() {
 					}) as typeof fetch,
 				},
 			});
-			daemon.bots.setChatroomReplySender((reply) => alive && w.posts.push(reply) > 0);
+			daemon.bots!.setChatroomReplySender((reply) => alive && w.posts.push(reply) > 0);
 			cleanups.push(() => daemon.shutdown());
 			const d = {
 				daemon,
-				sync: () => daemon.bots.applyServerSyncSnapshot({ bots: w.bots, automations: w.automations, deliveries: w.deliveries }),
-				runs: () => daemon.bots.listRuns({ botId: "bot_a" }).runs,
+				sync: () => daemon.bots!.applyServerSyncSnapshot({ bots: w.bots, automations: w.automations, deliveries: w.deliveries }),
+				runs: () => daemon.bots!.listRuns({ botId: "bot_a" }).runs,
 				free: () => {
 					free = 32 * GIB;
 					daemon.agents.notifyMemoryReclaimed();
@@ -120,7 +120,7 @@ describe("a run that waits for a worker", () => {
 	it("is queued on the disk until its worker is there, and running before the prompt goes out", async () => {
 		const w = world();
 		const d = await w.start({ slot: false });
-		const answered = d.daemon.bots.handleChatroomMessage(call());
+		const answered = d.daemon.bots!.handleChatroomMessage(call());
 		await pause();
 		expect(w.onDisk()).toEqual([{ status: "queued", prompt: true }]);
 		expect(w.handed("PROMPT room")).toBe(0);
@@ -137,15 +137,15 @@ describe("a run that waits for a worker", () => {
 	it.each(ends)("called in a room: runs once and answers after a %s, message sent again: %s", async (how, again) => {
 		const w = world();
 		const first = await w.start({ slot: false });
-		void first.daemon.bots.handleChatroomMessage(call());
+		void first.daemon.bots!.handleChatroomMessage(call());
 		await pause();
 		await first.end(how);
 		// The message may come again before the first sync, and after it.
 		const d = await w.start({ sync: false });
-		if (again) await d.daemon.bots.handleChatroomMessage(call());
+		if (again) await d.daemon.bots!.handleChatroomMessage(call());
 		expect(w.handed("PROMPT room")).toBe(0);
 		await d.sync();
-		if (again) await d.daemon.bots.handleChatroomMessage(call());
+		if (again) await d.daemon.bots!.handleChatroomMessage(call());
 		await until(() => w.posts.length > 0);
 		await d.sync();
 		await pause();
@@ -173,18 +173,18 @@ describe("a run that waits for a worker", () => {
 		expect(d.runs()).toHaveLength(1);
 		expect([w.handed("PROMPT hourly"), w.handed("PROMPT changed")]).toEqual([0, 1]);
 		expect(d.daemon.agents.catalogRecords().some((record) => record.botPermissionMode === "read-only")).toBe(true);
-		expect(d.daemon.bots.listNeeds({ botId: "bot_a" }).needs).toHaveLength(0);
+		expect(d.daemon.bots!.listNeeds({ botId: "bot_a" }).needs).toHaveLength(0);
 	});
 
 	it("of Run again: runs once, and cannot be started a second time meanwhile", async () => {
 		const w = world();
 		w.automations = [makeTask()];
 		const first = await w.start({ slot: false });
-		first.daemon.bots.triggerRun({ botId: "bot_a", automationId: "auto_1", prompt: "PROMPT mine" });
+		first.daemon.bots!.triggerRun({ botId: "bot_a", automationId: "auto_1", prompt: "PROMPT mine" });
 		await pause();
 		await first.end("kill");
 		const d = await w.start({ sync: false });
-		expect(() => d.daemon.bots.triggerRun({ botId: "bot_a", automationId: "auto_1" })).toThrow(/already has an active run/);
+		expect(() => d.daemon.bots!.triggerRun({ botId: "bot_a", automationId: "auto_1" })).toThrow(/already has an active run/);
 		await d.sync();
 		await until(() => d.runs()[0]!.status === "succeeded");
 		expect(d.runs()).toHaveLength(1);
@@ -208,21 +208,21 @@ describe("a run that waits for a worker", () => {
 		await pause();
 		expect(d.runs().map((run) => run.status)).toEqual(["stopped"]);
 		expect(w.handed("PROMPT")).toBe(0);
-		expect(d.daemon.bots.listNeeds({ botId: "bot_a" }).needs).toHaveLength(0);
+		expect(d.daemon.bots!.listNeeds({ botId: "bot_a" }).needs).toHaveLength(0);
 	});
 
 	it("does not run, and posts nothing, when the bot left the room or the owner stopped it before or after the restart", async () => {
 		for (const how of ["left", "stopped before", "stopped after"]) {
 			const w = world();
 			const first = await w.start({ slot: false });
-			void first.daemon.bots.handleChatroomMessage(call());
+			void first.daemon.bots!.handleChatroomMessage(call());
 			await pause();
 			// The kill comes in the same moment as the stop, before anything else could be written.
-			if (how === "stopped before") first.daemon.bots.stopRun({ botId: "bot_a", runId: first.runs()[0]!.id });
+			if (how === "stopped before") first.daemon.bots!.stopRun({ botId: "bot_a", runId: first.runs()[0]!.id });
 			await first.end("kill");
 			if (how === "left") w.bots = [makeBot({ chatrooms: [] })];
 			const d = await w.start({ sync: false });
-			if (how === "stopped after") d.daemon.bots.stopRun({ botId: "bot_a", runId: d.runs()[0]!.id });
+			if (how === "stopped after") d.daemon.bots!.stopRun({ botId: "bot_a", runId: d.runs()[0]!.id });
 			await d.sync();
 			await pause();
 			expect([how, d.runs().map((run) => run.status), w.posts, w.handed("PROMPT")]).toEqual([how, ["stopped"], [], 0]);
@@ -233,16 +233,16 @@ describe("a run that waits for a worker", () => {
 		const w = world();
 		w.automations = [makeTask()];
 		const d = await w.start({ slot: false });
-		const { run } = d.daemon.bots.triggerRun({ botId: "bot_a", automationId: "auto_1" });
+		const { run } = d.daemon.bots!.triggerRun({ botId: "bot_a", automationId: "auto_1" });
 		await pause();
-		d.daemon.bots.stopRun({ botId: "bot_a", runId: run.id });
-		expect((await d.daemon.bots.awaitRun(run.id))!.status).toBe("stopped");
-		const { run: third } = d.daemon.bots.triggerRun({ botId: "bot_a", automationId: "auto_1" });
+		d.daemon.bots!.stopRun({ botId: "bot_a", runId: run.id });
+		expect((await d.daemon.bots!.awaitRun(run.id))!.status).toBe("stopped");
+		const { run: third } = d.daemon.bots!.triggerRun({ botId: "bot_a", automationId: "auto_1" });
 		await pause();
 		const waiting = d.daemon.agents.catalogRecords().find((record) => record.runState === "queued")!;
 		d.daemon.agents.stop(waiting.agentId);
-		expect((await d.daemon.bots.awaitRun(third.id))!.status).toBe("stopped");
-		const { run: second } = d.daemon.bots.triggerRun({ botId: "bot_a", automationId: "auto_1" });
+		expect((await d.daemon.bots!.awaitRun(third.id))!.status).toBe("stopped");
+		const { run: second } = d.daemon.bots!.triggerRun({ botId: "bot_a", automationId: "auto_1" });
 		await pause();
 		w.automations = [makeTask({ enabled: false })];
 		await d.sync();
@@ -273,7 +273,7 @@ describe("a run that waits for a worker", () => {
 describe("a webhook's run that a restart cut off", () => {
 	const hook = (over: Partial<BotAutomation> = {}) => makeTask({ id: "auto_h", name: "PR triage", triggerKind: "webhook", scheduleSpec: "", prompt: "x", ...over });
 	const delivery = (id: string, text: string, over: Partial<BotWebhookDeliveryRecord> = {}) => makeDelivery({ id, automationId: "auto_h", payload: text, ...over });
-	const open = (d: { daemon: Daemon }) => d.daemon.bots.listNeeds({ botId: "bot_a", status: "open" }).needs;
+	const open = (d: { daemon: Daemon }) => d.daemon.bots!.listNeeds({ botId: "bot_a", status: "open" }).needs;
 	/** Puts the runs on the disk where a kill in the middle of the work leaves them. */
 	const cutOff = async (w: ReturnType<typeof world>) => {
 		const first = await w.start({ slot: false });
@@ -348,13 +348,13 @@ describe("a webhook's run that a restart cut off", () => {
 		w.deliveries = [];
 		const waiting = await w.start({ slot: false });
 		const [need] = open(waiting);
-		await waiting.daemon.bots.runWebhookAgain({ botId: "bot_a", needId: need!.id, deliveryId: "del_1" });
+		await waiting.daemon.bots!.runWebhookAgain({ botId: "bot_a", needId: need!.id, deliveryId: "del_1" });
 		await pause();
 		await waiting.end(how);
 		// The server sends it once more, too: its acknowledgement was lost.
 		w.deliveries = w.kept;
 		const d = await w.start({ sync: false });
-		await expect(d.daemon.bots.runWebhookAgain({ botId: "bot_a", needId: need!.id, deliveryId: "del_1" })).rejects.toThrow(/already runs again/);
+		await expect(d.daemon.bots!.runWebhookAgain({ botId: "bot_a", needId: need!.id, deliveryId: "del_1" })).rejects.toThrow(/already runs again/);
 		await d.sync();
 		await until(() => d.runs()[0]!.status === "succeeded");
 		await d.sync();
@@ -383,8 +383,8 @@ describe("the answer of a run", () => {
 	it("is the last one, also when its line in the session is longer than 256 KiB", async () => {
 		const w = world();
 		const d = await w.start();
-		const { run } = d.daemon.bots.triggerRun({ botId: "bot_a", prompt: "WRITE_OVERSIZED_2MIB" });
-		const end = (await d.daemon.bots.awaitRun(run.id))!;
+		const { run } = d.daemon.bots!.triggerRun({ botId: "bot_a", prompt: "WRITE_OVERSIZED_2MIB" });
+		const end = (await d.daemon.bots!.awaitRun(run.id))!;
 		expect(end.status).toBe("succeeded");
 		expect(end.summary).toMatch(/^X{16000,}\n…$/);
 		expect(isBotRunSummaryCut(end)).toBe(true);
@@ -404,7 +404,7 @@ describe("a run that had begun", () => {
 		const d = await w.start();
 		await pause();
 		expect(d.runs().map((run) => run.status)).toEqual(["failed"]);
-		expect(d.daemon.bots.listNeeds({ botId: "bot_a" }).needs.map((need) => need.title)).toEqual(["Hourly check failed"]);
+		expect(d.daemon.bots!.listNeeds({ botId: "bot_a" }).needs.map((need) => need.title)).toEqual(["Hourly check failed"]);
 	});
 
 	it("of a webhook does not run again when the server delivers it again, but a new delivery of the same event does", async () => {
@@ -431,7 +431,7 @@ describe("a run that had begun", () => {
 	it("is what a queued run counts as when the disk does not say what it was to do", async () => {
 		const w = world();
 		const first = await w.start({ slot: false });
-		void first.daemon.bots.handleChatroomMessage(call());
+		void first.daemon.bots!.handleChatroomMessage(call());
 		await pause();
 		await first.end("kill");
 		const db = openNodeDb(paths(w.home).db);

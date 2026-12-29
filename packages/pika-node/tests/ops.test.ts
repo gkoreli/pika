@@ -1011,6 +1011,7 @@ describe("upgrade (RFC-004 §3.1.3)", () => {
 			saveConfig: (updated) => saveConfig(home, updated),
 			currentVersion: "0.2.0",
 			currentBuildNumber: 2,
+			stageOnly: true,
 			releaseUrl: "https://releases.example.com/pika-node-manifest.json",
 			publisherPublicKey: fx.publicKeyB64Url,
 			fetchFn,
@@ -1036,6 +1037,7 @@ describe("upgrade (RFC-004 §3.1.3)", () => {
 			saveConfig: (updated) => saveConfig(home, updated),
 			currentVersion: "0.2.0",
 			currentBuildNumber: 2,
+			stageOnly: true,
 			releaseUrl: "https://releases.example.com/pika-node-manifest.json",
 			publisherPublicKey: fx.publicKeyB64Url,
 			fetchFn,
@@ -1848,23 +1850,23 @@ process.on("SIGINT", stop);
 		expect(stateIdle).toMatchObject({ running: true, confirmedIdle: true, activeRuns: 0, reason: "confirmed_idle" });
 	});
 
-	it("refuses to overwrite future-version node.sqlite (PRAGMA user_version = 2) on rollback write-back", async () => {
+	it("refuses to overwrite future-version node.sqlite (PRAGMA user_version = 3) on rollback write-back", async () => {
 		const home = makeTempHome();
 		const wsDir = makeTempDir();
 
-		// Create a valid node.sqlite, seed a marker row, then bump user_version to 2 to simulate a future schema.
+		// Create a valid node.sqlite, seed a marker row, then bump user_version to 3 to simulate a future schema.
 		{
 			const db = openNodeDb(home.db);
 			try {
-				db.prepare("INSERT INTO sync_state (key, value) VALUES ('future_marker', 'keep-v2')").run();
-				db.exec("PRAGMA user_version = 2");
+				db.prepare("INSERT INTO sync_state (key, value) VALUES ('future_marker', 'keep-v3')").run();
+				db.exec("PRAGMA user_version = 3");
 			} finally {
 				db.close();
 			}
 		}
 
-		// Opening via openNodeDb fails closed on user_version > 1.
-		expect(() => openNodeDb(home.db)).toThrow(/unsupported node\.sqlite schema version 2/i);
+		// Opening via openNodeDb fails closed on user_version > 2.
+		expect(() => openNodeDb(home.db)).toThrow(/unsupported node\.sqlite schema version 3/i);
 
 		const logs: string[] = [];
 		const manager = makeTestAgentManager(home, wsDir, { log: (line) => logs.push(line) });
@@ -1877,14 +1879,14 @@ process.on("SIGINT", stop);
 			await manager.shutdown();
 		}
 
-		// Verify raw SQLite DB still has user_version = 2, untouched marker row, and zero overwritten sessions.
+		// Verify raw SQLite DB still has user_version = 3, untouched marker row, and zero overwritten sessions.
 		const rawDb = new DatabaseSync(home.db);
 		try {
-			expect((rawDb.prepare("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(2);
+			expect((rawDb.prepare("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(3);
 			expect(
 				(rawDb.prepare("SELECT value FROM sync_state WHERE key = 'future_marker'").get() as { value: string } | undefined)
 					?.value,
-			).toBe("keep-v2");
+			).toBe("keep-v3");
 			expect((rawDb.prepare("SELECT COUNT(*) AS cnt FROM sessions").get() as { cnt: number }).cnt).toBe(0);
 		} finally {
 			rawDb.close();

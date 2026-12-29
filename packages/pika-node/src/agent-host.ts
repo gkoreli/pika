@@ -117,6 +117,7 @@ import {
 	type TelemetryEventInput,
 } from "./agent-telemetry.ts";
 import { reviewGuard } from "./review-guard.ts";
+import type { CloudAgentSessionBinding } from "./cloud-agent.ts";
 import type { ReviewCall } from "./local-review.ts";
 import type { NodeMemoryConfig, NodeRelayConfig } from "./store.ts";
 
@@ -171,6 +172,8 @@ export interface WorkerInitMessage {
 	sessionKind?: AgentKind;
 	botMetadata?: BotSessionMetadata;
 	botTools?: BotToolsConfig;
+	/** RFC-015 Cloud controller binding (Bot-controlled core `kind: "agent"`). */
+	cloudControl?: CloudAgentSessionBinding;
 	/** Maximum completed turns before aborting an automated bot run. */
 	maxTurns?: number;
 	sessionFile?: string;
@@ -198,7 +201,12 @@ export interface WorkerInitMessage {
 
 export type ParentToWorkerMessage =
 	| WorkerInitMessage
-	| { type: "command"; reqId: string; command: AgentCommand }
+	| {
+			type: "command";
+			reqId: string;
+			command: AgentCommand;
+			cloudTurn?: { dataOnly?: boolean; resetMaxTurns?: boolean; botEpoch?: number };
+	  }
 	| { type: "ui_response"; requestId: string; response: AgentUIResponse }
 	| { type: "review.reply"; callId: string; reason?: string }
 	| { type: "fff.reply"; callId: string; ok: boolean; value?: unknown; error?: string }
@@ -1191,22 +1199,30 @@ export function resolveInitialModel(
  * Extension factory enforcing `maxTurns` on bounded automated Bot runs:
  * counts completed turns and blocks further tool calls + triggers abort once the budget is reached.
  */
-export function createBotMaxTurnsGuardExtension(maxTurns: number, onLimitReached: () => void): ExtensionFactory {
+export interface MaxTurnsGuardState {
+	limit: number;
+	completedTurns: number;
+	tripped: boolean;
+}
+
+export function createBotMaxTurnsGuardExtension(
+	maxTurns: number | MaxTurnsGuardState,
+	onLimitReached: () => void,
+): ExtensionFactory {
+	const state: MaxTurnsGuardState = typeof maxTurns === "number" ? { limit: maxTurns, completedTurns: 0, tripped: false } : maxTurns;
 	return (pi) => {
-		let completedTurns = 0;
-		let tripped = false;
 		pi.on("turn_end", () => {
-			completedTurns++;
-			if (!tripped && completedTurns >= maxTurns) {
-				tripped = true;
+			state.completedTurns++;
+			if (!state.tripped && state.completedTurns >= state.limit) {
+				state.tripped = true;
 				onLimitReached();
 			}
 		});
 		pi.on("tool_call", () => {
-			if (tripped || completedTurns >= maxTurns) {
+			if (state.tripped || state.completedTurns >= state.limit) {
 				return {
 					block: true,
-					reason: `Bot run reached its maxTurns limit (${maxTurns}).`,
+					reason: `Bot run reached its maxTurns limit (${state.limit}).`,
 				};
 			}
 			return undefined;
@@ -1934,6 +1950,8 @@ async function runWorkerMain(): Promise<void> {
 	let agentId = "";
 	let currentServiceTier: ServiceTier | undefined;
 	let sessionKind: AgentKind = "agent";
+	let cloudControl: CloudAgentSessionBinding | undefined;
+	let maxTurnsState: MaxTurnsGuardState | undefined;
 	let steadyIdleHibernateMs = IDLE_HIBERNATE_MS;
 	let currentBotTools: BotToolsConfig | undefined;
 	let currentBotPermissionMode: BotManifestPermissionMode = "propose-only";
@@ -2246,6 +2264,7 @@ async function runWorkerMain(): Promise<void> {
 
 	const initWorker = async (init: WorkerInitMessage): Promise<void> => {
 		agentId = init.agentId;
+		cloudControl = init.cloudControl;
 		currentServiceTier = isServiceTier(init.serviceTier) ? init.serviceTier : undefined;
 		sessionKind = init.sessionKind ?? init.hostConfig.sessionKind ?? "agent";
 		if (sessionKind === "conversation") {
@@ -2590,7 +2609,7 @@ async function runWorkerMain(): Promise<void> {
 		});
 		let projectTrustPromise: Promise<void> | undefined;
 		ensureProjectTrust = async (session: AgentSession): Promise<void> => {
-			if (isAutomatedBotRun) return;
+			if (isAutomatedBotRun || cloudControl) return;
 			const targetCwd = init.cwd;
 			if (!hasTrustRequiringProjectResources(targetCwd)) return;
 			const existingTrust = trustStore.get(targetCwd);
@@ -2674,9 +2693,14 @@ async function runWorkerMain(): Promise<void> {
 				extraFactories.push(createAskUserExtension(host));
 			}
 		}
-		if (isBot && typeof init.maxTurns === "number" && Number.isSafeInteger(init.maxTurns) && init.maxTurns > 0) {
+		const maxTurnsLimit =
+			typeof init.maxTurns === "number" && Number.isSafeInteger(init.maxTurns) && init.maxTurns > 0
+				? init.maxTurns
+				: cloudControl?.maxTurns;
+		if ((isBot || cloudControl) && typeof maxTurnsLimit === "number" && maxTurnsLimit > 0) {
+			maxTurnsState = { limit: maxTurnsLimit, completedTurns: 0, tripped: false };
 			extraFactories.push(
-				createBotMaxTurnsGuardExtension(init.maxTurns, () => {
+				createBotMaxTurnsGuardExtension(maxTurnsState!, () => {
 					void runtime?.session.abort().catch(() => {});
 				}),
 			);
@@ -2879,19 +2903,22 @@ async function runWorkerMain(): Promise<void> {
 			const selectedModel = resolveInitialModel(modelRuntime, init.provider, init.model, Boolean(init.injectFauxProvider));
 
 			let excludedTools: string[] | undefined;
-			if (isBot) {
-				const botMode = init.botMetadata?.permissionMode ?? init.hostConfig.botPermissionMode ?? "propose-only";
-				const isMemoryUpkeep = init.botMetadata?.triggerKind === "memory_upkeep";
-				if (!isMemoryUpkeep) {
-					const effectiveBotTools = resolveBotEffectiveTools(botMode, init.botTools ?? init.botMetadata?.tools);
-					const botExcluded: string[] = [];
-					if (!effectiveBotTools.web) botExcluded.push(`${MAGPIE_WEB_SEARCH_PREFIX}*`);
-					if (!effectiveBotTools.memory) botExcluded.push("bot_update_memory");
-					if (!effectiveBotTools.mcp) {
-						botExcluded.push("tool_search", "codemode", ...MCP_RESOURCE_TOOL_NAMES);
+			if (isBot || cloudControl) {
+				const botExcluded: string[] = [];
+				if (cloudControl) botExcluded.push("ask_user");
+				if (isBot) {
+					const botMode = init.botMetadata?.permissionMode ?? init.hostConfig.botPermissionMode ?? "propose-only";
+					const isMemoryUpkeep = init.botMetadata?.triggerKind === "memory_upkeep";
+					if (!isMemoryUpkeep) {
+						const effectiveBotTools = resolveBotEffectiveTools(botMode, init.botTools ?? init.botMetadata?.tools);
+						if (!effectiveBotTools.web) botExcluded.push(`${MAGPIE_WEB_SEARCH_PREFIX}*`);
+						if (!effectiveBotTools.memory) botExcluded.push("bot_update_memory");
+						if (!effectiveBotTools.mcp) {
+							botExcluded.push("tool_search", "codemode", ...MCP_RESOURCE_TOOL_NAMES);
+						}
 					}
-					if (botExcluded.length > 0) excludedTools = botExcluded;
 				}
+				if (botExcluded.length > 0) excludedTools = botExcluded;
 			}
 
 			const created = await createAgentSessionFromServices({
@@ -2945,6 +2972,14 @@ async function runWorkerMain(): Promise<void> {
 			});
 			ensureOrchestrationSubscription();
 			applyBotToolFilter(session);
+			if (cloudControl) {
+				// P0 (Astra 6.3): an empty allowlist on a Cloud-controlled session is deny-all,
+				// never unrestricted. Filter unconditionally through the concrete allowlist.
+				const allowed = new Set(cloudControl.allowedTools ?? []);
+				const current = session.getActiveToolNames();
+				const filtered = current.filter((name) => allowed.has(name));
+				if (filtered.length !== current.length) session.setActiveToolsByName(filtered);
+			}
 			applyTierToSession(session, true);
 			if (pendingInitialTelemetry) {
 				telemetryTracker?.restoreSnapshot(pendingInitialTelemetry);
@@ -3185,7 +3220,7 @@ async function runWorkerMain(): Promise<void> {
 
 	const runPromptCommand = (
 		command: { message: string; images?: AgentImage[]; streamingBehavior?: "steer" | "followUp" },
-		options?: { onTurnPromise?: (promise: Promise<void>) => void },
+		options?: { onTurnPromise?: (promise: Promise<void>) => void; dataOnly?: boolean; resetMaxTurns?: boolean },
 	): Promise<Record<string, unknown>> => {
 		if (!runtime) return Promise.reject(new Error("worker not initialized"));
 		const session = runtime.session;
@@ -3193,9 +3228,14 @@ async function runWorkerMain(): Promise<void> {
 		repairUnmatchedTrailingToolCalls(session.sessionManager);
 		flushSessionEntries();
 
+		if (options?.resetMaxTurns && maxTurnsState) {
+			maxTurnsState.completedTurns = 0;
+			maxTurnsState.tripped = false;
+		}
 		// Support core headless built-in slash commands (`/compact [instructions]`, `/new`) when not overridden by an extension command.
+		// Data-only Cloud/Owner Hint prompts never execute slash commands (`/new`, `/compact` stay literal text).
 		const trimmed = command.message.trim();
-		if (trimmed.startsWith("/")) {
+		if (!options?.dataOnly && trimmed.startsWith("/")) {
 			const spaceIdx = trimmed.indexOf(" ");
 			const cmdName = (spaceIdx === -1 ? trimmed.slice(1) : trimmed.slice(1, spaceIdx)).trim();
 			const cmdArgs = spaceIdx === -1 ? "" : trimmed.slice(spaceIdx + 1).trim();
@@ -3209,7 +3249,7 @@ async function runWorkerMain(): Promise<void> {
 			}
 		}
 
-		const promptText = trimmed.startsWith("/") ? trimmed : command.message;
+		const promptText = !options?.dataOnly && trimmed.startsWith("/") ? trimmed : command.message;
 		return new Promise<Record<string, unknown>>((resolveAck, rejectAck) => {
 			let replied = false;
 			const replyOk = (extra: Record<string, unknown> = {}) => {
@@ -3274,7 +3314,11 @@ async function runWorkerMain(): Promise<void> {
 		});
 	};
 
-	const executeCommand = async (reqId: string, command: AgentCommand): Promise<void> => {
+	const executeCommand = async (
+		reqId: string,
+		command: AgentCommand,
+		cloudTurn?: { dataOnly?: boolean; resetMaxTurns?: boolean; botEpoch?: number },
+	): Promise<void> => {
 		const replyOk = (data?: Record<string, unknown>) =>
 			sendToParent({ type: "command_reply", reqId, ok: true, ...(data ? { data } : {}) });
 		const replyErr = (code: ErrorCode, message: string) =>
@@ -3290,7 +3334,7 @@ async function runWorkerMain(): Promise<void> {
 		try {
 			switch (command.type) {
 				case "prompt":
-					replyOk(await runPromptCommand(command));
+					replyOk(await runPromptCommand(command, cloudTurn));
 					return;
 				case "steer":
 					await session.steer(command.message, command.images);
@@ -3452,7 +3496,7 @@ async function runWorkerMain(): Promise<void> {
 				return;
 			case "command":
 				promoteIdleTimer();
-				void executeCommand(msg.reqId, msg.command);
+				void executeCommand(msg.reqId, msg.command, msg.cloudTurn);
 				return;
 			case "agent.http_reply": {
 				const pending = pendingAgentHttp.get(msg.callId);

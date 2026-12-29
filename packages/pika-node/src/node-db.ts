@@ -4,11 +4,13 @@
  *
  * Shared by `pika-node` daemon, `pika-node` CLI, and Electron Desktop (`@pika/node/setup`).
  */
-import { chmodSync, existsSync, mkdirSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, rmSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { NodeError } from "./errors.ts";
 
-export const NODE_DB_SCHEMA_VERSION = 1;
+/** Highest supported schema version (`2` activates only inside the first Cloud controller commit). */
+export const NODE_DB_SCHEMA_VERSION = 2;
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS clients (
@@ -136,6 +138,100 @@ CREATE TABLE IF NOT EXISTS sync_state (
 );
 `;
 
+/** RFC-015 §3 verified five-table v2 schema, created additively at v1 and active once `user_version = 2` commits. */
+const V2_TABLES_SQL = `
+CREATE TABLE IF NOT EXISTS agent_controllers (
+  session_id TEXT NOT NULL,
+  agent_id TEXT NOT NULL,
+  pairing_gen INTEGER NOT NULL,
+  controller_actor TEXT NOT NULL,
+  bot_id TEXT,
+  conversation_id TEXT,
+  controller_generation INTEGER NOT NULL,
+  bot_epoch INTEGER,
+  trust_class TEXT NOT NULL CHECK(trust_class IN ('owner_trusted', 'untrusted_external')),
+  project_id TEXT,
+  exec_floor TEXT NOT NULL CHECK(exec_floor IN ('read-only', 'propose-only', 'full')),
+  allocation_id TEXT,
+  allowed_tools_json TEXT NOT NULL,
+  allowed_memory_scopes_json TEXT NOT NULL,
+  max_turns INTEGER,
+  event_seq INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (session_id, agent_id),
+  CHECK (
+    (controller_actor = 'actor:human:owner' AND bot_id IS NULL)
+    OR (bot_id IS NOT NULL AND controller_actor = 'actor:bot:' || bot_id AND conversation_id IS NOT NULL)
+  )
+);
+
+CREATE TABLE IF NOT EXISTS node_bot_min_epoch (
+  bot_id TEXT PRIMARY KEY NOT NULL,
+  pairing_gen INTEGER NOT NULL,
+  min_epoch INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS node_allocations (
+  allocation_id TEXT PRIMARY KEY NOT NULL,
+  unique_claim_id TEXT NOT NULL UNIQUE,
+  kind TEXT NOT NULL CHECK(kind IN ('worktree', 'agent_scratch', 'agent_tmp')),
+  canonical_source TEXT NOT NULL,
+  canonical_dest TEXT NOT NULL,
+  parent_identity TEXT NOT NULL,
+  dir_identity TEXT NOT NULL,
+  checkout_id TEXT,
+  branch TEXT,
+  created_by_json TEXT NOT NULL,
+  controller_json TEXT NOT NULL,
+  controller_generation INTEGER NOT NULL,
+  protected_root_exception TEXT CHECK(
+    protected_root_exception IS NULL OR protected_root_exception IN ('agent_scratch', 'agent_tmp')
+  ),
+  status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'closing', 'released')),
+  created_at INTEGER NOT NULL,
+  CHECK (
+    (kind = 'worktree' AND protected_root_exception IS NULL)
+    OR (kind = 'agent_scratch' AND protected_root_exception IS NOT NULL AND protected_root_exception = 'agent_scratch')
+    OR (kind = 'agent_tmp' AND protected_root_exception IS NOT NULL AND protected_root_exception = 'agent_tmp')
+  )
+);
+
+CREATE TABLE IF NOT EXISTS cloud_agent_ops (
+  op_id TEXT PRIMARY KEY NOT NULL,
+  pairing_gen INTEGER NOT NULL,
+  op TEXT NOT NULL,
+  run_epoch INTEGER NOT NULL,
+  task_id TEXT NOT NULL,
+  payload_digest TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  bot_epoch INTEGER,
+  unique_claim_id TEXT,
+  status TEXT NOT NULL CHECK(status IN ('queued', 'dispatched', 'settled')),
+  agent_id TEXT,
+  session_id TEXT,
+  controller_generation INTEGER,
+  allocation_id TEXT,
+  immutable_command_json TEXT,
+  response_json TEXT,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS source_transitions (
+  session_id TEXT NOT NULL,
+  controller_generation INTEGER NOT NULL,
+  event_seq INTEGER NOT NULL,
+  pairing_gen INTEGER NOT NULL,
+  payload_json TEXT NOT NULL,
+  acked INTEGER NOT NULL DEFAULT 0 CHECK(acked IN (0, 1)),
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (session_id, controller_generation, event_seq)
+);
+`;
+
+/** Legacy local Bot v1 tables dropped ONLY inside the atomic affirmative `user_version = 1 → 2` activation TX. */
+export const LEGACY_BOT_TABLES = ["bot_needs", "bot_runs", "bot_automations", "bots"] as const;
+
 const ADDITIVE_V1_OBJECTS = [
 	"idx_sessions_updated_at",
 	"idx_session_index_session_file",
@@ -154,6 +250,22 @@ CREATE TABLE IF NOT EXISTS session_lineage (
 );
 CREATE INDEX IF NOT EXISTS idx_session_lineage_child ON session_lineage(child_session_id);
 `;
+
+function ensureAdditiveV2Tables(db: DatabaseSync): void {
+	const names = ["agent_controllers", "node_bot_min_epoch", "node_allocations", "cloud_agent_ops", "source_transitions"];
+	const placeholders = names.map(() => "?").join(", ");
+	const row = db.prepare(`SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name IN (${placeholders})`).get(...names) as
+		| { n?: number }
+		| undefined;
+	if ((row?.n ?? 0) < names.length) {
+		runInTransaction(db, () => {
+			const again = db
+				.prepare(`SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name IN (${placeholders})`)
+				.get(...names) as { n?: number } | undefined;
+			if ((again?.n ?? 0) < names.length) db.exec(V2_TABLES_SQL);
+		});
+	}
+}
 
 function ensureAdditiveV1Objects(db: DatabaseSync): void {
 	// Old sessions start read. Recheck under the writer lock when Desktop and
@@ -224,7 +336,12 @@ export function runInTransaction<T>(db: DatabaseSync, fn: () => T): T {
 
 /**
  * Opens (or initializes) `$PIKA_NODE_HOME/node.sqlite` in WAL mode (`0600`).
- * Fails closed if the database declares a future `PRAGMA user_version > 1`.
+ * Fails closed if the database declares a future `PRAGMA user_version > 2`.
+ *
+ * Strictly additive pre-v2 boot (RFC-015 §3): fresh databases start at `user_version = 1` with legacy
+ * local Bot tables intact, and the RFC-015 v2 tables are created as additive v1 objects; `user_version`
+ * advances to `2` (dropping legacy Bot tables) ONLY inside the first Cloud controller commit once the
+ * unified 3-point activation gate passes.
  */
 export function openNodeDb(dbPath: string): DatabaseSync {
 	mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
@@ -240,7 +357,7 @@ export function openNodeDb(dbPath: string): DatabaseSync {
 		db.exec("PRAGMA journal_mode = WAL");
 		db.exec("PRAGMA synchronous = NORMAL");
 		db.exec("PRAGMA foreign_keys = ON");
-		if (initialVersion < NODE_DB_SCHEMA_VERSION) {
+		if (initialVersion < 1) {
 			runInTransaction(db, () => {
 				const ver = readUserVersion(db);
 				if (ver > NODE_DB_SCHEMA_VERSION) {
@@ -248,16 +365,16 @@ export function openNodeDb(dbPath: string): DatabaseSync {
 						`${dbPath}: unsupported node.sqlite schema version ${ver} (supported: ${NODE_DB_SCHEMA_VERSION})`,
 					);
 				}
-				if (ver < NODE_DB_SCHEMA_VERSION) {
+				if (ver < 1) {
 					db.exec(SCHEMA_SQL);
-					db.exec(`PRAGMA user_version = ${NODE_DB_SCHEMA_VERSION}`);
+					db.exec("PRAGMA user_version = 1");
 				}
 			});
-		} else {
-			ensureAdditiveV1Objects(db);
-			ensureActivityColumn(db);
-			ensureMessageIdsColumn(db);
 		}
+		ensureAdditiveV1Objects(db);
+		ensureActivityColumn(db);
+		ensureMessageIdsColumn(db);
+		ensureAdditiveV2Tables(db);
 		tightenMode(dbPath);
 		tightenMode(`${dbPath}-wal`);
 		tightenMode(`${dbPath}-shm`);
@@ -270,6 +387,66 @@ export function openNodeDb(dbPath: string): DatabaseSync {
 		}
 		throw error;
 	}
+}
+
+/** Reads `PRAGMA user_version` from an existing database file without creating it (returns `0` when absent). */
+export function readNodeDbUserVersion(dbPath: string): number {
+	if (!existsSync(dbPath)) return 0;
+	const db = openNodeDb(dbPath);
+	try {
+		return readUserVersion(db);
+	} finally {
+		db.close();
+	}
+}
+
+export interface CommitNodeDbV2Options<T> {
+	/** Re-verifies the unified 3-point activation gate inside the write transaction (or `user_version >= 2`). */
+	isActivated: (db: DatabaseSync, userVersion: number) => boolean;
+	/** Writes the controller row (and any op row) inside the same transaction. */
+	write: (db: DatabaseSync) => T;
+	/** `$PIKA_NODE_HOME/file-review.json`, deleted ONLY after the `user_version = 2` commit succeeds. */
+	fileReviewPath?: string;
+}
+
+/**
+ * Atomically commits the first Cloud controller row, drops legacy local Bot tables, and raises
+ * `PRAGMA user_version` `1 → 2` in ONE transaction. Throws retryable `upgrade_activation_pending`
+ * while the unified 3-point activation gate does not pass, keeping `user_version = 1`, the legacy
+ * Bot tables, and `file-review.json` intact for `0.10.0` rollback safety.
+ */
+export function commitNodeDbV2<T>(db: DatabaseSync, options: CommitNodeDbV2Options<T>): T {
+	const result = runInTransaction(db, () => {
+		const version = readUserVersion(db);
+		if (version < 2) {
+			let activated = false;
+			try {
+				activated = options.isActivated(db, version);
+			} catch {
+				activated = false;
+			}
+			if (!activated) {
+				throw new NodeError(
+					"upgrade_activation_pending",
+					"node.sqlite v2 activation pending: upgrade has not been affirmatively activated yet",
+				);
+			}
+		}
+		const value = options.write(db);
+		if (version < 2) {
+			for (const table of LEGACY_BOT_TABLES) db.exec(`DROP TABLE IF EXISTS ${table}`);
+			db.exec("PRAGMA user_version = 2");
+		}
+		return value;
+	});
+	if (options.fileReviewPath) {
+		try {
+			if (existsSync(options.fileReviewPath)) rmSync(options.fileReviewPath, { force: true });
+		} catch {
+			// Best effort cleanup after a committed v2 activation.
+		}
+	}
+	return result;
 }
 
 /** Opens `dbPath`, runs `fn`, and guarantees `db.close()` in `finally`. */

@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import { hostname } from "node:os";
 import type { Identity } from "@pika/protocol/crypto";
 import { CAPABILITIES, type ClientKey, fromBase64Url, LATEX_CAPABILITY, LATEX_FOLDER_CAPABILITY, toBase64Url } from "@pika/protocol/protocol";
+import { beginAccountSwitch, isSameAccountRotation } from "./node-pairing.ts";
 import { NodeError } from "./errors.ts";
 import { ensureDirs, LATEX_SUPPORTED, LSP_ENABLED, LSP_PLATFORM_SUPPORTED, type Paths, projectCapabilities, VERSION } from "./paths.ts";
 import { CREDENTIAL, loadConfig, loadIdentity, saveConfig, upsertClient } from "./store.ts";
@@ -272,7 +273,7 @@ export async function joinNode(options: JoinOptions): Promise<JoinResult> {
 		signature,
 		host: hostname(),
 		...(options.nodeName ? { name: options.nodeName } : {}),
-		capabilities: [...projectCapabilities(CAPABILITIES, (options.enableLsp ?? LSP_ENABLED) && LSP_PLATFORM_SUPPORTED), ...(LATEX_SUPPORTED ? [LATEX_CAPABILITY, LATEX_FOLDER_CAPABILITY] : [])],
+		capabilities: [...projectCapabilities(CAPABILITIES, { enableLsp: (options.enableLsp ?? LSP_ENABLED) && LSP_PLATFORM_SUPPORTED }), ...(LATEX_SUPPORTED ? [LATEX_CAPABILITY, LATEX_FOLDER_CAPABILITY] : [])],
 		os: process.platform,
 		arch: process.arch,
 		version: VERSION,
@@ -352,6 +353,11 @@ export async function joinNode(options: JoinOptions): Promise<JoinResult> {
 	// Persist ONLY after full cryptographic verification succeeds.
 	upsertClient(options.paths, adminClient);
 	const config = loadConfig(options.paths);
+	// RFC-015 §6.2: account/server switch allocates durable inactive pairingGen + 1 and wipes cached tenant creds.
+	// A same-account credential rotation on the same URL hot-refreshes without wiping state.
+	if (config.server && (config.server.url !== baseUrl || config.server.credential !== credential)) {
+		if (!isSameAccountRotation(config, baseUrl, credential)) beginAccountSwitch(options.paths, config);
+	}
 	config.server = { url: baseUrl, credential };
 	saveConfig(options.paths, config);
 

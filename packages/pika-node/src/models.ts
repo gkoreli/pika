@@ -7,7 +7,8 @@
  *   never reading stored secrets back out).
  */
 import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, readFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import type { AuthEvent, AuthInteraction, AuthPrompt, AuthType, Credential, Provider } from "@earendil-works/pi-ai";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import {
@@ -37,11 +38,46 @@ import {
 	type NodeEvent,
 } from "@pika/protocol/protocol";
 import { NodeError } from "./errors.ts";
-import { readSyncState, writeSyncState } from "./node-db.ts";
+import { deleteSyncState, readSyncState, writeSyncState } from "./node-db.ts";
 import { ensureDirs, writeAtomic, type Paths } from "./paths.ts";
 
 const MAGPIE_REFRESH_COOLDOWN_MS = 10_000;
 export const DEFAULT_MAGPIE_QUOTA_TIMEOUT_MS = 10_000;
+
+/** RFC-016 §6.1 unified provider snapshot entry (full descriptors + decrypted credentials over TLS). */
+export interface ProviderSnapshotEntry {
+	providerId: string;
+	api?: string;
+	baseUrl?: string;
+	headers?: Record<string, string>;
+	models?: unknown[];
+	credentials?: unknown;
+	credential?: unknown;
+	apiKey?: string;
+	key?: string;
+	deleted?: boolean;
+	disabled?: boolean;
+	enabled?: boolean;
+	[key: string]: unknown;
+}
+
+export interface ProviderSnapshotPayload {
+	tenantId: string;
+	pairingGen: number;
+	snapshotRev: number;
+	snapshotLoaded: true;
+	providers: ProviderSnapshotEntry[];
+}
+
+export interface ProviderSnapshotState {
+	revision: number;
+	tenantId?: string;
+	pairingGen?: number;
+	loaded: boolean;
+	providerCount?: number;
+	modelCount?: number;
+	syncedAt?: number;
+}
 
 export interface SyncedMagpiePayload {
 	revision: number;
@@ -841,6 +877,152 @@ export class ModelsManager {
 			...(cleanBaseUrl ? { effectiveBaseUrl: cleanBaseUrl } : {}),
 			...(refreshed.error ? { error: refreshed.error } : {}),
 		};
+	}
+
+	readProviderSnapshotState(): ProviderSnapshotState | undefined {
+		try {
+			const raw = readSyncState(this.#options.paths.db, "providers_snapshot");
+			if (!raw) return undefined;
+			const parsed = JSON.parse(raw) as unknown;
+			if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+			const rec = parsed as Record<string, unknown>;
+			if (typeof rec.revision !== "number") return undefined;
+			return {
+				revision: rec.revision,
+				loaded: rec.loaded === true,
+				...(typeof rec.tenantId === "string" ? { tenantId: rec.tenantId } : {}),
+				...(typeof rec.pairingGen === "number" ? { pairingGen: rec.pairingGen } : {}),
+				...(typeof rec.providerCount === "number" ? { providerCount: rec.providerCount } : {}),
+				...(typeof rec.modelCount === "number" ? { modelCount: rec.modelCount } : {}),
+				...(typeof rec.syncedAt === "number" ? { syncedAt: rec.syncedAt } : {}),
+			};
+		} catch {
+			return undefined;
+		}
+	}
+
+	#writeProviderSnapshotState(state: ProviderSnapshotState): void {
+		try {
+			ensureDirs(this.#options.paths);
+			writeSyncState(this.#options.paths.db, "providers_snapshot", JSON.stringify(state));
+		} catch {
+			// Best effort.
+		}
+	}
+
+	/**
+	 * Applies an authoritative `(tenantId, pairingGen, snapshotRev)` provider snapshot from
+	 * `/api/node/sync/providers` into `0600` `agent/auth.json` + `agent/models.json`, resets the
+	 * daemon `ModelRuntime`, and persists the committed snapshot revision.
+	 */
+	async applyProviderSnapshot(payload: ProviderSnapshotPayload): Promise<{
+		revision: number;
+		providerCount: number;
+		modelCount: number;
+	}> {
+		ensureDirs(this.#options.paths);
+		const auth: Record<string, unknown> = {};
+		const modelProviders: Record<string, unknown> = {};
+		let providerCount = 0;
+		let modelCount = 0;
+		for (const entry of Array.isArray(payload.providers) ? payload.providers : []) {
+			if (!entry || typeof entry !== "object") continue;
+			const providerId = typeof entry.providerId === "string" ? entry.providerId.trim() : "";
+			if (!providerId) continue;
+			if (entry.deleted === true || entry.disabled === true || entry.enabled === false) continue;
+			const rawCredential = entry.credentials ?? entry.credential;
+			let credential: Record<string, unknown>;
+			if (typeof rawCredential === "string") {
+				credential = { type: "api_key", key: rawCredential };
+			} else if (rawCredential && typeof rawCredential === "object" && !Array.isArray(rawCredential)) {
+				credential = { ...(rawCredential as Record<string, unknown>) };
+			} else {
+				credential = {};
+			}
+			const key = typeof entry.apiKey === "string" ? entry.apiKey : typeof entry.key === "string" ? entry.key : undefined;
+			if (!credential.type && (typeof credential.key === "string" || key)) credential.type = "api_key";
+			if (typeof credential.key !== "string" && key) credential.key = key;
+			if (typeof credential.apiKey === "string" && typeof credential.key !== "string") {
+				credential.key = credential.apiKey;
+				delete credential.apiKey;
+			}
+			if (typeof entry.baseUrl === "string" && entry.baseUrl.trim()) {
+				const env = credential.env && typeof credential.env === "object" && !Array.isArray(credential.env)
+					? { ...(credential.env as Record<string, string>) }
+					: {};
+				if (providerId === "magpie") env.MAGPIE_BASE_URL = entry.baseUrl.trim();
+				else if (!env.BASE_URL) env.BASE_URL = entry.baseUrl.trim();
+				credential.env = env;
+			}
+			if (entry.headers && typeof entry.headers === "object" && !Array.isArray(entry.headers)) {
+				const env = credential.env && typeof credential.env === "object" && !Array.isArray(credential.env)
+					? { ...(credential.env as Record<string, string>) }
+					: {};
+				for (const [hk, hv] of Object.entries(entry.headers)) {
+					if (typeof hv === "string" && /^[A-Za-z0-9_]+$/.test(hk)) env[`HEADER_${hk.toUpperCase().replace(/-/g, "_")}`] = hv;
+				}
+				credential.env = env;
+			}
+			auth[providerId] = credential;
+			const descriptor: Record<string, unknown> = {};
+			if (typeof entry.api === "string") descriptor.api = entry.api;
+			if (typeof entry.baseUrl === "string") descriptor.baseUrl = entry.baseUrl;
+			if (entry.headers && typeof entry.headers === "object") descriptor.headers = entry.headers;
+			if (Array.isArray(entry.models)) {
+				descriptor.models = entry.models;
+				modelCount += entry.models.length;
+			}
+			if (Object.keys(descriptor).length > 0) modelProviders[providerId] = descriptor;
+			providerCount++;
+		}
+		writeAtomic(this.#options.paths.agentAuth, `${JSON.stringify(auth, null, 2)}\n`, 0o600);
+		const modelsPath = join(this.#options.paths.agentDir, "models.json");
+		if (Object.keys(modelProviders).length > 0) {
+			writeAtomic(modelsPath, `${JSON.stringify({ providers: modelProviders }, null, 2)}\n`, 0o600);
+		} else {
+			try {
+				rmSync(modelsPath, { force: true });
+			} catch {
+				// Best effort.
+			}
+		}
+		await this.#resetRuntime();
+		if (auth.magpie) await this.#refreshMagpie(true);
+		this.#writeProviderSnapshotState({
+			revision: payload.snapshotRev,
+			tenantId: payload.tenantId,
+			pairingGen: payload.pairingGen,
+			loaded: true,
+			providerCount,
+			modelCount,
+			syncedAt: Date.now(),
+		});
+		return { revision: payload.snapshotRev, providerCount, modelCount };
+	}
+
+	/** Wipes cached tenant provider credentials/catalog on safe hard reset / account switch. */
+	async clearTenantProviders(): Promise<void> {
+		try {
+			rmSync(this.#options.paths.agentAuth, { force: true });
+		} catch {
+			// Best effort.
+		}
+		try {
+			rmSync(join(this.#options.paths.agentDir, "models.json"), { force: true });
+		} catch {
+			// Best effort.
+		}
+		try {
+			deleteSyncState(this.#options.paths.db, "providers_snapshot");
+		} catch {
+			// Best effort.
+		}
+		try {
+			deleteSyncState(this.#options.paths.db, "magpie");
+		} catch {
+			// Best effort.
+		}
+		await this.#resetRuntime();
 	}
 
 	#getMagpieCatalogModels(runtime: ModelsRuntimeLike): MagpieModel[] {

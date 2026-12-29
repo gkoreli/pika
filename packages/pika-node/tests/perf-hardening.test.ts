@@ -25,7 +25,7 @@ import { BrowserManager } from "../src/browser.ts";
 import { listOf } from "../src/checkouts.ts";
 import { IngestService, readLines, type IngestStreamWire, type IngestTransport } from "../src/ingest.ts";
 import { LogFile } from "../src/logfile.ts";
-import { NODE_DB_SCHEMA_VERSION, openNodeDb } from "../src/node-db.ts";
+import { openNodeDb } from "../src/node-db.ts";
 import { ensureDirs } from "../src/paths.ts";
 import { RtcManager } from "../src/rtc.ts";
 import { renderLaunchdPlist } from "../src/service.ts";
@@ -199,7 +199,7 @@ describe("Wave 2: additive v1 node.sqlite objects & rollback compatibility", () 
 		cleanups.push(() => db.close());
 
 		const uv = (db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
-		expect(uv).toBe(NODE_DB_SCHEMA_VERSION);
+		expect(uv).toBe(1);
 		expect(uv).toBe(1);
 		expect(db.prepare("SELECT completed_turn FROM sessions WHERE agent_id = 'old'").get()).toEqual({ completed_turn: 0 });
 

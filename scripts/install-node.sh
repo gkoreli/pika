@@ -352,6 +352,39 @@ if (manifest.buildNumber < existingBuild) {
   throw new Error(`refusing downgrade: manifest buildNumber ${manifest.buildNumber} < installed buildNumber ${existingBuild}`);
 }
 
+// RFC-015 §3 one-way local activation fence: once node.sqlite reached user_version >= 2,
+// refuse to select or roll back to any < 0.11.0 runtime.
+const compareVersions = (a, b) => {
+  const pa = String(a).split("-")[0].split(".").map((n) => Number.parseInt(n, 10) || 0);
+  const pb = String(b).split("-")[0].split(".").map((n) => Number.parseInt(n, 10) || 0);
+  for (let i = 0; i < 3; i++) {
+    const d = (pa[i] || 0) - (pb[i] || 0);
+    if (d !== 0) return d;
+  }
+  return 0;
+};
+const dbPath = path.join(home, "node.sqlite");
+if (fs.existsSync(dbPath) && compareVersions(manifest.version, "0.11.0") < 0) {
+  let userVersion = 0;
+  try {
+    const { DatabaseSync } = await import("node:sqlite");
+    const db = new DatabaseSync(dbPath);
+    try {
+      const row = db.prepare("PRAGMA user_version").get();
+      userVersion = typeof row?.user_version === "number" ? row.user_version : 0;
+    } finally {
+      db.close();
+    }
+  } catch {
+    userVersion = 0;
+  }
+  if (userVersion >= 2) {
+    throw new Error(
+      `refusing legacy runtime ${manifest.version} (< 0.11.0): node.sqlite is already at user_version ${userVersion}`,
+    );
+  }
+}
+
 process.stderr.write(`[pika-node-install] verified manifest v${manifest.version} (build ${manifest.buildNumber}); downloading ${artifact.url}\n`);
 const artResp = await fetch(artifact.url);
 if (!artResp.ok) throw new Error(`failed to download artifact (${artResp.status}): ${artifact.url}`);
@@ -456,6 +489,11 @@ const cfgTmp = `${configPath}.tmp.${process.pid}.${Date.now()}`;
 fs.writeFileSync(cfgTmp, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
 fs.chmodSync(cfgTmp, 0o600);
 fs.renameSync(cfgTmp, configPath);
+
+// RFC-015 §3 / Astra GO note: explicit legacy marker recovery also clears any pre-existing
+// `run/pending-upgrade.json` marker alongside updating `runtime/current` and `config.buildNumber`,
+// so a fresh/re-run install activates `node.sqlite` v2 cleanly on first boot.
+fs.rmSync(path.join(home, "run", "pending-upgrade.json"), { force: true });
 
 process.stdout.write(JSON.stringify({
   version: manifest.version,

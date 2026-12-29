@@ -25,7 +25,7 @@ import {
 	buildApprovalResolutionEntryData,
 } from "../src/agent-host.ts";
 import { Daemon } from "../src/daemon.ts";
-import { NODE_DB_SCHEMA_VERSION, openNodeDb } from "../src/node-db.ts";
+import { openNodeDb } from "../src/node-db.ts";
 import { LATEX_SUPPORTED, LSP_ENABLED, LSP_PLATFORM_SUPPORTED, projectCapabilities } from "../src/paths.ts";
 import {
 	createDaemonTestEnv,
@@ -787,7 +787,7 @@ describe("Phase 4 agent.fast_spawn, atomic_config, non-blocking maintenance, and
 		const db = openNodeDb(home.db);
 		try {
 			const uv = (db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
-			expect(uv).toBe(NODE_DB_SCHEMA_VERSION);
+			expect(uv).toBe(1);
 		} finally {
 			db.close();
 		}

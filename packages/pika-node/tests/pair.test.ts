@@ -43,7 +43,7 @@ import {
 } from "@pika/protocol/protocol";
 import { redactSecrets } from "../src/diagnostics.ts";
 import { IngestService, type IngestStreamWire, type IngestTransport, type StageLineRequest } from "../src/ingest.ts";
-import { NODE_DB_SCHEMA_VERSION, openNodeDb } from "../src/node-db.ts";
+import { openNodeDb } from "../src/node-db.ts";
 import { checkPairLinkGuard, maybePrintJoinPairLink, runPairCommand } from "../src/pair-cli.ts";
 import { PairTokens } from "../src/pair-tokens.ts";
 import { ensureDirs } from "../src/paths.ts";
@@ -847,7 +847,7 @@ describe("in-memory PairTokens state machine, monotonic expiry, cap, and N-1 rol
 
 		const upgraded = openNodeDb(home.db);
 		const verRow = upgraded.prepare("PRAGMA user_version").get() as { user_version: number };
-		expect(verRow.user_version).toBe(NODE_DB_SCHEMA_VERSION);
+		// RFC-015: fresh/pre-activation boot stays strictly additive at user_version = 1 (v2 commits only with first Cloud controller).
 		expect(verRow.user_version).toBe(1);
 		expect(upgraded.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'pair_tokens'").get()).toBeUndefined();
 		upgraded.close();

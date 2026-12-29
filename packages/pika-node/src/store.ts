@@ -24,7 +24,7 @@ import {
 	type PendingClient,
 } from "@pika/protocol/protocol";
 import { NodeError } from "./errors.ts";
-import { openNodeDb, runInTransaction, withExistingNodeDb, withNodeDb } from "./node-db.ts";
+import { openNodeDb, readNodeDbUserVersion, runInTransaction, withExistingNodeDb, withNodeDb } from "./node-db.ts";
 import { writeAtomic, type Paths } from "./paths.ts";
 
 export interface ServerConfig {
@@ -179,6 +179,66 @@ export function effectiveAutoUpgradeConfig(config: Config): EffectiveAutoUpgrade
 	};
 }
 
+export type NodeCloudControlMode = "off" | "propose-only" | "full";
+
+export interface NodeCloudControlConfig {
+	mode?: NodeCloudControlMode;
+	[key: string]: unknown;
+}
+
+export interface EffectiveCloudControlConfig {
+	/** Default when omitted: `"propose-only"` (Cloud control is ON by default, RFC-014 §6). */
+	mode: NodeCloudControlMode;
+	source: "default" | "config.json" | "invalid";
+	error?: string;
+}
+
+/** Derives the effective `cloudControl.mode` ceiling; malformed config fails closed to `"off"`. */
+export function effectiveCloudControlConfig(config: Config): EffectiveCloudControlConfig {
+	const raw = config.cloudControl;
+	if (raw === undefined) return { mode: "propose-only", source: "default" };
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+		return { mode: "off", source: "invalid", error: "config.cloudControl must be an object" };
+	}
+	const mode = (raw as Record<string, unknown>).mode;
+	if (mode === undefined) return { mode: "propose-only", source: "default" };
+	if (mode === "off" || mode === "propose-only" || mode === "full") {
+		return { mode, source: "config.json" };
+	}
+	return { mode: "off", source: "invalid", error: `config.cloudControl.mode must be "off", "propose-only", or "full"` };
+}
+
+/** Compares dotted numeric semver-ish version strings (e.g. `0.11.0` vs `0.10.0`); pre-release suffixes sort before release. */
+export function compareRuntimeVersion(a: string, b: string): number {
+	const parse = (v: string) => {
+		const [core = "0", ...rest] = v.split("-");
+		const nums = core.split(".").map((n) => Number.parseInt(n, 10) || 0);
+		while (nums.length < 3) nums.push(0);
+		return { nums, prerelease: rest.length > 0 };
+	};
+	const pa = parse(a);
+	const pb = parse(b);
+	for (let i = 0; i < 3; i++) {
+		if (pa.nums[i] !== pb.nums[i]) return pa.nums[i]! - pb.nums[i]!;
+	}
+	if (pa.prerelease === pb.prerelease) return 0;
+	return pa.prerelease ? -1 : 1;
+}
+
+/**
+ * One-way local activation fence (RFC-015 §3): once `node.sqlite` reached `user_version = 2`, refuse
+ * to select or roll back to any `< 0.11.0` runtime across CLI/Join/Desktop writers.
+ */
+export function assertRuntimeSelectableForNodeDb(p: Pick<Paths, "db">, versionString: string): void {
+	const userVersion = readNodeDbUserVersion(p.db);
+	if (userVersion >= 2 && compareRuntimeVersion(versionString, "0.11.0") < 0) {
+		throw new NodeError(
+			"conflict",
+			`node.sqlite v2 refuses legacy runtime ${versionString} (< 0.11.0); upgrade to 0.11.0 or newer`,
+		);
+	}
+}
+
 export interface Config {
 	version: 1;
 	server?: ServerConfig;
@@ -215,6 +275,12 @@ export interface Config {
 	optionalModules?: string[];
 	/** Optional RFC-011 LSP settings; preserved raw across sequential load/save cycles. */
 	lsp?: NodeLspConfig;
+	/** Node-local Cloud Actor control ceiling (RFC-014 §6, RFC-015): default `"propose-only"`. */
+	cloudControl?: NodeCloudControlConfig;
+	/** Durable local pairing generation (incremented on account switch / hard reset). */
+	pairingGen?: number;
+	/** Last authenticated tenant id stored from `welcome` (drives tenant-mismatch hard reset). */
+	tenantId?: string;
 }
 
 export const CREDENTIAL = /^pkn_[A-Za-z0-9_-]{43}$/;
@@ -276,6 +342,9 @@ const KNOWN_CONFIG_KEYS = new Set([
 	"rtcHelperPath",
 	"optionalModules",
 	"lsp",
+	"cloudControl",
+	"pairingGen",
+	"tenantId",
 ]);
 
 interface CachedConfigEntry {
@@ -495,6 +564,22 @@ function parseConfigV1(p: Paths, raw: Record<string, unknown>): Config {
 	if (raw.lsp !== undefined) {
 		// Preserve raw `config.lsp` byte-semantically across load/save without failing closed on unknown/future fields.
 		config.lsp = structuredClone(raw.lsp) as NodeLspConfig;
+	}
+	if (raw.cloudControl !== undefined) {
+		// Preserved raw; `effectiveCloudControlConfig` fails closed to "off" on malformed shapes.
+		config.cloudControl = structuredClone(raw.cloudControl) as NodeCloudControlConfig;
+	}
+	if (raw.pairingGen !== undefined) {
+		if (typeof raw.pairingGen !== "number" || !Number.isSafeInteger(raw.pairingGen) || raw.pairingGen < 1) {
+			throw new Error(`${p.config}: pairingGen must be a positive integer`);
+		}
+		config.pairingGen = raw.pairingGen;
+	}
+	if (raw.tenantId !== undefined) {
+		if (typeof raw.tenantId !== "string" || raw.tenantId.length === 0 || raw.tenantId.length > 128) {
+			throw new Error(`${p.config}: tenantId must be a non-empty string`);
+		}
+		config.tenantId = raw.tenantId;
 	}
 	return config;
 }

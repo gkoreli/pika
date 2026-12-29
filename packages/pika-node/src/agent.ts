@@ -86,6 +86,7 @@ import { turnFailureReason } from "./bot-failure.ts";
 import { inside, place, resolveDirectoryProjectIdentity, type Placement } from "./checkouts.ts";
 import { openToolCalls, parseStoredActivity, toolsLine, waitingLine, type StoredActivity } from "./cut-off.ts";
 import type { LocalReview } from "./local-review.ts";
+import { readAgentController, type CloudAgentSessionBinding } from "./cloud-agent.ts";
 import { NodeError } from "./errors.ts";
 import { FffHost } from "./fff-host.ts";
 import { MemoryBudget, triggerAsyncAvailMemRefresh } from "./memory.ts";
@@ -532,6 +533,12 @@ interface ManagedSession {
 	servicePids: Set<number>;
 	rememberedMessages: Map<string, RememberedMessageEntry>;
 	inFlightMessages: Map<string, Promise<{ response: AgentCommandResponse; agent?: AgentInfo }>>;
+	/** RFC-015 Cloud controller binding for a controlled `kind: "agent"` session. */
+	cloud?: CloudAgentSessionBinding;
+	/** Immutable bot epoch of the currently running turn (checked on live `bot_epoch_sync`). */
+	runningTurnEpoch?: number;
+	/** True while a Cloud-dispatched turn is in flight. */
+	cloudTurnActive?: boolean;
 }
 
 function normalizeAgentKind(kind: unknown): AgentKind {
@@ -1213,6 +1220,39 @@ export class AgentManager {
 			};
 
 			const session = this.#makeSession(normalized, resolvedKind === "agent" ? this.#options.place(normalized.realCwd) : undefined);
+			// P0 (Astra 6.3): restore durable Cloud controller bounds BEFORE any hydration so a
+			// restarted daemon never wakes a Cloud-controlled session unbounded.
+			try {
+				const controller = readAgentController(db, normalized.sessionId, normalized.agentId);
+				// P1-2: restore ONLY attached rows. Detached Take-over rows keep an empty
+				// allowlist for audit/history; binding them would deny-all owner tools.
+				if (controller && controller.controller_actor !== "actor:human:owner") {
+					let allowedTools: string[] = [];
+					let allowedMemoryScopes: string[] = [];
+					try { allowedTools = JSON.parse(controller.allowed_tools_json) as string[]; } catch { /* keep [] */ }
+					try { allowedMemoryScopes = JSON.parse(controller.allowed_memory_scopes_json) as string[]; } catch { /* keep [] */ }
+					session.cloud = {
+						pairingId: "",
+						pairingGen: controller.pairing_gen,
+						sessionId: controller.session_id,
+						agentId: controller.agent_id,
+						controllerActor: controller.controller_actor,
+						...(controller.bot_id ? { botId: controller.bot_id } : {}),
+						...(controller.conversation_id ? { conversationId: controller.conversation_id } : {}),
+						controllerGeneration: controller.controller_generation,
+						...(controller.bot_epoch !== null ? { botEpoch: controller.bot_epoch } : {}),
+						trustClass: controller.trust_class,
+						projectId: controller.project_id,
+						execFloor: controller.exec_floor,
+						...(controller.allocation_id ? { allocationId: controller.allocation_id } : {}),
+						allowedTools,
+						allowedMemoryScopes,
+						...(controller.max_turns !== null ? { maxTurns: controller.max_turns } : {}),
+					};
+				}
+			} catch {
+				/* v1 catalog without v2 tables: no Cloud binding to restore */
+			}
 			session.rememberedMessages = parseRememberedMessages(row.message_ids_json);
 			const summary = parseTelemetrySummary(row.telemetry_summary_json);
 			if (summary.telemetry) session.telemetry = summary.telemetry;
@@ -2293,6 +2333,7 @@ export class AgentManager {
 			sessionKind,
 			...(botMetadata ? { botMetadata } : {}),
 			...(botTools ? { botTools } : {}),
+			...(session.cloud ? { cloudControl: session.cloud } : {}),
 			...(typeof options.maxTurns === "number" && options.maxTurns > 0 ? { maxTurns: options.maxTurns } : {}),
 			...(session.record.sessionFile ? { sessionFile: session.record.sessionFile } : {}),
 			...(session.record.name ? { name: session.record.name } : {}),
@@ -2784,6 +2825,16 @@ export class AgentManager {
 		const headers: Record<string, string> = {
 			Authorization: `Bearer ${server.credential}`,
 		};
+		// RFC-015 §4.3 turn-specific daemon-injected Cloud tool attribution (never trusted from raw JSON body).
+		const cloud = session.cloud;
+		if (cloud) {
+			headers["X-Pika-Pairing-Id"] = cloud.pairingId;
+			headers["X-Pika-Session-Id"] = cloud.sessionId;
+			headers["X-Pika-Agent-Id"] = cloud.agentId;
+			headers["X-Pika-Controller-Gen"] = String(cloud.controllerGeneration);
+			if (cloud.issuingAdmissionId) headers["X-Pika-Issuing-Admission-Id"] = cloud.issuingAdmissionId;
+			if (typeof cloud.botEpoch === "number") headers["X-Pika-Bot-Epoch"] = String(cloud.botEpoch);
+		}
 		let bodyText: string | undefined;
 		if (request.method !== "GET" && enrichedBody !== undefined) {
 			headers["Content-Type"] = "application/json";
@@ -3511,6 +3562,8 @@ export class AgentManager {
 			botMetadata?: BotSessionMetadata;
 			botTools?: BotToolsConfig;
 			maxTurns?: number;
+			/** Durable Cloud controller bounds, installed BEFORE any hydration (P0 pre-hydration bounds). */
+			cloud?: CloudAgentSessionBinding;
 			onFailCleanup?: () => void;
 		},
 		params: {
@@ -3567,6 +3620,9 @@ export class AgentManager {
 		const normalizedLanguage = normalizeAgentLanguage(params.language);
 		if (normalizedLanguage) session.initialLanguage = normalizedLanguage;
 		if (setup.botMetadata) session.botMetadata = setup.botMetadata;
+		// P0 (Astra 6.3): durable Cloud bounds must be live before `#ensureHydrated` spawns the
+		// worker, otherwise the first turn runs with the worker's default (unbounded) launch.
+		if (setup.cloud) session.cloud = { ...setup.cloud, agentId: setup.agentId, sessionId: setup.sessionId };
 		const initialMessageId = params.initialPrompt?.messageId;
 		const spawnRememberEntry: RememberedMessageEntry | undefined = initialMessageId
 			? {
@@ -3668,6 +3724,200 @@ export class AgentManager {
 			...(attached ? { attached: true } : {}),
 			...(params.initialPrompt ? { promptAccepted: true } : {}),
 			...(session.availableCommands ? { availableCommands: session.availableCommands } : {}),
+		};
+	}
+
+	/** Sets/replaces the Cloud controller binding for a controlled session (daemon is the sole writer). */
+	setCloudBinding(agentId: string, binding: CloudAgentSessionBinding | undefined): void {
+		const session = this.#sessions.get(agentId);
+		if (!session) return;
+		if (binding) session.cloud = binding;
+		else delete session.cloud;
+	}
+
+	getCloudBinding(agentId: string): CloudAgentSessionBinding | undefined {
+		return this.#sessions.get(agentId)?.cloud;
+	}
+
+	findBySessionId(sessionId: string): { agentId: string; sessionId: string; runState: AgentRunState; cloud?: CloudAgentSessionBinding } | undefined {
+		const session = this.#bySessionId.get(sessionId) ?? [...this.#sessions.values()].find((s) => s.record.sessionId === sessionId);
+		if (!session) return undefined;
+		return {
+			agentId: session.record.agentId,
+			sessionId: session.record.sessionId,
+			runState: session.record.runState,
+			...(session.cloud ? { cloud: session.cloud } : {}),
+		};
+	}
+
+	/** Stops a controlled session's active worker turn/descendants while preserving its binding. */
+	stopCloudSession(sessionId: string, signal: AgentSignal = "SIGTERM"): { agentId?: string; stopped: boolean } {
+		const located = this.#bySessionId.get(sessionId) ?? [...this.#sessions.values()].find((s) => s.record.sessionId === sessionId);
+		if (!located) return { stopped: false };
+		const agentId = located.record.agentId;
+		if (located.worker) {
+			located.worker.stopping = true;
+			killChild(located.worker.child, signal);
+		}
+		located.cloudTurnActive = false;
+		located.runningTurnEpoch = undefined;
+		return { agentId, stopped: true };
+	}
+
+	/** Stops active Bot-controlled turns whose immutable running turn epoch is `< minEpoch` (RFC-015 §4.1). */
+	stopBotTurnsBelowEpoch(botId: string, minEpoch: number): { stopped: number; preserved: number } {
+		let stopped = 0;
+		let preserved = 0;
+		for (const session of this.#sessions.values()) {
+			const cloud = session.cloud;
+			if (!cloud || cloud.botId !== botId) continue;
+			const turnEpoch = session.runningTurnEpoch ?? cloud.botEpoch ?? 0;
+			const active = Boolean(session.worker && !session.worker.hibernating && !session.worker.evicting);
+			if (!active) continue;
+			if (turnEpoch < minEpoch) {
+				session.worker!.stopping = true;
+				killChild(session.worker!.child, "SIGTERM");
+				session.cloudTurnActive = false;
+				session.runningTurnEpoch = undefined;
+				stopped++;
+			} else {
+				preserved++;
+			}
+		}
+		return { stopped, preserved };
+	}
+
+	/** Gracefully stops a session's worker and managed processes before a Bot re-assign restart. */
+	async quiesceSessionForReassign(agentId: string): Promise<void> {
+		const session = this.#sessions.get(agentId);
+		if (!session) return;
+		if (session.hydrating) await session.hydrating.catch(() => {});
+		if (session.worker) {
+			session.worker.evicting = true;
+			await stopWorkerGracefully(session.worker, this.#options.log, 3_000);
+			session.worker = undefined;
+			session.record.runState = "hibernated";
+			session.record.updatedAt = Date.now();
+			this.#persistSessionNow(session);
+			this.#broadcastStatus(session);
+		}
+		for (const pid of [...session.servicePids]) {
+			try {
+				process.kill(pid, "SIGTERM");
+			} catch {
+				/* gone */
+			}
+		}
+		session.servicePids.clear();
+		// Clear stale saved memory pins (worker-side memory extension re-reads on next launch).
+		session.sessionModes = (session.sessionModes ?? []).filter((mode) => mode !== "memory_pin");
+	}
+
+	/** Spawns a fresh bounded worker from the updated `agent_controllers` binding (Assign restart). */
+	async restartWorkerForCloud(agentId: string): Promise<void> {
+		const session = this.#sessions.get(agentId);
+		if (!session) throw new NodeError("not_found", `no agent ${agentId}`);
+		if (session.worker) {
+			await this.#evictWorker(session, { force: true });
+		}
+		session.cancelled = false;
+		await this.#ensureHydrated(session, { queueIfFull: true });
+	}
+
+	/** Evicts every worker gracefully (used by safe hard reset to quiesce all worker `ModelRuntime`s). */
+	async quiesceAllWorkers(): Promise<void> {
+		const evictions: Promise<boolean>[] = [];
+		for (const session of this.#sessions.values()) {
+			if (session.worker) evictions.push(this.#evictWorker(session, { force: true }));
+			if (session.hydrating) await session.hydrating.catch(() => {});
+			if (session.worker && !evictions.length) evictions.push(this.#evictWorker(session, { force: true }));
+		}
+		await Promise.allSettled(evictions);
+	}
+
+	/** Spawns a Cloud-controlled core `kind: "agent"` session (same directory, no JSONL moves). */
+	async spawnCloudControlled(
+		params: {
+			agentId?: string;
+			name?: string;
+			cwd: string;
+			allowManagedRoot?: boolean;
+			provider?: string;
+			model?: string;
+			thinking?: string;
+			serviceTier?: ServiceTier;
+			initialPrompt?: AgentInitialPrompt;
+			deferHydration?: boolean;
+			maxTurns?: number;
+			cloud: CloudAgentSessionBinding;
+		},
+	): Promise<Results["agent.spawn"]> {
+		const spawnScope = { kind: "agent" as const };
+		const resolvedAgentId = params.agentId ?? newId();
+		if (this.#interactiveCatalogCount() >= this.maxCatalogAgents) {
+			throw new NodeError("limit", `at most ${this.maxCatalogAgents} catalog agents`);
+		}
+		return await this.#runReservedSpawn(resolvedAgentId, spawnScope, params.initialPrompt?.messageId, async () => {
+			if (!params.allowManagedRoot) {
+				assertAllowedNodePath(params.cwd, {
+					nodeHome: this.#options.paths.home,
+					uploadsDir: this.#options.paths.uploads,
+					...(this.#options.userHome ? { userHome: this.#options.userHome } : {}),
+				});
+			} else if (!existsSync(params.cwd)) {
+				mkdirSync(params.cwd, { recursive: true, mode: 0o700 });
+				chmodSync(params.cwd, 0o700);
+			}
+			let stat;
+			try {
+				stat = statSync(params.cwd);
+			} catch {
+				throw new NodeError("not_found", `no directory ${params.cwd}`);
+			}
+			if (!stat.isDirectory()) throw new NodeError("not_a_directory", `${params.cwd} is not a directory`);
+			const realCwd = safeRealpath(params.cwd);
+			const project = await resolveDirectoryProjectIdentity(realCwd, this.#nodeId());
+			const result = await this.#spawnSession(
+				undefined,
+				{
+					kind: "agent",
+					agentId: resolvedAgentId,
+					sessionId: `sess_${randomBytes(12).toString("hex")}`,
+					cwd: params.cwd,
+					realCwd,
+					placed: this.#options.place(realCwd),
+					extraRecord: {
+						...(project ? { projectKey: project.projectKey, projectName: project.projectName, projectRoot: realCwd } : {}),
+					},
+					...(params.maxTurns ? { maxTurns: params.maxTurns } : {}),
+					cloud: params.cloud,
+				},
+				{
+					...(params.name ? { name: params.name } : {}),
+					...(params.provider ? { provider: params.provider } : {}),
+					...(params.model ? { model: params.model } : {}),
+					...(params.thinking ? { thinking: params.thinking } : {}),
+					...(params.serviceTier ? { serviceTier: params.serviceTier } : {}),
+					...(params.initialPrompt ? { initialPrompt: params.initialPrompt } : {}),
+					...(params.deferHydration ? { deferHydration: true } : {}),
+				},
+			);
+			return result;
+		});
+	}
+
+	/** Publishes a Cloud agent's status fast-path (hibernated sessions served without cold-booting a worker). */
+	async cloudStatus(agentId: string): Promise<Record<string, unknown>> {
+		const session = this.#sessions.get(agentId);
+		if (!session) throw new NodeError("not_found", `no agent ${agentId}`);
+		const lastSummary = await this.readLatestAssistantTextAsync(agentId);
+		return {
+			agentId: session.record.agentId,
+			sessionId: session.record.sessionId,
+			runState: this.#shownState(session),
+			...(session.cloud ? { controllerGeneration: session.cloud.controllerGeneration } : {}),
+			...(lastSummary ? { lastSummary } : {}),
+			...(session.record.sessionFile ? { sessionFile: session.record.sessionFile } : {}),
 		};
 	}
 

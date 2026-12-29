@@ -210,7 +210,7 @@ describe("Bot materialization, path validation, unknown-field round-trip, and ho
 			secretEnc: "NEVER-IN-AUTOMATIONS",
 		});
 
-		const syncRes = await daemon.bots.applyServerSyncSnapshot({
+		const syncRes = await daemon.bots!.applyServerSyncSnapshot({
 			bots: [botWithExtras],
 			automations: [auto],
 			deliveries: [],
@@ -238,13 +238,13 @@ describe("Bot materialization, path validation, unknown-field round-trip, and ho
 
 		// Freshly materialized bot is persisted cleanly and pruned when absent
 		const freshBot = makeBot({ id: "bot_fresh", slug: "fresh-bot", name: "Fresh Bot" });
-		await daemon.bots.applyServerSyncSnapshot({
+		await daemon.bots!.applyServerSyncSnapshot({
 			bots: [botWithExtras, freshBot],
 			automations: [auto],
 			deliveries: [],
 		});
 		expect(readBotRow("bot_fresh")).toBeDefined();
-		await daemon.bots.applyServerSyncSnapshot(
+		await daemon.bots!.applyServerSyncSnapshot(
 			{ bots: [botWithExtras], automations: [auto], deliveries: [] },
 			{ pruneMissing: true },
 		);
@@ -256,7 +256,7 @@ describe("Bot materialization, path validation, unknown-field round-trip, and ho
 		expect((JSON.parse(storedAutos[0]!.record_json) as Record<string, unknown>).futureAutoField).toBe("keep-auto-extra");
 
 		// Load -> modify -> save round-trip preserves unknown fields and stores prev_memory_md in node.sqlite
-		await daemon.bots.writeMemory({ botId: "bot_alpha", memoryMd: "- Updated durable fact." });
+		await daemon.bots!.writeMemory({ botId: "bot_alpha", memoryMd: "- Updated durable fact." });
 		const afterModifyRow = readBotRow("bot_alpha")!;
 		const afterModify = JSON.parse(afterModifyRow.record_json) as Record<string, unknown>;
 		expect(afterModify.futureDiskField).toBe("preserve-me");
@@ -272,8 +272,8 @@ describe("Bot materialization, path validation, unknown-field round-trip, and ho
 			agentOptions: { workerPath: MOCK_AGENT_WORKER },
 		});
 		cleanups.push(() => daemon2.shutdown());
-		expect(daemon2.bots.list().bots.map((b) => b.id)).toEqual(["bot_alpha"]);
-		await daemon2.bots.writeMemory({ botId: "bot_alpha", soulMd: "Updated soul" });
+		expect(daemon2.bots!.list().bots!.map((b) => b.id)).toEqual(["bot_alpha"]);
+		await daemon2.bots!.writeMemory({ botId: "bot_alpha", soulMd: "Updated soul" });
 		const afterReloadSave = JSON.parse(readBotRow("bot_alpha")!.record_json) as Record<string, unknown>;
 		expect(afterReloadSave.futureDiskField).toBe("preserve-me");
 		expect(afterReloadSave.futureServerField).toBe("from-server");
@@ -281,9 +281,9 @@ describe("Bot materialization, path validation, unknown-field round-trip, and ho
 
 		// Client-generated UUIDv7 `agentId` is honored on bot spawn and rejects duplicates with `conflict`
 		const customBotAgentId = "0195f1a2-7b3e-7def-8123-456789abcde1";
-		const spawned = await daemon2.bots.spawnChat(undefined, { botId: "bot_alpha", agentId: customBotAgentId });
+		const spawned = await daemon2.bots!.spawnChat(undefined, { botId: "bot_alpha", agentId: customBotAgentId });
 		expect(spawned.agent.agentId).toBe(customBotAgentId);
-		await expect(daemon2.bots.spawnChat(undefined, { botId: "bot_alpha", agentId: customBotAgentId })).rejects.toMatchObject({
+		await expect(daemon2.bots!.spawnChat(undefined, { botId: "bot_alpha", agentId: customBotAgentId })).rejects.toMatchObject({
 			code: "conflict",
 		});
 	});
@@ -331,19 +331,19 @@ describe("Bot materialization, path validation, unknown-field round-trip, and ho
 			scheduleSpec: "*/15 * * * *",
 			createdAt: nowMs,
 		});
-		await daemon.bots.applyServerSyncSnapshot({ bots: [bot], automations: [auto], deliveries: [] });
-		expect(daemon.bots.scheduler.hasTimers("bot_moved")).toBe(true);
-		expect(daemon.bots.list().bots.length).toBe(1);
+		await daemon.bots!.applyServerSyncSnapshot({ bots: [bot], automations: [auto], deliveries: [] });
+		expect(daemon.bots!.scheduler.hasTimers("bot_moved")).toBe(true);
+		expect(daemon.bots!.list().bots!.length).toBe(1);
 
-		const { run } = daemon.bots.triggerRun({ botId: "bot_moved", automationId: "auto_cron" });
+		const { run } = daemon.bots!.triggerRun({ botId: "bot_moved", automationId: "auto_cron" });
 		await until(() => runStarted, 5_000, "bot run started");
 
 		// Server pushes sync snapshot without `bot_moved` (moved to node-2)
-		const res = await daemon.bots.applyServerSyncSnapshot({ bots: [], automations: [], deliveries: [] });
+		const res = await daemon.bots!.applyServerSyncSnapshot({ bots: [], automations: [], deliveries: [] });
 		expect(res.synced).toBe(0);
 		expect(runAborted).toBe(true);
-		expect(daemon.bots.scheduler.hasTimers("bot_moved")).toBe(false);
-		expect(daemon.bots.list().bots).toEqual([]);
+		expect(daemon.bots!.scheduler.hasTimers("bot_moved")).toBe(false);
+		expect(daemon.bots!.list().bots).toEqual([]);
 		expect(existsSync(join(botDirectory(home, "bot_moved"), "SOUL.md"))).toBe(false);
 		const checkDb = openNodeDb(home.db);
 		try {
@@ -352,7 +352,7 @@ describe("Bot materialization, path validation, unknown-field round-trip, and ho
 			checkDb.close();
 		}
 		releaseRun();
-		const finalRun = await daemon.bots.awaitRun(run.id);
+		const finalRun = await daemon.bots!.awaitRun(run.id);
 		expect(finalRun?.status).toBe("stopped");
 	});
 });
@@ -581,17 +581,17 @@ describe("BotScheduler: cron/interval/once parsing, timezones, missed-run grace,
 					if (req.run.triggerKind === "look_around") {
 						lookAroundRuns++;
 						expect(req.metadata.permissionMode).toBe("read-only");
-						const r1 = await daemon.bots.reportNeedFromBridge(req.bot.id, req.run.id, {
+						const r1 = await daemon.bots!.reportNeedFromBridge(req.bot.id, req.run.id, {
 							kind: "proposal",
 							title: "Idea 1",
 							body: "Body 1",
 						});
-						const r2 = await daemon.bots.reportNeedFromBridge(req.bot.id, req.run.id, {
+						const r2 = await daemon.bots!.reportNeedFromBridge(req.bot.id, req.run.id, {
 							kind: "proposal",
 							title: "Idea 2",
 							body: "Body 2",
 						});
-						const r3 = await daemon.bots.reportNeedFromBridge(req.bot.id, req.run.id, {
+						const r3 = await daemon.bots!.reportNeedFromBridge(req.bot.id, req.run.id, {
 							kind: "proposal",
 							title: "Idea 3 (over daily cap)",
 							body: "Body 3",
@@ -607,13 +607,13 @@ describe("BotScheduler: cron/interval/once parsing, timezones, missed-run grace,
 		});
 		cleanups.push(() => daemon.shutdown());
 
-		await daemon.bots.applyServerSyncSnapshot({ bots: [bot], automations: [], deliveries: [] });
-		const { run } = daemon.bots.triggerRun({ botId: "bot_proactive", triggerKind: "look_around" });
-		const finished = await daemon.bots.awaitRun(run.id);
+		await daemon.bots!.applyServerSyncSnapshot({ bots: [bot], automations: [], deliveries: [] });
+		const { run } = daemon.bots!.triggerRun({ botId: "bot_proactive", triggerKind: "look_around" });
+		const finished = await daemon.bots!.awaitRun(run.id);
 		expect(finished?.status).toBe("succeeded");
 		expect(finished?.permissionMode).toBe("read-only");
 		expect(lookAroundRuns).toBe(1);
-		expect(daemon.bots.listNeeds({ botId: "bot_proactive" }).needs.length).toBe(2);
+		expect(daemon.bots!.listNeeds({ botId: "bot_proactive" }).needs.length).toBe(2);
 	});
 });
 
@@ -770,7 +770,7 @@ describe("Signed Webhook WS dispatch, offline buffer drain, delivery ACK, and bo
 		// Outer WS `bot_sync` frame reconciles host reassignment (removes bot when unassigned)
 		syncPayload = { bots: [], automations: [], deliveries: [] };
 		nodeWs!.send(JSON.stringify({ type: "bot_sync", botId: "bot_hook", revision: 2 }));
-		await until(() => running.daemon.bots.list().bots.length === 0, 10_000, "bot unassigned via bot_sync");
+		await until(() => running.daemon.bots!.list().bots!.length === 0, 10_000, "bot unassigned via bot_sync");
 	}, 20_000);
 
 	it("reports HTTP 404 on /api/node/sync/bots as an HTTP error when throwOnHttpError is set", async () => {
@@ -789,9 +789,9 @@ describe("Signed Webhook WS dispatch, offline buffer drain, delivery ACK, and bo
 		});
 		cleanups.push(() => daemon.shutdown());
 
-		const res = await daemon.bots.syncFromServer();
+		const res = await daemon.bots!.syncFromServer();
 		expect(res).toEqual({ synced: 0 });
-		await expect(daemon.bots.syncFromServer({ throwOnHttpError: true })).rejects.toMatchObject({ code: "io" });
+		await expect(daemon.bots!.syncFromServer({ throwOnHttpError: true })).rejects.toMatchObject({ code: "io" });
 		expect(formatUntrustedWebhookPrompt({
 			id: "d1",
 			webhookId: "w1",
@@ -839,16 +839,16 @@ describe("Chatroom @<slug> mention triggers and self-loop prevention", () => {
 			paths: home,
 			getServer: () => undefined,
 			getCatalog: () => daemon.agents.catalogRecords(),
-			getBotCatalog: () => daemon.bots.relayCatalogEntries(),
+			getBotCatalog: () => daemon.bots!.relayCatalogEntries(),
 			deliverMessage: async () => {},
-			handleBotRoomMessage: (msg) => daemon.bots.handleChatroomMessage(msg),
+			handleBotRoomMessage: (msg) => daemon.bots!.handleChatroomMessage(msg),
 			sendRaw: (frame) => {
 				sentFrames.push(frame);
 				return true;
 			},
 		});
 		relay.onTransportOpen();
-		daemon.bots.setChatroomReplySender((reply) => {
+		daemon.bots!.setChatroomReplySender((reply) => {
 			replies.push(reply);
 			return relay.sendRoomMessage({
 				fromSessionId: reply.fromSessionId,
@@ -858,14 +858,14 @@ describe("Chatroom @<slug> mention triggers and self-loop prevention", () => {
 			});
 		});
 
-		await daemon.bots.applyServerSyncSnapshot({
+		await daemon.bots!.applyServerSyncSnapshot({
 			bots: [makeBot({ id: "bot_chat", slug: "ops-bot", chatrooms: ["#ops", "deploy"] })],
 			automations: [],
 			deliveries: [],
 		});
 
 		// Bot catalog registers virtual session `bot_bot_chat` with name `ops-bot` and unmanaged rooms
-		const botEntries = daemon.bots.relayCatalogEntries();
+		const botEntries = daemon.bots!.relayCatalogEntries();
 		expect(botEntries).toHaveLength(1);
 		expect(botEntries[0]).toMatchObject({
 			sessionId: botRelaySessionId("bot_chat"),
@@ -1116,7 +1116,7 @@ describe("Daemon bot.* RPCs, real agent-host BotHostBridge, machine-change aware
 			prompt: '__FAUX_CALL_TOOL__ read {"path":"SOUL.md"}',
 		});
 		expect(isBotRunRecord(upkeepRes.run)).toBe(true);
-		const upkeepDone = await daemon.bots.awaitRun(upkeepRes.run.id);
+		const upkeepDone = await daemon.bots!.awaitRun(upkeepRes.run.id);
 		expect(upkeepDone?.status).toBe("succeeded");
 		const upkeepToolResult = JSON.parse(upkeepDone!.summary!) as { isError: boolean; text: string };
 		expect(upkeepToolResult.isError).toBe(true);
@@ -1136,7 +1136,7 @@ describe("Daemon bot.* RPCs, real agent-host BotHostBridge, machine-change aware
 			runId: slowRes.run.id,
 		});
 		expect(stopRes).toEqual({ ok: true });
-		const stoppedRun = await daemon.bots.awaitRun(slowRes.run.id);
+		const stoppedRun = await daemon.bots!.awaitRun(slowRes.run.id);
 		expect(stoppedRun?.status).toBe("stopped");
 
 		// 8. Legacy `agent.spawn({ selfdrive: true })` wire tolerance (accepts & ignores cleanly)
@@ -1214,7 +1214,7 @@ describe("Daemon bot.* RPCs, real agent-host BotHostBridge, machine-change aware
 			createdAt: Date.parse("2026-06-15T12:00:00.000Z"),
 			updatedAt: Date.parse("2026-06-15T12:00:00.000Z"),
 		}));
-		await daemon.bots.applyServerSyncSnapshot({
+		await daemon.bots!.applyServerSyncSnapshot({
 			bots: [
 				makeBot({
 					id: "bot_dirty",
@@ -1250,9 +1250,9 @@ describe("Daemon bot.* RPCs, real agent-host BotHostBridge, machine-change aware
 		}
 
 		// Finding 4: prevMemoryMd materialized from server sync on fresh host -> readMemory & undoMemory work cleanly
-		const readMoved = daemon.bots.readMemory({ botId: "bot_dirty" });
+		const readMoved = daemon.bots!.readMemory({ botId: "bot_dirty" });
 		expect(readMoved.hasUndo).toBe(true);
-		const undoneMoved = await daemon.bots.undoMemory({ botId: "bot_dirty" });
+		const undoneMoved = await daemon.bots!.undoMemory({ botId: "bot_dirty" });
 		expect(undoneMoved).toEqual({ memoryMd: "Prev memory from old host", hasUndo: false });
 		expect(
 			syncCalls.some(
@@ -1266,7 +1266,7 @@ describe("Daemon bot.* RPCs, real agent-host BotHostBridge, machine-change aware
 
 		// Finding 4: soulMd-only bot.memory.write syncs to server!
 		syncCalls.length = 0;
-		const soulWrite = await daemon.bots.writeMemory({ botId: "bot_dirty", soulMd: "# Fresh Soul Only" });
+		const soulWrite = await daemon.bots!.writeMemory({ botId: "bot_dirty", soulMd: "# Fresh Soul Only" });
 		expect(soulWrite.soulMd).toBe("# Fresh Soul Only");
 		expect(
 			syncCalls.some(
@@ -1279,19 +1279,19 @@ describe("Daemon bot.* RPCs, real agent-host BotHostBridge, machine-change aware
 		).toBe(true);
 
 		// Finding 1 & Finding 2: reportNeed with unsafe workerBranch sanitizes branch; server sync resolving need updates local state, emits bot.need.updated, and lowers openNeedsCount to 0
-		const rep = await daemon.bots.reportNeedFromBridge("bot_dirty", undefined, {
+		const rep = await daemon.bots!.reportNeedFromBridge("bot_dirty", undefined, {
 			kind: "proposal",
 			title: "Review patch",
 			body: "Details",
 			workerBranch: "-unsafe-leading-dash",
 		});
 		expect(rep.ok).toBe(true);
-		const createdNeed = daemon.bots.listNeeds({ botId: "bot_dirty" }).needs[0]!;
+		const createdNeed = daemon.bots!.listNeeds({ botId: "bot_dirty" }).needs[0]!;
 		expect(createdNeed.metadata?.workerBranch).toBeUndefined();
-		expect(daemon.bots.list().bots.find((b) => b.id === "bot_dirty")?.openNeedsCount).toBe(1);
+		expect(daemon.bots!.list().bots!.find((b) => b.id === "bot_dirty")?.openNeedsCount).toBe(1);
 
 		events.length = 0;
-		await daemon.bots.applyServerSyncSnapshot({
+		await daemon.bots!.applyServerSyncSnapshot({
 			bots: [makeBot({ id: "bot_dirty", slug: "dirty-bot", openNeedsCount: 0 })],
 			automations: [],
 			needs: [
@@ -1310,8 +1310,8 @@ describe("Daemon bot.* RPCs, real agent-host BotHostBridge, machine-change aware
 				return need.id === createdNeed.id && need.status === "resolved" && need.resolution === "Approved via Web";
 			}),
 		).toBe(true);
-		expect(daemon.bots.list().bots.find((b) => b.id === "bot_dirty")?.openNeedsCount).toBe(0);
-		expect(daemon.bots.listNeeds({ botId: "bot_dirty", status: "open" }).needs).toHaveLength(0);
+		expect(daemon.bots!.list().bots!.find((b) => b.id === "bot_dirty")?.openNeedsCount).toBe(0);
+		expect(daemon.bots!.listNeeds({ botId: "bot_dirty", status: "open" }).needs).toHaveLength(0);
 	});
 
 	it("supports bare defaultModel lookup, distinguishes botTriggerKind on chat vs automated runs, and enforces bot.tools in full-access", async () => {
@@ -1368,7 +1368,7 @@ describe("Daemon bot.* RPCs, real agent-host BotHostBridge, machine-change aware
 		});
 		cleanups.push(() => daemon.shutdown());
 
-		await daemon.bots.applyServerSyncSnapshot({
+		await daemon.bots!.applyServerSyncSnapshot({
 			bots: [
 				makeBot({
 					id: "bot_full_restricted",
@@ -1408,7 +1408,7 @@ describe("Daemon bot.* RPCs, real agent-host BotHostBridge, machine-change aware
 			triggerKind: "memory_upkeep",
 			prompt: '__FAUX_CALL_TOOL__ bot_update_memory {"memoryMd":"- Kept working during upkeep"}',
 		});
-		const upkeepDone = await daemon.bots.awaitRun(upkeepRes.run.id);
+		const upkeepDone = await daemon.bots!.awaitRun(upkeepRes.run.id);
 		expect(upkeepDone?.status).toBe("succeeded");
 		const upkeepParsed = JSON.parse(upkeepDone!.summary!) as { isError: boolean };
 		expect(upkeepParsed.isError).toBe(false);

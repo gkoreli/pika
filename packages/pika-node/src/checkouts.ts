@@ -97,7 +97,7 @@ async function git(cwd: string, args: string[], timeout = 10_000): Promise<GitRe
 const gitMessage = (result: GitResult): string => result.stderr.trim() || (result.code === null ? "git did not run or timed out" : `git exited with ${result.code}`);
 
 /** Reads configured smudge/clean/process filters so a checkout cannot execute host code (RFC-013 §6.2). */
-async function configuredFilterArgs(cwd: string): Promise<string[]> {
+export async function configuredFilterArgs(cwd: string): Promise<string[]> {
     const config = await execGit(["-C", cwd, "config", "-z", "--name-only", "--get-regexp", "^filter\\..+\\.(smudge|clean|process|required)$"]);
     if (config.code !== 0 && config.code !== 1) return [];
     const keys = config.stdout.toString("utf8").split("\0").filter(Boolean);

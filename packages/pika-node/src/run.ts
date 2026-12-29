@@ -3,8 +3,9 @@
  * the single multiplexed `/api/node/ws` server link + Relay/board controller, daemon-owned ingest,
  * and the pid/state files.
  */
-import { readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
+import { fileURLToPath } from "node:url";
 import { Daemon, type DaemonOptions } from "./daemon.ts";
 import { IngestService } from "./ingest.ts";
 import { Link } from "./link.ts";
@@ -12,8 +13,8 @@ import { BUILD_NUMBER, ensureDirs, paths as defaultPaths, rotateLogCopyTruncateA
 import { RelayV2Client } from "./relay.ts";
 import { accept, bind } from "./socket.ts";
 import { ensureSpawnHelper } from "./spawn.ts";
-import { loadConfig, loadIdentity, saveConfig } from "./store.ts";
-import { commitPendingUpgradeOnBoot } from "./upgrade.ts";
+import { loadConfig, loadIdentity } from "./store.ts";
+import { commitNonStagedBuildNumberOnBoot, commitStageOnlyUpgradeOnBoot } from "./cloud-agent.ts";
 
 const log = (line: string): void => {
 	process.stderr.write(`${new Date().toISOString()} ${line}\n`);
@@ -48,6 +49,14 @@ export async function runDaemon(
 		onPairApproved: (pid, client) => link?.approveWaitingPair(pid, client),
 		onPairRejected: (pid, code) => link?.rejectWaitingPair(pid, code),
 		...options.daemonOptions,
+		// Daemon-owned config commit (P1-1): reconnect the link after a server switch.
+		onServerConfigCommitted: () => {
+			options.daemonOptions?.onServerConfigCommitted?.();
+			link?.reconnectNow();
+		},
+		// RFC-015 §3 staged classification by binary path: the daemon entry (`cli.ts` via
+		// `pika-node run`) inside `$PIKA_NODE_HOME/runtime/releases/*` is ALWAYS staged.
+		cloudEntryPath: options.daemonOptions?.cloudEntryPath ?? fileURLToPath(import.meta.url),
 		lspInstallerOptions: {
 			autoRecover: false,
 			...options.daemonOptions?.lspInstallerOptions,
@@ -82,12 +91,12 @@ export async function runDaemon(
 		paths: p,
 		getServer,
 		getCatalog: () => daemon.agents.catalogRecords(),
-		getBotCatalog: () => daemon.bots.relayCatalogEntries(),
+		getBotCatalog: () => daemon.bots?.relayCatalogEntries() ?? [],
 		deliverMessage: async (message) => {
 			const woke = await daemon.agents.wakeSession(message.toSessionId);
 			if (!woke) throw new Error(`target session ${message.toSessionId} not found on node`);
 		},
-		handleBotRoomMessage: (message) => daemon.bots.handleChatroomMessage(message),
+		handleBotRoomMessage: (message) => daemon.bots?.handleChatroomMessage(message) ?? Promise.resolve(false),
 		onWorkspaceSync: (updates) => {
 			daemon.agents.applyWorkspaceSync(updates);
 		},
@@ -100,7 +109,7 @@ export async function runDaemon(
 	link.setRelay(relay);
 	daemon.agents.setRelayBridge(relay.createWorkerBridge());
 	daemon.agents.setIngestBridge(ingest.createWorkerBridge());
-	daemon.bots.setChatroomReplySender((reply) =>
+	daemon.bots?.setChatroomReplySender((reply) =>
 		relay.sendRoomMessage({
 			fromSessionId: reply.fromSessionId,
 			room: reply.room,
@@ -108,8 +117,8 @@ export async function runDaemon(
 			...(reply.replyTo ? { replyTo: reply.replyTo } : {}),
 		}),
 	);
-	daemon.bots.setSessionUploadWait((sessionId, ms) => ingest.waitUploaded(sessionId, ms));
-	daemon.bots.setOnBotsChanged(() => relay.syncCatalog());
+	daemon.bots?.setSessionUploadWait((sessionId, ms) => ingest.waitUploaded(sessionId, ms));
+	daemon.bots?.setOnBotsChanged(() => relay.syncCatalog());
 
 	let stopped = false;
 	const writeState = () =>
@@ -161,9 +170,29 @@ export async function runDaemon(
 	// When launched by `upgrade-supervisor.mjs` (`PIKA_UPGRADE_SUPERVISED=1`), let the supervisor remain the
 	// sole owner of committing `config.buildNumber` after live socket `welcome` verification so a crash right
 	// after socket bind cannot leave `config.buildNumber` advanced across a rollback.
+	// RFC-015 §3 / RFC-013 §8.1:
+	// - `0.11.0+` `"mode": "stage-only"` markers commit after live daemon.sock readiness + symlink check.
+	// - Legacy unmarked `0.10.0` markers are NEVER auto-committed on elapsed time alone (wait for supervisor or `--confirm`).
+	// - Non-staged / Desktop-bundled daemons write `config.buildNumber` ONLY after startup + socket readiness.
 	if (process.env.PIKA_UPGRADE_SUPERVISED !== "1") {
-		commitPendingUpgradeOnBoot(p, VERSION, BUILD_NUMBER, loadConfig, saveConfig, log);
+		const stageOnly = commitStageOnlyUpgradeOnBoot(p, VERSION, BUILD_NUMBER);
+		if (stageOnly.committed) {
+			log(`upgrade committed on boot (stage-only): v${VERSION} (build ${BUILD_NUMBER})`);
+		} else if (existsSync(p.pendingUpgrade)) {
+			if (stageOnly.reason !== "no_pending_upgrade") {
+				log(`pending upgrade marker left untouched (${stageOnly.reason}); supervisor or \`pika-node upgrade --confirm\` will commit it`);
+			}
+		} else if (commitNonStagedBuildNumberOnBoot(p)) {
+			log(`config.buildNumber updated to ${BUILD_NUMBER} (non-staged install after socket readiness)`);
+		}
 	}
+	daemon.setCloudTransport((frame) => link!.sendRaw(frame));
+	daemon.setHardResetHook(async (reason) => {
+		await options.daemonOptions?.onHardReset?.(reason);
+		await ingest.drain(2_000).catch(() => {});
+		await ingest.stop().catch(() => {});
+		relay.stop();
+	});
 	link.start();
 	if (process.env.PIKA_NODE_DISABLE_AUTO_UPGRADE !== "1") {
 		daemon.autoUpgrade.start();

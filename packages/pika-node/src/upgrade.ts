@@ -35,7 +35,7 @@ import { promisify } from "node:util";
 import { fromBase64Url, type NodeUpgradeLastResult, type NodeUpgradeResult } from "@pika/protocol/protocol";
 import { NodeError } from "./errors.ts";
 import { BUILD_NUMBER, type Paths, rotateLogIfOversizedSync, VERSION, writeAtomic } from "./paths.ts";
-import type { Config } from "./store.ts";
+import { assertRuntimeSelectableForNodeDb, type Config } from "./store.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -78,6 +78,8 @@ export interface PendingUpgradeRecord {
 	releaseDir: string;
 	previousReleaseDir?: string;
 	stagedAt: number;
+	/** Additive `0.11.0+` marker: `--stage-only` may self-commit after live socket readiness; unmarked legacy markers never auto-commit. */
+	mode?: "stage-only";
 }
 
 const isLoopbackHost = (hostname: string): boolean =>
@@ -536,6 +538,7 @@ export function readPendingUpgrade(paths: Paths): PendingUpgradeRecord | undefin
 			releaseDir: raw.releaseDir,
 			...(typeof raw.previousReleaseDir === "string" ? { previousReleaseDir: raw.previousReleaseDir } : {}),
 			stagedAt: typeof raw.stagedAt === "number" ? raw.stagedAt : 0,
+			...(raw.mode === "stage-only" ? { mode: "stage-only" as const } : {}),
 		};
 	} catch {
 		return undefined;
@@ -634,6 +637,12 @@ export function commitPendingUpgradeOnBoot(
 ): { committed: boolean; rolledBack?: boolean; targetBuildNumber?: number } {
 	const pending = readPendingUpgrade(paths);
 	if (!pending) return { committed: false };
+	if (pending.mode !== "stage-only") {
+		// RFC-015 §3 / RFC-013 §8.1: an unmarked legacy `0.10.0` marker is NEVER auto-committed on elapsed time alone.
+		// It waits for the shipped supervisor to commit it, or for explicit `pika-node upgrade --confirm` / install-node.sh.
+		log?.("pending upgrade is a legacy unmarked marker; waiting for supervisor commit or explicit `pika-node upgrade --confirm`");
+		return { committed: false, targetBuildNumber: pending.targetBuildNumber };
+	}
 	if (runningVersion === pending.targetVersion && runningBuildNumber === pending.targetBuildNumber) {
 		try {
 			const cfg = loadConfigFn(paths);
@@ -669,6 +678,8 @@ export interface UpgradeOptions {
 	 * verify exact `{ version, buildNumber }` over `daemon.sock`, and roll back + restart old daemon on failure.
 	 */
 	deferRuntimeSwitch?: boolean;
+	/** `--stage-only` manual upgrade: stamps additive `"mode": "stage-only"` into `pending-upgrade.json`. */
+	stageOnly?: boolean;
 	/**
 	 * Optional callback invoked after staging & copying `supervisor.mjs` (used by RPC `node.upgrade`
 	 * to spawn the detached independent supervisor before replying).
@@ -806,6 +817,8 @@ export async function performUpgrade(options: UpgradeOptions): Promise<NodeUpgra
 			`downgrade rejected: manifest buildNumber ${manifest.buildNumber} < current buildNumber ${currentBuildNumber}`,
 		);
 	}
+	// One-way local activation fence: once node.sqlite reached user_version = 2, refuse legacy (< 0.11.0) runtimes.
+	assertRuntimeSelectableForNodeDb(options.paths, manifest.version);
 	if (manifest.buildNumber === currentBuildNumber) {
 		return {
 			status: "up_to_date",
@@ -908,6 +921,7 @@ export async function performUpgrade(options: UpgradeOptions): Promise<NodeUpgra
 			releaseDir,
 			...(previousDir ? { previousReleaseDir: previousDir } : {}),
 			stagedAt: Date.now(),
+			...(options.stageOnly ? { mode: "stage-only" as const } : {}),
 		};
 		writeAtomic(options.paths.pendingUpgrade, `${JSON.stringify(pending, null, 2)}\n`, 0o600);
 		atomicSymlink(releaseDir, options.paths.runtimeLink);

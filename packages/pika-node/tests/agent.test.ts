@@ -43,7 +43,7 @@ import {
 	toWireSessionEntry,
 } from "../src/agent-host.ts";
 import { ensureDirs } from "../src/paths.ts";
-import { NODE_DB_SCHEMA_VERSION, openNodeDb } from "../src/node-db.ts";
+import { openNodeDb } from "../src/node-db.ts";
 import { loadConfig } from "../src/store.ts";
 import {
 	createDaemonTestEnv,
@@ -435,7 +435,7 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 		const db = openNodeDb(env.home.db);
 		try {
 			const uv = (db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
-			expect(uv).toBe(NODE_DB_SCHEMA_VERSION);
+			expect(uv).toBe(1);
 		} finally {
 			db.close();
 		}

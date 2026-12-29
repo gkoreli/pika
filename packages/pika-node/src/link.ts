@@ -26,6 +26,14 @@ import {
 	type NodeWelcome,
 	type Rec,
 } from "@pika/protocol/protocol";
+import {
+	CLOUD_AGENT_ATTACHMENT_RETRY_CLOSE_CODE,
+	CLOUD_AGENT_CAPABILITY,
+	CLOUD_AGENT_MAX_FRAME_BYTES,
+	currentPairingGen,
+	type CloudAgentResponseFrame,
+} from "./cloud-agent.ts";
+import type { ProviderSnapshotPayload } from "./models.ts";
 import type { Daemon, Peer } from "./daemon.ts";
 import { VERSION, type Paths } from "./paths.ts";
 import type { RelayV2Client } from "./relay.ts";
@@ -152,12 +160,27 @@ export class Link {
 	#lastPingSentAt = 0;
 	#magpieSyncInFlight: Promise<void> | undefined;
 	#pendingMagpieRevision = 0;
+	#providerSyncInFlight: Promise<boolean> | undefined;
+	#pendingProviderSync: { revision: number; tenantId: string; pairingGen: number } | undefined;
+	#fetchFn: typeof fetch;
+	#cloudControlReady = false;
+	#relayOpenedForWelcome: NodeWelcome | undefined;
+	#legacyServer = false;
+	#hardResetInFlight: Promise<void> | undefined;
 	lastHubPongAt = Date.now();
 	rttMs: number | undefined;
 	state: LinkState = { state: "disabled", since: Date.now(), channels: 0 };
 	onState: (state: LinkState) => void = () => {};
 
-	constructor(options: { paths: Paths; daemon: Daemon; identity: Identity; log: (line: string) => void; relay?: RelayV2Client }) {
+	constructor(options: {
+		paths: Paths;
+		daemon: Daemon;
+		identity: Identity;
+		log: (line: string) => void;
+		relay?: RelayV2Client;
+		fetchFn?: typeof fetch;
+	}) {
+		this.#fetchFn = options.fetchFn ?? globalThis.fetch;
 		this.#paths = options.paths;
 		this.#daemon = options.daemon;
 		this.#identity = options.identity;
@@ -173,9 +196,8 @@ export class Link {
 	setRelay(relay: RelayV2Client | undefined): void {
 		this.#relay = relay;
 		relay?.attachTransport((frame) => this.sendRaw(frame));
-		if (relay && this.#welcome) {
-			relay.onTransportOpen(this.#welcome);
-		}
+		// P1-1: never publish the catalog before tenant validation. Relay only opens after
+		// `#handleWelcomeCloudState` confirms tenant+pairingGen (or legacy-server tolerance).
 	}
 
 	get node(): string | undefined {
@@ -263,13 +285,21 @@ export class Link {
 			this.lastHubPongAt = Date.now();
 			this.#alive();
 			this.#startPing(ws);
+			let pairingGen = 1;
+			try {
+				pairingGen = currentPairingGen(loadConfig(this.#paths));
+			} catch {
+				pairingGen = 1;
+			}
 			this.sendRaw({
 				type: "hello",
 				host: (hostname() || "localhost").slice(0, 255),
 				version: VERSION,
 				protocolVersions: [...PROTOCOL_VERSIONS],
 				publicKey: toBase64Url(this.#identity.spki),
-			});
+				capabilities: [CLOUD_AGENT_CAPABILITY],
+				pairingGen,
+			} as unknown as Record<string, unknown>);
 		});
 		ws.on("message", (data, binary) => {
 			this.#alive();
@@ -277,8 +307,31 @@ export class Link {
 			this.#onFrame(data.toString());
 		});
 		ws.on("unexpected-response", (_request, response) => {
-			this.#setState({ state: "offline", url, error: `HTTP ${response.statusCode}` });
-			ws.terminate();
+			const status = response.statusCode ?? 0;
+			let body = "";
+			response.on("data", (chunk: Buffer | string) => {
+				if (body.length < 4096) body += chunk.toString();
+			});
+			response.on("end", () => {
+				let errorCode: string | undefined;
+				try {
+					const parsed = JSON.parse(body) as { error?: unknown };
+					if (typeof parsed.error === "string") errorCode = parsed.error;
+				} catch {
+					/* non-JSON body */
+				}
+				this.#setState({ state: "offline", url, error: `HTTP ${status}${errorCode ? ` ${errorCode}` : ""}` });
+				// RFC-015 §6.2: hard reset ONLY on confirmed HTTP 401 with Pika's distinct `node_revoked` error code;
+				// generic proxy/unknown-token `401 unauthorized` never triggers a hard reset.
+				if (status === 401 && errorCode === "node_revoked") {
+					void this.#handleHardReset("node_revoked");
+				}
+				ws.terminate();
+			});
+			response.on("error", () => {
+				this.#setState({ state: "offline", url, error: `HTTP ${status}` });
+				ws.terminate();
+			});
 		});
 		ws.on("error", (error) => {
 			if (this.state.state !== "offline") this.#setState({ state: "offline", url, error: error.message });
@@ -287,26 +340,41 @@ export class Link {
 			if (this.#ws !== ws) return;
 			this.#ws = undefined;
 			this.#welcome = undefined;
+			// P1-7: reset per-socket readiness on close; a reconnect must re-prove control-ready.
+			this.#relayOpenedForWelcome = undefined;
+			this.#cloudControlReady = false;
+			this.#legacyServer = false;
+			this.#daemon.setCloudControlReady(false);
 			this.#daemon.setTransportMaxFrameBytes(undefined);
 			if (this.#dead) clearTimeout(this.#dead);
 			if (this.#pingTimer) {
 				clearInterval(this.#pingTimer);
 				this.#pingTimer = undefined;
 			}
+			const closeReason = reason.toString("utf8");
 			if (code === 4401) {
 				this.#daemon.onHubRevoked();
 			}
-			this.#relay?.onTransportClose(code, reason.toString("utf8") || undefined);
+			this.#relay?.onTransportClose(code, closeReason || undefined);
 			for (const channel of [...this.#channels.values()]) this.#drop(channel);
+			const attachmentRetry = code === CLOUD_AGENT_ATTACHMENT_RETRY_CLOSE_CODE;
+			const revoked = code === 4401 && /revoked/i.test(closeReason);
+			if (revoked) void this.#handleHardReset(closeReason || "revoked");
 			const why =
 				code === 4401
 					? "credential revoked"
 					: code === 4410
 						? "replaced by a newer connection for this node"
-						: `closed ${code}${reason.length ? ` ${reason}` : ""}`;
+						: attachmentRetry
+							? "attachment lost; retrying connection"
+							: `closed ${code}${closeReason.length ? ` ${closeReason}` : ""}`;
 			this.#log(`server link: ${why}`);
 			if (this.state.state !== "offline" || !this.state.error) this.#setState({ state: "offline", url, error: why });
-			if (code === 4401 || code === 4410) this.#backoff = MAX_BACKOFF_MS;
+			if (attachmentRetry) {
+				this.#backoff = 1_000;
+			} else if (code === 4401 || code === 4410) {
+				this.#backoff = MAX_BACKOFF_MS;
+			}
 			this.#schedule();
 		});
 	}
@@ -362,6 +430,166 @@ export class Link {
 		if (ws?.readyState !== WebSocket.OPEN) return false;
 		ws.send(`{"type":"frame","channel":${JSON.stringify(channel)},"body":{"t":"rec","n":${rec.n},"ct":"${rec.ct}"}}`);
 		return true;
+	}
+
+	async #handleWelcomeCloudState(raw: Record<string, unknown>): Promise<void> {
+		this.#cloudControlReady = false;
+		this.#legacyServer = false;
+		const res = await this.#daemon.handleCloudWelcome(raw);
+		if (res.legacyServer) {
+			this.#legacyServer = true;
+			this.#log("server link: 0.10.0 legacy server welcome (no tenantId/pairingGen); keeping E2E relay with zero cloud-agent sync");
+			this.#openRelayOnceValidated();
+			return;
+		}
+		if (res.mismatch) {
+			this.#log("server link: welcome tenantId mismatch; hard reset completed — Relay stays closed until a validated welcome");
+			return;
+		}
+		this.#openRelayOnceValidated();
+		const tenantId = res.tenantId ?? "";
+		const pairingGen = res.pairingGen ?? 1;
+		const snapshotRev = res.snapshotRev ?? 0;
+		const synced = await this.#syncProviders(snapshotRev, tenantId, pairingGen, true);
+		// P1-7: control-ready requires a committed provider snapshot for THIS pairingGen.
+		// A failed rev-0 sync must not silently pass; only an explicitly committed rev-0
+		// snapshot (loaded=true at the welcome rev) counts.
+		const committed = this.#daemon.models.readProviderSnapshotState();
+		const snapshotCommitted =
+			Boolean(committed && committed.loaded && committed.tenantId === tenantId && committed.pairingGen === pairingGen && committed.revision === snapshotRev);
+		if (synced && snapshotCommitted) {
+			this.#cloudControlReady = true;
+			this.#daemon.setCloudControlReady(true, true);
+			this.#log(`server link: cloud_agent_v1 control-ready (pairingGen ${pairingGen}, snapshotRev ${snapshotRev})`);
+		} else {
+			this.#daemon.setCloudControlReady(false, false);
+			this.#log("server link: provider snapshot sync failed; staying pre-control-ready");
+		}
+	}
+
+	/** Opens Relay/catalog publishing only after tenant validation (P1-1). Idempotent per welcome. */
+	#openRelayOnceValidated(): void {
+		if (this.#relayOpenedForWelcome === this.#welcome) return;
+		this.#relayOpenedForWelcome = this.#welcome;
+		this.#relay?.onTransportOpen(this.#welcome);
+		void this.#daemon.bots?.syncFromServer();
+	}
+
+	async #handleCloudAgentRequest(raw: Record<string, unknown>): Promise<void> {
+		try {
+			const response: CloudAgentResponseFrame = await this.#daemon.handleCloudAgentRequest(raw);
+			this.sendRaw(response as unknown as Record<string, unknown>);
+		} catch (error) {
+			this.#log(`cloud_agent.req error: ${error instanceof Error ? error.message : String(error)}`);
+			const opId = typeof raw.opId === "string" ? raw.opId : "";
+			const connGen = typeof raw.connGen === "number" ? raw.connGen : 0;
+			this.sendRaw({
+				type: "cloud_agent.res",
+				opId,
+				connGen,
+				ok: false,
+				error: { code: "io", message: error instanceof Error ? error.message : String(error), retryable: true },
+			});
+		}
+	}
+
+	async #handleHardReset(reason: string): Promise<void> {
+		if (this.#hardResetInFlight) return this.#hardResetInFlight;
+		const run = this.#daemon.hardReset(reason).finally(() => {
+			this.#hardResetInFlight = undefined;
+		});
+		this.#hardResetInFlight = run;
+		await run;
+	}
+
+	async #syncProviders(
+		targetRevision: number,
+		tenantId: string,
+		pairingGen: number,
+		barrier = false,
+	): Promise<boolean> {
+		if (!tenantId || this.#legacyServer) return false;
+		const stored = this.#daemon.models.readProviderSnapshotState();
+		if (
+			stored &&
+			stored.loaded &&
+			stored.tenantId === tenantId &&
+			stored.pairingGen === pairingGen &&
+			stored.revision >= targetRevision &&
+			!barrier
+		) {
+			return true;
+		}
+		if (barrier && stored && stored.loaded && stored.tenantId === tenantId && stored.pairingGen === pairingGen && stored.revision === targetRevision) {
+			return true;
+		}
+		this.#pendingProviderSync = { revision: targetRevision, tenantId, pairingGen };
+		if (this.#providerSyncInFlight) return await this.#providerSyncInFlight;
+		const run = (async (): Promise<boolean> => {
+			while (this.#pendingProviderSync) {
+				const wanted = this.#pendingProviderSync;
+				this.#pendingProviderSync = undefined;
+				try {
+					const server = loadConfig(this.#paths).server;
+					if (!server?.url || !server.credential) return false;
+					const origin = server.url.replace(/\/+$/, "");
+					const res = await this.#fetchFn(`${origin}/api/node/sync/providers`, {
+						method: "GET",
+						headers: { Authorization: `Bearer ${server.credential}` },
+						signal: AbortSignal.timeout(10_000),
+					});
+					if (!res.ok) {
+						this.#log(`provider sync: pull failed HTTP ${res.status}`);
+						return false;
+					}
+					const payload = (await res.json()) as Partial<ProviderSnapshotPayload>;
+					if (
+						payload.tenantId !== wanted.tenantId ||
+						payload.pairingGen !== wanted.pairingGen ||
+						payload.snapshotLoaded !== true ||
+						typeof payload.snapshotRev !== "number" ||
+						!Number.isSafeInteger(payload.snapshotRev) ||
+						payload.snapshotRev < 0
+					) {
+						this.#log("provider sync: payload pairing/snapshot validation failed");
+						return false;
+					}
+					const current = this.#daemon.models.readProviderSnapshotState();
+					if (
+						current &&
+						current.tenantId === wanted.tenantId &&
+						current.pairingGen === wanted.pairingGen &&
+						payload.snapshotRev < current.revision
+					) {
+						this.#log(`provider sync: rejected lower same-gen snapshotRev ${payload.snapshotRev} < ${current.revision}`);
+						continue;
+					}
+					const applied = await this.#daemon.models.applyProviderSnapshot(payload as ProviderSnapshotPayload);
+					await this.#fetchFn(`${origin}/api/node/sync/providers/ack`, {
+						method: "POST",
+						headers: {
+							Authorization: `Bearer ${server.credential}`,
+							"Content-Type": "application/json",
+						},
+						body: JSON.stringify({
+							tenantId: payload.tenantId,
+							pairingGen: payload.pairingGen,
+							snapshotRev: payload.snapshotRev,
+						}),
+						signal: AbortSignal.timeout(10_000),
+					}).catch(() => {});
+					this.#log(`provider sync: rev ${applied.revision} applied (${applied.providerCount} providers, ${applied.modelCount} models)`);
+				} catch (error) {
+					this.#log(`provider sync: error ${error instanceof Error ? error.message : String(error)}`);
+					return false;
+				}
+			}
+			return true;
+		})().finally(() => {
+			this.#providerSyncInFlight = undefined;
+		});
+		this.#providerSyncInFlight = run;
+		return await run;
 	}
 
 	async #syncMagpieRevision(targetRevision: number): Promise<void> {
@@ -436,6 +664,20 @@ export class Link {
 	#onFrame(text: string): void {
 		const ws = this.#ws!;
 		const raw = parseJson(text);
+		const rawType = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>).type : undefined;
+		// RFC-015: branch `cloud_agent.*` / `bot_epoch_*` before the relay/64 KiB parser.
+		if (rawType === "cloud_agent.req") {
+			if (text.length > CLOUD_AGENT_MAX_FRAME_BYTES) {
+				this.#log("server link: dropped oversized cloud_agent.req frame");
+				return;
+			}
+			void this.#handleCloudAgentRequest(raw as Record<string, unknown>);
+			return;
+		}
+		if (rawType === "bot_epoch_sync") {
+			this.#daemon.handleBotEpochSync(raw as Record<string, unknown>);
+			return;
+		}
 		const parsed = parseServerToNode(raw);
 		if (!parsed.ok) {
 			if (parsed.reason === "invalid") this.#log(`server link: invalid ${parsed.type} frame ignored`);
@@ -455,8 +697,9 @@ export class Link {
 					node: frame.node,
 					nodeName: frame.nodeName,
 				});
-				this.#relay?.onTransportOpen(frame);
-				void this.#daemon.bots.syncFromServer();
+				// P1-1: validate tenant & pairingGen FIRST (daemon-owned), then open Relay.
+				// Opening on raw welcome leaked the previous account's catalog on re-pair/mismatch.
+				void this.#handleWelcomeCloudState(raw as Record<string, unknown>);
 				return;
 			}
 			case "pong":
@@ -489,13 +732,20 @@ export class Link {
 				this.#drainDeletes(frame.sessionIds);
 				return;
 			case "settings_sync":
+				if (frame.scope === "providers") {
+					const state = this.#daemon.cloudControlState();
+					if (this.#cloudControlReady && state.tenantId && state.pairingGen) {
+						void this.#syncProviders(frame.revision, state.tenantId, state.pairingGen);
+					}
+					return;
+				}
 				if (frame.scope === "magpie") void this.#syncMagpieRevision(frame.revision);
 				return;
 			case "bot_sync":
-				void this.#daemon.bots.syncFromServer(frame.botId ? { botId: frame.botId } : {});
+				void this.#daemon.bots?.syncFromServer(frame.botId ? { botId: frame.botId } : {});
 				return;
 			case "bot_webhook":
-				void this.#daemon.bots.handleWebhookDelivery(frame.delivery);
+				void this.#daemon.bots?.handleWebhookDelivery(frame.delivery);
 				return;
 			default:
 				// Multiplexed Relay/catalog/room/workspace/board frames on `/api/node/ws`.
@@ -766,6 +1016,14 @@ export class Link {
 				this.#daemon.broadcastPairEvent({ type: "clients.pair_resolved", pid: waitingPid, outcome: "cancelled" });
 			}
 		}
+	}
+
+	/** Reconnects with the freshly committed server config (daemon-owned switch, P1-1). */
+	reconnectNow(): void {
+		if (this.#reconnect) clearTimeout(this.#reconnect);
+		this.#ws?.terminate();
+		this.#backoff = 1_000;
+		this.start();
 	}
 
 	stop(): void {

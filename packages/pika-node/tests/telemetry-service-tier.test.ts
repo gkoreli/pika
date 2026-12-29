@@ -32,7 +32,7 @@ import {
 	type ServiceTierSessionLike,
 } from "../src/agent-telemetry.ts";
 import type { ModelsManagerOptions } from "../src/models.ts";
-import { NODE_DB_SCHEMA_VERSION, openNodeDb } from "../src/node-db.ts";
+import { openNodeDb } from "../src/node-db.ts";
 import { RelayChatroomTracker } from "../src/relay.ts";
 import {
 	createDaemonTestEnv,
@@ -974,7 +974,7 @@ describe("Daemon & AgentManager integration (serviceTier RPC, persistence, real 
 			// Verify node.sqlite stays at schema user_version 1 and persists service_tier
 			const db = openNodeDb(home.db);
 			try {
-				expect((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(NODE_DB_SCHEMA_VERSION);
+				expect((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(1);
 			} finally {
 				db.close();
 			}
