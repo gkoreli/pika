@@ -510,16 +510,16 @@ describe("terminal search", () => {
 	it("finds, steps, selects, and clears matches natively in WASM with the terminal's options", async () => {
 		const { t, host, results } = await openSearch("paste one\r\nno match\r\npaste two");
 		expect(t.findNext("paste")).toBe(true);
-		expect(results.at(-1)).toEqual({ index: 0, total: 2 });
+		expect(results.at(-1)).toEqual({ index: 0, total: 2, complete: true });
 		expect(t.getSelection()).toBe("paste");
 		expect(t.findNext("paste")).toBe(true);
-		expect(results.at(-1)).toEqual({ index: 1, total: 2 });
+		expect(results.at(-1)).toEqual({ index: 1, total: 2, complete: true });
 		expect(t.findPrevious("paste")).toBe(true);
-		expect(results.at(-1)).toEqual({ index: 0, total: 2 });
+		expect(results.at(-1)).toEqual({ index: 0, total: 2, complete: true });
 		expect(t.findNext("nonexistent")).toBe(false);
-		expect(results.at(-1)).toEqual({ index: null, total: 0 });
+		expect(results.at(-1)).toEqual({ index: null, total: 0, complete: true });
 		t.clearSearch();
-		expect(results.at(-1)).toEqual({ index: null, total: 0 });
+		expect(results.at(-1)).toEqual({ index: null, total: 0, complete: true });
 		t.dispose();
 		host.remove();
 	});
