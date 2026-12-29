@@ -125,6 +125,9 @@ export interface LocalNodeStatus {
 	pid?: number;
 	daemonVersion?: string;
 	daemonBuildNumber?: number;
+	bundledVersion?: string;
+	bundledBuildNumber?: number;
+	bundledUpdatePending?: boolean;
 	linkState?: LocalNodeLinkState;
 	linkUrl?: string;
 	linkError?: string;
@@ -152,6 +155,7 @@ export interface LocalNodeActionResult {
 	error?: string;
 	deferredRestart?: boolean;
 	deferredReason?: string;
+	activeRuns?: number;
 	status: LocalNodeStatus;
 	spec?: LocalNodeServiceSpec;
 }

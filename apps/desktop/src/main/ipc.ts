@@ -145,9 +145,26 @@ export class DesktopStateController {
 		void this.localNode
 			.ensureRunning({ requireRegistered: true, ...(expectedServerUrl ? { expectedServerUrl } : {}) })
 			.then((r) => {
-				if (!r.ok && r.error) console.warn("[pika-desktop] local pika-node auto-start skipped/failed:", r.error);
+				if (!r.ok) {
+					if (r.error) console.warn("[pika-desktop] local pika-node auto-start skipped/failed:", r.error);
+					// Still reconcile an already-running bundled daemon even when unregistered or pointed at another server.
+					this.launchReconcileBundledRuntime();
+				}
 			})
-			.catch((err) => console.warn("[pika-desktop] local pika-node auto-start error:", err));
+			.catch((err) => {
+				console.warn("[pika-desktop] local pika-node auto-start error:", err);
+				this.launchReconcileBundledRuntime();
+			});
+	}
+
+	private launchReconcileBundledRuntime(): void {
+		if (!this.autoStartLocalNode || !this.localNode || typeof this.localNode.reconcileBundledRuntime !== "function") return;
+		void this.localNode
+			.reconcileBundledRuntime()
+			.then((r) => {
+				if (!r.ok && r.error) console.warn("[pika-desktop] bundled pika-node reconcile skipped/failed:", r.error);
+			})
+			.catch((err) => console.warn("[pika-desktop] bundled pika-node reconcile error:", err));
 	}
 
 	/** Fast synchronous local credential & server config load before creating/loading the window. */
@@ -169,13 +186,21 @@ export class DesktopStateController {
 			this.launchAutoStartLocalNode();
 			return;
 		}
-		if (!serverCfg.origin) return;
+		if (!serverCfg.origin) {
+			this.launchReconcileBundledRuntime();
+			return;
+		}
 		const probePromise = this.probeAuthMode(serverCfg.origin, serverCfg.basePath, gen);
 		const stillCurrent = await probePromise;
-		if (!stillCurrent) return;
+		if (!stillCurrent) {
+			this.launchReconcileBundledRuntime();
+			return;
+		}
 		if (this.authModeNone) {
 			this.emitConfigChanged();
 			this.launchAutoStartLocalNode();
+		} else {
+			this.launchReconcileBundledRuntime();
 		}
 	}
 

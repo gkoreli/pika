@@ -10,7 +10,7 @@
 import { execFile, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { constants as fsConstants, existsSync, readFileSync } from "node:fs";
-import { access, readdir, readFile, rename, rm, stat, truncate } from "node:fs/promises";
+import { access, lstat, readdir, readFile, rename, rm, stat, truncate } from "node:fs/promises";
 import { homedir, hostname, userInfo } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import {
@@ -109,7 +109,14 @@ export interface DaemonIdleProbeResult {
 	running: boolean;
 	confirmedIdle: boolean;
 	activeRuns?: number;
+	version?: string;
+	buildNumber?: number;
 	reason: "not-running" | "confirmed-idle" | "active-runs" | "unconfirmed-idle";
+}
+
+export interface BundledBuildInfo {
+	version: string;
+	buildNumber: number;
 }
 
 export interface LoadedP256Identity extends Identity {
@@ -582,6 +589,9 @@ export class LocalNodeController {
 	private runtimeInFlight?: Promise<ResolvedLocalNodeRuntime>;
 	private runtimeGen = 0;
 
+	private cachedBundledBuildInfo?: { binPath: string; nodePath?: string; mtimeMs: number; value: BundledBuildInfo };
+	private bundledBuildInfoInFlight?: { key: string; promise: Promise<BundledBuildInfo | undefined> };
+
 	private cachedLinger?: { value: LocalNodeLingerInfo; expiresAt: number };
 	private lingerInFlight?: Promise<LocalNodeLingerInfo>;
 
@@ -1039,10 +1049,101 @@ export class LocalNodeController {
 		}
 	}
 
+	/**
+	 * Returns true if `$PIKA_NODE_HOME/runtime/current` exists on disk (even as a dangling or
+	 * partially broken symlink), ensuring standalone installs are never overwritten by bundled reload.
+	 */
+	private async hasStandaloneRuntimeLink(): Promise<boolean> {
+		try {
+			await lstat(this.paths.runtimeLink);
+			return true;
+		} catch {
+			return this.opts.pathExists ? Boolean(await this.opts.pathExists(this.paths.runtimeLink)) : false;
+		}
+	}
+
+	private async readBundledBuildInfo(runtime: ResolvedLocalNodeRuntime): Promise<BundledBuildInfo | undefined> {
+		if (runtime.source !== "bundled" || !runtime.runnable) return undefined;
+		if (await this.hasStandaloneRuntimeLink()) return undefined;
+		let mtimeMs: number | undefined;
+		try {
+			mtimeMs = (await stat(runtime.binPath)).mtimeMs;
+		} catch {
+			mtimeMs = undefined;
+		}
+		if (
+			mtimeMs !== undefined &&
+			this.cachedBundledBuildInfo &&
+			this.cachedBundledBuildInfo.binPath === runtime.binPath &&
+			this.cachedBundledBuildInfo.nodePath === runtime.nodePath &&
+			this.cachedBundledBuildInfo.mtimeMs === mtimeMs
+		) {
+			return this.cachedBundledBuildInfo.value;
+		}
+		const key = `${runtime.binPath}\0${runtime.nodePath ?? ""}\0${mtimeMs ?? ""}`;
+		if (this.bundledBuildInfoInFlight?.key === key) {
+			return this.bundledBuildInfoInFlight.promise;
+		}
+		const promise = (async (): Promise<BundledBuildInfo | undefined> => {
+			const output = runtime.nodePath
+				? await this.execAsync(runtime.nodePath, [runtime.binPath, "--build-info"])
+				: await this.execAsync(runtime.binPath, ["--build-info"]);
+			if (!output) return undefined;
+			try {
+				const raw = JSON.parse(output.trim()) as Record<string, unknown>;
+				if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+					const version = typeof raw.version === "string" && raw.version.trim() ? raw.version.trim() : undefined;
+					const buildNumber = toPosInt(raw.buildNumber);
+					if (version && buildNumber !== undefined) {
+						const value: BundledBuildInfo = { version, buildNumber };
+						if (mtimeMs !== undefined) {
+							this.cachedBundledBuildInfo = {
+								binPath: runtime.binPath,
+								...(runtime.nodePath ? { nodePath: runtime.nodePath } : {}),
+								mtimeMs,
+								value,
+							};
+						}
+						return value;
+					}
+				}
+			} catch {
+				// Ignore non-JSON output from older CLIs or stubbed execFns without poisoning cache.
+			}
+			return undefined;
+		})().finally(() => {
+			if (this.bundledBuildInfoInFlight?.promise === promise) {
+				this.bundledBuildInfoInFlight = undefined;
+			}
+		});
+		this.bundledBuildInfoInFlight = { key, promise };
+		return promise;
+	}
+
+	private async resolveLiveDaemonBuildInfo(
+		detectedPid: number | undefined,
+		stateSummary?: { daemonVersion?: string; daemonBuildNumber?: number },
+	): Promise<{ daemonVersion?: string; daemonBuildNumber?: number }> {
+		const summary = stateSummary ?? (await this.readDaemonStateSummary(detectedPid));
+		const sock = await this.probeSocket(this.paths.socket);
+		if (sock.reachable) {
+			const daemonVersion = typeof sock.version === "string" && sock.version.trim() ? sock.version.trim() : summary.daemonVersion;
+			const daemonBuildNumber = toPosInt(sock.buildNumber) ?? summary.daemonBuildNumber;
+			return {
+				...(daemonVersion ? { daemonVersion } : {}),
+				...(daemonBuildNumber !== undefined ? { daemonBuildNumber } : {}),
+			};
+		}
+		return {
+			...(summary.daemonVersion ? { daemonVersion: summary.daemonVersion } : {}),
+			...(summary.daemonBuildNumber !== undefined ? { daemonBuildNumber: summary.daemonBuildNumber } : {}),
+		};
+	}
+
 	private async computeStatus(): Promise<LocalNodeStatus> {
 		const runtime = await this.resolveRuntime();
 		const spec = await this.getServiceSpec(runtime);
-		const [daemonPid, configSummary, nodeIdentity, adminIdentity, stopLocalNodeOnQuit, rtcHelper, installed] = await Promise.all([
+		const [daemonPid, configSummary, nodeIdentity, adminIdentity, stopLocalNodeOnQuit, rtcHelper, installed, bundled] = await Promise.all([
 			this.readDaemonPid(),
 			this.readConfigSummary(),
 			readIdentitySummaryAsync(this.paths.identity, true),
@@ -1050,10 +1151,21 @@ export class LocalNodeController {
 			this.readStopLocalNodeOnQuitAsync(),
 			this.getRtcHelperStatus(),
 			this.isServiceInstalled(spec),
+			this.readBundledBuildInfo(runtime),
 		]);
 		const detectedPid = await this.detectRunningPid(spec, daemonPid);
 		const running = await this.isServiceRunning(spec, detectedPid);
 		const daemonState = running ? await this.readDaemonStateSummary(detectedPid) : {};
+		const liveBuild = running && bundled ? await this.resolveLiveDaemonBuildInfo(detectedPid, daemonState) : undefined;
+		const effectiveDaemonVersion = liveBuild?.daemonVersion ?? daemonState.daemonVersion;
+		const effectiveDaemonBuildNumber = liveBuild?.daemonBuildNumber ?? daemonState.daemonBuildNumber;
+		const bundledUpdatePending = Boolean(
+			running &&
+				runtime.source === "bundled" &&
+				bundled &&
+				effectiveDaemonBuildNumber !== undefined &&
+				effectiveDaemonBuildNumber < bundled.buildNumber,
+		);
 		const effectiveStartError = this.lastStartError ?? (!runtime.runnable ? runtime.error : undefined);
 
 		return {
@@ -1061,6 +1173,10 @@ export class LocalNodeController {
 			running,
 			...(detectedPid !== undefined && running ? { pid: detectedPid } : {}),
 			...daemonState,
+			...(effectiveDaemonVersion ? { daemonVersion: effectiveDaemonVersion } : {}),
+			...(effectiveDaemonBuildNumber !== undefined ? { daemonBuildNumber: effectiveDaemonBuildNumber } : {}),
+			...(bundled ? { bundledVersion: bundled.version, bundledBuildNumber: bundled.buildNumber } : {}),
+			...(bundledUpdatePending ? { bundledUpdatePending: true } : {}),
 			nodeHome: this.paths.home,
 			platform: spec.platform,
 			...(spec.targetPath ? { servicePath: spec.targetPath } : {}),
@@ -1122,6 +1238,8 @@ export class LocalNodeController {
 			running: res.running,
 			confirmedIdle: res.confirmedIdle,
 			...(res.activeRuns !== undefined ? { activeRuns: res.activeRuns } : {}),
+			...(res.version ? { version: res.version } : {}),
+			...(res.buildNumber !== undefined ? { buildNumber: res.buildNumber } : {}),
 			reason: res.reason.replaceAll("_", "-") as DaemonIdleProbeResult["reason"],
 		};
 	}
@@ -1136,7 +1254,14 @@ export class LocalNodeController {
 		const idle = await this.confirmDaemonIdle(spec, runningPid);
 		if (idle.confirmedIdle) return null;
 		this.lastStartError = undefined;
-		return { ok: true, deferredRestart: true, deferredReason: idle.reason, status: await this.getStatus(true), spec };
+		return {
+			ok: true,
+			deferredRestart: true,
+			deferredReason: idle.reason,
+			...(idle.activeRuns !== undefined ? { activeRuns: idle.activeRuns } : {}),
+			status: await this.getStatus(true),
+			spec,
+		};
 	}
 
 	private async failStartAction(error: string, spec?: LocalNodeServiceSpec): Promise<LocalNodeActionResult> {
@@ -1233,6 +1358,47 @@ export class LocalNodeController {
 		return this.runLifecycleExclusive(() => this.startLocked(options));
 	}
 
+	private async reconcileBundledRuntimeLocked(
+		runtime: ResolvedLocalNodeRuntime,
+		spec: LocalNodeServiceSpec,
+		detectedPid: number | undefined,
+		running: boolean,
+		forceRestart?: boolean,
+	): Promise<LocalNodeActionResult | null> {
+		if (!running || runtime.source !== "bundled" || !runtime.runnable) return null;
+		if (await this.hasStandaloneRuntimeLink()) return null;
+		const bundled = await this.readBundledBuildInfo(runtime);
+		if (!bundled) return null;
+		const live = await this.resolveLiveDaemonBuildInfo(detectedPid);
+		if (live.daemonBuildNumber === undefined || live.daemonBuildNumber >= bundled.buildNumber) return null;
+		const deferred = await this.deferIfNotIdle(spec, running, detectedPid, forceRestart);
+		if (deferred) return deferred;
+		return this.installServiceLocked({ forceRestart, preResolved: { runtime, spec } });
+	}
+
+	/**
+	 * Reconciles a running bundled `pika-node` daemon after `pika.app` is replaced in place.
+	 * Strictly skips standalone `runtime-link` (`~/.pika-node/runtime/current`, including broken links)
+	 * and non-bundled installs.
+	 */
+	reconcileBundledRuntime(options: { forceRestart?: boolean } = {}): Promise<LocalNodeActionResult> {
+		return this.runLifecycleExclusive(async () => {
+			if (await this.hasStandaloneRuntimeLink()) {
+				return { ok: true, status: await this.getStatus(true) };
+			}
+			const runtime = await this.resolveRuntime(true);
+			const spec = await this.getServiceSpec(runtime);
+			if (spec.platform === "container" || runtime.source !== "bundled" || !runtime.runnable) {
+				return { ok: true, status: await this.getStatus(true), spec };
+			}
+			const detectedPid = await this.detectRunningPid(spec, await this.readDaemonPid());
+			const running = await this.isServiceRunning(spec, detectedPid);
+			const reconciled = await this.reconcileBundledRuntimeLocked(runtime, spec, detectedPid, running, options.forceRestart);
+			if (reconciled) return reconciled;
+			return { ok: true, status: await this.getStatus(true), spec };
+		});
+	}
+
 	private async ensureRunningLocked(
 		options: { requireRegistered?: boolean; expectedServerUrl?: string; forceRestart?: boolean } = {},
 	): Promise<LocalNodeActionResult> {
@@ -1259,6 +1425,8 @@ export class LocalNodeController {
 		const running = await this.isServiceRunning(spec, detectedPid);
 		const configMatches = !spec.targetPath || !(await needsServiceFileRewrite(spec.targetPath, spec.content));
 		if (running && configMatches) {
+			const reconciled = await this.reconcileBundledRuntimeLocked(runtime, spec, detectedPid, running, options.forceRestart);
+			if (reconciled) return reconciled;
 			this.lastStartError = undefined;
 			return { ok: true, status: await this.getStatus(true), spec };
 		}

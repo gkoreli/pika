@@ -122,10 +122,11 @@ const DESKTOP_POLICY_OPTIONS: readonly { id: DesktopLocalNodePolicy; label: stri
 	{ id: "control", label: "Full control", description: "Allow viewing and explicit human-leased remote mouse/keyboard control." },
 ];
 
-const SERVICE_SUCCESS_MSG: Readonly<Record<"start" | "stop" | "install", string>> = {
+const SERVICE_SUCCESS_MSG: Readonly<Record<"start" | "stop" | "install" | "reload", string>> = {
 	start: "Local node service started.",
 	stop: "Local node service stopped.",
 	install: "Background service installed.",
+	reload: "Local node reloaded.",
 };
 
 const SECTION_HEADINGS: Readonly<Record<ClientSettingsSection, { title: string; subtitle: string }>> = {
@@ -535,14 +536,23 @@ function DesktopLocalNodeSection({ bridge, onFeedback }: { bridge: PikaDesktopBr
 		}
 	};
 
-	const runServiceAction = (kind: "start" | "stop" | "install") => {
+	const runServiceAction = (kind: "start" | "stop" | "install" | "reload") => {
 		if (!localNode) return;
 		void runLocalAction(kind, async () => {
 			const res = kind === "start" ? await localNode.start?.() : kind === "stop" ? await localNode.stop?.() : await localNode.installService?.();
 			if (res?.status) setStatus(res.status);
 			if (res && !res.ok) setError(res.error ?? `Failed to ${kind} local node.`);
-			else if (res?.deferredRestart) setNotice(res.deferredReason ?? "Restart deferred until active sessions finish.");
-			else emitSuccess(SERVICE_SUCCESS_MSG[kind]);
+			else if (res?.deferredRestart) {
+				const deferredMsg =
+					res.deferredReason === "active-runs"
+						? typeof res.activeRuns === "number" && res.activeRuns > 0
+							? `Reload deferred while ${res.activeRuns} active ${res.activeRuns === 1 ? "session is" : "sessions are"} running.`
+							: "Reload deferred while active sessions are running."
+						: res.deferredReason === "unconfirmed-idle"
+							? "Reload deferred until the local node can be confirmed idle."
+							: (res.deferredReason ?? "Restart deferred until active sessions finish.");
+				setNotice(deferredMsg);
+			} else emitSuccess(SERVICE_SUCCESS_MSG[kind]);
 		});
 	};
 
@@ -636,6 +646,40 @@ function DesktopLocalNodeSection({ bridge, onFeedback }: { bridge: PikaDesktopBr
 				{error && (
 					<div className="mt-3" role="alert">
 						<Callout tone="red" title={error} />
+					</div>
+				)}
+				{status?.bundledUpdatePending && (
+					<div className="mt-3" data-local-node-bundled-update="">
+						<Callout tone="yellow" title="A newer bundled pika-node is ready">
+							<div className="flex flex-wrap items-center justify-between gap-2 text-talk text-muted">
+								<span>
+									Running{" "}
+									<span className="font-mono text-meta text-ink tnum">
+										{status.daemonVersion ? `v${status.daemonVersion}` : "older build"}
+										{status.daemonBuildNumber !== undefined ? ` (build ${status.daemonBuildNumber})` : ""}
+									</span>
+									; bundled{" "}
+									<span className="font-mono text-meta text-ink tnum">
+										{status.bundledVersion ? `v${status.bundledVersion}` : "newer build"}
+										{status.bundledBuildNumber !== undefined ? ` (build ${status.bundledBuildNumber})` : ""}
+									</span>{" "}
+									is available. Click Reload local node once active sessions finish, or relaunch Pika.
+								</span>
+								{localNode.installService && (
+									<Button
+										type="button"
+										variant="outline"
+										size="sm"
+										disabled={busyAction !== null}
+										onClick={() => void runServiceAction("reload")}
+										data-local-node-reload=""
+									>
+										<Icon name="refresh" {...uiIcon(14)} />
+										<span>{busyAction === "reload" ? "Reloading…" : "Reload local node"}</span>
+									</Button>
+								)}
+							</div>
+						</Callout>
 					</div>
 				)}
 

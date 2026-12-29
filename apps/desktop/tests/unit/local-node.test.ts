@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -1039,5 +1039,265 @@ describe("Automatic local pika-node runtime resolution, launchd supervision, and
 		expect(custom.PIKA_NODE_HOME).toBe("/tmp/custom-node");
 		expect(custom.PIKA_DESKTOP_DISABLE_LOCAL_NODE_AUTOSTART).toBe("0");
 		expect(custom.PIKA_URL).toBe("https://override.example");
+	});
+
+	it("reloads bundled pika-node on buildNumber upgrade when idle, defers when busy, no-ops when equal/newer, and never touches standalone runtime-link", async () => {
+		const fakeHome = makeTempDir("pika-bundled-reload-home-");
+		const userDataDir = makeTempDir("pika-bundled-reload-ud-");
+		const resourcesDir = makeTempDir("pika-bundled-reload-res-");
+		const nodeHome = join(fakeHome, ".pika-node");
+		const bundledCli = seedBundledCli(resourcesDir);
+		seedRegisteredConfig(nodeHome);
+		mkdirSync(join(nodeHome, "run"), { recursive: true, mode: 0o700 });
+
+		const paths = resolveLocalNodePaths(nodeHome);
+		const matchingSpec = buildLocalServiceSpec({
+			paths,
+			binPath: bundledCli,
+			nodePath: "/opt/homebrew/bin/node",
+			homeDir: fakeHome,
+			platform: "darwin",
+			env: {},
+		});
+		mkdirSync(dirname(matchingSpec.targetPath!), { recursive: true });
+		writeFileSync(matchingSpec.targetPath!, matchingSpec.content, { mode: 0o644 });
+
+		const runningPid = 77421;
+		const calls: Array<{ cmd: string; args: string[] }> = [];
+		let buildInfoCalls = 0;
+		let bundledBuildNumber = 12;
+		let socketProbe: { reachable: boolean; version?: string; buildNumber?: number; activeRuns?: number } = {
+			reachable: true,
+			version: "0.9.0",
+			buildNumber: 11,
+			activeRuns: 2,
+		};
+
+		const ctrl = new LocalNodeController({
+			userDataDir,
+			nodeHome,
+			homeDir: fakeHome,
+			resourcesPath: resourcesDir,
+			isPackaged: true,
+			platform: "darwin",
+			env: {},
+			pathExists: (p) => p === bundledCli || p === "/opt/homebrew/bin/node" || existsSync(p),
+			isExecutable: (p) => p === "/opt/homebrew/bin/node",
+			isPidAlive: (pid) => pid === runningPid,
+			probeSocket: async () => socketProbe,
+			execFn: (cmd, args) => {
+				calls.push({ cmd, args });
+				if (cmd === "/opt/homebrew/bin/node" && args[0] === "-v") return "v22.20.0\n";
+				if (cmd === "/opt/homebrew/bin/node" && args[0] === bundledCli && args[1] === "--build-info") {
+					buildInfoCalls++;
+					return `${JSON.stringify({ version: "0.10.0", buildNumber: bundledBuildNumber })}\n`;
+				}
+				if (cmd === "launchctl" && args[0] === "list") return `{\n\t"Label" = "${LAUNCHD_LABEL}";\n\t"PID" = ${runningPid};\n};\n`;
+				return "";
+			},
+		});
+
+		const hasReload = () => calls.some((c) => c.cmd === "launchctl" && ["unload", "load", "bootout", "kickstart"].includes(c.args[0] ?? ""));
+
+		// 1. confirmDaemonIdle preserves version & buildNumber from live socket welcome.
+		const idleProbe = await ctrl.confirmDaemonIdle();
+		expect(idleProbe).toMatchObject({
+			running: true,
+			confirmedIdle: false,
+			activeRuns: 2,
+			version: "0.9.0",
+			buildNumber: 11,
+			reason: "active-runs",
+		});
+
+		// 2. Bundled build mismatch while busy (activeRuns > 0): defers cleanly without interrupting active runs,
+		//    and exposes bundledBuildNumber & bundledUpdatePending on LocalNodeStatus.
+		calls.length = 0;
+		const busyRes = await ctrl.ensureRunning({ expectedServerUrl: "https://pika.example" });
+		expect(busyRes).toMatchObject({
+			ok: true,
+			deferredRestart: true,
+			deferredReason: "active-runs",
+			activeRuns: 2,
+			status: {
+				running: true,
+				daemonVersion: "0.9.0",
+				daemonBuildNumber: 11,
+				bundledVersion: "0.10.0",
+				bundledBuildNumber: 12,
+				bundledUpdatePending: true,
+			},
+		});
+		expect(hasReload()).toBe(false);
+		// --build-info is cached by path + mtime across repeated probes!
+		expect(buildInfoCalls).toBe(1);
+		await ctrl.getStatus(true);
+		expect(buildInfoCalls).toBe(1);
+
+		// 3. Bundled build mismatch while idle (activeRuns === 0): reloads LaunchAgent automatically.
+		calls.length = 0;
+		socketProbe = { reachable: true, version: "0.9.0", buildNumber: 11, activeRuns: 0 };
+		const idleRes = await ctrl.ensureRunning({ expectedServerUrl: "https://pika.example" });
+		expect(idleRes.ok).toBe(true);
+		expect(idleRes.deferredRestart).toBeUndefined();
+		expect(calls.some((c) => c.cmd === "launchctl" && c.args[0] === "unload")).toBe(true);
+		expect(calls.some((c) => c.cmd === "launchctl" && c.args[0] === "load")).toBe(true);
+
+		// 4. Bundled build equal or older than running daemon: strict no-op (zero reloads).
+		for (const liveBuild of [12, 13]) {
+			calls.length = 0;
+			socketProbe = { reachable: true, version: "0.10.0", buildNumber: liveBuild, activeRuns: 0 };
+			const noopRes = await ctrl.ensureRunning({ expectedServerUrl: "https://pika.example" });
+			expect(noopRes.ok).toBe(true);
+			expect(noopRes.deferredRestart).toBeUndefined();
+			expect(noopRes.status.bundledUpdatePending).toBeUndefined();
+			expect(hasReload()).toBe(false);
+		}
+
+		// 5. Standalone runtime-link (~/.pika-node/runtime/current): skipped completely — NEVER touched!
+		const linkCli = join(nodeHome, "runtime", "current", "packages", "pika-node", "src", "cli.ts");
+		mkdirSync(dirname(linkCli), { recursive: true });
+		writeFileSync(linkCli, "// standalone upgraded runtime\n", { mode: 0o644 });
+		const linkSpec = buildLocalServiceSpec({
+			paths,
+			binPath: linkCli,
+			nodePath: "/opt/homebrew/bin/node",
+			homeDir: fakeHome,
+			platform: "darwin",
+			env: {},
+		});
+		writeFileSync(linkSpec.targetPath!, linkSpec.content, { mode: 0o644 });
+
+		const linkCalls: Array<{ cmd: string; args: string[] }> = [];
+		const linkCtrl = new LocalNodeController({
+			userDataDir,
+			nodeHome,
+			homeDir: fakeHome,
+			resourcesPath: resourcesDir,
+			isPackaged: true,
+			platform: "darwin",
+			env: {},
+			pathExists: (p) => p === linkCli || p === bundledCli || p === "/opt/homebrew/bin/node" || existsSync(p),
+			isExecutable: (p) => p === "/opt/homebrew/bin/node",
+			isPidAlive: (pid) => pid === runningPid,
+			probeSocket: async () => ({ reachable: true, version: "0.8.0", buildNumber: 8, activeRuns: 0 }),
+			execFn: (cmd, args) => {
+				linkCalls.push({ cmd, args });
+				if (cmd === "/opt/homebrew/bin/node" && args[0] === "-v") return "v22.20.0\n";
+				if (cmd === "launchctl" && args[0] === "list") return `{\n\t"Label" = "${LAUNCHD_LABEL}";\n\t"PID" = ${runningPid};\n};\n`;
+				return "";
+			},
+		});
+		const linkRes = await linkCtrl.ensureRunning({ expectedServerUrl: "https://pika.example" });
+		expect(linkRes.ok).toBe(true);
+		expect(linkRes.deferredRestart).toBeUndefined();
+		expect(linkRes.status.bundledUpdatePending).toBeUndefined();
+		expect(linkRes.status.bundledBuildNumber).toBeUndefined();
+		expect(linkCalls.some((c) => c.args.includes("--build-info"))).toBe(false);
+		expect(linkCalls.some((c) => c.cmd === "launchctl" && ["unload", "load", "bootout", "kickstart"].includes(c.args[0] ?? ""))).toBe(false);
+		bundledBuildNumber = 12;
+	});
+
+	it("does not poison bundled --build-info cache on transient failures, dedupes concurrent probes, and refuses bundled reload when runtime/current exists as a broken symlink", async () => {
+		const fakeHome = makeTempDir("pika-bundled-guard-home-");
+		const userDataDir = makeTempDir("pika-bundled-guard-ud-");
+		const resourcesDir = makeTempDir("pika-bundled-guard-res-");
+		const nodeHome = join(fakeHome, ".pika-node");
+		const bundledCli = seedBundledCli(resourcesDir);
+		seedRegisteredConfig(nodeHome);
+		mkdirSync(join(nodeHome, "run"), { recursive: true, mode: 0o700 });
+
+		const paths = resolveLocalNodePaths(nodeHome);
+		const matchingSpec = buildLocalServiceSpec({
+			paths,
+			binPath: bundledCli,
+			nodePath: "/opt/homebrew/bin/node",
+			homeDir: fakeHome,
+			platform: "darwin",
+			env: {},
+		});
+		mkdirSync(dirname(matchingSpec.targetPath!), { recursive: true });
+		writeFileSync(matchingSpec.targetPath!, matchingSpec.content, { mode: 0o644 });
+
+		const runningPid = 77422;
+		let buildInfoAttempts = 0;
+		const calls: Array<{ cmd: string; args: string[] }> = [];
+
+		const ctrl = new LocalNodeController({
+			userDataDir,
+			nodeHome,
+			homeDir: fakeHome,
+			resourcesPath: resourcesDir,
+			isPackaged: true,
+			platform: "darwin",
+			env: {},
+			pathExists: (p) => p === bundledCli || p === "/opt/homebrew/bin/node" || existsSync(p),
+			isExecutable: (p) => p === "/opt/homebrew/bin/node",
+			isPidAlive: (pid) => pid === runningPid,
+			probeSocket: async () => ({ reachable: true, version: "0.9.0", buildNumber: 11, activeRuns: 0 }),
+			execFn: async (cmd, args) => {
+				calls.push({ cmd, args });
+				if (cmd === "/opt/homebrew/bin/node" && args[0] === "-v") return "v22.20.0\n";
+				if (cmd === "/opt/homebrew/bin/node" && args[0] === bundledCli && args[1] === "--build-info") {
+					buildInfoAttempts++;
+					if (buildInfoAttempts === 1) return undefined; // transient timeout/error
+					await new Promise((r) => setTimeout(r, 15));
+					return `${JSON.stringify({ version: "0.10.0", buildNumber: 12 })}\n`;
+				}
+				if (cmd === "launchctl" && args[0] === "list") return `{\n\t"Label" = "${LAUNCHD_LABEL}";\n\t"PID" = ${runningPid};\n};\n`;
+				return "";
+			},
+		});
+
+		// 1. First probe transiently fails -> must NOT cache undefined!
+		const firstStatus = await ctrl.getStatus(true);
+		expect(firstStatus.bundledBuildNumber).toBeUndefined();
+		expect(firstStatus.bundledUpdatePending).toBeUndefined();
+		expect(buildInfoAttempts).toBe(1);
+
+		// 2. Next call retries, succeeds, and caches valid result (deduping concurrent calls).
+		const [stA, stB] = await Promise.all([ctrl.getStatus(true), ctrl.reconcileBundledRuntime()]);
+		expect(buildInfoAttempts).toBe(2);
+		expect(stA.bundledBuildNumber).toBe(12);
+		expect(stB.ok).toBe(true);
+		expect(calls.some((c) => c.cmd === "launchctl" && c.args[0] === "load")).toBe(true);
+
+		// 3. Broken/dangling $PIKA_NODE_HOME/runtime/current symlink: resolveLocalNodeRuntime falls
+		//    through to bundled, yet explicit runtime/current lstat guard MUST block bundled reload!
+		mkdirSync(dirname(paths.runtimeLink), { recursive: true });
+		symlinkSync(join(nodeHome, "runtime", "nonexistent-release"), paths.runtimeLink);
+
+		const brokenCalls: Array<{ cmd: string; args: string[] }> = [];
+		const brokenCtrl = new LocalNodeController({
+			userDataDir,
+			nodeHome,
+			homeDir: fakeHome,
+			resourcesPath: resourcesDir,
+			isPackaged: true,
+			platform: "darwin",
+			env: {},
+			pathExists: (p) => p === bundledCli || p === "/opt/homebrew/bin/node" || existsSync(p),
+			isExecutable: (p) => p === "/opt/homebrew/bin/node",
+			isPidAlive: (pid) => pid === runningPid,
+			probeSocket: async () => ({ reachable: true, version: "0.9.0", buildNumber: 11, activeRuns: 0 }),
+			execFn: (cmd, args) => {
+				brokenCalls.push({ cmd, args });
+				if (cmd === "/opt/homebrew/bin/node" && args[0] === "-v") return "v22.20.0\n";
+				if (cmd === "/opt/homebrew/bin/node" && args[0] === bundledCli && args[1] === "--build-info") {
+					return `${JSON.stringify({ version: "0.10.0", buildNumber: 12 })}\n`;
+				}
+				if (cmd === "launchctl" && args[0] === "list") return `{\n\t"Label" = "${LAUNCHD_LABEL}";\n\t"PID" = ${runningPid};\n};\n`;
+				return "";
+			},
+		});
+
+		const brokenReconcile = await brokenCtrl.reconcileBundledRuntime();
+		expect(brokenReconcile.ok).toBe(true);
+		expect(brokenReconcile.status.bundledUpdatePending).toBeUndefined();
+		expect(brokenReconcile.status.bundledBuildNumber).toBeUndefined();
+		const brokenEnsure = await brokenCtrl.ensureRunning({ expectedServerUrl: "https://pika.example" });
+		expect(brokenEnsure.ok).toBe(true);
+		expect(brokenCalls.some((c) => c.args.includes("--build-info"))).toBe(false);
+		expect(brokenCalls.some((c) => c.cmd === "launchctl" && ["unload", "load", "bootout", "kickstart"].includes(c.args[0] ?? ""))).toBe(false);
 	});
 });

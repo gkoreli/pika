@@ -48,6 +48,9 @@ export interface DesktopLocalNodeStatus {
 	pid?: number;
 	daemonVersion?: string;
 	daemonBuildNumber?: number;
+	bundledVersion?: string;
+	bundledBuildNumber?: number;
+	bundledUpdatePending?: boolean;
 	linkState?: DesktopLocalNodeLinkState;
 	linkUrl?: string;
 	linkError?: string;
@@ -76,6 +79,7 @@ export interface DesktopLocalNodeActionResult {
 	error?: string;
 	deferredRestart?: boolean;
 	deferredReason?: string;
+	activeRuns?: number;
 	status?: DesktopLocalNodeStatus;
 }
 

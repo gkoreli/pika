@@ -44,7 +44,12 @@ function createMockDesktopState(initialStatus?: Partial<DesktopLocalNodeStatus>)
 		getStatus: vi.fn(async () => ({ ...currentStatus })),
 		start: vi.fn(async () => ({ ok: true, status: (currentStatus = { ...currentStatus, running: true, pid: 5151 }) })),
 		stop: vi.fn(async () => ({ ok: true, status: (currentStatus = { ...currentStatus, running: false, pid: undefined }) })),
-		installService: vi.fn(async () => ({ ok: true, status: (currentStatus = { ...currentStatus, installed: true }) })),
+		installService: vi.fn(
+			async (): Promise<{ ok: boolean; error?: string; deferredRestart?: boolean; deferredReason?: string; activeRuns?: number; status?: DesktopLocalNodeStatus }> => ({
+				ok: true,
+				status: (currentStatus = { ...currentStatus, installed: true }),
+			}),
+		),
 		setStopOnQuit: vi.fn(async (enabled: boolean) => { currentStatus = { ...currentStatus, stopLocalNodeOnQuit: enabled }; return enabled; }),
 		setDesktopPolicy: vi.fn(async (policy: DesktopLocalNodePolicy, options?: { confirmed?: boolean }) => {
 			if (policy === "control" && !options?.confirmed) return { ok: false, policy: currentStatus.desktopPolicy ?? "off", error: "Confirmation required" };
@@ -315,5 +320,58 @@ describe("ClientSettingsView", () => {
 		renderWithDesktop(<ClientSettingsView section="desktop" onSelectSection={noop} onClose={noop} />, healthFetch, desktop);
 		const settingsIssue = await waitEl("[data-local-node-link-issue]");
 		expect(settingsIssue.textContent).toContain("Local pika-node and server versions do not match");
+	});
+
+	it("shows calm bundled pika-node update Callout with idle-gated Reload local node action", async () => {
+		const { desktop, localNode } = createMockDesktopState({
+			daemonVersion: "0.9.0",
+			daemonBuildNumber: 11,
+			bundledVersion: "0.10.0",
+			bundledBuildNumber: 12,
+			bundledUpdatePending: true,
+		});
+		localNode.installService
+			.mockResolvedValueOnce({
+				ok: true,
+				deferredRestart: true,
+				deferredReason: "active-runs",
+				activeRuns: 2,
+				status: {
+					installed: true,
+					running: true,
+					pid: 4242,
+					daemonVersion: "0.9.0",
+					daemonBuildNumber: 11,
+					bundledVersion: "0.10.0",
+					bundledBuildNumber: 12,
+					bundledUpdatePending: true,
+				},
+			})
+			.mockResolvedValueOnce({
+				ok: true,
+				status: {
+					installed: true,
+					running: true,
+					pid: 5152,
+					daemonVersion: "0.10.0",
+					daemonBuildNumber: 12,
+					bundledVersion: "0.10.0",
+					bundledBuildNumber: 12,
+				},
+			});
+
+		renderWithDesktop(<ClientSettingsView section="desktop" onSelectSection={noop} onClose={noop} />, createFakeServer({ features: ["nodes"] }).fetch, desktop);
+		const callout = await waitEl("[data-local-node-bundled-update]");
+		expect(callout.textContent).toContain("A newer bundled pika-node is ready");
+		expect(callout.textContent).toContain("v0.9.0 (build 11)");
+		expect(callout.textContent).toContain("v0.10.0 (build 12)");
+
+		fireEvent.click(q("[data-local-node-reload]")!);
+		await waitFor(() => expect(localNode.installService).toHaveBeenCalledTimes(1));
+		expect(await screen.findByText(/Reload deferred while 2 active sessions are running/)).toBeTruthy();
+
+		fireEvent.click(q("[data-local-node-reload]")!);
+		await waitFor(() => expect(localNode.installService).toHaveBeenCalledTimes(2));
+		await waitFor(() => expect(q("[data-local-node-bundled-update]")).toBeNull());
 	});
 });
