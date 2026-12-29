@@ -31,7 +31,7 @@ export function writeWorkspacePackageShim({ pkgName, stagedPkgDir, shimDir, rela
 
 	writeFileSync(
 		join(shimDir, "package.json"),
-		`${JSON.stringify({ name: pkgName, version: typeof rawPkg.version === "string" ? rawPkg.version : "0.9.1", private: true, type: "module", exports: shimExports }, null, 2)}\n`,
+		`${JSON.stringify({ name: pkgName, version: typeof rawPkg.version === "string" ? rawPkg.version : "0.10.0", private: true, type: "module", exports: shimExports }, null, 2)}\n`,
 		"utf8",
 	);
 	return shimExports;
