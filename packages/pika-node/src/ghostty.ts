@@ -18,7 +18,7 @@ export type GhosttyExports = Ghostty["exports"];
 export type GraphemeWidthMethod = "unicode" | "legacy";
 
 /**
- * Verified `libghostty-vt 1.1.0` (`@gkoreli/ghostty-vt-js@1.20.0`) wasm32 C-ABI constants and struct layouts.
+ * Verified `libghostty-vt 1.1.0` (`@gkoreli/ghostty-vt-js@1.21.0`) wasm32 C-ABI constants and struct layouts.
  * Validated at runtime against `ghostty_type_json()` by `checkInternals` in `snapshot.ts`.
  */
 export const GHOSTTY_ABI = {

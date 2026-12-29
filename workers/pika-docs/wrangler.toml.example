@@ -35,9 +35,18 @@ bucket_name = "pika-documents"
 binding = "PIKA_RASTER"
 service = "pika-raster"
 
+# Return binding for private Docs -> Edge admission (batch.quickSend announcements and HMAC-signed requests).
+[[services]]
+binding = "PIKA_EDGE"
+service = "pika"
+
 [limits]
 cpu_ms = 60000
+
+[vars]
+PIKA_BASE_PATH = "/"
 
 # Secrets, set with `wrangler secret put` (never commit them):
 # - PIKA_DOCS_SECRET       shared with pika-edge (and pika-conv when Cloud Conversations are on)
 # - PIKA_DOCS_SECRET_NEXT  only while rotating: also accepted by this Worker
+# - PIKA_CLOUD_CONV_SECRET shared HMAC secret for pinned Docs -> Edge admission (same value as Edge/Conv)

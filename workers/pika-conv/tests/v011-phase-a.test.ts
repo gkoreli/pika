@@ -3977,4 +3977,340 @@ describe("RFC-016 Phase A & RFC-015 §5: ApprovalToolPark, InternalAdmissionInbo
 		expect(await admitAfter.json()).toMatchObject({ ok: true, admitted: true });
 		await waitForStatus(uid, convPersist, "idle");
 	});
+
+	it("P1-1: first-turn owner_doc_batch narrows unfiltered 22-tool Proposer set to fit 4,096-token budget (Stage 1 & Stage 2) while oversized 8 KiB SOUL.md still fails 400 prompt_budget_exceeded", async () => {
+		const uid = "alice";
+		const fakeDocs = {
+			fetch: async () => Response.json({ items: [] }),
+		} as unknown as Fetcher;
+
+		// All 22 default Proposer × OwnerDocBatch tools registered in pika-conv (9 DOCUMENT_TOOLS + 13 non-doc tools = ~17,007 B > 12,288 B!)
+		const DEFAULT_PROPOSER_22_TOOL_EFFECTS: Record<string, PolicyEffect> = {
+			document_list: "allow",
+			document_create: "allow",
+			document_read: "allow",
+			document_picture: "allow",
+			document_output: "allow",
+			document_comments: "allow",
+			document_reply: "allow",
+			document_edit: "allow",
+			document_script: "allow",
+			memory_read: "allow",
+			memory_save: "allow",
+			mcp__magpie_web_search__web_search: "allow",
+			cloud_mcp_list_tools: "allow",
+			cloud_mcp_call: "ask",
+			node_list: "allow",
+			wait_create: "allow",
+			wait_cancel: "allow",
+			worktree_create: "allow",
+			agent_spawn: "allow",
+			agent_send: "allow",
+			agent_status: "allow",
+			agent_stop: "allow",
+		};
+
+		const seenToolNamesByRun: string[][] = [];
+		const seenUserPrompts: string[] = [];
+		setTestProviderStreamFactory((model, ctx) => {
+			const sysMsgs = ctx.messages.filter((m) => m.role === "system");
+			const addedTools = sysMsgs.flatMap((m) => (m.role === "system" ? (m.toolsAdded ?? []) : []));
+			seenToolNamesByRun.push(addedTools.map((t) => t.name).sort());
+			const firstUser = ctx.messages.find((m) => m.role === "user");
+			if (firstUser?.role === "user") {
+				const text =
+					typeof firstUser.content === "string"
+						? firstUser.content
+						: firstUser.content
+								.filter((b) => b.type === "text")
+								.map((b) => (b.type === "text" ? b.text : ""))
+								.join("\n");
+				seenUserPrompts.push(text);
+			}
+			const s = createAssistantMessageEventStream();
+			queueMicrotask(() => {
+				const msg = makeAssistant(model, [{ type: "text", text: "Reviewed document batch." }]);
+				s.push({ type: "done", reason: "stop", message: msg });
+				s.end(msg);
+			});
+			return s;
+		});
+
+		// Case 1 (Stage 1 narrowing): all 22 Proposer tools + compact SOUL.md + pinnedMemory -> narrows to 9 doc + 2 memory tools
+		const convStage1 = "cc_p1_doc_stg1";
+		await initConv(uid, convStage1, {
+			ownerKind: "bot_persistent",
+			botId: "bot_proposer_1",
+			botEpoch: 1,
+			soulMd: "You are a careful technical editor reviewing document comments.",
+			toolEffects: DEFAULT_PROPOSER_22_TOOL_EFFECTS,
+			docsService: fakeDocs,
+		});
+		const admitStage1 = await signedFetch(uid, convStage1, "POST", "/__internal/admit", {
+			body: {
+				producer: "doc_batch",
+				occurrenceId: "doc-batch-stage1-1",
+				kind: "doc_batch",
+				triggerKind: "owner_doc_batch",
+				trustClass: "owner_trusted",
+				targetDocId: "doc_stage1",
+				botEpoch: 1,
+				pinnedMemory: "Prefer concise bullet summaries.",
+				text: "Please address the 2 new comments on doc_stage1.",
+			},
+		});
+		expect(admitStage1.status).toBe(200);
+		expect(await admitStage1.json()).toMatchObject({ ok: true, admitted: true, deduplicated: false });
+		await waitForStatus(uid, convStage1, "idle");
+
+		expect(seenToolNamesByRun[0]).toEqual(
+			[
+				"document_comments",
+				"document_create",
+				"document_edit",
+				"document_list",
+				"document_output",
+				"document_picture",
+				"document_read",
+				"document_reply",
+				"document_script",
+				"memory_read",
+				"memory_save",
+			].sort(),
+		);
+		expect(seenUserPrompts[0]).toContain("<pinned_memory>");
+		expect(seenUserPrompts[0]).toContain("Prefer concise bullet summaries.");
+
+		// Case 2 (Stage 2 narrowing): all 22 Proposer tools + realistic ~2.5 KiB SOUL.md + pinnedMemory + targetDocId
+		// Stage 1 (9 doc + 2 mem = ~10,426 B + 2,500 B SOUL > 12,288 B) still exceeds budget -> narrows to core 8 single-doc tools!
+		const convStage2 = "cc_p1_doc_stg2";
+		const realisticSoul = `${"Review specs carefully, preserve author voice, and verify every claim against source notes. ".repeat(28)}End.`;
+		expect(utf8ByteLength(realisticSoul)).toBeGreaterThan(2_200);
+		expect(utf8ByteLength(realisticSoul)).toBeLessThan(3_200);
+		await initConv(uid, convStage2, {
+			ownerKind: "bot_persistent",
+			botId: "bot_proposer_2",
+			botEpoch: 1,
+			soulMd: realisticSoul,
+			toolEffects: DEFAULT_PROPOSER_22_TOOL_EFFECTS,
+			docsService: fakeDocs,
+		});
+		const admitStage2 = await signedFetch(uid, convStage2, "POST", "/__internal/admit", {
+			body: {
+				producer: "doc_batch",
+				occurrenceId: "doc-batch-stage2-1",
+				kind: "doc_batch",
+				triggerKind: "owner_doc_batch",
+				trustClass: "owner_trusted",
+				targetDocId: "doc_stage2",
+				botEpoch: 1,
+				pinnedMemory: "Pinned note: keep section 3 terminology intact.",
+				text: "Please respond to the review batch on doc_stage2.",
+			},
+		});
+		expect(admitStage2.status).toBe(200);
+		expect(await admitStage2.json()).toMatchObject({ ok: true, admitted: true, deduplicated: false });
+		await waitForStatus(uid, convStage2, "idle");
+
+		expect(seenToolNamesByRun[1]).toEqual(
+			[
+				"document_comments",
+				"document_edit",
+				"document_output",
+				"document_picture",
+				"document_read",
+				"document_reply",
+				"document_script",
+				"memory_read",
+			].sort(),
+		);
+		expect(seenUserPrompts[1]).toContain("<pinned_memory>");
+		expect(seenUserPrompts[1]).toContain("keep section 3 terminology intact.");
+
+		// Case 3 (Oversized 8 KiB SOUL.md): EVEN after Stage 2 narrowing, 8 KiB SOUL + core doc tools exceeds 4,096 tokens -> 400 prompt_budget_exceeded!
+		const convOversize = "cc_p1_doc_over";
+		await initConv(uid, convOversize, {
+			ownerKind: "bot_persistent",
+			botId: "bot_proposer_3",
+			botEpoch: 1,
+			soulMd: "S".repeat(SOUL_MD_MAX_BYTES),
+			toolEffects: DEFAULT_PROPOSER_22_TOOL_EFFECTS,
+			docsService: fakeDocs,
+		});
+		const admitOversize = await signedFetch(uid, convOversize, "POST", "/__internal/admit", {
+			body: {
+				producer: "doc_batch",
+				occurrenceId: "doc-batch-over-1",
+				kind: "doc_batch",
+				triggerKind: "owner_doc_batch",
+				trustClass: "owner_trusted",
+				targetDocId: "doc_oversize",
+				botEpoch: 1,
+				text: "Should still fail closed when SOUL.md alone blows the budget.",
+			},
+		});
+		expect(admitOversize.status).toBe(400);
+		expect(await admitOversize.json()).toMatchObject({ error: "prompt_budget_exceeded" });
+	});
+
+	it("P1-7: admits quote/backslash-heavy webhook envelopes whose doubly-escaped queued item fits <= 524,288 B and rejects > 524,288 B with 413 queued_message_too_large", async () => {
+		const uid = "alice";
+		const seenPrompts: string[] = [];
+		setTestProviderStreamFactory((model, ctx) => {
+			const lastUser = [...ctx.messages].reverse().find((m) => m.role === "user");
+			if (lastUser?.role === "user") {
+				seenPrompts.push(typeof lastUser.content === "string" ? lastUser.content : JSON.stringify(lastUser.content));
+			}
+			const s = createAssistantMessageEventStream();
+			queueMicrotask(() => {
+				const msg = makeAssistant(model, [{ type: "text", text: "Webhook envelope processed." }]);
+				s.push({ type: "done", reason: "stop", message: msg });
+				s.end(msg);
+			});
+			return s;
+		});
+
+		const buildWebhookEnvelope = (payloadPreview: string, payloadTruncated: boolean): string =>
+			JSON.stringify({
+				kind: "webhook",
+				triggerKind: "external_webhook",
+				trustClass: "untrusted_external",
+				receiptId: "rcpt_p1_7_esc",
+				webhookId: "wh_p1_7",
+				botId: "bot_wh_p1_7",
+				automationId: "auto_wh_p1_7",
+				projectId: null,
+				provider: "github",
+				eventName: "push",
+				deliveryId: "deliv_p1_7_1",
+				headers: { "x-github-event": "push", "content-type": "application/json" },
+				payloadPreview,
+				payloadTruncated,
+				receivedAt: 1_770_000_000_000,
+			});
+
+		const measureQueuedItemBytes = (serializedEnvelope: string): number =>
+			utf8ByteLength(
+				JSON.stringify({
+					id: 1,
+					mode: "followUp",
+					content: serializedEnvelope,
+					onAbort: "keep",
+				}),
+			);
+
+		// Binary-search the largest adversarial `\"`-pair preview (tens of thousands of quotes & backslashes!)
+		// whose doubly-escaped `{ id: 1, mode: "followUp", content: serializedEnvelope, onAbort: "keep" }` fits <= 524,288 B.
+		let lo = 0;
+		let hi = 200_000;
+		while (lo < hi) {
+			const mid = Math.ceil((lo + hi) / 2);
+			const candidate = buildWebhookEnvelope('\\"'.repeat(mid), true);
+			if (measureQueuedItemBytes(candidate) <= MAX_QUEUED_ITEM_BYTES) {
+				lo = mid;
+			} else {
+				hi = mid - 1;
+			}
+		}
+		expect(lo).toBeGreaterThan(60_000); // > 60,000 `\` and > 60,000 `"` characters!
+
+		const boundedEnvelope = buildWebhookEnvelope('\\"'.repeat(lo), true);
+		const boundedEnvelopeBytes = utf8ByteLength(boundedEnvelope);
+		const boundedQueuedBytes = measureQueuedItemBytes(boundedEnvelope);
+		expect(boundedQueuedBytes).toBeLessThanOrEqual(MAX_QUEUED_ITEM_BYTES);
+		expect(boundedQueuedBytes).toBeGreaterThan(MAX_QUEUED_ITEM_BYTES - 32);
+		// Confirm single-encoded size is ~half of doubly-escaped size due to `\"` -> `\\\"` expansion!
+		expect(boundedEnvelopeBytes).toBeLessThan(300_000);
+
+		// Exact boundary: pad boundedEnvelope preview with ASCII 'a' bytes to hit exact 524,288 B and 524,289 B!
+		const padToExact = MAX_QUEUED_ITEM_BYTES - boundedQueuedBytes;
+		const exactLimitEnvelope = buildWebhookEnvelope(`${'\\"'.repeat(lo)}${"a".repeat(padToExact)}`, true);
+		expect(measureQueuedItemBytes(exactLimitEnvelope)).toBe(MAX_QUEUED_ITEM_BYTES);
+
+		const overByOneEnvelope = buildWebhookEnvelope(`${'\\"'.repeat(lo)}${"a".repeat(padToExact + 1)}`, true);
+		expect(utf8ByteLength(overByOneEnvelope)).toBeLessThan(MAX_QUEUED_ITEM_BYTES);
+		expect(measureQueuedItemBytes(overByOneEnvelope)).toBe(MAX_QUEUED_ITEM_BYTES + 1);
+
+		// Case 1: Unbounded quote/backslash envelope (< 512 KiB singly encoded, > 512 KiB doubly escaped)
+		// AND exact +1 byte over cap BOTH fail cleanly with 413 queued_message_too_large and commit ZERO receipts!
+		const convReject = "cc_p1_7_wh_rej";
+		const stubReject = await initConv(uid, convReject, {
+			ownerKind: "bot_automated",
+			botId: "bot_wh_p1_7",
+			trustClass: "untrusted_external",
+			botEpoch: 1,
+		});
+
+		const massiveEscapedEnvelope = buildWebhookEnvelope('\\"'.repeat(lo + 5_000), false);
+		expect(utf8ByteLength(massiveEscapedEnvelope)).toBeLessThan(MAX_QUEUED_ITEM_BYTES);
+		expect(measureQueuedItemBytes(massiveEscapedEnvelope)).toBeGreaterThan(MAX_QUEUED_ITEM_BYTES);
+
+		for (const [occ, envelope] of [
+			["hook:p1_7_massive", massiveEscapedEnvelope],
+			["hook:p1_7_over_by_1", overByOneEnvelope],
+		] as const) {
+			const res413 = await signedFetch(uid, convReject, "POST", "/__internal/admit", {
+				body: {
+					producer: "webhook",
+					occurrenceId: occ,
+					admissionId: `adm_${occ}`,
+					kind: "webhook",
+					triggerKind: "external_webhook",
+					trustClass: "untrusted_external",
+					botEpoch: 1,
+					content: envelope,
+					whenBusy: "followUp",
+				},
+			});
+			expect(res413.status).toBe(413);
+			expect(await res413.json()).toMatchObject({ error: "queued_message_too_large" });
+		}
+
+		const rejectReceiptCount = await runInDurableObject(stubReject, (_i, state) => {
+			const row = state.storage.sql
+				.exec(`SELECT COUNT(*) AS c FROM host_internal_receipts`)
+				.one() as { c: number };
+			return row.c;
+		});
+		expect(rejectReceiptCount).toBe(0);
+
+		// Case 2: Quote/backslash-heavy webhook envelope bounded to exact 524,288 B queued item is admitted cleanly (200)!
+		const convAdmit = "cc_p1_7_wh_ok";
+		await initConv(uid, convAdmit, {
+			ownerKind: "bot_automated",
+			botId: "bot_wh_p1_7",
+			trustClass: "untrusted_external",
+			botEpoch: 1,
+		});
+		const res200 = await signedFetch(uid, convAdmit, "POST", "/__internal/admit", {
+			body: {
+				producer: "webhook",
+				occurrenceId: "hook:p1_7_exact_limit",
+				admissionId: "adm_hook_p1_7_ok",
+				kind: "webhook",
+				triggerKind: "external_webhook",
+				trustClass: "untrusted_external",
+				botEpoch: 1,
+				content: exactLimitEnvelope,
+				whenBusy: "followUp",
+			},
+		});
+		expect(res200.status).toBe(200);
+		expect(await res200.json()).toMatchObject({
+			ok: true,
+			admitted: true,
+			deduplicated: false,
+			discardedStaleEpoch: false,
+		});
+		await waitForStatus(uid, convAdmit, "idle");
+
+		expect(seenPrompts).toHaveLength(1);
+		expect(seenPrompts[0]).toBe(exactLimitEnvelope);
+		const parsedPrompt = JSON.parse(seenPrompts[0]!) as {
+			payloadPreview: string;
+			payloadTruncated: boolean;
+		};
+		expect(parsedPrompt.payloadTruncated).toBe(true);
+		expect(parsedPrompt.payloadPreview).toBe(`${'\\"'.repeat(lo)}${"a".repeat(padToExact)}`);
+	});
 });

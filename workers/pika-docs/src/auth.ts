@@ -2,10 +2,34 @@
  * Requests come only from pika-edge and pika-conv through service bindings, after those checked who is asking.
  * The signature binds that answer (tenant and scope) to the request. Same bytes as crates/pika-backend/src/docs_auth.rs.
  */
+import { DocumentError } from "@pika/documents";
 import type { Env } from "./env.ts";
+import {
+	type Attribution,
+	attributionFromHeaders,
+	type DocsActor,
+	type ExpectedAgentWrites,
+	HEADER_ACTOR,
+	HEADER_EXPECTED_AGENT_WRITES,
+	HEADER_MAX_EFFECT,
+	type MaxEffect,
+	parseActorHeader,
+	parseExpectedAgentWrites,
+	parseMaxEffectHeader,
+} from "./outbound.ts";
 
-export const HEADER_SCOPE = "X-Pika-Docs-Scope";
-export const HEADER_AUTH = "X-Pika-Docs-Auth";
+export {
+	HEADER_ACTOR,
+	HEADER_AUTH,
+	HEADER_EXPECTED_AGENT_WRITES,
+	HEADER_MAX_EFFECT,
+	HEADER_SCOPE,
+	mergeAttribution,
+	type Attribution,
+	type DocsActor,
+	type ExpectedAgentWrites,
+	type MaxEffect,
+} from "./outbound.ts";
 const MAX_SKEW_MS = 300_000;
 
 /** `owner`, `node:<nodeId>` for the agents of one node, or `conversation:<conversationId>`. */
@@ -52,4 +76,45 @@ export function parseScope(text: string): Scope | undefined {
 	const match = /^(node|conversation):([A-Za-z0-9_.:-]{1,128})$/.exec(text);
 	if (!match) return undefined;
 	return match[1] === "node" ? { kind: "node", nodeId: match[2]! } : { kind: "conversation", conversationId: match[2]! };
+}
+
+/**
+ * What the private Service Binding headers say about the caller. `legacy` is true only for the
+ * `Docs -> Conv -> Edge` mixed-version rollout: `owner`, `node:<id>`, and `conversation:<id>` scope-only
+ * requests without `X-Pika-Docs-Actor` / `X-Pika-Docs-Max-Effect` stay accepted for `0.10.0` Edge's
+ * local Agents and Cloud Conversations, but they NEVER grant Bot access or Bot mutation capabilities.
+ */
+export interface DocsIdentity {
+	legacy: boolean;
+	actor?: DocsActor;
+	maxEffect?: MaxEffect;
+	expectedAgentWrites?: ExpectedAgentWrites;
+	attribution: Attribution;
+}
+
+export function resolveDocsIdentity(request: Request, _scope: Scope): DocsIdentity {
+	const actor = parseActorHeader(request.headers.get(HEADER_ACTOR));
+	if (actor === null) throw new DocumentError("unauthorized", "Invalid X-Pika-Docs-Actor");
+	const maxEffect = parseMaxEffectHeader(request.headers.get(HEADER_MAX_EFFECT));
+	if (maxEffect === null) throw new DocumentError("unauthorized", "Invalid X-Pika-Docs-Max-Effect");
+	const expectedAgentWrites = parseExpectedAgentWrites(request.headers.get(HEADER_EXPECTED_AGENT_WRITES));
+	if (expectedAgentWrites === null) throw new DocumentError("unauthorized", "Invalid X-Pika-Docs-Expected-Agent-Writes");
+	const attribution = attributionFromHeaders(request.headers);
+	if (!actor) {
+		// A partial or forged reconstructed header set is never accepted as legacy scope-only traffic.
+		if (maxEffect || expectedAgentWrites) {
+			throw new DocumentError("unauthorized", "X-Pika-Docs-Actor is required with reconstructed identity headers");
+		}
+		return { legacy: true, attribution };
+	}
+	if (actor.kind === "bot" && !maxEffect) {
+		throw new DocumentError("forbidden", "Bot access requires X-Pika-Docs-Max-Effect");
+	}
+	return {
+		legacy: false,
+		actor,
+		...(maxEffect && { maxEffect }),
+		...(expectedAgentWrites && { expectedAgentWrites }),
+		attribution,
+	};
 }

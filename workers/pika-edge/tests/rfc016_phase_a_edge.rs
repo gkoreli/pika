@@ -780,17 +780,17 @@ async fn p1_4_alarm_wait_and_schedule_admit_dispatch_settlement_and_zero_5s_spin
     };
     // Once all 3 are drained (`remaining_* == false`), returns `None` (ZERO 5 s spin!).
     assert_eq!(
-        compute_alarm_next_ms(&stale_plan, None, None, false, 0, false, false, false, true, now_ms),
+        compute_alarm_next_ms(&stale_plan, None, None, None, false, 0, false, false, false, true, now_ms),
         None
     );
     // When `PIKA_CONV` is NOT bound (`cloud_conv_dispatch_available == false`), defers 5 min (`CLOUD_DISABLED_DEFER_MS`), NEVER 5 s!
     assert_eq!(
-        compute_alarm_next_ms(&stale_plan, None, None, false, 0, false, true, false, false, now_ms),
+        compute_alarm_next_ms(&stale_plan, None, None, None, false, 0, false, true, false, false, now_ms),
         Some(now_ms + CLOUD_DISABLED_DEFER_MS)
     );
     // When `PIKA_CONV` IS bound and transient unsettled work remains, retries at 5 s (`CONTROL_PLANE_ALARM_RETRY_MS`).
     assert_eq!(
-        compute_alarm_next_ms(&stale_plan, None, None, false, 0, false, true, false, true, now_ms),
+        compute_alarm_next_ms(&stale_plan, None, None, None, false, 0, false, true, false, true, now_ms),
         Some(now_ms + CONTROL_PLANE_ALARM_RETRY_MS)
     );
 }
@@ -1234,20 +1234,20 @@ async fn do_alarm_retry_lagging_bot_epoch_syncs_and_next_alarm_scheduling() {
     let now_ms = 1_780_000_000_000i64;
     let idle = AlarmPlan::default();
     assert_eq!(
-        compute_alarm_next_ms(&idle, None, None, false, 0, false, false, false, true, now_ms),
+        compute_alarm_next_ms(&idle, None, None, None, false, 0, false, false, false, true, now_ms),
         None
     );
     assert_eq!(
-        compute_alarm_next_ms(&idle, None, None, false, 1, false, false, false, true, now_ms),
+        compute_alarm_next_ms(&idle, None, None, None, false, 1, false, false, false, true, now_ms),
         Some(now_ms + CONTROL_PLANE_ALARM_RETRY_MS)
     );
     assert_eq!(
-        compute_alarm_next_ms(&idle, None, None, false, 0, true, false, false, true, now_ms),
+        compute_alarm_next_ms(&idle, None, None, None, false, 0, true, false, false, true, now_ms),
         Some(now_ms + CONTROL_PLANE_ALARM_RETRY_MS)
     );
     let sooner = AlarmPlan { next_alarm_ms: Some(now_ms + 1_000), ..Default::default() };
     assert_eq!(
-        compute_alarm_next_ms(&sooner, None, None, false, 0, true, false, false, true, now_ms),
+        compute_alarm_next_ms(&sooner, None, None, None, false, 0, true, false, false, true, now_ms),
         Some(now_ms + 1_000)
     );
 

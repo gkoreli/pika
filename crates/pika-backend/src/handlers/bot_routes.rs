@@ -123,6 +123,9 @@ where
         },
     ) {
         Ok(res) => {
+            if let Some(dispatch_at) = res.dispatch_at_ms {
+                effects.push_alarm(dispatch_at);
+            }
             effects.push_alarm(res.cleanup_at_ms);
             HttpResponse::json(res.status, &res.body).with_no_store()
         }

@@ -127,6 +127,9 @@ Environment:
   PIKA_TAIL_INGEST_SECRET             Optional pika-tail shared ingest secret pushed by --sync-tail-secret
   PIKA_DOCS_ENABLED                   When truthy, Terraform output enable_documents must be true (fails closed on drift)
   PIKA_DOCS_SECRET                    Shared documents secret pushed by --sync-docs-secret
+  PIKA_CLOUD_CONV_SECRET              Shared HMAC secret (synced to edge, conv, and docs; required by Docs -> Edge)
+  PIKA_LIVE_EDGE_VERSION              Optional live Edge version override for the forward-only 0.11.0 downgrade guard
+  PIKA_EDGE_MIGRATED_FLOOR            Optional migrated Edge floor override for the forward-only downgrade guard
   PIKA_NO_OP, CI                      Bypass 1Password when set to 1/true
   PIKA_OP_ENV_FILE                    Override default `.env.op` path
 EOF
@@ -424,6 +427,263 @@ read_cargo_pkg_version() {
   local cargo_toml="$1"
   if [[ -f "$cargo_toml" ]]; then
     sed -n 's/^version = "\(.*\)"$/\1/p' "$cargo_toml" | head -1
+  fi
+}
+
+read_prebuilt_edge_version() {
+  local manifest="$1"
+  [[ -f "$manifest" ]] || return 0
+  MANIFEST_PATH="$manifest" node --input-type=module -e '
+    import fs from "node:fs";
+    try {
+      const manifest = JSON.parse(fs.readFileSync(process.env.MANIFEST_PATH, "utf8"));
+      if (typeof manifest?.edgeVersion === "string" && manifest.edgeVersion.trim()) process.stdout.write(manifest.edgeVersion.trim());
+    } catch {}
+  '
+}
+
+# True (exit 0) when semver $1 >= $2; exit 1 when lower; exit 2 when malformed.
+semver_ge() {
+  V1="$1" V2="$2" node --input-type=module -e '
+    const parse = (raw) => {
+      const m = /^v?(\d+)\.(\d+)\.(\d+)/.exec(String(raw ?? "").trim());
+      if (!m) process.exit(2);
+      return m.slice(1).map(Number);
+    };
+    const a = parse(process.env.V1);
+    const b = parse(process.env.V2);
+    for (let i = 0; i < 3; i++) {
+      if (a[i] !== b[i]) process.exit(a[i] > b[i] ? 0 : 1);
+    }
+    process.exit(0);
+  '
+}
+
+edge_floor_file="${PIKA_EDGE_FLOOR_FILE:-$worker_dir/.wrangler/edge-migrated-floor}"
+
+read_edge_migrated_floor() {
+  local value=""
+  if [[ -n "${PIKA_EDGE_MIGRATED_FLOOR:-}" ]]; then
+    value="$PIKA_EDGE_MIGRATED_FLOOR"
+  elif [[ -f "$edge_floor_file" ]]; then
+    value="$(tr -d '[:space:]' < "$edge_floor_file")"
+  fi
+  printf '%s' "$value"
+}
+
+write_edge_migrated_floor() {
+  local version="$1"
+  [[ -n "$version" ]] || return 0
+  mkdir -p "$(dirname "$edge_floor_file")"
+  printf '%s\n' "$version" > "$edge_floor_file"
+}
+
+# Non-fatal best-effort probe of the deployed Edge floor. The remote Cloudflare settings variable
+# PIKA_EDGE_VERSION (persisted by every deploy) is ALWAYS consulted so a clean runner cannot skip a
+# migrated floor; env overrides (PIKA_LIVE_EDGE_VERSION / PIKA_DEPLOYED_EDGE_VERSION / PIKA_EDGE_MIGRATED)
+# may only RAISE the floor, never lower or skip a >= 0.11.0 remote floor. Empty = unknown.
+probe_live_edge_version() {
+  local toml_file="$1"
+  local target_worker_name="$2"
+  local version=""
+  # Env override is remembered, never trusted alone: the remote floor below is always consulted
+  # and wins unless the override is strictly higher.
+  local override_version="${PIKA_LIVE_EDGE_VERSION:-${PIKA_DEPLOYED_EDGE_VERSION:-}}"
+  if is_truthy "${PIKA_EDGE_MIGRATED:-}"; then
+    override_version="0.11.0"
+  fi
+  if [[ -n "$target_worker_name" && -n "${CLOUDFLARE_ACCOUNT_ID:-}" && -n "${CLOUDFLARE_API_TOKEN:-}" ]] && command -v curl >/dev/null 2>&1; then
+    local settings_url="${cf_api_base}/accounts/${CLOUDFLARE_ACCOUNT_ID}/workers/scripts/${target_worker_name}/settings"
+    local settings_tmp=""
+    settings_tmp="$(mktemp "${TMPDIR:-/tmp}/pika-edge-settings.XXXXXX")"
+    local http_code=""
+    http_code="$(
+      printf 'header = "Authorization: Bearer %s"\nheader = "Accept: application/json"\n' "$CLOUDFLARE_API_TOKEN" \
+        | curl -sS --max-time 15 -K - -o "$settings_tmp" -w '%{http_code}' "$settings_url" 2>/dev/null || true
+    )"
+    if [[ "$http_code" == "200" ]]; then
+      version="$(
+        SETTINGS_FILE="$settings_tmp" node --input-type=module -e '
+          import fs from "node:fs";
+          try {
+            const parsed = JSON.parse(fs.readFileSync(process.env.SETTINGS_FILE, "utf8"));
+            const bindings = parsed?.result?.bindings;
+            if (Array.isArray(bindings)) {
+              for (const name of ["PIKA_EDGE_VERSION", "PIKA_VERSION", "PIKA_RELEASE_VERSION"]) {
+                const found = bindings.find((b) => b?.type === "plain_text" && b?.name === name);
+                if (found && typeof found.text === "string" && found.text.trim()) {
+                  process.stdout.write(found.text.trim());
+                  process.exit(0);
+                }
+              }
+            }
+          } catch {}
+        '
+      )"
+      rm -f "$settings_tmp"
+      if [[ -n "$version" ]]; then
+        # Clamp: override may only raise the remote floor, never lower or skip it.
+        if [[ -n "$override_version" ]] && semver_ge "$override_version" "$version"; then
+          printf '%s' "$override_version"
+        else
+          printf '%s' "$version"
+        fi
+        return 0
+      fi
+    else
+      rm -f "$settings_tmp"
+    fi
+  fi
+  if [[ -n "$target_worker_name" ]]; then
+    local live_url=""
+    live_url="$(resolve_live_edge_url "$toml_file" "$target_worker_name" "${tf_custom_domain:-}" "${tf_workers_dev:-}")"
+    if [[ -n "$live_url" ]] && command -v curl >/dev/null 2>&1; then
+      local body=""
+      body="$(curl -fsS --max-time 15 -H "Cache-Control: no-cache" -H "Accept: application/json" "${live_url%/}/api/health" 2>/dev/null || true)"
+      if [[ -n "$body" ]]; then
+        version="$(
+          HEALTH_BODY="$body" node --input-type=module -e '
+            try {
+              const parsed = JSON.parse(process.env.HEALTH_BODY);
+              if (typeof parsed?.version === "string" && parsed.version.trim()) process.stdout.write(parsed.version.trim());
+            } catch {}
+          '
+        )"
+        if [[ -n "$version" ]]; then
+          # /api/health is a live observation; the override may only raise it, never lower it.
+          if [[ -n "$override_version" ]] && semver_ge "$override_version" "$version"; then
+            printf '%s' "$override_version"
+          else
+            printf '%s' "$version"
+          fi
+          return 0
+        fi
+      fi
+    fi
+  fi
+  # No remote/settings or live version found: only the (raise-only) override remains known.
+  if [[ -n "$override_version" ]]; then
+    printf '%s' "$override_version"
+  fi
+}
+
+# True when the deployed Edge Worker exists AND is still marked E0 (PIKA_E0_BOOTSTRAP="true" in its
+# settings). An interrupted E0 deploy leaves exactly this state; a plain existence probe must not
+# treat it as live. Echoes "1" when marked, "0" otherwise (including no Cloudflare credentials).
+edge_worker_is_e0_marked() {
+  local target_worker_name="$1"
+  if [[ -z "$target_worker_name" || -z "${CLOUDFLARE_ACCOUNT_ID:-}" || -z "${CLOUDFLARE_API_TOKEN:-}" ]] || ! command -v curl >/dev/null 2>&1; then
+    printf '0'
+    return 0
+  fi
+  local settings_url="${cf_api_base}/accounts/${CLOUDFLARE_ACCOUNT_ID}/workers/scripts/${target_worker_name}/settings"
+  local settings_tmp=""
+  settings_tmp="$(mktemp "${TMPDIR:-/tmp}/pika-edge-e0-settings.XXXXXX")"
+  local http_code=""
+  http_code="$(
+    printf 'header = "Authorization: Bearer %s"\nheader = "Accept: application/json"\n' "$CLOUDFLARE_API_TOKEN" \
+      | curl -sS --max-time 15 -K - -o "$settings_tmp" -w '%{http_code}' "$settings_url" 2>/dev/null || true
+  )"
+  local marked="0"
+  if [[ "$http_code" == "200" ]]; then
+    marked="$(
+      SETTINGS_FILE="$settings_tmp" node --input-type=module -e '
+        import fs from "node:fs";
+        try {
+          const parsed = JSON.parse(fs.readFileSync(process.env.SETTINGS_FILE, "utf8"));
+          const bindings = parsed?.result?.bindings;
+          const found = Array.isArray(bindings) ? bindings.find((b) => b?.type === "plain_text" && b?.name === "PIKA_E0_BOOTSTRAP") : undefined;
+          process.stdout.write(found && typeof found.text === "string" && found.text.trim().toLowerCase() === "true" ? "1" : "0");
+        } catch { process.stdout.write("0"); }
+      '
+    )"
+  fi
+  rm -f "$settings_tmp"
+  printf '%s' "$marked"
+}
+
+# Forward-only 0.11.0 Edge guard: once an environment is at >= 0.11.0 (remote PIKA_EDGE_VERSION
+# floor, local cache, or live version), refuse any deploy below that floor — including `--edge-only`.
+# On existing deployments with target < 0.11.0 and unknown state, fail closed.
+assert_forward_only_edge_downgrade() {
+  local target_version="$1"
+  [[ -n "$target_version" ]] || return 0
+  local parsed_target=0
+  semver_ge "$target_version" "0.0.0" || parsed_target=$?
+  if (( parsed_target == 2 )); then
+    die "cannot parse workers/pika-edge target version '${target_version}' for forward-only 0.11.0 guard"
+  fi
+  local floor=""
+  floor="$(read_edge_migrated_floor)"
+  local live=""
+  live="$(probe_live_edge_version "$tmp_file" "$edge_worker_name" || true)"
+  local highest="$floor"
+  if [[ -n "$live" ]]; then
+    local live_valid=0
+    semver_ge "$live" "0.0.0" || live_valid=$?
+    if (( live_valid == 0 )); then
+      if [[ -z "$highest" ]] || ! semver_ge "$highest" "$live"; then
+        highest="$live"
+      fi
+    fi
+  fi
+  if [[ -z "$highest" ]]; then
+    if ! semver_ge "$target_version" "0.11.0"; then
+      [[ -n "$edge_worker_name" ]] || die "refusing workers/pika-edge ${target_version}: cannot determine existing deployment state (missing worker name) for forward-only 0.11.0 guard"
+      echo "deploy-edge: probing existing Edge Worker '${edge_worker_name}' because ${target_version} < 0.11.0 has no verifiable remote/local floor"
+      if probe_cloudflare_worker_exists "${CLOUDFLARE_ACCOUNT_ID:-}" "$edge_worker_name"; then
+        die "refusing workers/pika-edge ${target_version}: existing deployment has unknown forward-only floor (settings PIKA_EDGE_VERSION missing and /api/health unavailable); deploy 0.11.0 or newer, or repair the deployment version first"
+      fi
+    fi
+    return 0
+  fi
+  if ! semver_ge "$target_version" "$highest"; then
+    die "refusing forward-only downgrade of workers/pika-edge from ${highest} to ${target_version}: 0.11.0 Edge migrations (Migration 1..5) are forward-only, so --edge-only cannot roll back below 0.11.0 once migrated; deploy 0.11.0 or newer instead, and never run a 0.10.0 deploy-edge.sh against a migrated deployment"
+  fi
+}
+
+record_edge_migrated_floor() {
+  local target_version="$1"
+  [[ -n "$target_version" ]] || return 0
+  if semver_ge "$target_version" "0.11.0"; then
+    local existing=""
+    existing="$(read_edge_migrated_floor)"
+    if [[ -z "$existing" ]] || semver_ge "$target_version" "$existing"; then
+      write_edge_migrated_floor "$target_version"
+    fi
+  fi
+}
+
+read_toml_raw_var() {
+  local toml_file="$1"
+  local key="$2"
+  TOML_FILE="$toml_file" TOML_KEY="$key" node --input-type=module -e '
+    import fs from "node:fs";
+    const text = fs.readFileSync(process.env.TOML_FILE, "utf8");
+    const key = process.env.TOML_KEY.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const re = new RegExp(`^\\s*${key}\\s*=\\s*(.+?)\\s*$`, "m");
+    const m = re.exec(text);
+    if (m) process.stdout.write(m[1].trim());
+  '
+}
+
+# Mandatory public-route gate: private internal Workers must never expose a public address or
+# /__internal/* routes through workers_dev, preview URLs, or public routes.
+assert_private_worker_public_routes() {
+  local toml_file="$1"
+  local label="$2"
+  local workers_dev=""
+  local preview_urls=""
+  workers_dev="$(read_toml_raw_var "$toml_file" "workers_dev")"
+  preview_urls="$(read_toml_raw_var "$toml_file" "preview_urls")"
+  if [[ "$workers_dev" != "false" ]]; then
+    die "public-route gate: ${label} must set workers_dev = false (got '${workers_dev:-<unset>}'); internal /__internal/* routes may never be exposed on a public Worker route"
+  fi
+  if [[ "$preview_urls" != "false" ]]; then
+    die "public-route gate: ${label} must set preview_urls = false (got '${preview_urls:-<unset>}'); internal /__internal/* routes may never be exposed on a public Worker route"
+  fi
+  if grep -Eq '^[[:space:]]*(routes|route)[[:space:]]*=' "$toml_file"; then
+    die "public-route gate: ${label} must not declare public routes; internal /__internal/* routes may never be exposed on a public Worker route"
   fi
 }
 
@@ -820,13 +1080,31 @@ build_e0_bootstrap_toml() {
     const lines = src.split(/\r?\n/);
     const out = [];
     let i = 0;
+    let varsSeen = false;
+    let e0FlagSeen = false;
+    const pushVars = () => {
+      if (!e0FlagSeen) {
+        out.push(`PIKA_E0_BOOTSTRAP = "true"`);
+        e0FlagSeen = true;
+      }
+    };
     while (i < lines.length) {
       const line = lines[i];
       if (stripBuild && /^\s*\[build(?:\.|\])/.test(line)) {
         i++;
-        while (i < lines.length && !/^\s*\[/.test(lines[i])) {
-          i++;
-        }
+        while (i < lines.length && !/^\s*\[/.test(lines[i])) i++;
+        continue;
+      }
+      if (/^\s*\[\[(?:queues\.consumers|queues\.producers)\]\]\s*$/.test(line)) {
+        // No queue consumers/producers during E0 no-write bootstrap.
+        i++;
+        while (i < lines.length && !/^\s*\[/.test(lines[i])) i++;
+        continue;
+      }
+      if (/^\s*\[triggers\]\s*$/.test(line)) {
+        // No cron triggers during E0 no-write bootstrap.
+        i++;
+        while (i < lines.length && !/^\s*\[/.test(lines[i])) i++;
         continue;
       }
       if (/^\s*tail_consumers\s*=/.test(line)) {
@@ -840,9 +1118,7 @@ build_e0_bootstrap_toml() {
           block.push(lines[i]);
           i++;
         }
-        if (/binding\s*=\s*"PIKA_CONV"/.test(block.join("\n"))) {
-          continue;
-        }
+        if (/binding\s*=\s*"(PIKA_CONV|PIKA_DOCS)"/.test(block.join("\n"))) continue;
         out.push(...block);
         continue;
       }
@@ -852,8 +1128,38 @@ build_e0_bootstrap_toml() {
         i++;
         continue;
       }
+      const featureFlag = /^(\s*PIKA_(?:NODES|RELAY|AGENT|PUBLIC)_ENABLED\s*=\s*).+$/.exec(line);
+      if (featureFlag) {
+        out.push(`${featureFlag[1]}"false"`);
+        i++;
+        continue;
+      }
+      const docsFlag = /^(\s*PIKA_DOCS_ENABLED\s*=\s*).+$/.exec(line);
+      if (docsFlag) {
+        out.push(`${docsFlag[1]}"false"`);
+        i++;
+        continue;
+      }
+      const e0Flag = /^(\s*PIKA_E0_BOOTSTRAP\s*=\s*).+$/.exec(line);
+      if (e0Flag) {
+        out.push(`${e0Flag[1]}"true"`);
+        e0FlagSeen = true;
+        i++;
+        continue;
+      }
+      if (/^\s*\[vars\]\s*$/.test(line)) {
+        out.push(line);
+        varsSeen = true;
+        i++;
+        if (!/^\s*PIKA_E0_BOOTSTRAP\s*=/.test(lines[i] ?? "")) pushVars();
+        continue;
+      }
       out.push(line);
       i++;
+    }
+    if (!varsSeen) {
+      out.push("", "[vars]");
+      pushVars();
     }
     fs.writeFileSync(process.env.DST_TOML, out.join("\n"), "utf8");
   '
@@ -1001,6 +1307,9 @@ deploy-edge: reminder — configure runtime Worker secrets via Wrangler
   #   cd workers/pika-edge && wrangler secret put PIKA_CLOUD_CONV_SECRET
   #   cd workers/pika-conv && wrangler secret put PIKA_CLOUD_CONV_SECRET
 EOF
+  if (( ${docs_enabled:-0} == 1 )); then
+    echo "  #   cd workers/pika-docs && wrangler secret put PIKA_CLOUD_CONV_SECRET"
+  fi
 }
 
 sync_worker_auth_secret() {
@@ -1042,18 +1351,24 @@ sync_worker_tail_secret() {
 }
 
 sync_worker_cloud_conv_secret() {
-  echo "deploy-edge: syncing PIKA_CLOUD_CONV_SECRET to workers/pika-edge via $wrangler_bin"
-  (
-    cd "$worker_dir"
-    printf '%s' "$PIKA_CLOUD_CONV_SECRET" | "$wrangler_bin" secret put PIKA_CLOUD_CONV_SECRET
-  )
-  if (( cloud_conv_enabled == 1 && edge_only == 0 )); then
-    echo "deploy-edge: syncing PIKA_CLOUD_CONV_SECRET to workers/pika-conv via $wrangler_bin"
+  local dirs=("$worker_dir")
+  if (( edge_only == 0 )); then
+    dirs=("$worker_dir")
+    if (( cloud_conv_enabled == 1 )); then
+      dirs=("$conv_worker_dir" "$worker_dir")
+    fi
+    if (( docs_enabled == 1 )); then
+      dirs=("$docs_worker_dir" "${dirs[@]}")
+    fi
+  fi
+  local dir
+  for dir in "${dirs[@]}"; do
+    echo "deploy-edge: syncing PIKA_CLOUD_CONV_SECRET to $dir via $wrangler_bin"
     (
-      cd "$conv_worker_dir"
+      cd "$dir"
       printf '%s' "$PIKA_CLOUD_CONV_SECRET" | "$wrangler_bin" secret put PIKA_CLOUD_CONV_SECRET
     )
-  fi
+  done
   echo "deploy-edge: synced PIKA_CLOUD_CONV_SECRET"
 }
 
@@ -1263,6 +1578,7 @@ if is_truthy "$tf_cloud_conv_enabled"; then
     if [[ ! -s "$conv_tmp_file" ]] || ! grep -q '^name = ' "$conv_tmp_file" || ! grep -q 'CONVERSATION_DO' "$conv_tmp_file" || ! grep -q 'PIKA_EDGE' "$conv_tmp_file"; then
       die "Terraform output 'conv_wrangler_toml' was empty or missing required ConversationDO/PIKA_EDGE bindings"
     fi
+    assert_private_worker_public_routes "$conv_tmp_file" "workers/pika-conv"
     if [[ -n "$(tail -c 1 "$conv_tmp_file")" ]]; then
       printf '\n' >> "$conv_tmp_file"
     fi
@@ -1287,9 +1603,10 @@ if is_truthy "$tf_docs_enabled"; then
     if ! "$tf_bin" -chdir="$tf_dir" output -raw docs_wrangler_toml > "$docs_tmp_file"; then
       die "failed to read required Terraform output 'docs_wrangler_toml' from $tf_dir when enable_documents=true (run 'terraform apply' first)"
     fi
-    if ! grep -q '^name = ' "$docs_tmp_file" || ! grep -q 'DOCUMENT_DO' "$docs_tmp_file"; then
-      die "Terraform output 'docs_wrangler_toml' was empty or missing required DocumentDO bindings"
+    if ! grep -q '^name = ' "$docs_tmp_file" || ! grep -q 'DOCUMENT_DO' "$docs_tmp_file" || ! grep -q 'binding = "PIKA_EDGE"' "$docs_tmp_file"; then
+      die "Terraform output 'docs_wrangler_toml' was empty or missing required DocumentDO/PIKA_EDGE return Service Binding"
     fi
+    assert_private_worker_public_routes "$docs_tmp_file" "workers/pika-docs"
     if [[ -n "$(tail -c 1 "$docs_tmp_file")" ]]; then
       printf '\n' >> "$docs_tmp_file"
     fi
@@ -1318,6 +1635,36 @@ if (( docs_enabled == 1 && edge_only == 0 && sync_only == 0 && dry_run == 0 && s
     die "refusing the first deployment of workers/pika-docs without its shared secret: set PIKA_DOCS_SECRET and pass --sync-docs-secret"
   fi
 fi
+
+# Docs HMAC secret on upgrades: workers/pika-docs needs PIKA_CLOUD_CONV_SECRET (same value as
+# Edge/Conv) for Docs -> Edge admission. Existing installs upgrading to 0.11.0 may have the generic
+# CI secret sync off (deploy-cloudflare.yml sync_cloud_conv_secret defaults off), so when the secret
+# is available in env, provision it to Docs (and Edge/Conv targets of the normal sync) automatically;
+# when it is unavailable, warn loudly — bound-but-unconfigured deliveries stay pending/retryable
+# (see workers/pika-docs) instead of being permanently disabled by the upgrade.
+if (( docs_enabled == 1 && edge_only == 0 && sync_only == 0 && dry_run == 0 && sync_cloud_conv_secret == 0 )); then
+  if [[ -n "${PIKA_CLOUD_CONV_SECRET:-}" ]]; then
+    echo "deploy-edge: PIKA_CLOUD_CONV_SECRET is set; provisioning the Docs HMAC secret for the 0.11.0 upgrade (existing installation)"
+    sync_cloud_conv_secret=1
+  elif [[ -n "${PIKA_CLOUD_CONV_SECRET:-}" ]] || probe_cloudflare_worker_exists "${CLOUDFLARE_ACCOUNT_ID:-}" "$(read_toml_string_var "$docs_tmp_file" "name")"; then
+    # Docs Worker already exists (upgrade path): keep its cloud deliveries retryable while flagging
+    # that the HMAC secret must be synced; never strand them permanently disabled. (The companion
+    # Code fix keeps bound-but-unconfigured deliveries pending; this warning surfaces the gap.)
+    echo "deploy-edge: WARNING workers/pika-docs exists but PIKA_CLOUD_CONV_SECRET is not set in this environment; its Docs -> Edge cloud deliveries will stay pending/retryable until the secret is synced (set PIKA_CLOUD_CONV_SECRET or pass --sync-cloud-conv-secret)"
+  fi
+fi
+
+# Forward-only 0.11.0 Edge guard (runs for full deploys, --edge-only rollbacks, and --dry-run).
+# Target version comes from the actual staged/built artifact (prebuilt manifest or Cargo.toml build source).
+if [[ -n "$prebuilt_dir" ]]; then
+  edge_target_version="$(read_prebuilt_edge_version "$prebuilt_dir/manifest.json")"
+else
+  edge_target_version="$(read_cargo_pkg_version "$worker_dir/Cargo.toml")"
+fi
+if [[ -z "$edge_target_version" ]]; then
+  edge_target_version="${PIKA_TARGET_EDGE_VERSION:-${PIKA_EDGE_VERSION:-}}"
+fi
+assert_forward_only_edge_downgrade "$edge_target_version"
 
 if (( dry_run == 1 )); then
   byte_count="$(wc -c < "$tmp_file" | tr -d '[:space:]')"
@@ -1382,8 +1729,8 @@ if (( dry_run == 1 )); then
     fi
   fi
   if (( sync_cloud_conv_secret == 1 )); then
-    if (( cloud_conv_enabled == 1 && edge_only == 0 )); then
-      echo "deploy-edge: [dry-run] would sync PIKA_CLOUD_CONV_SECRET to workers/pika-edge and workers/pika-conv via $wrangler_bin secret put (from stdin)"
+    if (( edge_only == 0 && (cloud_conv_enabled == 1 || docs_enabled == 1) )); then
+      echo "deploy-edge: [dry-run] would sync PIKA_CLOUD_CONV_SECRET to workers/pika-edge, workers/pika-conv (when enabled), and workers/pika-docs (when enabled) via $wrangler_bin secret put (from stdin)"
     else
       echo "deploy-edge: [dry-run] would sync PIKA_CLOUD_CONV_SECRET to workers/pika-edge via $wrangler_bin secret put (from stdin)"
     fi
@@ -1455,15 +1802,19 @@ if [[ ! -d "$web_dist_dir" || ! -f "$web_dist_dir/index.html" ]]; then
 fi
 
 deploy_edge_worker() {
+  local edge_args=(${wrangler_args[@]+"${wrangler_args[@]}"})
+  if [[ -n "$edge_target_version" ]]; then
+    edge_args+=(--var "PIKA_EDGE_VERSION:$edge_target_version")
+  fi
   if (( use_prebuilt == 1 )); then
     (
       cd "$worker_dir"
-      "$wrangler_bin" deploy -c "$(basename "$prebuilt_toml")" ${wrangler_args[@]+"${wrangler_args[@]}"}
+      "$wrangler_bin" deploy -c "$(basename "$prebuilt_toml")" ${edge_args[@]+"${edge_args[@]}"}
     )
   else
     (
       cd "$worker_dir"
-      "$wrangler_bin" deploy ${wrangler_args[@]+"${wrangler_args[@]}"}
+      "$wrangler_bin" deploy ${edge_args[@]+"${edge_args[@]}"}
     )
   fi
 }
@@ -1471,6 +1822,9 @@ deploy_edge_worker() {
 if (( edge_only == 1 )); then
   echo "deploy-edge: --edge-only: deploying ONLY workers/pika-edge via $wrangler_bin (leaving other Workers untouched)"
   deploy_edge_worker
+  if (( dry_run == 0 )); then
+    record_edge_migrated_floor "$edge_target_version"
+  fi
   sync_requested_secrets
   if (( skip_verify == 0 )); then
     live_url="$(resolve_live_edge_url "$wrangler_toml" "$edge_worker_name" "$tf_custom_domain" "$tf_workers_dev")"
@@ -1481,9 +1835,8 @@ if (( edge_only == 1 )); then
   exit 0
 fi
 
-# With enable_documents=true, workers/pika-docs goes first (also before E0 bootstrap): it needs no other
-# Worker, and Edge and Conv cannot be deployed with a PIKA_DOCS binding to a Worker that does not exist.
-# workers/pika-raster goes before pika-docs for the same reason.
+# Forward-only deploy order: E0 no-write Edge bootstrap (if Edge is missing) -> pika-raster -> pika-docs
+# (with PIKA_EDGE return binding) -> pika-tail -> pika-conv -> full pika-edge.
 docs_deployed=0
 deploy_docs_worker() {
   if (( docs_enabled == 0 || docs_deployed == 1 )); then
@@ -1504,18 +1857,31 @@ deploy_docs_worker() {
 }
 
 did_e0_bootstrap=0
-if (( cloud_conv_enabled == 1 )); then
+resumed_e0_bootstrap=0
+if (( cloud_conv_enabled == 1 || docs_enabled == 1 )); then
   echo "deploy-edge: probing Edge Worker '${edge_worker_name}' via Cloudflare Workers REST API"
   if probe_cloudflare_worker_exists "${CLOUDFLARE_ACCOUNT_ID:-}" "$edge_worker_name"; then
-    echo "deploy-edge: Edge Worker '${edge_worker_name}' already exists; skipping E0 bootstrap"
+    if [[ "$(edge_worker_is_e0_marked "$edge_worker_name")" == "1" ]]; then
+      # Interrupted/failed E0 bootstrap: the Worker exists only as the gated no-write E0 shell.
+      # Never treat it as live; resume through the same secret-sync + mandatory readiness gate
+      # below before activating the full Edge Worker.
+      echo "deploy-edge: Edge Worker '${edge_worker_name}' is marked PIKA_E0_BOOTSTRAP (interrupted E0 bootstrap); resuming E0 activation instead of treating it as live"
+      resumed_e0_bootstrap=1
+      did_e0_bootstrap=1
+    else
+      echo "deploy-edge: Edge Worker '${edge_worker_name}' already exists; skipping E0 bootstrap"
+    fi
   else
     echo "deploy-edge: Edge Worker '${edge_worker_name}' not found (404 / 10007|10090); executing no-write E0 bootstrap"
-    deploy_docs_worker
     bootstrap_toml="$worker_dir/.wrangler.bootstrap.$$.toml"
     build_e0_bootstrap_toml "$wrangler_toml" "$bootstrap_toml" "$use_prebuilt"
+    bootstrap_args=(${wrangler_args[@]+"${wrangler_args[@]}"})
+    if [[ -n "$edge_target_version" ]]; then
+      bootstrap_args+=(--var "PIKA_EDGE_VERSION:$edge_target_version")
+    fi
     (
       cd "$worker_dir"
-      "$wrangler_bin" deploy -c "$(basename "$bootstrap_toml")" ${wrangler_args[@]+"${wrangler_args[@]}"}
+      "$wrangler_bin" deploy -c "$(basename "$bootstrap_toml")" ${bootstrap_args[@]+"${bootstrap_args[@]}"}
     )
     rm -f "$bootstrap_toml"
     bootstrap_toml=""
@@ -1578,10 +1944,33 @@ if (( cloud_conv_enabled == 1 )); then
   )
 fi
 
+if (( did_e0_bootstrap == 1 )); then
+  # E0 no-write bootstrap (fresh or resumed after interruption) stays gated until secrets and
+  # readiness succeed; only then activate the full Edge. Readiness is MANDATORY here even with
+  # --skip-verify: a resumed E0 shell must prove live health before full activation.
+  sync_requested_secrets
+  if (( skip_verify == 0 || resumed_e0_bootstrap == 1 )); then
+    # Fresh E0 keeps the historical skip behavior; a resumed E0 is always readiness-checked.
+    live_url="$(resolve_live_edge_url "$wrangler_toml" "$edge_worker_name" "$tf_custom_domain" "$tf_workers_dev")"
+    if [[ -n "$live_url" ]]; then
+      verify_live_health "$live_url"
+    elif (( resumed_e0_bootstrap == 1 )); then
+      die "resumed E0 bootstrap for workers/pika-edge cannot verify readiness: no live Edge URL could be resolved; refusing full activation"
+    fi
+  fi
+  if (( resumed_e0_bootstrap == 1 )); then
+    echo "deploy-edge: resumed E0 bootstrap passed secret sync and readiness; activating full Edge Worker"
+    resumed_e0_bootstrap=0
+  fi
+fi
+
 echo "deploy-edge: deploying workers/pika-edge via $wrangler_bin"
 deploy_edge_worker
+record_edge_migrated_floor "$edge_target_version"
 
-sync_requested_secrets
+if (( did_e0_bootstrap == 0 )); then
+  sync_requested_secrets
+fi
 
 if (( skip_verify == 0 )); then
   live_url="$(resolve_live_edge_url "$wrangler_toml" "$edge_worker_name" "$tf_custom_domain" "$tf_workers_dev")"

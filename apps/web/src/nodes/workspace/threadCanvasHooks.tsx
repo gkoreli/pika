@@ -56,6 +56,8 @@ export type HighlightsChatroomsProp = FloatingHighlightsCardProps extends { chat
 export const errorMessage = (cause: unknown): string => (cause instanceof Error ? cause.message : String(cause));
 export const isAgentRunningState = (runState: AgentRunState): boolean =>
 	runState === "running" || runState === "waiting_approval" || runState === "queued";
+export const isBotControlledAgent = (agent?: Pick<AgentInfo, "controller">): boolean =>
+	agent?.controller?.actorKind === "bot" || agent?.controller?.actor?.startsWith("actor:bot:") === true;
 export const prefersReducedMotion = (): boolean =>
 	typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
@@ -582,8 +584,9 @@ export function useAgentThreadController(opts: AgentThreadControllerOpts) {
 
 	const submitAgentPrompt = (payload: ComposerSubmitPayload): ComposerSent | undefined => {
 		if (!agent) return undefined;
+		const isBotControlled = isBotControlledAgent(agent);
 		const command: AgentCommand = {
-			type: running ? payload.delivery : "prompt",
+			type: running && !isBotControlled ? payload.delivery : "prompt",
 			message: payload.message,
 			...(payload.images.length > 0 ? { images: payload.images } : {}),
 			...(payload.messageId ? { messageId: payload.messageId } : {}),

@@ -552,7 +552,7 @@ async fn maintain(h: &mut WorkerHarness, edge: bool) {
 }
 
 #[tokio::test]
-async fn audit_22_a_filtered_webhook_delivery_is_kept_for_7_days() {
+async fn audit_22_a_filtered_webhook_delivery_is_kept_for_24_hours() {
     for edge in [false, true] {
         let mut h = WorkerHarness::rfc008();
         let hook = create_webhook(&mut h).await;
@@ -584,17 +584,18 @@ async fn audit_22_a_filtered_webhook_delivery_is_kept_for_7_days() {
         maintain(&mut h, edge).await;
         assert_eq!(statuses(&h), [some("filtered"), some("pending"), some("dispatched")], "edge: {edge}");
 
-        // Once the 60-minute TTL elapses, pending & dispatched expire to `expired` (still retained for 7 days).
+        // Once the 60-minute TTL elapses, pending & dispatched expire to `expired` (compact 24h audit retention).
         h.clock.set(received_at + HOUR_MS);
         maintain(&mut h, edge).await;
         assert_eq!(statuses(&h), [some("filtered"), some("expired"), some("expired")], "edge: {edge}");
 
-        // Terminal rows remain for the full 7-day retention window, then are deleted.
-        h.clock.set(received_at + 7 * DAY_MS - HOUR_MS);
+        // Terminal rows remain for the compact 24-hour audit window (no 7-day offline laptop buffer),
+        // then are deleted.
+        h.clock.set(received_at + DAY_MS - HOUR_MS);
         maintain(&mut h, edge).await;
         assert_eq!(statuses(&h), [some("filtered"), some("expired"), some("expired")], "edge: {edge}");
 
-        h.clock.set(received_at + 7 * DAY_MS);
+        h.clock.set(received_at + DAY_MS);
         maintain(&mut h, edge).await;
         assert_eq!(statuses(&h), [None, None, None], "edge: {edge}");
     }
@@ -606,65 +607,68 @@ async fn audit_22_a_stored_webhook_delivery_gets_its_own_cleanup() {
     let plan = |h: &WorkerHarness| {
         let plan = plan_alarm_jobs(&h.engine_cfg, &h.meta, h.clock.now_ms(), "default").unwrap();
         assert!(plan.jobs.is_empty(), "{:?}", plan.jobs);
-        plan.next_alarm_ms
+        plan
     };
     let stored = |h: &WorkerHarness| h.query_i64("SELECT COUNT(*) FROM bot_webhook_outbox", &[]);
 
-    // 1. Filtered webhook rows are deleted after 7 days.
+    // 1. Filtered webhook rows are deleted after compact 24-hour audit retention.
     {
         let mut h = WorkerHarness::rfc008();
         let hook = create_webhook(&mut h).await;
-        assert_eq!(plan(&h), None, "an idle database");
+        assert_eq!(plan(&h).next_alarm_ms, None, "an idle database");
 
-        let first = h.clock.now_ms() + 7 * DAY_MS;
+        let first = h.clock.now_ms() + DAY_MS;
         let (_, asked) = post_webhook_effects(&h, &hook, "comment").await;
-        assert_eq!((asked, plan(&h)), (Some(first), Some(first)), "comment");
+        assert_eq!((asked, plan(&h).next_alarm_ms), (Some(first), Some(first)), "comment");
         h.clock.advance(HOUR_MS);
-        let second = h.clock.now_ms() + 7 * DAY_MS;
+        let second = h.clock.now_ms() + DAY_MS;
         let (_, asked) = post_webhook_effects(&h, &hook, "comment").await;
-        assert_eq!((asked, plan(&h)), (Some(second), Some(first)), "comment: oldest counts");
+        assert_eq!((asked, plan(&h).next_alarm_ms), (Some(second), Some(first)), "comment: oldest counts");
 
         h.clock.set(first - 1);
-        assert_eq!((plan(&h), stored(&h)), (Some(first), 2));
+        assert_eq!((plan(&h).next_alarm_ms, stored(&h)), (Some(first), 2));
         h.clock.set(first);
-        assert_eq!((plan(&h), stored(&h)), (Some(second), 1));
+        assert_eq!((plan(&h).next_alarm_ms, stored(&h)), (Some(second), 1));
         h.clock.set(second);
-        assert_eq!((plan(&h), stored(&h)), (None, 0));
+        assert_eq!((plan(&h).next_alarm_ms, stored(&h)), (None, 0));
     }
 
-    // 2. Accepted pending webhook rows expire after 60 minutes (+1ms lag) and are purged after 7 days.
+    // 2. Accepted pending webhook rows arm an IMMEDIATE alarm (`now_ms`) for dispatch,
+    //    expire after 60 minutes (+1ms lag), and are purged after 24 hours.
     {
         let mut h = WorkerHarness::rfc008();
         let hook = create_webhook(&mut h).await;
-        assert_eq!(plan(&h), None, "an idle database");
+        assert_eq!(plan(&h).next_alarm_ms, None, "an idle database");
 
         let t0 = h.clock.now_ms();
         let first_exp = t0 + HOUR_MS + 1;
         let (_, asked) = post_webhook_effects(&h, &hook, "deploy").await;
-        assert_eq!((asked, plan(&h)), (Some(first_exp), Some(first_exp)), "deploy");
+        let p0 = plan(&h);
+        assert!(p0.webhook_outbox_due, "pending webhook must flag webhook_outbox_due");
+        assert_eq!((asked, p0.next_alarm_ms), (Some(t0), Some(first_exp)), "deploy arms immediate alarm");
         h.clock.advance(HOUR_MS / 2);
         let t1 = h.clock.now_ms();
         let second_exp = t1 + HOUR_MS + 1;
         let (_, asked) = post_webhook_effects(&h, &hook, "deploy").await;
-        assert_eq!((asked, plan(&h)), (Some(second_exp), Some(first_exp)), "deploy: oldest expiry counts");
+        assert_eq!((asked, plan(&h).next_alarm_ms), (Some(t1), Some(first_exp)), "deploy: immediate dispatch + oldest expiry");
 
         // 1ms before row 1's expires_at, both rows remain pending.
         h.clock.set(t0 + HOUR_MS - 1);
-        assert_eq!((plan(&h), stored(&h)), (Some(first_exp), 2));
+        assert_eq!((plan(&h).next_alarm_ms, stored(&h)), (Some(first_exp), 2));
         // At row 1's expires_at (`t0 + HOUR_MS`), row 1 transitions to `expired` (next alarm is row 2's expiry).
         h.clock.set(t0 + HOUR_MS);
-        assert_eq!((plan(&h), stored(&h)), (Some(second_exp), 2));
-        // At row 2's expires_at (`t1 + HOUR_MS`), row 2 transitions to `expired` (next alarm is row 1's 7-day purge).
+        assert_eq!((plan(&h).next_alarm_ms, stored(&h)), (Some(second_exp), 2));
+        // At row 2's expires_at (`t1 + HOUR_MS`), row 2 transitions to `expired` (next alarm is row 1's 24h audit purge).
         h.clock.set(t1 + HOUR_MS);
-        assert_eq!((plan(&h), stored(&h)), (Some(t0 + 7 * DAY_MS), 2));
-        h.clock.set(t0 + 7 * DAY_MS);
-        assert_eq!((plan(&h), stored(&h)), (Some(t1 + 7 * DAY_MS), 1));
-        h.clock.set(t1 + 7 * DAY_MS);
-        assert_eq!((plan(&h), stored(&h)), (None, 0));
+        assert_eq!((plan(&h).next_alarm_ms, stored(&h)), (Some(t0 + DAY_MS), 2));
+        h.clock.set(t0 + DAY_MS);
+        assert_eq!((plan(&h).next_alarm_ms, stored(&h)), (Some(t1 + DAY_MS), 1));
+        h.clock.set(t1 + DAY_MS);
+        assert_eq!((plan(&h).next_alarm_ms, stored(&h)), (None, 0));
     }
 }
 
-/// Every terminal outbox status has a 7-day retention deadline.
+/// Every terminal outbox status has a compact 24-hour audit retention deadline.
 #[tokio::test]
 async fn audit_22_an_answered_webhook_delivery_has_a_deadline_too() {
     for status in ["settled", "filtered", "expired", "dead_letter"] {
@@ -676,8 +680,8 @@ async fn audit_22_an_answered_webhook_delivery_has_a_deadline_too() {
         let plan = |h: &WorkerHarness| {
             plan_alarm_jobs(&h.engine_cfg, &h.meta, h.clock.now_ms(), "default").unwrap().next_alarm_ms
         };
-        assert_eq!(plan(&h), Some(received_at + 7 * DAY_MS), "{status}");
-        h.clock.set(received_at + 7 * DAY_MS);
+        assert_eq!(plan(&h), Some(received_at + DAY_MS), "{status}");
+        h.clock.set(received_at + DAY_MS);
         assert_eq!(plan(&h), None, "{status}");
         assert_eq!(h.query_i64("SELECT COUNT(*) FROM bot_webhook_outbox", &[]), 0, "{status}");
     }

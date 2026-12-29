@@ -18,7 +18,12 @@ import {
 } from "@earendil-works/pi-durable";
 import { estimateActiveContextBytes } from "./admission.ts";
 import { buildEdgeInternalUrl, signCloudConvHeaders, utf8ByteLength } from "./auth.ts";
-import { CLOUD_NODE_TOOL_NAMES, CLOUD_WAIT_TOOL_NAMES, createCloudAgentTools } from "./cloud-agents.ts";
+import {
+	CLOUD_NODE_TOOL_NAMES,
+	CLOUD_WAIT_TOOL_NAMES,
+	type CloudAgentToolHost,
+	createCloudAgentTools,
+} from "./cloud-agents.ts";
 import { createDocumentTools, DOCUMENT_TOOL_NAMES } from "./documents.ts";
 import {
 	ControlPlaneConfigUnavailableError,
@@ -199,6 +204,7 @@ export interface CloudToolHost {
 	getTriggerKind?: () => TriggerKind | null;
 	getTargetDocId?: () => string | null;
 	getTargetRoom?: () => string | null;
+	getHops?: () => number;
 	getSoulMd?: () => string | null;
 	getToolEffect?: (toolName: string) => PolicyEffect;
 	getModelConfig?: () => { provider: string | null; model: string | null; snapshotRev?: number };
@@ -207,6 +213,7 @@ export interface CloudToolHost {
 		triggerKind: TriggerKind;
 		targetDocId: string | null;
 		targetRoom: string | null;
+		hops?: number;
 	}>;
 	requestToolApproval?: (req: ToolApprovalRequest) => Promise<ToolApprovalOpened>;
 	requestBotPolicyDecision?: (req: BotPolicyDecisionRequest) => Promise<BotPolicyDecision>;
@@ -546,12 +553,18 @@ async function resolveBotToolPolicy(opts: {
 			const ctxTrigger = opts.host.getTriggerKind?.() ?? null;
 			const ctxDoc = opts.host.getTargetDocId?.() ?? null;
 			const ctxRoom = opts.host.getTargetRoom?.() ?? null;
+			const rawCtxHops = opts.host.getHops?.();
+			const ctxHops =
+				typeof rawCtxHops === "number" && Number.isSafeInteger(rawCtxHops) && rawCtxHops >= 0
+					? rawCtxHops
+					: undefined;
 			const enrichedTarget =
 				opts.frozenPolicyTarget && typeof opts.frozenPolicyTarget === "object" && !Array.isArray(opts.frozenPolicyTarget)
 					? {
 							...(ctxTrigger ? { triggerKind: ctxTrigger } : {}),
 							...(ctxDoc ? { contextDocId: ctxDoc, targetDocId: ctxDoc } : {}),
 							...(ctxRoom ? { targetRoom: ctxRoom } : {}),
+							...(ctxHops !== undefined ? { hops: ctxHops } : {}),
 							...(opts.frozenPolicyTarget as Record<string, unknown>),
 						}
 					: opts.frozenPolicyTarget;
@@ -1310,7 +1323,7 @@ export function createRemoteMcpTool(host: CloudToolHost): ToolRegistration<any, 
  * - `GenerationTask.beforeRequest` hook enforcing the `4 MiB` active context byte ceiling before EVERY LLM request
  * - Strictly gated tools (`memory_read`, `memory_save`, `mcp__magpie_web_search__web_search`, `cloud_mcp_list_tools`, `cloud_mcp_call`)
  */
-export function createPikaCloudExtension(host: CloudToolHost): Extension {
+export function createPikaCloudExtension(host: CloudAgentToolHost): Extension {
 	return defineExtension({
 		name: "pika-cloud",
 		tools: [

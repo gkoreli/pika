@@ -18,6 +18,13 @@ export interface AgentRef {
 	nodeId?: string;
 	agentId?: string;
 	conversationId?: string;
+	/** Cloud Bot recipient; `DocumentDO` is the sole cloud sender for this target. */
+	botId?: string;
+}
+
+/** Cloud targets are delivered by `DocumentDO` over the private `PIKA_EDGE` binding; clients deliver only Node targets. */
+export function isCloudBatchTarget(to: Pick<AgentRef, "conversationId" | "botId">): boolean {
+	return Boolean(to.conversationId || to.botId);
 }
 export type Author = { kind: "owner" } | { kind: "agent"; agent: AgentRef };
 
@@ -156,6 +163,10 @@ export interface CommentBatch {
 	announcedAt?: number;
 	/** First time the receiving agent read the batch. */
 	readAt?: number;
+	/** Canonical announcement text frozen at commit time so retries never regenerate a mutable message. */
+	frozenAnnouncement?: string;
+	/** Frozen cloud admission request body committed atomically with the batch (DocumentDO retries send it verbatim). */
+	frozenPayload?: string;
 }
 
 /** A piece of content as the owner reads it: plain text, never markup of the type. */

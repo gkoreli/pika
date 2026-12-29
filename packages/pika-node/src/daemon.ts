@@ -48,16 +48,20 @@ import { BotManager, type BotManagerOptions } from "./bot.ts";
 import { BrowserManager, type BrowserManagerOptions } from "./browser.ts";
 import { Checkouts, cloudWorktreeTarget, inside, place, type CheckoutList, type Placement } from "./checkouts.ts";
 import {
+	ackSourceTransition,
 	allocateInactivePairing,
 	appendSourceTransition,
+	buildCloudAgentEventFrameFromTransition,
 	commitCloudControllerActivation,
 	computeCloudOpId,
 	computeCloudPayloadDigest,
 	currentPairingGen,
 	evaluateActivationGate,
+	hasUnackedSourceTransitions,
 	insertCloudAgentOp,
 	invalidatePriorPairing,
 	isExecFloor,
+	listUnackedSourceTransitions,
 	minExecFloor,
 	modeExecFloorCeiling,
 	nextQueuedCloudOp,
@@ -67,6 +71,7 @@ import {
 	readAgentControllerByAgentId,
 	readCloudAgentOp,
 	readNodeBotMinEpoch,
+	readSourceTransition,
 	recordWelcomePairing,
 	setNodeBotMinEpoch,
 	settleCloudAgentOp,
@@ -75,12 +80,12 @@ import {
 	upsertAgentController,
 	type AgentControllerRow,
 	type BotEpochAckFrame,
-	type CloudAgentEventFrame,
 	type CloudAgentOp,
 	type CloudAgentResponseFrame,
 	type CloudAgentSessionBinding,
 	type CloudAuthorityContext,
 	type ConcreteNodeBounds,
+	type SourceTransitionRow,
 } from "./cloud-agent.ts";
 import { boundedSummary } from "./agent-summary.ts";
 import { collectDiagnostics } from "./diagnostics.ts";
@@ -212,6 +217,8 @@ export interface DaemonOptions {
 	onServerConfigCommitted?: () => void;
 	/** Test override for the activation gate entry path. */
 	cloudEntryPath?: string;
+	/** Retransmit interval for unacknowledged `source_transitions` (`cloud_agent.event`), default 5000 ms. */
+	cloudTransitionRetryMs?: number;
 }
 
 const newId = (): string => `t${randomBytes(8).toString("hex")}`;
@@ -301,6 +308,9 @@ export class Daemon {
 	#cloudSnapshotLoaded = false;
 	#cloudLastMode: "off" | "propose-only" | "full";
 	#cloudModeTimer: NodeJS.Timeout | undefined;
+	#cloudTransitionTimer: NodeJS.Timeout | undefined;
+	#cloudTransitionRetryMs: number;
+	#cloudDisposed = false;
 	onTerminalsChanged: () => void = () => {};
 
 	constructor(options: DaemonOptions) {
@@ -530,6 +540,12 @@ export class Daemon {
 			...options.autoUpgradeOptions,
 		});
 
+		this.#cloudTransitionRetryMs = Math.max(10, Math.floor(options.cloudTransitionRetryMs ?? 5_000));
+		try {
+			this.#cloudPairingGen = currentPairingGen(this.config());
+		} catch {
+			this.#cloudPairingGen = 1;
+		}
 		this.#cloudLastMode = effectiveCloudControlConfig(this.config()).mode;
 		this.agents.setOnSessionIdle((agentId) => void this.#cloudOnTurnSettled(agentId));
 		this.agents.setOnCloudTurnFailed((agentId) => void this.#cloudOnTurnFailed(agentId));
@@ -1088,6 +1104,8 @@ export class Daemon {
 			case "agent.stop":
 				this.agents.stop(request.agentId, request.signal);
 				return {};
+			case "agent.take_over":
+				return await this.#e2eAgentTakeOver(request);
 			case "agent.models":
 				return await this.models.catalog();
 			case "conversation.updateTools":
@@ -1190,6 +1208,25 @@ export class Daemon {
 				const d = await getSandboxDiagnostic(this.paths, { refresh: true, config: this.config() });
 				const { overrideFilePath, overrideFilePresent, ...diag } = d;
 				return { diagnostic: diag, overrideFilePath, overrideFilePresent };
+			}
+			case "node.cloud_control_status": {
+				const eff = effectiveCloudControlConfig(this.config());
+				return {
+					mode: eff.mode,
+					source: eff.source === "default" ? "default" : "config",
+				};
+			}
+			case "node.cloud_control_set": {
+				const prevMode = effectiveCloudControlConfig(this.config()).mode;
+				const cfg = this.config();
+				cfg.cloudControl = { mode: request.mode };
+				saveConfig(this.paths, cfg);
+				this.#cloudLastMode = request.mode;
+				const rank = { off: 0, "propose-only": 1, full: 2 } as const;
+				if (rank[request.mode] < rank[prevMode]) {
+					await this.#cloudEnforceModeTightening(request.mode);
+				}
+				return { mode: request.mode, source: "config" as const };
 			}
 			case "node.upgrade_status":
 				return await this.autoUpgrade.status({ checkNow: request.checkNow === true });
@@ -1989,6 +2026,84 @@ export class Daemon {
 	setCloudControlReady(ready: boolean, snapshotLoaded?: boolean): void {
 		this.#cloudControlReady = ready;
 		if (snapshotLoaded !== undefined) this.#cloudSnapshotLoaded = snapshotLoaded;
+		if (!ready) {
+			this.#clearCloudTransitionRetryTimer();
+			return;
+		}
+		if (!this.#cloudLegacyServer) {
+			this.#flushPendingCloudTransitions();
+		}
+	}
+
+	/** Flushes up to 64 unacknowledged `source_transitions` (`cloud_agent.event`) for the active `pairingGen`. */
+	flushPendingCloudTransitions(): number {
+		return this.#flushPendingCloudTransitions();
+	}
+
+	#currentCloudPairingGen(): number {
+		try {
+			return Math.max(this.#cloudPairingGen, currentPairingGen(this.config()));
+		} catch {
+			return this.#cloudPairingGen;
+		}
+	}
+
+	#clearCloudTransitionRetryTimer(): void {
+		if (this.#cloudTransitionTimer) {
+			clearTimeout(this.#cloudTransitionTimer);
+			this.#cloudTransitionTimer = undefined;
+		}
+	}
+
+	#armCloudTransitionRetryTimer(): void {
+		if (this.#cloudDisposed || !this.#cloudControlReady || this.#cloudLegacyServer || !this.#cloudSend) return;
+		if (this.#cloudTransitionTimer) return;
+		this.#cloudTransitionTimer = setTimeout(() => {
+			this.#cloudTransitionTimer = undefined;
+			this.#flushPendingCloudTransitions();
+		}, this.#cloudTransitionRetryMs);
+		this.#cloudTransitionTimer.unref?.();
+	}
+
+	#emitCloudTransition(row: SourceTransitionRow): boolean {
+		if (this.#cloudDisposed || !this.#cloudControlReady || this.#cloudLegacyServer || !this.#cloudSend) {
+			return false;
+		}
+		const frame = buildCloudAgentEventFrameFromTransition(row, this.#options.nodeId?.() ?? "local");
+		const sent = this.#sendCloudFrame(frame);
+		this.#armCloudTransitionRetryTimer();
+		return sent;
+	}
+
+	#flushPendingCloudTransitions(): number {
+		if (this.#cloudDisposed || !this.#cloudControlReady || this.#cloudLegacyServer || !this.#cloudSend) {
+			return 0;
+		}
+		if (!existsSync(this.paths.db)) {
+			this.#clearCloudTransitionRetryTimer();
+			return 0;
+		}
+		const pairingGen = this.#currentCloudPairingGen();
+		const db = openNodeDb(this.paths.db);
+		let rows: SourceTransitionRow[];
+		try {
+			rows = listUnackedSourceTransitions(db, pairingGen, 64);
+		} finally {
+			db.close();
+		}
+		if (rows.length === 0) {
+			this.#clearCloudTransitionRetryTimer();
+			return 0;
+		}
+		const nodeId = this.#options.nodeId?.() ?? "local";
+		let sent = 0;
+		for (const row of rows) {
+			const frame = buildCloudAgentEventFrameFromTransition(row, nodeId);
+			if (!this.#sendCloudFrame(frame)) break;
+			sent++;
+		}
+		this.#armCloudTransitionRetryTimer();
+		return sent;
 	}
 
 	/**
@@ -2101,6 +2216,124 @@ export class Daemon {
 		return ack;
 	}
 
+	/** Handles `cloud_agent.event_ack { sessionId, controllerGen, eventSeq }` from `PikaDO` (RFC-015 §4.4). */
+	handleCloudAgentEventAck(raw: Record<string, unknown>): boolean {
+		const sessionId = typeof raw.sessionId === "string" && raw.sessionId.length > 0 ? raw.sessionId : "";
+		const controllerGen =
+			typeof raw.controllerGen === "number" && Number.isSafeInteger(raw.controllerGen) && raw.controllerGen >= 0
+				? raw.controllerGen
+				: undefined;
+		const eventSeq =
+			typeof raw.eventSeq === "number" && Number.isSafeInteger(raw.eventSeq) && raw.eventSeq >= 1
+				? raw.eventSeq
+				: undefined;
+		if (!sessionId || controllerGen === undefined || eventSeq === undefined) return false;
+		const pairingGen = this.#currentCloudPairingGen();
+		const db = openNodeDb(this.paths.db);
+		let acked = false;
+		let remaining = false;
+		try {
+			acked = ackSourceTransition(db, sessionId, controllerGen, eventSeq) > 0;
+			remaining = hasUnackedSourceTransitions(db, pairingGen);
+		} finally {
+			db.close();
+		}
+		if (!remaining) {
+			this.#clearCloudTransitionRetryTimer();
+		}
+		return acked;
+	}
+
+	/** Owner-authenticated E2E Take over (`RFC-015` §6.1): atomic detach keeping monotone row, cancel queued ops, restart worker, emit `handed_off`. */
+	async #e2eAgentTakeOver(request: Requests["agent.take_over"]): Promise<{
+		agentId: string;
+		sessionId: string;
+		controllerGeneration: number;
+		controllerActor: "actor:human:owner";
+		handedOff: true;
+	}> {
+		const sessionId = request.sessionId;
+		const agentId = request.agentId;
+		const pairingGen = this.#currentCloudPairingGen();
+		let resolvedAgentId = "";
+		let resolvedSessionId = "";
+		let nextGeneration = 0;
+		let transitionRow: SourceTransitionRow | undefined;
+		let alreadyDetached = false;
+		const db = openNodeDb(this.paths.db);
+		try {
+			const row = sessionId
+				? readAgentController(db, sessionId, agentId)
+				: agentId
+					? readAgentControllerByAgentId(db, agentId)
+					: undefined;
+			if (!row) {
+				const existing =
+					(agentId ? this.agents.findByAgentId(agentId) : undefined) ??
+					(sessionId ? this.agents.findBySessionId(sessionId) : undefined);
+				if (existing) {
+					throw new NodeError("conflict", "agent is not controlled by a Bot or Cloud controller");
+				}
+				throw new NodeError("not_found", "agent not found");
+			}
+			resolvedAgentId = row.agent_id;
+			resolvedSessionId = row.session_id;
+			if (row.controller_actor === "actor:human:owner" && !row.bot_id && !row.conversation_id) {
+				nextGeneration = row.controller_generation;
+				alreadyDetached = true;
+			} else {
+				nextGeneration = row.controller_generation + 1;
+				runInTransaction(db, () => {
+					upsertAgentController(db, {
+						sessionId: row.session_id,
+						agentId: row.agent_id,
+						pairingGen,
+						controllerActor: "actor:human:owner",
+						botId: null,
+						conversationId: null,
+						controllerGeneration: nextGeneration,
+						botEpoch: null,
+						trustClass: row.trust_class,
+						projectId: row.project_id,
+						execFloor: "full",
+						allocationId: row.allocation_id,
+						allowedTools: [],
+						allowedMemoryScopes: [],
+						maxTurns: null,
+					});
+					db.prepare(
+						`UPDATE cloud_agent_ops SET status = 'settled', response_json = ?
+						 WHERE status = 'queued' AND session_id = ? AND controller_generation = ?`,
+					).run(JSON.stringify({ outcome: "cancelled" }), row.session_id, row.controller_generation);
+					const eventSeq = appendSourceTransition(db, row.session_id, nextGeneration, pairingGen, {
+						type: "handed_off",
+						handedOff: true,
+						controllerActor: "actor:human:owner",
+					});
+					transitionRow = readSourceTransition(db, row.session_id, nextGeneration, eventSeq);
+				});
+			}
+		} finally {
+			db.close();
+		}
+		if (!alreadyDetached) {
+			this.agents.setCloudBinding(resolvedAgentId, undefined);
+			this.agents.stopCloudSession(resolvedSessionId, "SIGTERM");
+			await this.agents.restartWorkerForCloud(resolvedAgentId).catch(() => {});
+			this.agents.broadcastAgentStatus(resolvedAgentId);
+			if (transitionRow) {
+				this.#emitCloudTransition(transitionRow);
+			}
+		}
+		return {
+			agentId: resolvedAgentId,
+			sessionId: resolvedSessionId,
+			controllerGeneration: nextGeneration,
+			controllerActor: "actor:human:owner",
+			handedOff: true,
+		};
+	}
+
 	/**
 	 * Safe hard reset (RFC-015 §6.2): strict triggers only (explicit revoked/node_revoked, account switch,
 	 * tenant mismatch). Allocates durable inactive `pairingGen + 1`, invalidates prior-pairing rows,
@@ -2108,6 +2341,7 @@ export class Daemon {
 	 */
 	async hardReset(reason: string): Promise<void> {
 		this.#log(`cloud hard reset (${reason})`);
+		this.#clearCloudTransitionRetryTimer();
 		const cfg = this.config();
 		const nextGen = allocateInactivePairing(cfg);
 		saveConfig(this.paths, cfg);
@@ -2342,11 +2576,13 @@ export class Daemon {
 						controllerActor: "actor:human:owner",
 						handedOff: true,
 					};
+					const pairingGen = this.#currentCloudPairingGen();
+					let transitionRow: SourceTransitionRow | undefined;
 					runInTransaction(db, () => {
 						upsertAgentController(db, {
 							sessionId: row.session_id,
 							agentId: row.agent_id,
-							pairingGen: this.#cloudPairingGen,
+							pairingGen,
 							controllerActor: "actor:human:owner",
 							botId: null,
 							conversationId: null,
@@ -2371,23 +2607,23 @@ export class Daemon {
 								unique_claim_id, status, agent_id, session_id, controller_generation, allocation_id,
 								immutable_command_json, response_json, created_at
 							) VALUES (?, ?, 'agent.take_over', ?, ?, ?, ?, ?, NULL, 'settled', ?, ?, ?, ?, NULL, ?, ?)`,
-						).run(opId, this.#cloudPairingGen, runEpoch, taskId, payloadDigest, authority.expiresAt, null, row.agent_id, row.session_id, nextGeneration, row.allocation_id, JSON.stringify(takeOverReceipt), Date.now());
+						).run(opId, pairingGen, runEpoch, taskId, payloadDigest, authority.expiresAt, null, row.agent_id, row.session_id, nextGeneration, row.allocation_id, JSON.stringify(takeOverReceipt), Date.now());
+						const eventSeq = appendSourceTransition(db, row.session_id, nextGeneration, pairingGen, {
+							type: "handed_off",
+							handedOff: true,
+							controllerActor: "actor:human:owner",
+							...(authority.admissionId ? { admissionId: authority.admissionId } : {}),
+							opId,
+						});
+						transitionRow = readSourceTransition(db, row.session_id, nextGeneration, eventSeq);
 					});
 					this.agents.setCloudBinding(row.agent_id, undefined);
 					this.agents.stopCloudSession(row.session_id, "SIGTERM");
 					await this.agents.restartWorkerForCloud(row.agent_id).catch(() => {});
-					const eventSeq = this.#recordCloudTransition(row.session_id, nextGeneration, {
-						type: "handed_off",
-						controllerActor: "actor:human:owner",
-					});
-					this.#sendCloudFrame({
-						type: "cloud_agent.event",
-						nodeId: this.#options.nodeId?.() ?? "local",
-						sessionId: row.session_id,
-						controllerGen: nextGeneration,
-						eventSeq,
-						handedOff: true,
-					} satisfies CloudAgentEventFrame);
+					this.agents.broadcastAgentStatus(row.agent_id);
+					if (transitionRow) {
+						this.#emitCloudTransition(transitionRow);
+					}
 					return this.#cloudOk(opId, connGen, takeOverReceipt);
 				}
 				case "worktree.create":
@@ -2571,7 +2807,12 @@ export class Daemon {
 						sessionId,
 						row.controller_generation,
 						row.allocation_id,
-						initialPrompt ? JSON.stringify(initialPrompt) : null,
+						initialPrompt
+							? JSON.stringify({
+									...initialPrompt,
+									...(authority.admissionId ? { admissionId: authority.admissionId } : {}),
+								})
+							: null,
 						Date.now(),
 					);
 					return row;
@@ -2615,12 +2856,15 @@ export class Daemon {
 			controllerGeneration: committed.controller_generation,
 		};
 		this.agents.setCloudBinding(agentId, fullBinding);
+		this.agents.broadcastAgentStatus(agentId);
 		// P1-3: pump the durable initial-prompt op (queued at spawn commit) through idle dispatch.
 		void this.#cloudDispatchIdle(agentId).catch(() => {});
 		return this.#cloudOk(opId, connGen, {
 			agentId,
 			sessionId,
 			controllerGeneration: committed.controller_generation,
+			execFloor,
+			scratchRestricted: execFloor === "propose-only",
 			runState: session?.runState ?? spawned.agent.runState ?? "hibernated",
 		});
 	}
@@ -2657,8 +2901,11 @@ export class Daemon {
 			: agentId
 				? readAgentControllerByAgentId(db, agentId)
 				: undefined;
-		const resolvedAgentId = agentId ?? existingRow?.agent_id;
-		const resolvedSessionId = sessionId ?? existingRow?.session_id;
+		const fallbackSession =
+			(sessionId ? this.agents.findBySessionId(sessionId) : undefined) ??
+			(agentId ? this.agents.findByAgentId(agentId) : undefined);
+		const resolvedAgentId = agentId ?? existingRow?.agent_id ?? fallbackSession?.agentId;
+		const resolvedSessionId = sessionId ?? existingRow?.session_id ?? fallbackSession?.sessionId;
 		if (!resolvedAgentId || !resolvedSessionId) {
 			return this.#cloudError(opId, connGen, "not_found", "agent/session not found for assignment");
 		}
@@ -2681,8 +2928,11 @@ export class Daemon {
 			}
 		}
 		// Stop any live unrestricted Human worker & processes FIRST (graceful shutdown before restart).
-		const located = this.agents.findBySessionId(resolvedSessionId);
-		if (located) {
+		const located = this.agents.findBySessionId(resolvedSessionId) ?? this.agents.findByAgentId(resolvedAgentId);
+		if (!located) {
+			return this.#cloudError(opId, connGen, "not_found", "agent/session not found for assignment");
+		}
+		{
 			const existingSession = this.agents.getCloudBinding(located.agentId);
 			if (!existingSession || existingSession.controllerActor === "actor:human:owner") {
 				await this.agents.quiesceSessionForReassign(located.agentId);
@@ -2695,6 +2945,7 @@ export class Daemon {
 		}
 		const bounds = authority.bounds ?? ({} as ConcreteNodeBounds);
 		const execFloor = this.#cloudExecFloor(bounds, mode) ?? "propose-only";
+		const scratchRestricted = execFloor === "propose-only";
 		const expectedGen = typeof params.expectedControllerGeneration === "number" ? params.expectedControllerGeneration : undefined;
 		const assignEpoch = authority.controller?.botEpoch ?? 0;
 		const committed = commitCloudControllerActivation(
@@ -2727,6 +2978,19 @@ export class Daemon {
 					allowedMemoryScopes: [...(bounds.allowedMemoryScopes ?? [])],
 					maxTurns: bounds.maxTurns ?? null,
 				});
+				const assignReceipt: Record<string, unknown> = {
+					agentId: resolvedAgentId,
+					sessionId: resolvedSessionId,
+					botId,
+					controllerGeneration: row.controller_generation,
+					controllerActor: `actor:bot:${botId}`,
+					execFloor,
+					scratchRestricted,
+					...(scratchRestricted
+						? { warning: "Propose-only Bot: writes stay in isolated worktrees and scratch on this node." }
+						: {}),
+					restarted: true,
+				};
 				tx.prepare(
 					`INSERT OR REPLACE INTO cloud_agent_ops (
 						op_id, pairing_gen, op, run_epoch, task_id, payload_digest, expires_at, bot_epoch,
@@ -2745,7 +3009,7 @@ export class Daemon {
 					resolvedSessionId,
 					row.controller_generation,
 					row.allocation_id,
-					JSON.stringify({ assigned: true, agentId: resolvedAgentId, sessionId: resolvedSessionId }),
+					JSON.stringify(assignReceipt),
 					Date.now(),
 				);
 				return row;
@@ -2775,11 +3039,18 @@ export class Daemon {
 		this.agents.setCloudBinding(resolvedAgentId, binding);
 		// Fresh bot_bounded worker restart from agent_controllers.
 		await this.agents.restartWorkerForCloud(resolvedAgentId);
+		this.agents.broadcastAgentStatus(resolvedAgentId);
 		return this.#cloudOk(opId, connGen, {
 			agentId: resolvedAgentId,
 			sessionId: resolvedSessionId,
+			botId,
 			controllerGeneration: committed.controller_generation,
 			controllerActor: `actor:bot:${botId}`,
+			execFloor,
+			scratchRestricted,
+			...(scratchRestricted
+				? { warning: "Propose-only Bot: writes stay in isolated worktrees and scratch on this node." }
+				: {}),
 			restarted: true,
 		});
 	}
@@ -3138,7 +3409,12 @@ export class Daemon {
 						dataOnly: true,
 						resetMaxTurns: true,
 						humanHinted: command.humanHinted === true,
-						admissionId: typeof command.admissionId === "string" ? command.admissionId : undefined,
+						admissionId:
+							typeof command.admissionId === "string"
+								? command.admissionId
+								: command.humanHinted === true
+									? undefined
+									: initialBinding.issuingAdmissionId,
 						opId: op.op_id,
 					});
 					return true;
@@ -3153,54 +3429,50 @@ export class Daemon {
 		}
 	}
 
-	#recordCloudTransition(sessionId: string, controllerGen: number, payload: Record<string, unknown>): number {
-		const db = openNodeDb(this.paths.db);
-		try {
-			return runInTransaction(db, () => appendSourceTransition(db, sessionId, controllerGen, this.#cloudPairingGen, payload));
-		} finally {
-			db.close();
-		}
-	}
-
 	async #cloudOnTurnSettled(agentId: string): Promise<void> {
 		const turn = this.agents.consumeCloudTurn(agentId);
 		if (!turn) return;
 		const binding = this.agents.getCloudBinding(agentId);
 		if (!binding) return;
 		const summary = boundedSummary(await this.agents.readLatestAssistantTextAsync(agentId).catch(() => undefined));
-		let eventSeq = 0;
+		const pairingGen = this.#currentCloudPairingGen();
+		const effectiveBotEpoch = turn.botEpoch ?? binding.botEpoch;
+		const effectiveAdmissionId = turn.admissionId ?? (turn.humanHinted ? undefined : binding.issuingAdmissionId);
+		let transitionRow: SourceTransitionRow | undefined;
 		const db = openNodeDb(this.paths.db);
 		try {
 			runInTransaction(db, () => {
 				// P1-4: settle strictly by the turn's own opId (never latest-dispatched guess).
 				if (turn.opId) {
-					settleCloudAgentOp(db, turn.opId, { outcome: "ok", humanHinted: turn.humanHinted, ...(turn.admissionId ? { admissionId: turn.admissionId } : {}), ...(turn.botEpoch !== undefined ? { botEpoch: turn.botEpoch } : {}), ...(summary ? { summary } : {}) });
+					settleCloudAgentOp(db, turn.opId, {
+						outcome: "ok",
+						humanHinted: turn.humanHinted,
+						...(effectiveAdmissionId ? { admissionId: effectiveAdmissionId } : {}),
+						...(effectiveBotEpoch !== undefined ? { botEpoch: effectiveBotEpoch } : {}),
+						...(summary ? { summary } : {}),
+					});
 				} else {
-					settleLatestDispatchedOp(db, binding.sessionId, binding.controllerGeneration, { outcome: "ok", humanHinted: turn.humanHinted, ...(summary ? { summary } : {}) });
+					settleLatestDispatchedOp(db, binding.sessionId, binding.controllerGeneration, {
+						outcome: "ok",
+						humanHinted: turn.humanHinted,
+						...(summary ? { summary } : {}),
+					});
 				}
-				eventSeq = appendSourceTransition(db, binding.sessionId, binding.controllerGeneration, this.#cloudPairingGen, {
+				const eventSeq = appendSourceTransition(db, binding.sessionId, binding.controllerGeneration, pairingGen, {
 					type: "turn_settled",
 					humanHinted: turn.humanHinted,
-					...(turn.admissionId ? { admissionId: turn.admissionId } : {}),
-					...(turn.botEpoch !== undefined ? { botEpoch: turn.botEpoch } : {}),
+					...(effectiveAdmissionId ? { admissionId: effectiveAdmissionId } : {}),
+					...(effectiveBotEpoch !== undefined ? { botEpoch: effectiveBotEpoch } : {}),
 					...(turn.opId ? { opId: turn.opId } : {}),
 					...(summary ? { summary } : {}),
 				});
+				transitionRow = readSourceTransition(db, binding.sessionId, binding.controllerGeneration, eventSeq);
 			});
 		} finally {
 			db.close();
 		}
-		if (eventSeq > 0) {
-			this.#sendCloudFrame({
-				type: "cloud_agent.event",
-				nodeId: this.#options.nodeId?.() ?? "local",
-				sessionId: binding.sessionId,
-				controllerGen: binding.controllerGeneration,
-				...(turn.botEpoch !== undefined ? { botEpoch: turn.botEpoch } : binding.botEpoch !== undefined ? { botEpoch: binding.botEpoch } : {}),
-				eventSeq,
-				humanHinted: turn.humanHinted,
-				...(summary ? { summary } : {}),
-			} satisfies CloudAgentEventFrame);
+		if (transitionRow) {
+			this.#emitCloudTransition(transitionRow);
 		}
 		await this.#cloudDispatchIdle(agentId).catch(() => {});
 	}
@@ -3302,6 +3574,7 @@ export class Daemon {
 
 	async #cloudEnforceModeTightening(mode: "off" | "propose-only" | "full"): Promise<void> {
 		const db = openNodeDb(this.paths.db);
+		const affectedAgentIds: string[] = [];
 		try {
 			const rows = db.prepare("SELECT * FROM agent_controllers WHERE controller_actor LIKE 'actor:bot:%'").all() as unknown as AgentControllerRowLike[];
 			for (const row of rows) {
@@ -3317,18 +3590,29 @@ export class Daemon {
 						`UPDATE cloud_agent_ops SET status = 'settled', response_json = ?
 						 WHERE status = 'queued' AND session_id = ? AND controller_generation = ?`,
 					).run(JSON.stringify({ outcome: "fenced" }), row.session_id, row.controller_generation);
+					db.prepare(
+						`UPDATE cloud_agent_ops SET status = 'settled', response_json = ?
+						 WHERE status = 'dispatched' AND session_id = ? AND controller_generation = ?`,
+					).run(JSON.stringify({ outcome: "unknown" }), row.session_id, row.controller_generation);
 				});
 				const binding = this.agents.getCloudBinding(row.agent_id);
 				if (binding) this.agents.setCloudBinding(row.agent_id, { ...binding, controllerGeneration: nextGeneration });
 				this.agents.stopCloudSession(row.session_id, "SIGTERM");
+				affectedAgentIds.push(row.agent_id);
 			}
 		} finally {
 			db.close();
+		}
+		for (const agentId of affectedAgentIds) {
+			await this.agents.quiesceSessionForReassign(agentId).catch(() => {});
+			this.agents.broadcastAgentStatus(agentId);
 		}
 	}
 
 	async shutdown(): Promise<void> {
 		this.#cwdDisposed = true;
+		this.#cloudDisposed = true;
+		this.#clearCloudTransitionRetryTimer();
 		if (this.#cloudModeTimer) clearInterval(this.#cloudModeTimer);
 		this.pairTokens.clear();
 		this.autoUpgrade.stop();

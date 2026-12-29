@@ -1,6 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use pika_core::catalog::{chunk_params, placeholders};
+use pika_core::catalog::{
+    self, BOT_ROOM_RATE_WINDOW_MS, CloudTrustClass, MAX_BOT_ROOM_HOPS, MAX_BOT_ROOM_WAKES_PER_MIN,
+    RelayCloudDeliveryRow, chunk_params, count_recent_bot_room_deliveries,
+    insert_relay_cloud_delivery_tx, is_reserved_bot_slug, placeholders, resolve_active_bot_by_slug,
+};
 use pika_core::sql_params;
 use pika_core::traits::{IdGen, Meta, MetaRead, MetaReadExt, MetaTx, SqlVal};
 use pika_core::util::cut_bytes as cut_utf8_bytes;
@@ -524,6 +528,8 @@ pub(super) struct RoomDeliveryTarget<'a> {
     pub room: &'a str,
     pub to_json: &'a str,
     pub sender_sid: Option<&'a str>,
+    pub sender_bot_id: Option<&'a str>,
+    pub sender_trust_class: CloudTrustClass,
     pub record_reject_events: bool,
     pub tokens: &'a [String],
 }
@@ -535,6 +541,9 @@ pub(super) enum RoomSendOutcome {
     IdConflict,
     Delivered {
         notified: Vec<Value>,
+        woken_bots: Vec<Value>,
+        suppressed_bots: Vec<Value>,
+        enqueued_bot_deliveries: Vec<String>,
         unmatched: Vec<String>,
         ambiguous: Vec<Value>,
     },
@@ -543,6 +552,13 @@ pub(super) enum RoomSendOutcome {
 pub(super) enum DirectSendOutcome {
     Sent { status: &'static str },
     IdConflict,
+}
+
+struct RoomDeliverTxSuccess {
+    resolved: ResolvedMentions,
+    woken_bots: Vec<Value>,
+    suppressed_bots: Vec<Value>,
+    enqueued_bot_deliveries: Vec<String>,
 }
 
 pub(super) fn deliver_room_message<M: Meta>(
@@ -556,7 +572,7 @@ pub(super) fn deliver_room_message<M: Meta>(
         let reject = |tx: &mut dyn MetaTx,
                       reason: &str,
                       outcome: RoomSendOutcome|
-         -> anyhow::Result<Result<ResolvedMentions, RoomSendOutcome>> {
+         -> anyhow::Result<Result<RoomDeliverTxSuccess, RoomSendOutcome>> {
             if target.record_reject_events {
                 let reject_id = if msg.client_supplied_id {
                     id_gen.next_ulid(msg.now)
@@ -620,6 +636,9 @@ pub(super) fn deliver_room_message<M: Meta>(
                     )?;
                     return Ok(Err(RoomSendOutcome::Delivered {
                         notified: parse_notified_vec(notified_raw.as_deref()),
+                        woken_bots: Vec::new(),
+                        suppressed_bots: Vec::new(),
+                        enqueued_bot_deliveries: Vec::new(),
                         unmatched: Vec::new(),
                         ambiguous: Vec::new(),
                     }));
@@ -637,6 +656,9 @@ pub(super) fn deliver_room_message<M: Meta>(
                 {
                     return Ok(Err(RoomSendOutcome::Delivered {
                         notified: parse_notified_vec(Some(rm.get_str(2)?)),
+                        woken_bots: Vec::new(),
+                        suppressed_bots: Vec::new(),
+                        enqueued_bot_deliveries: Vec::new(),
                         unmatched: Vec::new(),
                         ambiguous: Vec::new(),
                     }));
@@ -678,7 +700,104 @@ pub(super) fn deliver_room_message<M: Meta>(
                 })
             },
         )?;
-        let resolved = resolve_room_mentions(target.tokens, &members, target.sender_sid, &dev_names);
+        let mut resolved =
+            resolve_room_mentions(target.tokens, &members, target.sender_sid, &dev_names);
+
+        // RFC-016 §5.1 & RFC-014 §2.1: Explicit `@<slug>` Cloud Bot resolution + atomic durable
+        // `relay_cloud_deliveries` enqueue inside the same TX as `relay_room_messages`:
+        // - `@all`, `@everyone`, `@*` notify Humans/sessions ONLY — NEVER wake Cloud Bots.
+        // - Only `status = 'active'` slugs in `bot_slugs` match (never tombstones or project names).
+        // - Hard stop at server-computed `hops > 3` (`MAX_BOT_ROOM_HOPS`).
+        // - Per-Bot-per-Room sliding-window rate limit (`5` wakes / `60 s`).
+        // - Sender `trustClass` inheritance (`owner_trusted -> room_mention_owner`,
+        //   `untrusted_external -> room_mention_non_owner`, zero escalation).
+        let (delivery_trust_class, delivery_trigger_kind) = match target.sender_trust_class {
+            CloudTrustClass::OwnerTrusted => ("owner_trusted", "room_mention_owner"),
+            CloudTrustClass::UntrustedExternal => ("untrusted_external", "room_mention_non_owner"),
+        };
+        let mut matched_bot_tokens: HashSet<String> = HashSet::new();
+        let mut seen_bot_ids: HashSet<String> = HashSet::new();
+        let mut woken_bots: Vec<Value> = Vec::new();
+        let mut suppressed_bots: Vec<Value> = Vec::new();
+        let mut enqueued_bot_deliveries: Vec<String> = Vec::new();
+        let rate_since_ms = msg.now.saturating_sub(BOT_ROOM_RATE_WINDOW_MS);
+
+        for token in target.tokens {
+            if token == "*" || is_reserved_bot_slug(token) {
+                continue;
+            }
+            let Some(bot) = resolve_active_bot_by_slug(tx, token)? else {
+                continue;
+            };
+            matched_bot_tokens.insert(token.to_ascii_lowercase());
+            if target.sender_bot_id == Some(bot.bot_id.as_str()) {
+                continue;
+            }
+            if !seen_bot_ids.insert(bot.bot_id.clone()) {
+                continue;
+            }
+            if !bot.enabled || bot.paused {
+                suppressed_bots.push(json!({
+                    "botId": bot.bot_id,
+                    "slug": bot.slug,
+                    "reason": if bot.paused { "bot_paused" } else { "bot_disabled" },
+                }));
+                continue;
+            }
+            if msg.hops > MAX_BOT_ROOM_HOPS {
+                suppressed_bots.push(json!({
+                    "botId": bot.bot_id,
+                    "slug": bot.slug,
+                    "reason": "max_hops_exceeded",
+                }));
+                continue;
+            }
+            let recent_wakes =
+                count_recent_bot_room_deliveries(tx, &bot.bot_id, target.room, rate_since_ms)?;
+            if recent_wakes >= MAX_BOT_ROOM_WAKES_PER_MIN {
+                suppressed_bots.push(json!({
+                    "botId": bot.bot_id,
+                    "slug": bot.slug,
+                    "reason": "rate_limited",
+                }));
+                continue;
+            }
+            let delivery_id = format!("rcd_{}", id_gen.next_ulid(msg.now));
+            let delivery_row = RelayCloudDeliveryRow {
+                delivery_id: delivery_id.clone(),
+                room: target.room.to_owned(),
+                msg_id: msg.msg_id.to_owned(),
+                bot_id: bot.bot_id.clone(),
+                trust_class: delivery_trust_class.to_owned(),
+                trigger_kind: delivery_trigger_kind.to_owned(),
+                hops: msg.hops,
+                sender_json: msg.from_json.to_owned(),
+                text: msg.text.to_owned(),
+                bot_epoch: bot.bot_epoch.max(1),
+                status: "pending".to_owned(),
+                attempts: 0,
+                next_retry_at: msg.now,
+                created_at: msg.now,
+                updated_at: msg.now,
+            };
+            if insert_relay_cloud_delivery_tx(tx, &delivery_row)? {
+                enqueued_bot_deliveries.push(delivery_id);
+                let bot_target = json!({
+                    "kind": "bot",
+                    "botId": bot.bot_id,
+                    "slug": bot.slug,
+                    "name": bot.name,
+                });
+                woken_bots.push(bot_target.clone());
+                resolved.notified_targets.push(bot_target);
+            }
+        }
+        if !matched_bot_tokens.is_empty() {
+            resolved
+                .unmatched
+                .retain(|t| !matched_bot_tokens.contains(&t.to_ascii_lowercase()));
+        }
+
         let mentions_json =
             serde_json::to_string(&resolved.resolved_ids).unwrap_or_else(|_| "[]".to_owned());
         let notified_json =
@@ -728,10 +847,20 @@ pub(super) fn deliver_room_message<M: Meta>(
                 text: msg.text,
             },
         )?;
-        Ok(Ok(resolved))
+        Ok(Ok(RoomDeliverTxSuccess {
+            resolved,
+            woken_bots,
+            suppressed_bots,
+            enqueued_bot_deliveries,
+        }))
     })?;
 
-    let resolved = match tx_outcome {
+    let RoomDeliverTxSuccess {
+        resolved,
+        woken_bots,
+        suppressed_bots,
+        enqueued_bot_deliveries,
+    } = match tx_outcome {
         Ok(r) => r,
         Err(rejected) => return Ok(rejected),
     };
@@ -812,9 +941,37 @@ pub(super) fn deliver_room_message<M: Meta>(
 
     Ok(RoomSendOutcome::Delivered {
         notified: resolved.notified_targets,
+        woken_bots,
+        suppressed_bots,
+        enqueued_bot_deliveries,
         unmatched: resolved.unmatched,
         ambiguous: resolved.ambiguous,
     })
+}
+
+/// Returns `true` when a direct message target (no `#room`) addresses a Cloud Bot —
+/// `actor:bot:<id>`, `bot:<id>`, an existing `bot_<id>`, an unrecognised `bot_<id>`, or an
+/// active Bot slug (`RFC-014` §3.1: direct Bot DMs are unconditionally refused in `0.11.0`).
+pub(super) fn is_direct_bot_dm_target_tx(
+    tx: &dyn MetaRead,
+    raw_target: &str,
+) -> anyhow::Result<bool> {
+    let trimmed = raw_target.trim();
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("actor:bot:") || lower.starts_with("bot:") {
+        return Ok(true);
+    }
+    if catalog::get_bot_by_id(tx, trimmed)?.is_some() {
+        return Ok(true);
+    }
+    if trimmed.starts_with("bot_") && resolve_direct_target_tx(tx, trimmed)?.is_none() {
+        return Ok(true);
+    }
+    let slug_cand = trimmed.strip_prefix('@').unwrap_or(trimmed);
+    Ok(resolve_active_bot_by_slug(tx, slug_cand)?.is_some())
 }
 
 pub(super) fn resolve_direct_target_tx(

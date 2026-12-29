@@ -1,14 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
-	AGENT_KINDS, answerHandshake, CAPABILITIES, DEFAULT_CONVERSATION_TOOLS, displayFingerprint, encodeLine, ERROR_CODES,
+	AGENT_EXEC_FLOORS, AGENT_KINDS, answerHandshake, CAPABILITIES, CLOUD_AGENT_CAPABILITY, DEFAULT_CONVERSATION_TOOLS, displayFingerprint, encodeLine, ERROR_CODES,
 	finishClientHandshake, finishNodeHandshake, fromBase64Url, generateIdentity, isAgentAttachResult, isAgentChatroomSummary,
-	isAgentContextUsage, isAgentInfo, isAgentKind,
+	isAgentContextUsage, isAgentControllerInfo, isAgentExecFloor, isAgentInfo, isAgentKind,
 	isAgentModelOption, isAgentModelProviderCatalog, isAgentModelsResult, isAgentOrchestrationCommand,
 	isAgentPrewarmResult, isAgentSlashCommand, isAgentSpawnProfile, isAgentStopTaskResult, isAgentTelemetrySnapshot,
 	isAgentToolHotspot, isAgentToolStatEntry, isAgentTurnTelemetry, isBrowserInspectBox, isBrowserInspectResult,
 	isCheckout, isCloneUrl, isConversationTools, isMagpieQuotaCard, isMagpieQuotaGroup, isMagpieQuotaReport,
-	isMagpieQuotaResult, isMagpieQuotaWindow, isOrchestrationStateSnapshot, isOversizedSessionEntryStub,
-	isServiceTier, isStopTaskTarget, isUnixMs, isWorktree, DOCUMENTS_CAPABILITY, FS_READ_BYTES_CAPABILITY, isMessageId, LATEX_CAPABILITY, LATEX_FOLDER_CAPABILITY, LATEX_LIMITS, LIMITS, LineDecoder, LineTooLong, LSP_LIMITS, matchFingerprint, MESSAGE_ID_CAPABILITY, REVIEW_ABSENT_HASH, REVIEW_FOLDER_CAPABILITY, WEB_PAGE_READ_CAPABILITY,
+	isMagpieQuotaResult, isMagpieQuotaWindow, isNodeCloudControlMode, isOrchestrationStateSnapshot, isOversizedSessionEntryStub,
+	isServiceTier, isStopTaskTarget, isUnixMs, isWorktree, DOCUMENTS_CAPABILITY, FS_READ_BYTES_CAPABILITY, isMessageId, LATEX_CAPABILITY, LATEX_FOLDER_CAPABILITY, LATEX_LIMITS, LIMITS, LineDecoder, LineTooLong, LSP_LIMITS, matchFingerprint, MESSAGE_ID_CAPABILITY, NODE_CLOUD_CONTROL_MODES, REVIEW_ABSENT_HASH, REVIEW_FOLDER_CAPABILITY, WEB_PAGE_READ_CAPABILITY,
 	maxInnerJsonForFrame, ORCHESTRATION_CARD_STATUSES, ORCHESTRATION_COMMAND_ACTIONS, ORCHESTRATION_HERDER_STOP_SCOPES,
 	ORCHESTRATION_WORKER_KINDS, ORCHESTRATION_WORKER_STATUSES, ORCHESTRATION_WORKTREE_STATUSES,
 	producerJsonBudgetForFrame, PROTOCOL_VERSION, PROTOCOL_VERSIONS, parseChannelBody, parseClientMessage,
@@ -457,12 +457,16 @@ describe("checkouts", () => {
 		expect(maxListEnvelopeBytes).toBeLessThan(1_048_576);
 		expect(CAPABILITIES).toEqual([
 			"terminal", "files", "agent", "bots", "browser", "desktop", "rtc", "lsp", "search", "magpie-quota", "safe-write",
-			"dismiss-interruption", "webhook-run-again", "file-review", "fs-read-bytes", "review-folder", "web-page-read", "pair-v2", "documents", "message-id", "sandbox",
+			"dismiss-interruption", "webhook-run-again", "file-review", "fs-read-bytes", "review-folder", "web-page-read", "pair-v2", "documents", "message-id", "sandbox", "cloud_agent_v1",
 		]);
 		expect(isUnixMs(now)).toBe(true);
 		expect(isUnixMs(-1)).toBe(false);
 		expect(isUnixMs("2026-01-01T00:00:00Z")).toBe(false);
-		for (const code of ["busy", "forbidden", "origin_unavailable", "busy_queued", "magpie_unconfigured", "quota_unavailable"]) expect(ERROR_CODES).toContain(code);
+		for (const code of [
+			"busy", "forbidden", "origin_unavailable", "busy_queued", "magpie_unconfigured", "quota_unavailable",
+			"upgrade_activation_pending", "controller_active_takeover_required", "cloud_control_disabled",
+			"stale_controller", "model_unavailable",
+		]) expect(ERROR_CODES).toContain(code);
 	});
 
 	it("supports outer WS v2 client-initiated ping, server pong, and required welcome transportVersion 2", () => {
@@ -2320,5 +2324,99 @@ describe("outer frame ceiling and inner JSON budgets", () => {
 			{ type: "agent.command", id: "me4", agentId: "a1", command: { type: "follow_up", message: "more", messageId: "non-ascii-é" } },
 			{ type: "agent.spawn", id: "me5", profile: { kind: "coding", cwd: "/work" }, initialPrompt: { message: "start", messageId: "bad\nid" } },
 		]);
+	});
+
+	it("validates RFC-015 Phase 3 cloud_agent_v1 capability, E2E cloud-control/take_over RPCs, and AgentInfo.controller", () => {
+		expect(CLOUD_AGENT_CAPABILITY).toBe("cloud_agent_v1");
+		expect(CAPABILITIES).toContain(CLOUD_AGENT_CAPABILITY);
+		expect(PROTOCOL_VERSION).toBe(1);
+		expect(NODE_CLOUD_CONTROL_MODES).toEqual(["off", "propose-only", "full"]);
+		expect(AGENT_EXEC_FLOORS).toEqual(["read-only", "propose-only", "full"]);
+		expectPred(isNodeCloudControlMode, ["off", "propose-only", "full"], ["read-only", "full-access", "", 1]);
+		expectPred(isAgentExecFloor, ["read-only", "propose-only", "full"], ["off", "full-access", "", null]);
+
+		// Local E2E RPCs: node.cloud_control_status, node.cloud_control_set (mode only), agent.take_over
+		expectParsed(parseClientMessage, [
+			{ type: "node.cloud_control_status", id: "cc1" },
+			{ type: "node.cloud_control_set", id: "cc2", mode: "off" },
+			{ type: "node.cloud_control_set", id: "cc3", mode: "propose-only" },
+			{ type: "node.cloud_control_set", id: "cc4", mode: "full" },
+			{ type: "agent.take_over", id: "to1", agentId: "a1" },
+			{ type: "agent.take_over", id: "to2", sessionId: "sess-1" },
+			{ type: "agent.take_over", id: "to3", agentId: "a1", sessionId: "sess-1" },
+		], [
+			{ type: "node.cloud_control_set", id: "cce1" },
+			{ type: "node.cloud_control_set", id: "cce2", mode: "read-only" },
+			{ type: "agent.take_over", id: "toe1" },
+			{ type: "agent.take_over", id: "toe2", agentId: "bad id" },
+		]);
+
+		// Unknown extra keys (such as removed allowedRoots) are stripped by parseClientMessage.
+		const parsedSet = parseClientMessage({
+			type: "node.cloud_control_set",
+			id: "cc5",
+			mode: "propose-only",
+			allowedRoots: ["/tmp"],
+		});
+		expect(parsedSet).toEqual({
+			ok: true,
+			message: { type: "node.cloud_control_set", id: "cc5", mode: "propose-only" },
+		});
+
+		// Trust-boundary split: agent.assign and node.cloud_control_config MUST NOT exist on the local E2E protocol.
+		expect(parseClientMessage({ type: "agent.assign", id: "x1", agentId: "a1", botId: "bot_1" })).toEqual({
+			ok: false,
+			reason: "unknown",
+			type: "agent.assign",
+			id: "x1",
+		});
+		expect(parseClientMessage({ type: "node.cloud_control_config", id: "x2", mode: "full" })).toEqual({
+			ok: false,
+			reason: "unknown",
+			type: "node.cloud_control_config",
+			id: "x2",
+		});
+
+		// Authoritative AgentInfo.controller metadata (including full-access Bot agents).
+		const fullBotController = {
+			actor: "actor:bot:bot_1",
+			actorKind: "bot" as const,
+			botId: "bot_1",
+			conversationId: "conv-1",
+			controllerGeneration: 2,
+			botEpoch: 3,
+			execFloor: "full" as const,
+			scratchRestricted: false,
+		};
+		const proposeBotController = {
+			actor: "actor:bot:bot_2",
+			actorKind: "bot" as const,
+			botId: "bot_2",
+			conversationId: "direct:bot_2:sess-1",
+			controllerGeneration: 1,
+			botEpoch: 1,
+			execFloor: "propose-only" as const,
+			scratchRestricted: true,
+		};
+		const cloudHumanController = {
+			actor: "actor:human:owner",
+			actorKind: "human" as const,
+			conversationId: "cc_1",
+			controllerGeneration: 1,
+			execFloor: "full" as const,
+			scratchRestricted: false,
+		};
+		expectPred(isAgentControllerInfo, [fullBotController, proposeBotController, cloudHumanController], [
+			{ ...fullBotController, actorKind: "system" },
+			{ ...fullBotController, controllerGeneration: -1 },
+			{ ...fullBotController, botEpoch: -1 },
+			{ ...fullBotController, execFloor: "off" },
+			{ ...fullBotController, actor: "" },
+			{ ...fullBotController, conversationId: "has space" },
+		]);
+		expect(isAgentInfo(makeAgent({ kind: "agent", controller: fullBotController }))).toBe(true);
+		expect(isAgentInfo(makeAgent({ kind: "agent", controller: proposeBotController }))).toBe(true);
+		expect(isAgentInfo(makeAgent({ kind: "agent" }))).toBe(true);
+		expect(isAgentInfo(makeAgent({ kind: "agent", controller: { ...fullBotController, actorKind: "invalid" as "bot" } }))).toBe(false);
 	});
 });

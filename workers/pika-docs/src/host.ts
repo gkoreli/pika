@@ -36,7 +36,7 @@ export interface CsvHost {
 }
 
 export interface DocumentHost {
-	readonly authority: Pick<SharedAuthority<unknown>, "summary" | "execute" | "listVersions" | "agentComments" | "agentReply" | "ownerZone">;
+	readonly authority: Pick<SharedAuthority<unknown>, "summary" | "execute" | "listVersions" | "agentComments" | "agentReply" | "ownerZone" | "threads" | "batches">;
 	readonly hub: Pick<SharedHub<never>, "showAgent"> & {
 		receive(connection: HubConnection, data: string | Uint8Array): void;
 		left(connection: HubConnection): void;
@@ -45,7 +45,7 @@ export interface DocumentHost {
 	/** `scripts`: the agent has `document_script`. */
 	agentRead(request: ReadRequest, scripts: boolean, agent: AgentRef): ReadResult & { help: string; seen?: number };
 	/** `open` gives the host again after an await, when the document may be gone or loaded anew. */
-	runScript(input: ScriptCall, open: () => this): Promise<ScriptAnswer>;
+	runScript(input: ScriptCall, open: () => this, assertAllowed?: () => void): Promise<ScriptAnswer>;
 	agentEdit(input: AgentEdit): { change: AgentChange; output: string };
 
 	versionState(id: string): Uint8Array;

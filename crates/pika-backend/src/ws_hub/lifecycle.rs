@@ -2,9 +2,10 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use pika_core::catalog::{
+    BotUsagePricingStatus, CloudAgentEventUsageInput, IngestCloudAgentEventParams,
     arbitrate_node_online_waits_tx, delete_node_channels_for_conn, get_blob_setting,
-    list_all_bot_min_epochs, list_pending_node_deletes, mark_relay_conn_offline,
-    record_node_bot_epoch_ack_tx,
+    ingest_cloud_agent_event_tx, list_all_bot_min_epochs, list_pending_node_deletes,
+    mark_relay_conn_offline, record_node_bot_epoch_ack_tx,
 };
 use pika_core::sql_params;
 use pika_core::traits::{Clock, IdGen, Meta, MetaReadExt};
@@ -12,6 +13,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
+use super::cloud_agent::commit_late_or_pending_cloud_agent_res_tx;
 use super::helpers::{delete_conn_ephemeral_tx, extract_raw_host, send_json};
 use super::nodes::{
     broadcast_nodes_to_browsers, broadcast_nodes_to_browsers_excluding,
@@ -164,6 +166,7 @@ fn build_node_welcome(
     has_cloud_agent_v1: bool,
     pairing_gen: Option<i64>,
     tenant_id: Option<&str>,
+    snapshot_rev: u64,
     bot_min_epochs: Option<&BTreeMap<String, i64>>,
 ) -> Value {
     let mut welcome = json!({
@@ -186,11 +189,69 @@ fn build_node_welcome(
         if let Some(pg) = pairing_gen {
             welcome["pairingGen"] = json!(pg);
         }
+        welcome["snapshotRev"] = json!(snapshot_rev);
         if let Some(epochs) = bot_min_epochs {
             welcome["botMinEpochs"] = json!(epochs);
         }
     }
     welcome
+}
+
+fn parse_cloud_agent_event_usage(val: &Value) -> Option<CloudAgentEventUsageInput> {
+    let obj = val.get("usage").and_then(Value::as_object)?;
+    let turn_uuid = obj
+        .get("turnUuid")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let usd_micros = obj
+        .get("usdMicros")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .max(0);
+    let tokens = obj
+        .get("tokens")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .max(0);
+    let pricing_status = match obj.get("pricingStatus").and_then(Value::as_str) {
+        Some("priced") => BotUsagePricingStatus::Priced,
+        Some("unpriced") => BotUsagePricingStatus::Unpriced,
+        _ if usd_micros > 0 => BotUsagePricingStatus::Priced,
+        _ => BotUsagePricingStatus::Unpriced,
+    };
+    let price_source_version = obj
+        .get("priceSourceVersion")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    let period_key = obj
+        .get("periodKey")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Some(CloudAgentEventUsageInput {
+        turn_uuid,
+        usd_micros,
+        tokens,
+        pricing_status,
+        price_source_version,
+        period_key,
+    })
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
 }
 
 fn handle_cloud_control_ws_frame<M: Meta>(
@@ -227,9 +288,122 @@ fn handle_cloud_control_ws_frame<M: Meta>(
         })?;
         return Ok(());
     }
-    // Other `cloud_agent.*` and future `bot_epoch_*` frames are accepted under the 512 KiB
-    // cap without triggering the 64 KiB Relay cap; Worker/DO orchestration layers may intercept
-    // or inspect them alongside `on_ws_message`.
+    if msg_type == "cloud_agent.event" {
+        if !att.has_cloud_agent_v1() {
+            return Ok(());
+        }
+        let Some(session_id) = val
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 256)
+        else {
+            return Ok(());
+        };
+        let Some(controller_gen) = val
+            .get("controllerGen")
+            .or_else(|| val.get("controllerGeneration"))
+            .and_then(Value::as_i64)
+            .filter(|&g| g >= 0)
+        else {
+            return Ok(());
+        };
+        let Some(event_seq) = val
+            .get("eventSeq")
+            .and_then(Value::as_i64)
+            .filter(|&s| s >= 1)
+        else {
+            return Ok(());
+        };
+        let bot_epoch = val
+            .get("botEpoch")
+            .and_then(Value::as_i64)
+            .filter(|&e| e >= 1);
+        let admission_id = val
+            .get("admissionId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 256)
+            .map(str::to_owned);
+        let op_id = val
+            .get("opId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 256)
+            .map(str::to_owned);
+        let human_hinted = val
+            .get("humanHinted")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let handed_off = val
+            .get("handedOff")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let summary = val
+            .get("summary")
+            .and_then(Value::as_str)
+            .map(|s| truncate_utf8_bytes(s, 32 * 1024));
+        let conversation_id = val
+            .get("conversationId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let bot_id = val
+            .get("botId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let usage = parse_cloud_agent_event_usage(val);
+        let raw_payload = serde_json::to_string(val).unwrap_or_else(|_| "{}".to_owned());
+        let payload_json = truncate_utf8_bytes(&raw_payload, 256 * 1024);
+
+        let params = IngestCloudAgentEventParams {
+            authenticated_node_id: nid.clone(),
+            session_id: session_id.to_owned(),
+            controller_gen,
+            event_seq,
+            conversation_id,
+            bot_id,
+            bot_epoch,
+            admission_id,
+            op_id,
+            human_hinted,
+            handed_off,
+            summary,
+            payload_json,
+            usage,
+        };
+        let _outcome = meta.tx(|tx| ingest_cloud_agent_event_tx(tx, &params, now))?;
+        send_json(
+            transport,
+            &att.conn_id,
+            &json!({
+                "type": "cloud_agent.event_ack",
+                "sessionId": session_id,
+                "controllerGen": controller_gen,
+                "eventSeq": event_seq,
+            }),
+        );
+        return Ok(());
+    }
+    if msg_type == "cloud_agent.res" {
+        if !att.has_cloud_agent_v1() {
+            return Ok(());
+        }
+        if let Some(op_id) = val
+            .get("opId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let _ = commit_late_or_pending_cloud_agent_res_tx(meta, nid, op_id, None, val, now)?;
+        }
+        return Ok(());
+    }
+    // Future `bot_epoch_*` / `cloud_agent.*` frames are accepted under the 512 KiB cap without
+    // triggering the 64 KiB Relay cap.
     Ok(())
 }
 
@@ -367,6 +541,14 @@ pub fn on_ws_message<M: Meta>(
                 transport.update_attachment(conn_id, &att);
 
                 let has_v1 = att.has_cloud_agent_v1();
+                let snapshot_rev = if has_v1 {
+                    crate::vault::load_cloud_providers_record(meta)
+                        .ok()
+                        .flatten()
+                        .map_or(0, |r| r.revision)
+                } else {
+                    0
+                };
                 let (bot_min_epochs, tenant_id) = meta.tx(|tx| {
                     let _ = arbitrate_node_online_waits_tx(tx, nid, now)?;
                     let epochs = if has_v1 {
@@ -393,6 +575,7 @@ pub fn on_ws_message<M: Meta>(
                         has_v1,
                         att.pairing_gen,
                         tenant_id.as_deref(),
+                        snapshot_rev,
                         bot_min_epochs.as_ref(),
                     ),
                 );
@@ -451,6 +634,14 @@ fn handle_ws_hello<M: Meta>(
             transport.update_attachment(conn_id, &att);
 
             let has_v1 = att.has_cloud_agent_v1();
+            let snapshot_rev = if has_v1 {
+                crate::vault::load_cloud_providers_record(meta)
+                    .ok()
+                    .flatten()
+                    .map_or(0, |r| r.revision)
+            } else {
+                0
+            };
 
             // Atomically arbitrate any `node_online` Waits (strict deadline priority!) and
             // snapshot initial sync state + `botMinEpochs` from the same SQLite DB before sending
@@ -489,6 +680,7 @@ fn handle_ws_hello<M: Meta>(
                     has_v1,
                     att.pairing_gen,
                     tenant_id.as_deref(),
+                    snapshot_rev,
                     bot_min_epochs.as_ref(),
                 ),
             );

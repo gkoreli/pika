@@ -4780,15 +4780,17 @@ pub fn do_reconcile_alarm_inspect<M: Meta>(
         let rt = r.tagged(QueryTag::GcSweep);
         let maint_deadlines = catalog::inspect_cloud_maintenance_deadlines(&rt, now_ms)?;
         let gc_deadlines = catalog::inspect_cloud_gc_deadlines(&rt, now_ms)?;
+        let pending_agent_wakes = !catalog::list_pending_cloud_agent_wakes(&rt, 1)?.is_empty();
         let tenant_cloud_empty = catalog::is_tenant_cloud_empty(&rt)?;
-        let next_alarm_ms = if maint_deadlines.has_due || gc_deadlines.has_due {
-            Some(now_ms.saturating_add(1_000))
-        } else {
-            [maint_deadlines.next_future_ms, gc_deadlines.next_future_ms]
-                .into_iter()
-                .flatten()
-                .min()
-        };
+        let next_alarm_ms =
+            if maint_deadlines.has_due || gc_deadlines.has_due || pending_agent_wakes {
+                Some(now_ms.saturating_add(1_000))
+            } else {
+                [maint_deadlines.next_future_ms, gc_deadlines.next_future_ms]
+                    .into_iter()
+                    .flatten()
+                    .min()
+            };
         Ok(ReconcileAlarmResp {
             alarm_armed: next_alarm_ms.is_some(),
             next_alarm_ms,

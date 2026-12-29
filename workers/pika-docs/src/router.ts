@@ -6,7 +6,6 @@ import {
 	ANY_FILE_TYPE,
 	type DocumentCommand,
 	DocumentError,
-	type DocumentErrorCode,
 	type DocumentOutputReport,
 	fromBase64,
 	type JsonObject,
@@ -14,22 +13,27 @@ import {
 	sha256Hex,
 	toWireError,
 } from "@pika/documents";
-import { HEADER_AUTH, HEADER_SCOPE, parseScope, type Scope, verify } from "./auth.ts";
+import { type DocsIdentity, HEADER_AUTH, HEADER_SCOPE, mergeAttribution, parseScope, resolveDocsIdentity, type Scope, verify } from "./auth.ts";
 import { csvRoute } from "./csv.ts";
-import type { DocumentObject } from "./document-do.ts";
+import type { BotMutationPolicy, DocumentObject } from "./document-do.ts";
 import type { Env } from "./env.ts";
 import { binary, empty, JSON_BYTES, json, optionalText, readBody, readJson, text } from "./http.ts";
 import type { LibraryObject } from "./library-do.ts";
 import { documentName, isAssetId, isDocumentId, libraryName } from "./names.ts";
+import { type ExpectedAgentWrites, type MaxEffect, parseExpectedAgentWrites } from "./outbound.ts";
 import { PICTURE_PNG_BYTES, type Picture, takePicture } from "./pictures.ts";
+import { assertBotMutationPolicy, type QuickSendCommand } from "./quick-send.ts";
 import { unwrap } from "./result.ts";
 import type { ServedTypes } from "./served.ts";
 
 /** JSON can need more bytes than the content it carries. */
 const CONTENT_JSON_BYTES = 12 * 1024 * 1024;
 
-const STATUS: Record<DocumentErrorCode, number> = {
+const STATUS: Record<string, number> = {
 	conflict: 409,
+	batch_conflict: 409,
+	revision_conflict: 409,
+	mode_mismatch: 409,
 	address_not_found: 422,
 	ambiguous: 422,
 	expected_required: 422,
@@ -71,15 +75,16 @@ export async function handleRequest(request: Request, env: Env, served: ServedTy
 		if (!scope || !(await verify(env, request.headers.get(HEADER_AUTH), signed, Date.now()))) {
 			throw new DocumentError("unauthorized", "Invalid signature");
 		}
+		const identity = resolveDocsIdentity(request, scope);
 		if (match[2] === "connections") {
 			// Only for the edge itself, after somebody was signed out; no public route leads here.
 			if (request.method !== "DELETE" || match[3] !== undefined || scope.kind !== "owner") throw new DocumentError("not_found", "Unknown route");
 			await (await libraryOf(env, uid)).disconnectAll(uid);
 			return empty();
 		}
-		return await route({ request, env, served, uid, scope, url, path: match[3]?.split("/") ?? [] });
+		return await route({ request, env, served, uid, scope, identity, url, path: match[3]?.split("/") ?? [] });
 	} catch (error) {
-		if (error instanceof DocumentError) return json(toWireError(error), STATUS[error.code]);
+		if (error instanceof DocumentError) return json(toWireError(error), STATUS[error.code] ?? 400);
 		console.error(
 			JSON.stringify({
 				event: "documents.request_failed",
@@ -137,12 +142,38 @@ interface Call {
 	served: ServedTypes;
 	uid: string;
 	scope: Scope;
+	identity: DocsIdentity;
 	url: URL;
 	path: string[];
 }
 
+function bodyClaimsBotAccess(body: Record<string, unknown>): boolean {
+	if (typeof body.maxPermittedEffect === "string" || typeof body.expectedAgentWrites === "string") return true;
+	if (typeof body.actor === "string" && body.actor.startsWith("bot:")) return true;
+	const agent = body.agent;
+	return Boolean(agent && typeof agent === "object" && typeof (agent as Record<string, unknown>).botId === "string");
+}
+
+function botMutationPolicy(identity: DocsIdentity, body: Record<string, unknown>): BotMutationPolicy | undefined {
+	if (identity.actor?.kind !== "bot") return undefined;
+	let maxEffect: MaxEffect | undefined = identity.maxEffect;
+	if (!maxEffect && typeof body.maxPermittedEffect === "string") {
+		if (body.maxPermittedEffect !== "propose" && body.maxPermittedEffect !== "edit") {
+			throw new DocumentError("invalid_request", "`maxPermittedEffect` must be \"propose\" or \"edit\"");
+		}
+		maxEffect = body.maxPermittedEffect;
+	}
+	let expectedAgentWrites: ExpectedAgentWrites | undefined = identity.expectedAgentWrites;
+	if (!expectedAgentWrites && body.expectedAgentWrites !== undefined) {
+		const parsed = parseExpectedAgentWrites(typeof body.expectedAgentWrites === "string" ? body.expectedAgentWrites : null);
+		if (parsed === null || parsed === undefined) throw new DocumentError("invalid_request", "`expectedAgentWrites` must be \"direct\" or \"review\"");
+		expectedAgentWrites = parsed;
+	}
+	return { ...(maxEffect && { maxEffect }), ...(expectedAgentWrites && { expectedAgentWrites }) };
+}
+
 async function route(call: Call): Promise<Response> {
-	const { request, env, served, uid, scope, url, path } = call;
+	const { request, env, served, uid, scope, identity, url, path } = call;
 	const { method } = request;
 	const library = await libraryOf(env, uid);
 	const [id, action, item, detail, ...rest] = path;
@@ -167,6 +198,16 @@ async function route(call: Call): Promise<Response> {
 		}
 		if (method !== "POST" || item !== undefined || !AGENT_ACTIONS.has(action ?? "")) throw new DocumentError("not_found", "Unknown route");
 		const body = await readJson(request, action === "edit" || action === "script" || action === "assets" ? CONTENT_JSON_BYTES : JSON_BYTES);
+		if (identity.legacy && bodyClaimsBotAccess(body)) {
+			// Never grant Bot access when reconstructed X-Pika-Docs-Actor / X-Pika-Docs-Max-Effect headers are absent.
+			throw new DocumentError("forbidden", "Bot document access requires reconstructed X-Pika-Docs-Actor and X-Pika-Docs-Max-Effect headers");
+		}
+		const attribution = mergeAttribution(mergeAttribution(identity.attribution, body.attribution), body);
+		const policy = botMutationPolicy(identity, body);
+		if (policy && ["edit", "script", "assets"].includes(action ?? "")) {
+			const summary = unwrap(await document.summary());
+			assertBotMutationPolicy(summary.agentWrites ?? "direct", policy);
+		}
 		const agent = agentOf(body, scope);
 		switch (action) {
 			case "read": {
@@ -210,6 +251,8 @@ async function route(call: Call): Promise<Response> {
 						hostZone,
 						turnId: text(body, "turnId").slice(0, 200),
 						dryRun: body.dryRun as boolean | undefined,
+						attribution,
+						...(policy && { policy }),
 					}),
 				);
 				const shown = answer.result.show;
@@ -247,6 +290,8 @@ async function route(call: Call): Promise<Response> {
 							changeId: await idFrom("chg", agent, text(body, "requestId")),
 							ops: body.ops as AgentOp[],
 							...(proposal !== undefined && { proposal }),
+							attribution,
+							...(policy && { policy }),
 						}),
 					),
 				);
@@ -258,7 +303,7 @@ async function route(call: Call): Promise<Response> {
 			}
 			case "reply": {
 				const messageId = await idFrom("msg", agent, text(body, "requestId"));
-				return json(unwrap(await document.agentReply({ agent, threadId: text(body, "threadId"), text: text(body, "text"), messageId })));
+				return json(unwrap(await document.agentReply({ agent, threadId: text(body, "threadId"), text: text(body, "text"), messageId, attribution })));
 			}
 			case "output":
 				return json(unwrap(await document.agentOutput(agent)));
@@ -299,6 +344,11 @@ async function route(call: Call): Promise<Response> {
 			return document.fetch(request);
 		case "POST commands":
 			return json({ result: unwrap(await document.execute((await readJson(request)) as unknown as DocumentCommand)) });
+		case "POST quick-send": {
+			const body = await readJson(request);
+			const batch = unwrap(await document.execute({ ...body, type: "batch.quickSend" } as unknown as QuickSendCommand));
+			return json(batch);
+		}
 		case "GET versions": {
 			if (item === undefined) return json(unwrap(await document.listVersions(url.searchParams.get("cursor") ?? undefined)));
 			if (detail !== "state") break;

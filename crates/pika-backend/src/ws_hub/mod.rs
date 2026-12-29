@@ -4,6 +4,7 @@
 mod agents;
 mod alarms;
 mod boards;
+mod cloud_agent;
 mod delivery;
 mod handles;
 mod helpers;
@@ -159,6 +160,14 @@ impl HubHttpError {
 pub use agents::http_agents_list;
 pub use alarms::{has_pending_hello_sockets, on_alarm_ws, on_alarm_ws_with_ttl};
 pub use boards::{http_relay_board_detail, http_relay_room_boards};
+pub use cloud_agent::{
+    CloudAgentControllerRef, CloudAgentDispatchOp, CloudAgentDispatchReq, CloudAuthorityContext,
+    NodeCloudControlStatusView, OwnerNodeAssignRequest, OwnerNodeTakeOverRequest,
+    PreparedCloudAgentDispatch, canonical_json_string,
+    commit_late_or_pending_cloud_agent_res_tx, complete_cloud_agent_dispatch_binding_tx,
+    compute_cloud_op_id, compute_cloud_payload_digest, http_node_cloud_control_presence,
+    map_daemon_cloud_agent_error, prepare_cloud_agent_dispatch,
+};
 pub use handles::backfill_relay_handles;
 pub use helpers::is_reserved_room_prefix;
 pub use lifecycle::{close_conns_by_tag, on_ws_close, on_ws_message};
@@ -177,8 +186,8 @@ pub use projects::{
     http_workspace_project_keys, valid_canonical_repo_key, valid_logical_project_id,
 };
 pub use relay_http::{
-    PostRelayMessageInput, http_relay_events, http_relay_post_message, http_relay_remembered,
-    http_relay_sessions,
+    CloudBotRoomPostInput, PostRelayMessageInput, http_relay_events, http_relay_post_message,
+    http_relay_remembered, http_relay_sessions, post_cloud_bot_room_message,
 };
 pub(crate) use rooms::{RoomMemberError, check_room_member_tx, member_rooms_tx};
 pub use rooms::{

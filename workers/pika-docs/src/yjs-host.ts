@@ -45,8 +45,11 @@ class YjsHost implements DocumentHost {
 			...(guide && !request.address && !request.cursor && !result.next && !request.options?.outline && { seen: authority.revision }),
 		};
 	}
-	runScript(input: ScriptCall, open: () => this): Promise<ScriptAnswer> {
-		return this.#run(() => open().authority, input);
+	runScript(input: ScriptCall, open: () => this, assertAllowed?: () => void): Promise<ScriptAnswer> {
+		return this.#run(() => {
+			assertAllowed?.();
+			return open().authority;
+		}, input);
 	}
 	agentEdit(input: AgentEdit) {
 		return this.authority.applyAgentEdit(input);

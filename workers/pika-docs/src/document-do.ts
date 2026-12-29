@@ -23,6 +23,7 @@ import {
 	type ReadRequest,
 	type ReadResult,
 	sha256Hex,
+	toWireError,
 } from "@pika/documents";
 import type { AgentCommentsView, AgentOutputView } from "@pika/documents/authority";
 import type { HubConnection } from "@pika/documents/hub";
@@ -30,6 +31,22 @@ import type { CsvExport, ImportResult } from "@pika/documents/table";
 import type { Env } from "./env.ts";
 import type { CsvHost, DocumentHost, HostContext } from "./host.ts";
 import { assetPrefix, libraryName } from "./names.ts";
+import { buildDocsToEdgeHeaders, buildEdgeInternalUrl, hasAttribution, type Attribution, type ExpectedAgentWrites, type MaxEffect } from "./outbound.ts";
+import {
+	assertBotMutationPolicy,
+	type BatchSendInput,
+	executeBatchSend,
+	executeQuickSend,
+	listPendingBatchDeliveries,
+	markBatchAnnounced,
+	markBatchDeliveryAttempt,
+	normalizeThreadMessages,
+	type QuickSendCommand,
+	type StoredBatch,
+	type StoredThread,
+	type StoredThreadMessage,
+	snapshotThreadMessages,
+} from "./quick-send.ts";
 import { type Result, toResult } from "./result.ts";
 import type { ServedTypes } from "./served.ts";
 import { createSqlStorage, createTables, hasTables } from "./sql-storage.ts";
@@ -54,12 +71,21 @@ interface Identity {
 	type: string;
 }
 
+export interface BotMutationPolicy {
+	expectedAgentWrites?: ExpectedAgentWrites;
+	maxEffect?: MaxEffect;
+}
+
+const BATCH_DELIVERY_MAX_BACKOFF_MS = 5 * 60_000;
+const BATCH_DELIVERY_BASE_BACKOFF_MS = 5_000;
+
 export abstract class DocumentObject extends DurableObject<Env> {
 	protected abstract readonly served: ServedTypes;
 	#host: DocumentHost | undefined;
 	readonly #context: HostContext;
 	readonly #connections = new WeakMap<WebSocket, HubConnection>();
 	#libraryTimer: ReturnType<typeof setTimeout> | null = null;
+	#delivering = false;
 
 	constructor(ctx: DurableObjectState, env: Env) {
 		super(ctx, env);
@@ -80,6 +106,187 @@ export abstract class DocumentObject extends DurableObject<Env> {
 	#open(): DocumentHost {
 		this.#host ??= this.served.get(this.#identity().type).open(this.#context);
 		return this.#host;
+	}
+
+	#storage() {
+		return createSqlStorage(this.ctx.storage);
+	}
+	#publish(event: unknown): void {
+		const hub = this.#open().hub as unknown as { publish?: (event: unknown) => void };
+		hub.publish?.(event);
+	}
+	#publishThread(threadId: string): void {
+		const host = this.#open();
+		const thread = host.authority.threads().find((candidate) => candidate.id === threadId);
+		if (!thread) return;
+		this.#publish({ type: "thread", id: threadId, thread });
+		this.#publish({ type: "summary", summary: host.authority.summary() });
+	}
+	#messageSnapshot() {
+		return hasTables(this.ctx.storage.sql) ? snapshotThreadMessages(this.#storage()) : undefined;
+	}
+	#normalizeAfter(before: ReturnType<typeof snapshotThreadMessages> | undefined): void {
+		if (!before || !hasTables(this.ctx.storage.sql)) return;
+		const { id: docId } = this.#identity();
+		for (const threadId of normalizeThreadMessages(this.#storage(), docId, before)) this.#publishThread(threadId);
+	}
+	#ensureMessageMetadata(): void {
+		if (!hasTables(this.ctx.storage.sql)) return;
+		const { id: docId } = this.#identity();
+		for (const threadId of normalizeThreadMessages(this.#storage(), docId)) this.#publishThread(threadId);
+	}
+	/** The return binding exists (secret may still be pending sync after a routine upgrade). */
+	#edgeBound(): boolean {
+		return Boolean(this.env.PIKA_EDGE);
+	}
+	async #preArmDeliveryAlarm(at: number): Promise<void> {
+		// Pre-arm BEFORE the commit: if the object dies after commit, recovery is already scheduled.
+		const current = await this.ctx.storage.getAlarm();
+		if (current === null || current > at) await this.ctx.storage.setAlarm(at);
+	}
+	#scheduleDeliveryWake(): void {
+		if (!hasTables(this.ctx.storage.sql)) return;
+		const pending = (this.#storage().listRecords("batch_delivery") as unknown as { status: string; nextAttemptAt: number }[]).filter(
+			(delivery) => delivery.status === "pending",
+		);
+		if (pending.length === 0) return;
+		const next = Math.min(...pending.map((delivery) => delivery.nextAttemptAt));
+		if (Number.isFinite(next)) this.ctx.waitUntil(this.#wakeAt(next));
+	}
+	async #deliverPendingBatches(): Promise<void> {
+		if (this.#delivering || !hasTables(this.ctx.storage.sql)) return;
+		const edge = this.env.PIKA_EDGE;
+		const secret = this.env.PIKA_CLOUD_CONV_SECRET?.trim();
+		const storage = this.#storage();
+		if (!edge) {
+			// Local dev without the return binding at all: disable cleanly instead of retrying forever.
+			const disabled = listPendingBatchDeliveries(storage, Date.now());
+			if (disabled.length === 0) return;
+			for (const delivery of disabled) {
+				storage.transaction(() => {
+					markBatchDeliveryAttempt(storage, delivery.batchId, { status: "local_dev_disabled", lastError: "PIKA_EDGE service binding is not configured" });
+				});
+			}
+			return;
+		}
+		if (!secret) {
+			// Bound but HMAC secret not synced yet (routine 0.11.0 upgrade): keep deliveries pending
+			// and retryable with backoff; never permanently disable or drop them.
+			const waiting = listPendingBatchDeliveries(storage, Date.now());
+			if (waiting.length === 0) {
+				this.#scheduleDeliveryWake();
+				return;
+			}
+			for (const delivery of waiting) {
+				const attempts = delivery.attempts + 1;
+				const backoff = Math.min(BATCH_DELIVERY_MAX_BACKOFF_MS, BATCH_DELIVERY_BASE_BACKOFF_MS * 2 ** Math.min(attempts - 1, 8));
+				storage.transaction(() => {
+					markBatchDeliveryAttempt(storage, delivery.batchId, {
+						status: "pending",
+						attempts,
+						nextAttemptAt: Date.now() + backoff,
+						lastError: "PIKA_CLOUD_CONV_SECRET is not configured yet; delivery will retry after secret sync",
+					});
+				});
+			}
+			this.#scheduleDeliveryWake();
+			return;
+		}
+		const now = Date.now();
+		const deliveries = listPendingBatchDeliveries(storage, now);
+		if (deliveries.length === 0) {
+			this.#scheduleDeliveryWake();
+			return;
+		}
+		this.#delivering = true;
+		try {
+			const { uid } = this.#identity();
+			for (const delivery of deliveries) {
+				if (!hasTables(this.ctx.storage.sql)) return;
+				const current = this.#storage();
+				const batch = current.getRecord("batch", delivery.batchId) as unknown as StoredBatch | undefined;
+				if (!batch) {
+					const attempts = delivery.attempts + 1;
+					const backoff = Math.min(BATCH_DELIVERY_MAX_BACKOFF_MS, BATCH_DELIVERY_BASE_BACKOFF_MS * 2 ** Math.min(attempts - 1, 8));
+					current.transaction(() => {
+						markBatchDeliveryAttempt(current, delivery.batchId, { status: "pending", attempts, nextAttemptAt: Date.now() + backoff, lastError: "batch record missing" });
+					});
+					continue;
+				}
+				if (batch.delivery === "announced") {
+					// Never delete delivery records or pending work; reconcile the delivery row only.
+					if (delivery.status !== "announced") {
+						current.transaction(() => {
+							markBatchDeliveryAttempt(current, delivery.batchId, { status: "announced", submissionId: delivery.submissionId, attempts: delivery.attempts });
+						});
+					}
+					continue;
+				}
+				const frozenPayload = delivery.frozenPayload ?? batch.frozenPayload;
+				if (!frozenPayload) {
+					const attempts = delivery.attempts + 1;
+					const backoff = Math.min(BATCH_DELIVERY_MAX_BACKOFF_MS, BATCH_DELIVERY_BASE_BACKOFF_MS * 2 ** Math.min(attempts - 1, 8));
+					current.transaction(() => {
+						markBatchDeliveryAttempt(current, delivery.batchId, { status: "pending", attempts, nextAttemptAt: Date.now() + backoff, lastError: "frozen payload missing" });
+					});
+					continue;
+				}
+				let lastError = "";
+				let admitted = false;
+				try {
+					const headers = await buildDocsToEdgeHeaders({
+						secret,
+						uid,
+						method: "POST",
+						relPath: "/__internal/doc-batch-admit",
+						body: frozenPayload,
+						...(batch.attribution && { attribution: batch.attribution }),
+					});
+					const url = buildEdgeInternalUrl(this.env.PIKA_BASE_PATH, uid, "/__internal/doc-batch-admit");
+					const response = await edge.fetch(url, { method: "POST", headers, body: frozenPayload });
+					const text = await response.text().catch(() => "");
+					let parsed: Record<string, unknown> | undefined;
+					try {
+						const value = JSON.parse(text) as unknown;
+						if (value && typeof value === "object" && !Array.isArray(value)) parsed = value as Record<string, unknown>;
+					} catch {
+						parsed = undefined;
+					}
+					if (response.ok && parsed?.admitted === true && (typeof parsed.submissionId === "string" || typeof parsed.submissionId === "number")) {
+						admitted = true;
+						const announcedAt = Date.now();
+						current.transaction(() => {
+							const updated = markBatchAnnounced(current, delivery.batchId, announcedAt);
+							markBatchDeliveryAttempt(current, delivery.batchId, {
+								status: "announced",
+								submissionId: String(parsed?.submissionId),
+								attempts: delivery.attempts + 1,
+							});
+							if (updated) this.#publish({ type: "batch", batch: updated });
+						});
+					} else {
+						lastError = `HTTP ${response.status}${parsed && typeof parsed.error === "string" ? ` ${parsed.error}` : ""}`;
+					}
+				} catch (error) {
+					lastError = error instanceof Error ? error.message : String(error);
+				}
+				if (!admitted) {
+					const attempts = delivery.attempts + 1;
+					const backoff = Math.min(BATCH_DELIVERY_MAX_BACKOFF_MS, BATCH_DELIVERY_BASE_BACKOFF_MS * 2 ** Math.min(attempts - 1, 8));
+					current.transaction(() => {
+						markBatchDeliveryAttempt(current, delivery.batchId, {
+							status: "pending",
+							attempts,
+							nextAttemptAt: Date.now() + backoff,
+							lastError,
+						});
+					});
+				}
+			}
+		} finally {
+			this.#delivering = false;
+			this.#scheduleDeliveryWake();
+		}
 	}
 
 	// ------------------------------------------------------------------ life
@@ -153,6 +360,7 @@ export abstract class DocumentObject extends DurableObject<Env> {
 	}
 	override async alarm(): Promise<void> {
 		await this.#updateLibrary();
+		await this.#deliverPendingBatches();
 		const now = Date.now();
 		let oldest = Number.POSITIVE_INFINITY;
 		for (const ws of this.ctx.getWebSockets()) {
@@ -169,6 +377,7 @@ export abstract class DocumentObject extends DurableObject<Env> {
 			// Deleted meanwhile: nothing is left to maintain.
 			if (hasTables(this.ctx.storage.sql)) throw error;
 		}
+		this.#scheduleDeliveryWake();
 	}
 
 	// ------------------------------------------------------------------ live connections
@@ -233,7 +442,37 @@ export abstract class DocumentObject extends DurableObject<Env> {
 	}
 	override webSocketMessage(ws: WebSocket, data: string | ArrayBuffer): void {
 		if (ws.readyState !== WebSocket.OPEN) return;
-		this.#open().hub.receive(this.#connection(ws), typeof data === "string" ? data : new Uint8Array(data));
+		if (typeof data !== "string") {
+			this.#open().hub.receive(this.#connection(ws), new Uint8Array(data));
+			return;
+		}
+		let parsed: { t?: string; n?: number; command?: { type?: string; batchId?: string } } | undefined;
+		try {
+			parsed = JSON.parse(data) as typeof parsed;
+		} catch {
+			parsed = undefined;
+		}
+		const commandType = parsed?.t === "command" ? parsed.command?.type : undefined;
+		if (parsed?.t === "command" && typeof parsed.n === "number" && (commandType === "batch.quickSend" || commandType === "batch.create" || commandType === "batch.send")) {
+			const n = parsed.n;
+			const command = parsed.command as unknown as QuickSendCommand | BatchSendInput;
+			this.ctx.waitUntil(
+				(async () => {
+					try {
+						const result = command.type === "batch.quickSend" ? await this.#quickSend(command as QuickSendCommand) : await this.#sendBatch(command as BatchSendInput);
+						ws.send(JSON.stringify({ t: "ack", n, result }));
+					} catch (error) {
+						if (error instanceof DocumentError) ws.send(JSON.stringify({ t: "nack", n, ...toWireError(error) }));
+						else ws.send(JSON.stringify({ t: "nack", n, error: "unavailable", message: String(error) }));
+					}
+				})(),
+			);
+			return;
+		}
+		if (parsed?.t === "hello") this.#ensureMessageMetadata();
+		const before = parsed?.t === "command" ? this.#messageSnapshot() : undefined;
+		this.#open().hub.receive(this.#connection(ws), data);
+		if (before) this.#normalizeAfter(before);
 	}
 	/** The runtime answers the close by itself (compatibility date 2026-04-07 and later). */
 	override webSocketClose(ws: WebSocket): void {
@@ -252,8 +491,54 @@ export abstract class DocumentObject extends DurableObject<Env> {
 	summary(): Promise<Result<DocumentSummary>> {
 		return toResult(() => this.#open().authority.summary());
 	}
-	execute(command: DocumentCommand): Promise<Result<JsonValue>> {
-		return toResult(() => this.#open().authority.execute(command));
+	execute(command: DocumentCommand | QuickSendCommand | BatchSendInput): Promise<Result<JsonValue>> {
+		return toResult(async () => {
+			const type = (command as { type?: string }).type;
+			if (type === "batch.quickSend") return (await this.#quickSend(command as QuickSendCommand)) as unknown as JsonValue;
+			if (type === "batch.create" || type === "batch.send") return (await this.#sendBatch(command as BatchSendInput)) as unknown as JsonValue;
+			const before = this.#messageSnapshot();
+			const result = this.#open().authority.execute(command as DocumentCommand);
+			if (before) this.#normalizeAfter(before);
+			return result as JsonValue;
+		});
+	}
+	async #quickSend(command: QuickSendCommand): Promise<StoredBatch> {
+		const { id: docId } = this.#identity();
+		const storage = this.#storage();
+		const result = await executeQuickSend(storage, docId, command, {
+			now: Date.now(),
+			edgeAvailable: this.#edgeBound(),
+			summary: this.#open().authority.summary(),
+			preArmDelivery: (at) => this.#preArmDeliveryAlarm(at),
+		});
+		if (!result.existing) {
+			for (const threadId of result.changedThreads) this.#publishThread(threadId);
+			this.#publish({ type: "batch", batch: result.batch });
+		}
+		if (result.delivery?.status === "pending") {
+			this.#scheduleDeliveryWake();
+			this.ctx.waitUntil(this.#deliverPendingBatches());
+		}
+		return result.batch;
+	}
+	async #sendBatch(command: BatchSendInput): Promise<StoredBatch> {
+		const { id: docId } = this.#identity();
+		const storage = this.#storage();
+		const result = await executeBatchSend(storage, docId, command, {
+			now: Date.now(),
+			edgeAvailable: this.#edgeBound(),
+			summary: this.#open().authority.summary(),
+			preArmDelivery: (at) => this.#preArmDeliveryAlarm(at),
+		});
+		if (!result.existing) {
+			for (const threadId of result.changedThreads) this.#publishThread(threadId);
+			this.#publish({ type: "batch", batch: result.batch });
+		}
+		if (result.delivery?.status === "pending") {
+			this.#scheduleDeliveryWake();
+			this.ctx.waitUntil(this.#deliverPendingBatches());
+		}
+		return result.batch;
 	}
 	listVersions(cursor?: string): Promise<Result<{ items: DocumentVersion[]; next?: string; fallen?: FallenText[] }>> {
 		return toResult(() => this.#open().authority.listVersions(cursor));
@@ -419,13 +704,44 @@ export abstract class DocumentObject extends DurableObject<Env> {
 			return { ...result, summary };
 		});
 	}
-	agentScript(input: ScriptCall): Promise<Result<ScriptAnswer>> {
+	#attachChangeAttribution(changeId: string, attribution: Attribution | undefined): void {
+		if (!hasAttribution(attribution) || !hasTables(this.ctx.storage.sql)) return;
+		const storage = this.#storage();
+		storage.transaction(() => {
+			const record = storage.getRecord("change", changeId) as unknown as Record<string, JsonValue> | undefined;
+			if (record && typeof record === "object") storage.putRecord("change", changeId, { ...record, attribution: attribution as unknown as JsonValue });
+		});
+	}
+	#attachMessageAttribution(threadId: string, messageId: string, attribution: Attribution | undefined): void {
+		if (!hasAttribution(attribution) || !hasTables(this.ctx.storage.sql)) return;
+		const storage = this.#storage();
+		storage.transaction(() => {
+			const thread = storage.getRecord("thread", threadId) as unknown as StoredThread | undefined;
+			if (!thread) return;
+			let changed = false;
+			const messages = (thread.messages ?? []).map((message) => {
+				if (message.id !== messageId) return message;
+				changed = true;
+				return { ...message, attribution } satisfies StoredThreadMessage;
+			});
+			if (changed) storage.putRecord("thread", threadId, { ...thread, messages } as unknown as JsonValue);
+		});
+	}
+	agentScript(input: ScriptCall & { attribution?: Attribution; policy?: BotMutationPolicy }): Promise<Result<ScriptAnswer>> {
 		return toResult(async () => {
+			const { attribution, policy, ...scriptInput } = input;
 			const host = this.#open();
+			const assertAllowed = () => {
+				if (policy) assertBotMutationPolicy(host.authority.summary().agentWrites ?? "direct", policy);
+			};
+			assertAllowed();
 			if (host.authority.summary().agentWrites === "review" && !["slides", "diagram", "table"].includes(host.authority.summary().type))
 				throw new DocumentError("forbidden", "Use document_edit to propose changes in Review mode.");
-			const timeZone = calendarZone(input, host.authority.ownerZone);
-			const answer = await host.runScript({ ...input, timeZone }, () => this.#open());
+			const timeZone = calendarZone(scriptInput, host.authority.ownerZone);
+			const before = this.#messageSnapshot();
+			const answer = await host.runScript({ ...scriptInput, timeZone }, () => this.#open(), assertAllowed);
+			this.#attachChangeAttribution(answer.changeId ?? scriptInput.changeId, attribution);
+			if (before) this.#normalizeAfter(before);
 			if (answer.status === "applied" || answer.status === "proposed") this.#open().hub.showAgent(input.agent);
 			return answer;
 		});
@@ -436,12 +752,18 @@ export abstract class DocumentObject extends DurableObject<Env> {
 		changeId: string;
 		ops: AgentOp[];
 		proposal?: string;
-	}): Promise<Result<{ change: AgentChange; output: string }>> {
+		attribution?: Attribution;
+		policy?: BotMutationPolicy;
+	}): Promise<Result<{ change: AgentChange; output: string; proposed?: true; proposals?: { id: string; revision: number }[] }>> {
 		return toResult(() => {
+			const { attribution, policy, ...editInput } = input;
 			const host = this.#open();
-			const result = host.agentEdit(input);
+			if (policy) assertBotMutationPolicy(host.authority.summary().agentWrites ?? "direct", policy);
+			const result = host.agentEdit(editInput);
+			this.#attachChangeAttribution(result.change.id, attribution);
 			host.hub.showAgent(input.agent, result.change.anchors[0]);
-			return result;
+			const change = hasAttribution(attribution) ? ({ ...result.change, attribution } as unknown as AgentChange) : result.change;
+			return { ...result, change };
 		});
 	}
 	agentComments(input: { agent: AgentRef; batchId?: string; status?: "open" | "resolved" | "all" }): Promise<Result<AgentCommentsView>> {
@@ -451,9 +773,14 @@ export abstract class DocumentObject extends DurableObject<Env> {
 			return view;
 		});
 	}
-	agentReply(input: { agent: AgentRef; threadId: string; messageId: string; text: string }): Promise<Result<null>> {
+	agentReply(input: { agent: AgentRef; threadId: string; messageId: string; text: string; attribution?: Attribution }): Promise<Result<null>> {
 		return toResult(() => {
-			this.#open().authority.agentReply(input);
+			const { attribution, ...replyInput } = input;
+			const before = this.#messageSnapshot();
+			this.#open().authority.agentReply(replyInput);
+			this.#attachMessageAttribution(replyInput.threadId, replyInput.messageId, attribution);
+			if (before) this.#normalizeAfter(before);
+			else this.#publishThread(replyInput.threadId);
 			this.#open().hub.showAgent(input.agent);
 			return null;
 		});

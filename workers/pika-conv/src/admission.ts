@@ -30,6 +30,7 @@ import {
 	MANUAL_COMPACT_HIGH_KEEP_BYTES,
 	MANUAL_COMPACT_HIGH_WATER_BYTES,
 	MAX_ADMISSION_FIFO,
+	MAX_ADMISSION_HOPS,
 	MAX_COMPACTION_SUMMARY_BYTES,
 	MAX_IMAGE_BASE64_BYTES,
 	MAX_IMAGE_RAW_BYTES,
@@ -1009,12 +1010,14 @@ export interface NormalizedInternalAdmit {
 	recipient: string;
 	contentDigest: string;
 	internalRequestId: string;
+	admissionId: string | null;
 	kind: AdmissionKind;
 	triggerKind: TriggerKind;
 	trustClass: TrustClass;
 	projectId: string | null;
 	targetDocId: string | null;
 	targetRoom: string | null;
+	hops?: number;
 	botEpoch?: number;
 	content: UserInput;
 	whenBusy: "steer" | "followUp";
@@ -1063,6 +1066,23 @@ export async function normalizeInternalAdmitBody(
 			throw new AdmissionError(400, "invalid_bot_epoch", "botEpoch must be a positive integer");
 		}
 		botEpoch = rawBody.botEpoch;
+	}
+
+	let hops: number | undefined;
+	if (rawBody.hops !== undefined && rawBody.hops !== null) {
+		if (
+			typeof rawBody.hops !== "number" ||
+			!Number.isSafeInteger(rawBody.hops) ||
+			rawBody.hops < 0 ||
+			rawBody.hops > MAX_ADMISSION_HOPS
+		) {
+			throw new AdmissionError(
+				400,
+				"invalid_hops",
+				`hops must be an integer between 0 and ${MAX_ADMISSION_HOPS}`,
+			);
+		}
+		hops = rawBody.hops;
 	}
 
 	const whenBusy: "steer" | "followUp" = rawBody.whenBusy === "steer" ? "steer" : "followUp";
@@ -1133,6 +1153,10 @@ export async function normalizeInternalAdmitBody(
 		typeof rawBody.targetDocId === "string" && rawBody.targetDocId.trim().length > 0 ? rawBody.targetDocId.trim() : null;
 	const targetRoom =
 		typeof rawBody.targetRoom === "string" && rawBody.targetRoom.trim().length > 0 ? rawBody.targetRoom.trim() : null;
+	const admissionId =
+		typeof rawBody.admissionId === "string" && rawBody.admissionId.trim().length > 0
+			? rawBody.admissionId.trim().slice(0, 256)
+			: null;
 
 	const contentDigest =
 		typeof rawBody.contentDigest === "string" && rawBody.contentDigest.trim().length > 0
@@ -1145,6 +1169,7 @@ export async function normalizeInternalAdmitBody(
 						projectId,
 						targetDocId,
 						targetRoom,
+						...(hops !== undefined ? { hops } : {}),
 						botEpoch: botEpoch ?? null,
 						content,
 					}),
@@ -1172,12 +1197,14 @@ export async function normalizeInternalAdmitBody(
 		recipient,
 		contentDigest,
 		internalRequestId,
+		admissionId,
 		kind: rawBody.kind,
 		triggerKind: rawBody.triggerKind,
 		trustClass: rawBody.trustClass,
 		projectId,
 		targetDocId,
 		targetRoom,
+		hops,
 		botEpoch,
 		content,
 		whenBusy,
@@ -1387,11 +1414,16 @@ export async function admitInternalAtomically(
 		if (!adm.submissionContexts) {
 			adm.submissionContexts = {};
 		}
+		const preservesHopsWhenOmitted = msg.kind === "approval_result" || msg.kind === "wait_fired";
+		const submissionHops =
+			msg.hops !== undefined ? Math.trunc(msg.hops) : preservesHopsWhenOmitted ? null : 0;
 		adm.submissionContexts[String(submissionId)] = {
 			botEpoch: msg.botEpoch !== undefined ? Math.trunc(msg.botEpoch) : null,
 			triggerKind: msg.triggerKind,
 			targetDocId: msg.targetDocId,
 			targetRoom: msg.targetRoom,
+			hops: submissionHops,
+			admissionId: msg.admissionId,
 		};
 		// Prune old completed epoch/context mappings while keeping active & queued ones
 		const keepIds = new Set<string>([

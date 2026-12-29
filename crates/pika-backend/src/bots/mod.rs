@@ -136,9 +136,15 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for PatchField<T> {
 }
 
 /// Validates a Bot slug (`1..=64` chars of `[a-z0-9_-]`, starting with `[a-z0-9]`),
-/// explicitly reserving `"all"` and `"everyone"` (`RFC-016` §2.1).
+/// explicitly reserving `"all"` and `"everyone"` (both lowercase and mixed-case inputs,
+/// `RFC-016` §2.1).
 pub fn valid_bot_slug(slug: &str) -> bool {
-    if slug.is_empty() || slug.len() > 64 || RESERVED_BOT_SLUGS.contains(&slug) {
+    if slug.is_empty()
+        || slug.len() > 64
+        || RESERVED_BOT_SLUGS
+            .iter()
+            .any(|reserved| reserved.eq_ignore_ascii_case(slug))
+    {
         return false;
     }
     let bytes = slug.as_bytes();
@@ -569,6 +575,8 @@ pub struct BotPauseDrainStatusView {
     pub pending_cloud_aborts: Vec<String>,
     pub connected_control_nodes_acked: bool,
     pub pending_connected_nodes: Vec<String>,
+    pub acked_node_ids: Vec<String>,
+    pub known_node_ids: Vec<String>,
     pub offline_nodes: Vec<OfflineBotNode>,
 }
 
@@ -592,6 +600,8 @@ impl From<BotPauseDrainStatus> for BotPauseDrainStatusView {
             pending_cloud_aborts: st.pending_cloud_conv_ids,
             connected_control_nodes_acked: st.connected_nodes_drained,
             pending_connected_nodes: st.pending_connected_nodes,
+            acked_node_ids: st.acked_node_ids,
+            known_node_ids: st.known_node_ids,
             offline_nodes: st.offline_nodes,
         }
     }

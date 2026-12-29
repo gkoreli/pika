@@ -290,6 +290,7 @@ export interface DaemonTestEnvOptions {
     rtcOptions?: DaemonOptions["rtcOptions"];
     autoUpgradeOptions?: DaemonOptions["autoUpgradeOptions"];
     cloudEntryPath?: string;
+    cloudTransitionRetryMs?: number;
     onHardReset?: (reason: string) => Promise<void> | void;
     fpChar?: string;
 }
@@ -334,6 +335,7 @@ export function createDaemonTestEnv(options: DaemonTestEnvOptions = {}): DaemonT
             ...(opts.rtcOptions ? { rtcOptions: opts.rtcOptions } : {}),
             ...(opts.autoUpgradeOptions ? { autoUpgradeOptions: opts.autoUpgradeOptions } : {}),
             ...(opts.cloudEntryPath ? { cloudEntryPath: opts.cloudEntryPath } : {}),
+            ...(opts.cloudTransitionRetryMs !== undefined ? { cloudTransitionRetryMs: opts.cloudTransitionRetryMs } : {}),
             ...(opts.onHardReset ? { onHardReset: opts.onHardReset } : {}),
         });
 

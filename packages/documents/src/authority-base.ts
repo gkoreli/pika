@@ -27,9 +27,11 @@ import {
 	DOCUMENT_LIMITS as LIMITS,
 	type RevertKept,
 	supportsReview,
+	isCloudBatchTarget,
 	type Thread,
 	type ThreadMessage,
 } from "./types.ts";
+import { announcementText } from "./remote.ts";
 
 const VERSION_INTERVAL_MS = 10 * 60_000;
 /** While somebody types, listeners hear about the new time of the last edit at most this often. */
@@ -801,7 +803,11 @@ export abstract class SharedAuthority<E> {
 			const isReceiver = actorKey({ kind: "agent", agent: input.agent }) === actorKey({ kind: "agent", agent: found.to });
 			batch = { id: found.id, ...(found.note && { note: found.note }), alreadyRead: found.readAt !== undefined };
 			if (isReceiver && found.readAt === undefined) {
-				this.step(() => this.#putBatch({ ...found, delivery: "announced", announcedAt: found.announcedAt ?? this.now(), readAt: this.now() }));
+				this.step(() => {
+					// Cloud delivery settles only on an admission receipt; a read only records `readAt`.
+					if (isCloudBatchTarget(found.to)) this.#putBatch({ ...found, readAt: this.now() });
+					else this.#putBatch({ ...found, delivery: "announced", announcedAt: found.announcedAt ?? this.now(), readAt: this.now() });
+				});
 			}
 		} else if (input.status !== "all") threads = threads.filter((t) => t.status === (input.status ?? "open"));
 		return {
@@ -869,7 +875,7 @@ export abstract class SharedAuthority<E> {
 		return batch;
 	}
 
-	#createBatch(command: Extract<DocumentCommand, { type: "batch.create" }>): CommentBatch {
+	#createBatch(command: Extract<DocumentCommand, { type: "batch.create" | "batch.send" }>): CommentBatch {
 		const id = requireId(command.batchId);
 		const existing = this.storage.getRecord("batch", id) as unknown as CommentBatch | undefined;
 		if (existing) return existing;
@@ -884,14 +890,15 @@ export abstract class SharedAuthority<E> {
 			const messages = thread.messages.map((m) => (m.author.kind === "owner" && !m.batchId ? { ...m, batchId: id } : m));
 			this.#putThread({ ...thread, sentAt: at, messages });
 		}
-		return this.#putBatch({
+		const batch: CommentBatch = {
 			id,
 			to,
 			...(command.note && { note: command.note }),
 			threadIds: [...new Set(command.threadIds)],
 			createdAt: at,
 			delivery: "stored",
-		});
+		};
+		return this.#putBatch({ ...batch, frozenAnnouncement: announcementText(this.summary(), batch) });
 	}
 
 	// ------------------------------------------------------------------ the owner's commands
@@ -972,10 +979,13 @@ export abstract class SharedAuthority<E> {
 				return null;
 			}
 			case "batch.create":
+			case "batch.send":
 				return this.#createBatch(command);
 			case "batch.announced": {
 				const batch = this.storage.getRecord("batch", command.batchId) as unknown as CommentBatch | undefined;
 				if (!batch) throw new DocumentError("not_found", "This batch of comments does not exist");
+				// Client ACKs settle Node batches only; cloud delivery is settled solely by DocumentDO's admission receipt.
+				if (isCloudBatchTarget(batch.to)) return batch;
 				return batch.delivery === "announced" ? batch : this.#putBatch({ ...batch, delivery: "announced", announcedAt: this.now() });
 			}
 			case "change.keep": {

@@ -2942,11 +2942,18 @@ describe("Review agent proposals", () => {
 		const id = (await el("[data-proposal]")).getAttribute("data-proposal");
 		await click("[data-ask-proposal]");
 		const input = await el("textarea[aria-label='Ask Cloud'], [data-comment-field] textarea");
+		expect(backend.authority("doc").batches()).toHaveLength(0);
 		expect(backend.announcements).toHaveLength(0);
 		fireEvent.change(input, { target: { value: "Why this word?" } });
 		fireEvent.keyDown(input, { key: "Enter" });
-		await waitFor(() => expect(backend.announcements).toHaveLength(1));
-		const batch = backend.agent(cloud.ref).comments("doc", { batchId: backend.announcements[0]!.batchId });
+		// RFC-016: Cloud batches commit durably on the document authority for DocumentDO delivery
+		// over PIKA_EDGE; browser clients never call remote.announce for cloud targets.
+		await waitFor(() => expect(backend.authority("doc").batches()).toHaveLength(1));
+		expect(backend.announcements).toHaveLength(0);
+		const stored = backend.authority("doc").batches()[0]!;
+		expect(stored.to).toEqual(cloud.ref);
+		expect(stored.delivery).toBe("stored");
+		const batch = backend.agent(cloud.ref).comments("doc", { batchId: stored.id });
 		expect(JSON.stringify(batch)).toContain("Why this word?");
 		expect(JSON.stringify(batch)).toContain(id);
 	});

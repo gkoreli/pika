@@ -72,10 +72,11 @@ const _: () = assert!(SEAL_HANDOUT_MS == EDGE_QUEUE_LEASE_TTL_MS);
 // `catalog::defer_due_seal` moves on every stream that is listed, for a retry as for a hand-out.
 const _: () = assert!(SEAL_RETRY_MS <= SEAL_HANDOUT_MS);
 
-/// How long a webhook delivery is kept that no node will get any more: a filtered, answered, or expired
-/// one.
-pub(crate) const BOT_DELIVERY_RETENTION_MS: i64 = 7 * 86_400 * 1_000;
-/// A delivery that waits for its node expires this long after its `expires_at`.
+/// Compact short-lived audit retention (`24 h`) for terminal `bot_webhook_outbox` rows
+/// (`settled`, `filtered`, `expired`, `dead_letter`). Active transient DO retry is strictly
+/// bounded by `WEBHOOK_OUTBOX_TTL_MS` (`60 min`, `RFC-016` §3.4 — no 7-day offline laptop buffer).
+pub const BOT_DELIVERY_RETENTION_MS: i64 = 86_400 * 1_000;
+/// An unexpired outbox row expires this long after its `expires_at`.
 pub(crate) const BOT_DELIVERY_EXPIRY_LAG_MS: i64 = 1;
 
 /// Steps of [`run_alarm_tick`], in the order in which they run.
@@ -317,18 +318,11 @@ fn next_deadline(
              WHERE status IN ('settled', 'filtered', 'expired', 'dead_letter') AND created_at > ?1",
             BOT_DELIVERY_RETENTION_MS,
         )?,
-        // Scoped `waits`, `cloud_abort_outbox`, and `bot_automations` deadlines (`RFC-016` Phase A).
+        // Scoped `waits`, `cloud_abort_outbox`, `bot_automations`, and `#room` retries (`RFC-016`).
         catalog::next_wait_deadline_ms(r)?.filter(|&t| t > now_ms),
-        after(
-            "SELECT MIN(next_retry_at) FROM cloud_abort_outbox
-             WHERE status = 'pending' AND next_retry_at > ?1",
-            0,
-        )?,
-        after(
-            "SELECT MIN(next_run_at) FROM bot_automations
-             WHERE enabled = 1 AND revoked = 0 AND next_run_at IS NOT NULL AND next_run_at > ?1",
-            0,
-        )?,
+        catalog::next_cloud_abort_retry_after(r, now_ms)?,
+        catalog::next_bot_automation_run_after(r, now_ms)?,
+        catalog::next_relay_cloud_delivery_retry_after(r, now_ms)?,
         plan_hot_flush(cfg, r, hot, now_ms)?.1,
     ];
     Ok(deadlines.into_iter().chain(visitors).flatten().filter(|&t| t > now_ms).min())
@@ -927,6 +921,12 @@ pub struct AlarmPlan {
     /// True when one or more enabled, unpaused `bot_automations` rows are due (`next_run_at <= now_ms`).
     #[serde(default)]
     pub bot_automations_due: bool,
+    /// True when one or more unexpired `bot_webhook_outbox` rows are due for dispatch/retry.
+    #[serde(default)]
+    pub webhook_outbox_due: bool,
+    /// True when one or more `relay_cloud_deliveries` rows are due for `#room` Bot wake dispatch.
+    #[serde(default)]
+    pub room_deliveries_due: bool,
 }
 
 /// Computes lightweight SQLite-only maintenance work for `PikaDO::alarm()` (`0` R2 I/O).
@@ -951,9 +951,16 @@ pub fn plan_alarm_jobs<M: Meta>(
 
     let mut jobs = Vec::new();
     let mut cloud_jobs = Vec::new();
-    let (alert_over_22h, next_alarm_ms, waking_waits_due, cloud_aborts_due, bot_automations_due) =
-        meta
-            .tx(|tx| {
+    let (
+        alert_over_22h,
+        next_alarm_ms,
+        waking_waits_due,
+        cloud_aborts_due,
+        bot_automations_due,
+        webhook_outbox_due,
+        room_deliveries_due,
+    ) = meta
+        .tx(|tx| {
                 // 0. Expire released isolated Bot conversation archives past TTL (pure SQLite -> retired_objects).
                 let expired_released = catalog::expire_released_cloud_archives_tx(
                     tx,
@@ -1042,12 +1049,17 @@ pub fn plan_alarm_jobs<M: Meta>(
                     });
                 }
 
-                // 7. Control-plane due work (`waits`, `cloud_abort_outbox`, `bot_automations`).
+                // 7. Control-plane due work (`waits`, `cloud_abort_outbox`, `bot_automations`,
+                //    `bot_webhook_outbox`, `relay_cloud_deliveries`).
                 let waking_waits_due = !catalog::list_waking_waits(r, 1)?.is_empty();
                 let cloud_aborts_due = !catalog::list_due_cloud_aborts(r, now_ms, 1)?.is_empty();
                 let bot_automations_due =
                     !catalog::list_due_bot_automations(r, now_ms, 1)?.is_empty()
                         || !catalog::list_pending_dispatched_schedule_claims(r, 1)?.is_empty();
+                let webhook_outbox_due =
+                    !catalog::list_due_bot_webhook_outbox(r, now_ms, 1)?.is_empty();
+                let room_deliveries_due =
+                    !catalog::list_due_relay_cloud_deliveries(r, now_ms, 1)?.is_empty();
 
                 let leftover = more_seals || links.has_more || expired_released.has_more;
                 let next_leftover = leftover.then(|| now_ms.saturating_add(LEFTOVER_RETRY_MS));
@@ -1063,6 +1075,8 @@ pub fn plan_alarm_jobs<M: Meta>(
                     waking_waits_due,
                     cloud_aborts_due,
                     bot_automations_due,
+                    webhook_outbox_due,
+                    room_deliveries_due,
                 ))
             })
             .map_err(downcast_core_err)?;
@@ -1077,6 +1091,8 @@ pub fn plan_alarm_jobs<M: Meta>(
         waking_waits_due,
         cloud_aborts_due,
         bot_automations_due,
+        webhook_outbox_due,
+        room_deliveries_due,
     })
 }
 

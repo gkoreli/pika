@@ -32,7 +32,7 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         .unwrap();
 
     let expected = [
-        // 54 non-derived state tables
+        // 57 non-derived state tables
         "settings",
         "auth_sessions",
         "pkce_codes",
@@ -52,6 +52,7 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "relay_rooms",
         "relay_room_members",
         "relay_room_messages",
+        "relay_cloud_deliveries",
         "relay_events",
         "relay_mailbox",
         "relay_boards",
@@ -81,6 +82,9 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "waits",
         "revoked_node_tokens",
         "attention_items",
+        "cloud_agent_turn_bindings",
+        "cloud_agent_session_watermarks",
+        "cloud_agent_inbox",
         "cloud_conversations",
         "deleted_cloud_conversations",
         "withdrawn_cloud_sessions",
@@ -116,8 +120,8 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "object_intents",
         "retired_objects",
     ];
-    assert_eq!(expected.len(), 81);
-    assert_eq!(NON_DERIVED_TABLES.len(), 54);
+    assert_eq!(expected.len(), 85);
+    assert_eq!(NON_DERIVED_TABLES.len(), 58);
     for name in expected {
         assert!(tables.contains(name), "missing table {name}");
     }
@@ -143,7 +147,7 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
     ] {
         assert!(!tables.contains(removed), "legacy table {removed} must be removed");
     }
-    assert_eq!(tables.len(), 81);
+    assert_eq!(tables.len(), 85);
     // Non-derived and reindex-clear manifests must be strictly disjoint.
     let non_derived_set: BTreeSet<&str> = NON_DERIVED_TABLES.iter().copied().collect();
     for derived in REINDEX_CLEAR_TABLES {
@@ -162,6 +166,7 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "rate_limits",
         "relay_presence",
         "relay_handles",
+        "relay_cloud_deliveries",
         "bots",
         "bot_slugs",
         "bot_projects",
@@ -176,6 +181,9 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "waits",
         "revoked_node_tokens",
         "attention_items",
+        "cloud_agent_turn_bindings",
+        "cloud_agent_session_watermarks",
+        "cloud_agent_inbox",
         "cloud_conversations",
         "deleted_cloud_conversations",
         "withdrawn_cloud_sessions",
@@ -219,6 +227,8 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "idx_relay_rooms_workspace",
         "idx_relay_rooms_project",
         "idx_relay_rooms_kind_archived",
+        "idx_relay_cloud_deliveries_due",
+        "idx_relay_cloud_deliveries_rate",
         "search_hot_doc",
         "retired_objects_due",
         "node_channels_token",
@@ -1324,6 +1334,584 @@ fn step2_immutable_on_conflict_columns_and_bot_join_cols_as_parity() {
         };
         upsert_stream_tool_call_assistant(tx, &stc)?;
         assert_eq!(get_stream_tool_call(tx, 99, "call_1")?, Some(stc));
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn cloud_agent_turn_bindings_and_three_sink_inbox_invariants() {
+    let meta = RusqliteMeta::in_memory().unwrap();
+    meta.tx(|tx| {
+        init_schema(tx)?;
+        let bot = BotV2Row {
+            bot_id: "bot_ev1".into(),
+            slug: "ev-bot".into(),
+            name: "Event Bot".into(),
+            description: String::new(),
+            avatar: String::new(),
+            soul_md: String::new(),
+            preset: "proposer".into(),
+            enabled: true,
+            paused: false,
+            bot_epoch: 2,
+            default_model: None,
+            default_thinking: None,
+            budget_cap_usd_micros: None,
+            budget_cap_tokens: None,
+            budget_period: "monthly".into(),
+            block_unpriced_models: false,
+            created_at: 100,
+            updated_at: 100,
+        };
+        insert_bot(tx, &bot)?;
+
+        let binding = CloudAgentTurnBindingRow {
+            node_id: "node_auth".into(),
+            session_id: "sess_1".into(),
+            controller_gen: 1,
+            issuing_admission_id: "adm_1".into(),
+            conversation_id: "cc_bot1".into(),
+            bot_id: Some("bot_ev1".into()),
+            bot_epoch: Some(2),
+            trigger_kind: "owner_chat".into(),
+            trust_class: "owner_trusted".into(),
+            project_id: Some("proj_a".into()),
+            target_doc_id: None,
+            target_room: None,
+            parent_hops: 1,
+            allowed_memory_scopes_json: r#"["bot:bot_ev1","project:proj_a"]"#.into(),
+            created_at: 1_000,
+            updated_at: 1_000,
+        };
+        record_cloud_agent_turn_binding_tx(tx, &binding)?;
+        assert_eq!(
+            get_cloud_agent_turn_binding(tx, "node_auth", "sess_1", 1)?,
+            Some(binding.clone())
+        );
+        assert_eq!(
+            get_cloud_agent_turn_binding_by_admission(tx, "adm_1")?,
+            Some(binding)
+        );
+
+        // 1. Out-of-order seq=2 arrives first: applies catalog, enqueues wake, records usage.
+        let ev2 = ingest_cloud_agent_event_tx(
+            tx,
+            &IngestCloudAgentEventParams {
+                authenticated_node_id: "node_auth".into(),
+                session_id: "sess_1".into(),
+                controller_gen: 1,
+                event_seq: 2,
+                conversation_id: None,
+                bot_id: None,
+                bot_epoch: Some(2),
+                admission_id: None,
+                op_id: None,
+                human_hinted: true,
+                handed_off: false,
+                summary: Some("seq 2 done".into()),
+                payload_json: r#"{"seq":2}"#.into(),
+                usage: Some(CloudAgentEventUsageInput {
+                    turn_uuid: "turn_2".into(),
+                    usd_micros: 1500,
+                    tokens: 400,
+                    pricing_status: BotUsagePricingStatus::Priced,
+                    price_source_version: "v1".into(),
+                    period_key: Some("2026-12".into()),
+                }),
+            },
+            2_000,
+        )?;
+        assert!(!ev2.already_seen);
+        assert!(ev2.catalog_applied);
+        assert!(ev2.wake_enqueued);
+        assert!(ev2.usage_recorded);
+        assert_eq!(
+            ev2.row.occurrence_id.as_deref(),
+            Some("agent_ev:node_auth:sess_1:1:2")
+        );
+        assert!(ev2.row.human_hinted);
+
+        // 2. Duplicate seq=2 is idempotent and does NOT double-bill usage.
+        let dup2 = ingest_cloud_agent_event_tx(
+            tx,
+            &IngestCloudAgentEventParams {
+                authenticated_node_id: "node_auth".into(),
+                session_id: "sess_1".into(),
+                controller_gen: 1,
+                event_seq: 2,
+                conversation_id: None,
+                bot_id: None,
+                bot_epoch: Some(2),
+                admission_id: None,
+                op_id: None,
+                human_hinted: true,
+                handed_off: false,
+                summary: Some("seq 2 done".into()),
+                payload_json: r#"{"seq":2}"#.into(),
+                usage: Some(CloudAgentEventUsageInput {
+                    turn_uuid: "turn_2".into(),
+                    usd_micros: 1500,
+                    tokens: 400,
+                    pricing_status: BotUsagePricingStatus::Priced,
+                    price_source_version: "v1".into(),
+                    period_key: Some("2026-12".into()),
+                }),
+            },
+            2_100,
+        )?;
+        assert!(dup2.already_seen);
+        assert!(!dup2.usage_recorded);
+
+        // 3. Delayed stale-epoch (bot_epoch=1 < bot.bot_epoch=2) out-of-order seq=1 arrives:
+        //    catalog is skipped (seq 1 < max_seen 2), wake is skipped (stale epoch),
+        //    YET Sink 3 usage STILL records into append-only ledger!
+        let ev1 = ingest_cloud_agent_event_tx(
+            tx,
+            &IngestCloudAgentEventParams {
+                authenticated_node_id: "node_auth".into(),
+                session_id: "sess_1".into(),
+                controller_gen: 1,
+                event_seq: 1,
+                conversation_id: None,
+                bot_id: None,
+                bot_epoch: Some(1),
+                admission_id: None,
+                op_id: None,
+                human_hinted: false,
+                handed_off: false,
+                summary: Some("stale seq 1".into()),
+                payload_json: r#"{"seq":1}"#.into(),
+                usage: Some(CloudAgentEventUsageInput {
+                    turn_uuid: "turn_1".into(),
+                    usd_micros: 500,
+                    tokens: 100,
+                    pricing_status: BotUsagePricingStatus::Priced,
+                    price_source_version: "v1".into(),
+                    period_key: Some("2026-12".into()),
+                }),
+            },
+            2_200,
+        )?;
+        assert!(!ev1.already_seen);
+        assert!(!ev1.catalog_applied);
+        assert_eq!(ev1.row.catalog_status, "skipped");
+        assert!(!ev1.wake_enqueued);
+        assert_eq!(ev1.row.wake_status, "skipped");
+        assert!(ev1.usage_recorded);
+
+        let wm = get_cloud_agent_session_watermark(tx, "node_auth", "sess_1")?.unwrap();
+        assert_eq!((wm.max_seen_gen, wm.max_seen_seq), (1, 2));
+        assert_eq!((wm.catalog_gen, wm.catalog_seq), (1, 2));
+
+        let ledger = get_bot_budget_ledger(tx, "bot_ev1", "2026-12")?.unwrap();
+        assert_eq!(ledger.usd_micros, 2000);
+        assert_eq!(ledger.tokens, 500);
+
+        // 4. Wake lifecycle transitions: pending -> wake_in_flight -> delivered
+        let pending = list_pending_cloud_agent_wakes(tx, 10)?;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].event_seq, 2);
+        assert!(mark_cloud_agent_wake_in_flight_tx(tx, "node_auth", "sess_1", 1, 2, 2_300)?);
+        assert!(settle_cloud_agent_wake_tx(tx, "node_auth", "sess_1", 1, 2, "delivered", 2_400)?);
+        assert!(list_pending_cloud_agent_wakes(tx, 10)?.is_empty());
+
+        // 5. Pause drain status additively exposes acked_node_ids & known_node_ids
+        tx.execute(
+            "INSERT INTO nodes (id, name, token_hash, created_at) VALUES ('n1', 'One', 'h1', 100), ('n2', 'Two', 'h2', 100)",
+            &[],
+        )?;
+        let _ = pause_bot_tx(tx, "bot_ev1", 2_500)?;
+        record_node_bot_epoch_ack_tx(tx, "n1", "bot_ev1", 3, 2_600)?;
+        let status = compute_bot_pause_drain_status(tx, "bot_ev1", &["n1"])?.unwrap();
+        assert_eq!(status.acked_node_ids, vec!["n1".to_owned()]);
+        assert_eq!(status.known_node_ids, vec!["n1".to_owned(), "n2".to_owned()]);
+        assert_eq!(status.offline_nodes.len(), 1);
+        assert_eq!(status.offline_nodes[0].node_id, "n2");
+        assert!(status.cascade_drained);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn cloud_agent_event_fallback_promotes_pending_binding_and_blocks_cross_node_spoofing() {
+    let meta = RusqliteMeta::in_memory().unwrap();
+    meta.tx(|tx| {
+        init_schema(tx)?;
+        let bot = BotV2Row {
+            bot_id: "bot_fb".into(),
+            slug: "fb-bot".into(),
+            name: "Fallback Bot".into(),
+            description: String::new(),
+            avatar: String::new(),
+            soul_md: String::new(),
+            preset: "proposer".into(),
+            enabled: true,
+            paused: false,
+            bot_epoch: 1,
+            default_model: None,
+            default_thinking: None,
+            budget_cap_usd_micros: None,
+            budget_cap_tokens: None,
+            budget_period: "monthly".into(),
+            block_unpriced_models: false,
+            created_at: 100,
+            updated_at: 100,
+        };
+        insert_bot(tx, &bot)?;
+
+        let pending_op = CloudAgentTurnBindingRow {
+            node_id: "node_good".into(),
+            session_id: "pending:op_spawn_1".into(),
+            controller_gen: 1,
+            issuing_admission_id: "adm_fb_1".into(),
+            conversation_id: "cc_fb_1".into(),
+            bot_id: Some("bot_fb".into()),
+            bot_epoch: Some(1),
+            trigger_kind: "owner_chat".into(),
+            trust_class: "owner_trusted".into(),
+            project_id: Some("proj_fb".into()),
+            target_doc_id: None,
+            target_room: None,
+            parent_hops: 0,
+            allowed_memory_scopes_json: r#"["bot:bot_fb"]"#.into(),
+            created_at: 1_000,
+            updated_at: 1_000,
+        };
+        let pending_adm = CloudAgentTurnBindingRow {
+            session_id: "pending:op_spawn_2".into(),
+            issuing_admission_id: "adm_fb_2".into(),
+            conversation_id: "cc_fb_2".into(),
+            ..pending_op.clone()
+        };
+        record_cloud_agent_turn_binding_tx(tx, &pending_op)?;
+        record_cloud_agent_turn_binding_tx(tx, &pending_adm)?;
+
+        // Cross-node spoofing: node_evil guesses BOTH op_id and admission_id of node_good ->
+        // MUST NOT steal or delete node_good's pending binding.
+        let spoof = ingest_cloud_agent_event_tx(
+            tx,
+            &IngestCloudAgentEventParams {
+                authenticated_node_id: "node_evil".into(),
+                session_id: "sess_stolen".into(),
+                controller_gen: 1,
+                event_seq: 1,
+                conversation_id: None,
+                bot_id: None,
+                bot_epoch: Some(1),
+                admission_id: Some("adm_fb_1".into()),
+                op_id: Some("op_spawn_1".into()),
+                human_hinted: false,
+                handed_off: false,
+                summary: Some("spoofed".into()),
+                payload_json: "{}".into(),
+                usage: None,
+            },
+            2_000,
+        )?;
+        assert!(!spoof.wake_enqueued);
+        assert_eq!(spoof.row.wake_status, "skipped");
+        assert!(spoof.row.conversation_id.is_none());
+        assert!(get_pending_cloud_agent_turn_binding(tx, "node_good", "pending:op_spawn_1")?.is_some());
+        assert!(get_cloud_agent_turn_binding_by_node_and_admission(tx, "node_evil", "adm_fb_1")?.is_none());
+
+        // Fallback via op_id on authenticated node_good promotes pending:op_spawn_1 and deletes placeholder.
+        let by_op = ingest_cloud_agent_event_tx(
+            tx,
+            &IngestCloudAgentEventParams {
+                authenticated_node_id: "node_good".into(),
+                session_id: "sess_promoted_op".into(),
+                controller_gen: 1,
+                event_seq: 1,
+                conversation_id: None,
+                bot_id: None,
+                bot_epoch: None,
+                admission_id: None,
+                op_id: Some("op_spawn_1".into()),
+                human_hinted: false,
+                handed_off: false,
+                summary: Some("done via op fallback".into()),
+                payload_json: "{}".into(),
+                usage: None,
+            },
+            2_100,
+        )?;
+        assert!(by_op.wake_enqueued);
+        assert_eq!(by_op.row.wake_status, "pending");
+        assert_eq!(by_op.row.conversation_id.as_deref(), Some("cc_fb_1"));
+        assert_eq!(by_op.row.bot_id.as_deref(), Some("bot_fb"));
+        assert_eq!(by_op.row.bot_epoch, Some(1));
+        assert!(get_pending_cloud_agent_turn_binding(tx, "node_good", "pending:op_spawn_1")?.is_none());
+        assert!(get_cloud_agent_turn_binding(tx, "node_good", "sess_promoted_op", 1)?.is_some());
+
+        // delete_pending_cloud_agent_turn_binding_tx refuses to delete non-pending bindings.
+        assert_eq!(
+            delete_pending_cloud_agent_turn_binding_tx(tx, "node_good", "sess_promoted_op")?,
+            0
+        );
+        assert!(get_cloud_agent_turn_binding(tx, "node_good", "sess_promoted_op", 1)?.is_some());
+
+        // Fallback via admission_id on authenticated node_good promotes pending:op_spawn_2 and deletes placeholder.
+        let by_adm = ingest_cloud_agent_event_tx(
+            tx,
+            &IngestCloudAgentEventParams {
+                authenticated_node_id: "node_good".into(),
+                session_id: "sess_promoted_adm".into(),
+                controller_gen: 1,
+                event_seq: 1,
+                conversation_id: None,
+                bot_id: None,
+                bot_epoch: Some(1),
+                admission_id: Some("adm_fb_2".into()),
+                op_id: None,
+                human_hinted: false,
+                handed_off: false,
+                summary: Some("done via admission fallback".into()),
+                payload_json: "{}".into(),
+                usage: None,
+            },
+            2_200,
+        )?;
+        assert!(by_adm.wake_enqueued);
+        assert_eq!(by_adm.row.wake_status, "pending");
+        assert_eq!(by_adm.row.conversation_id.as_deref(), Some("cc_fb_2"));
+        assert!(get_pending_cloud_agent_turn_binding(tx, "node_good", "pending:op_spawn_2")?.is_none());
+        assert!(get_cloud_agent_turn_binding(tx, "node_good", "sess_promoted_adm", 1)?.is_some());
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn migration_4_drops_relay_rooms_project_key_unique_and_allows_n_rooms_per_project() {
+    let meta = RusqliteMeta::in_memory().unwrap();
+
+    // Simulate a pre-Migration 4 database with a UNIQUE index on `relay_rooms(project_key)`.
+    meta.tx(|tx| {
+        tx.execute_batch(
+            "CREATE TABLE relay_rooms (
+                name TEXT PRIMARY KEY,
+                topic TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                representative TEXT,
+                next_seq INTEGER NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'custom' CHECK (kind IN ('workspace', 'project', 'custom')),
+                workspace_id TEXT,
+                project_key TEXT,
+                archived_at INTEGER
+            ) WITHOUT ROWID;
+            CREATE UNIQUE INDEX idx_relay_rooms_project
+                ON relay_rooms (project_key) WHERE project_key IS NOT NULL;
+            INSERT INTO relay_rooms (name, created_at, updated_at, next_seq, kind, project_key)
+                VALUES ('room-one', 100, 100, 1, 'custom', 'proj_shared');",
+        )?;
+        // Before Migration 4, inserting a second room for the same `project_key` fails UNIQUE.
+        assert!(
+            tx.execute(
+                "INSERT INTO relay_rooms (name, created_at, updated_at, next_seq, kind, project_key)
+                 VALUES ('room-two', 100, 100, 1, 'custom', 'proj_shared')",
+                &[],
+            )
+            .is_err()
+        );
+        Ok(())
+    })
+    .unwrap();
+
+    // Run `init_schema` (executes Migration 4 idempotently).
+    meta.tx(|tx| init_schema(tx)).unwrap();
+    meta.tx(|tx| init_schema(tx)).unwrap();
+
+    meta.tx(|tx| {
+        assert_eq!(
+            get_u64_setting(tx, SETTING_MIGRATION_ROOMS_DROP_PROJECT_KEY_UNIQUE)?,
+            Some(1)
+        );
+        let idx_sql = tx
+            .query_scalar::<String>(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_relay_rooms_project' LIMIT 1",
+                &[],
+            )?
+            .expect("idx_relay_rooms_project must exist");
+        assert!(
+            !idx_sql.to_ascii_uppercase().contains("UNIQUE"),
+            "idx_relay_rooms_project must be non-unique after Migration 4: {idx_sql}"
+        );
+        // Multiple rooms sharing the exact same logical project_key now succeed!
+        tx.execute(
+            "INSERT INTO relay_rooms (name, created_at, updated_at, next_seq, kind, project_key)
+             VALUES ('room-two', 200, 200, 1, 'custom', 'proj_shared'),
+                    ('room-three', 300, 300, 1, 'custom', 'proj_shared')",
+            &[],
+        )?;
+        let count = tx.query_count(
+            "SELECT COUNT(*) FROM relay_rooms WHERE project_key = 'proj_shared'",
+            &[],
+        )?;
+        assert_eq!(count, 3);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn bot_slugs_active_lookup_reserved_rejection_and_tombstone_coexistence() {
+    let meta = RusqliteMeta::in_memory().unwrap();
+    meta.tx(|tx| init_schema(tx)).unwrap();
+    meta.tx(|tx| {
+        for reserved in ["all", "ALL", "everyone", "Everyone"] {
+            assert!(is_reserved_bot_slug(reserved));
+            let bad = BotV2Row {
+                bot_id: "bot_bad".into(),
+                slug: reserved.into(),
+                name: "Bad".into(),
+                description: String::new(),
+                avatar: String::new(),
+                soul_md: String::new(),
+                preset: "proposer".into(),
+                enabled: true,
+                paused: false,
+                bot_epoch: 1,
+                default_model: None,
+                default_thinking: None,
+                budget_cap_usd_micros: None,
+                budget_cap_tokens: None,
+                budget_period: "monthly".into(),
+                block_unpriced_models: false,
+                created_at: 100,
+                updated_at: 100,
+            };
+            assert!(insert_bot(tx, &bad).is_err(), "reserved slug {reserved} must fail");
+            assert!(upsert_bot_slug_active(tx, reserved, "bot_bad", 100).is_err());
+            assert_eq!(resolve_active_bot_by_slug(tx, reserved)?, None);
+        }
+
+        let bot = BotV2Row {
+            bot_id: "bot_s1".into(),
+            slug: "gardener".into(),
+            name: "Gardener".into(),
+            description: String::new(),
+            avatar: String::new(),
+            soul_md: String::new(),
+            preset: "proposer".into(),
+            enabled: true,
+            paused: false,
+            bot_epoch: 1,
+            default_model: None,
+            default_thinking: None,
+            budget_cap_usd_micros: None,
+            budget_cap_tokens: None,
+            budget_period: "monthly".into(),
+            block_unpriced_models: false,
+            created_at: 100,
+            updated_at: 100,
+        };
+        insert_bot(tx, &bot)?;
+        assert_eq!(
+            resolve_active_bot_by_slug(tx, "Gardener")?.map(|b| b.bot_id),
+            Some("bot_s1".into())
+        );
+
+        let _ = rename_bot_slug_tx(tx, "bot_s1", "caretaker", 200)?;
+        let slugs = list_bot_slugs(tx, "bot_s1")?;
+        assert_eq!(slugs.len(), 2);
+        assert!(slugs.iter().any(|s| s.slug == "gardener" && s.status == "tombstone"));
+        assert!(slugs.iter().any(|s| s.slug == "caretaker" && s.status == "active"));
+
+        assert_eq!(resolve_active_bot_by_slug(tx, "gardener")?, None);
+        assert_eq!(
+            resolve_active_bot_by_slug(tx, "caretaker")?.map(|b| b.bot_id),
+            Some("bot_s1".into())
+        );
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn webhook_outbox_and_relay_cloud_deliveries_dispatch_lifecycle() {
+    let meta = RusqliteMeta::in_memory().unwrap();
+    meta.tx(|tx| init_schema(tx)).unwrap();
+    meta.tx(|tx| {
+        let bot = BotV2Row {
+            bot_id: "bot_d1".into(),
+            slug: "helper".into(),
+            name: "Helper".into(),
+            description: String::new(),
+            avatar: String::new(),
+            soul_md: String::new(),
+            preset: "proposer".into(),
+            enabled: true,
+            paused: false,
+            bot_epoch: 1,
+            default_model: None,
+            default_thinking: None,
+            budget_cap_usd_micros: None,
+            budget_cap_tokens: None,
+            budget_period: "monthly".into(),
+            block_unpriced_models: false,
+            created_at: 1_000,
+            updated_at: 1_000,
+        };
+        insert_bot(tx, &bot)?;
+
+        let wh_row = BotWebhookOutboxRow {
+            receipt_id: "whr_1".into(),
+            webhook_id: "whk_1".into(),
+            bot_id: "bot_d1".into(),
+            dedup_key: "p:abc".into(),
+            conv_id: "hook:whr_1".into(),
+            frozen_admission_id: "adm_wh_1".into(),
+            serialized_envelope: r#"{"kind":"webhook"}"#.into(),
+            content_digest: "deadbeef".into(),
+            status: "pending".into(),
+            expires_at: 1_000 + 3_600_000,
+            created_at: 1_000,
+            updated_at: 1_000,
+        };
+        let (_, inserted) = insert_bot_webhook_outbox_idempotent(tx, &wh_row)?;
+        assert!(inserted);
+        assert_eq!(list_due_bot_webhook_outbox(tx, 1_000, 10)?.len(), 1);
+        match transition_webhook_outbox_to_dispatched_tx(tx, "whr_1", 1_100)? {
+            DispatchWebhookOutboxOutcome::Dispatched { row, bot_epoch } => {
+                assert_eq!(row.status, "dispatched");
+                assert_eq!(bot_epoch, 1);
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        assert!(update_bot_webhook_outbox_conv_id_tx(tx, "whr_1", "cc_hook_1", 1_150)?);
+        assert!(settle_webhook_outbox_tx(tx, "whr_1", "settled", 1_200)?);
+        assert!(list_due_bot_webhook_outbox(tx, 1_200, 10)?.is_empty());
+
+        let deliv = RelayCloudDeliveryRow {
+            delivery_id: "rcd_1".into(),
+            room: "eng".into(),
+            msg_id: "m1".into(),
+            bot_id: "bot_d1".into(),
+            trust_class: "owner_trusted".into(),
+            trigger_kind: "room_mention_owner".into(),
+            hops: 1,
+            sender_json: r#"{"kind":"web"}"#.into(),
+            text: "@helper check this".into(),
+            bot_epoch: 1,
+            status: "pending".into(),
+            attempts: 0,
+            next_retry_at: 2_000,
+            created_at: 2_000,
+            updated_at: 2_000,
+        };
+        assert!(insert_relay_cloud_delivery_tx(tx, &deliv)?);
+        assert!(!insert_relay_cloud_delivery_tx(tx, &deliv)?); // UNIQUE(room, msg_id, bot_id)
+        assert_eq!(count_recent_bot_room_deliveries(tx, "bot_d1", "eng", 0)?, 1);
+        assert_eq!(list_due_relay_cloud_deliveries(tx, 2_000, 10)?.len(), 1);
+        assert!(matches!(
+            transition_relay_cloud_delivery_to_dispatched_tx(tx, "rcd_1", 2_100)?,
+            DispatchRelayCloudDeliveryOutcome::Dispatched(_)
+        ));
+        assert!(settle_relay_cloud_delivery_tx(tx, "rcd_1", "delivered", None, 2_200)?);
+        assert!(list_due_relay_cloud_deliveries(tx, 2_200, 10)?.is_empty());
         Ok(())
     })
     .unwrap();

@@ -20,6 +20,7 @@ pub const NON_DERIVED_TABLES: &[&str] = &[
     "relay_rooms",
     "relay_room_members",
     "relay_room_messages",
+    "relay_cloud_deliveries",
     "relay_events",
     "relay_mailbox",
     "relay_boards",
@@ -49,6 +50,9 @@ pub const NON_DERIVED_TABLES: &[&str] = &[
     "waits",
     "revoked_node_tokens",
     "attention_items",
+    "cloud_agent_turn_bindings",
+    "cloud_agent_session_watermarks",
+    "cloud_agent_inbox",
     "cloud_conversations",
     "deleted_cloud_conversations",
     "withdrawn_cloud_sessions",
@@ -845,7 +849,7 @@ CREATE TABLE IF NOT EXISTS retired_objects (
 CREATE INDEX IF NOT EXISTS retired_objects_due ON retired_objects(delete_after, id);
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_relay_rooms_workspace ON relay_rooms (workspace_id) WHERE workspace_id IS NOT NULL;
-CREATE UNIQUE INDEX IF NOT EXISTS idx_relay_rooms_project ON relay_rooms (project_key) WHERE project_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_relay_rooms_project ON relay_rooms (project_key) WHERE project_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_relay_rooms_kind_archived ON relay_rooms (kind, archived_at);
 CREATE INDEX IF NOT EXISTS sessions_project_key ON sessions(project_key, last_at DESC, id DESC) WHERE project_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS sessions_kind_last ON sessions(kind, last_at DESC, id DESC);
@@ -999,7 +1003,8 @@ CREATE TABLE IF NOT EXISTS bot_webhook_outbox (
     UNIQUE (webhook_id, dedup_key)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_bot_webhook_outbox_pending
-    ON bot_webhook_outbox(status, expires_at) WHERE status IN ('pending', 'dispatched');
+    ON bot_webhook_outbox(expires_at ASC, receipt_id ASC)
+    WHERE status IN ('pending', 'dispatched');
 CREATE INDEX IF NOT EXISTS idx_bot_webhook_outbox_bot ON bot_webhook_outbox(bot_id, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS bot_budget_ledger (
@@ -1103,6 +1108,88 @@ CREATE INDEX IF NOT EXISTS idx_attention_items_bot_state
     ON attention_items(bot_id, state) WHERE bot_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_attention_items_conv
     ON attention_items(conv_id) WHERE conv_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS cloud_agent_turn_bindings (
+    node_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    controller_gen INTEGER NOT NULL,
+    issuing_admission_id TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    bot_id TEXT,
+    bot_epoch INTEGER,
+    trigger_kind TEXT NOT NULL,
+    trust_class TEXT NOT NULL CHECK (trust_class IN ('owner_trusted', 'untrusted_external')),
+    project_id TEXT,
+    target_doc_id TEXT,
+    target_room TEXT,
+    parent_hops INTEGER NOT NULL DEFAULT 0,
+    allowed_memory_scopes_json TEXT NOT NULL DEFAULT '[]',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (node_id, session_id, controller_gen)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_cloud_agent_turn_bindings_admission
+    ON cloud_agent_turn_bindings(issuing_admission_id);
+
+CREATE TABLE IF NOT EXISTS cloud_agent_session_watermarks (
+    node_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    max_seen_gen INTEGER NOT NULL DEFAULT 0,
+    max_seen_seq INTEGER NOT NULL DEFAULT 0,
+    catalog_gen INTEGER NOT NULL DEFAULT 0,
+    catalog_seq INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (node_id, session_id)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS cloud_agent_inbox (
+    node_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    controller_gen INTEGER NOT NULL,
+    event_seq INTEGER NOT NULL,
+    conversation_id TEXT,
+    bot_id TEXT,
+    bot_epoch INTEGER,
+    human_hinted INTEGER NOT NULL DEFAULT 0 CHECK (human_hinted IN (0, 1)),
+    handed_off INTEGER NOT NULL DEFAULT 0 CHECK (handed_off IN (0, 1)),
+    summary TEXT,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    catalog_status TEXT NOT NULL DEFAULT 'applied' CHECK (catalog_status IN ('applied', 'skipped')),
+    wake_status TEXT NOT NULL CHECK (wake_status IN ('pending', 'wake_in_flight', 'delivered', 'skipped', 'dead_letter')),
+    occurrence_id TEXT,
+    usage_recorded INTEGER NOT NULL DEFAULT 0 CHECK (usage_recorded IN (0, 1)),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (node_id, session_id, controller_gen, event_seq)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_cloud_agent_inbox_wake_pending
+    ON cloud_agent_inbox(wake_status, created_at ASC)
+    WHERE wake_status IN ('pending', 'wake_in_flight');
+
+CREATE TABLE IF NOT EXISTS relay_cloud_deliveries (
+    delivery_id TEXT PRIMARY KEY,
+    room TEXT NOT NULL,
+    msg_id TEXT NOT NULL,
+    bot_id TEXT NOT NULL,
+    trust_class TEXT NOT NULL CHECK (trust_class IN ('owner_trusted', 'untrusted_external')),
+    trigger_kind TEXT NOT NULL CHECK (trigger_kind IN ('room_mention_owner', 'room_mention_non_owner')),
+    hops INTEGER NOT NULL,
+    sender_json TEXT NOT NULL,
+    text TEXT NOT NULL,
+    bot_epoch INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending', 'dispatched', 'delivered', 'dead_letter', 'cancelled')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_retry_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE (room, msg_id, bot_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_relay_cloud_deliveries_due
+    ON relay_cloud_deliveries(next_retry_at ASC, created_at ASC, delivery_id ASC)
+    WHERE status IN ('pending', 'dispatched');
+CREATE INDEX IF NOT EXISTS idx_relay_cloud_deliveries_rate
+    ON relay_cloud_deliveries(bot_id, room, created_at DESC);
 "#;
 
 /// Migration 2 (`migration:projects_mn_backfill`): logical `projects` + M:N `project_repos`.

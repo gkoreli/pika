@@ -27,4 +27,24 @@ describe("HttpRemote.announce idempotency", () => {
 		expect(bodies[0]!.body.id).toBe("batch_42");
 		expect(bodies[0]!.body.to).toBe("sess_local_1");
 	});
+
+	it("never sends cloud-target announcements from the client", async () => {
+		let fetched = false;
+		const remote = createHttpRemote({
+			url: (path) => `https://pika.test${path}`,
+			webSocketUrl: (path) => `wss://pika.test${path}`,
+			fetch: async () => {
+				fetched = true;
+				throw new Error("client must not deliver cloud announcements");
+			},
+		});
+		const to = { sessionId: "sess_cloud", name: "Bot", conversationId: "cc_bot1234" };
+		const delivered = await remote.announce(
+			{ id: "doc_1", title: "Spec", type: "text", createdAt: 1, updatedAt: 1, openThreads: 0 },
+			{ id: "batch_cloud", to, threadIds: ["t1"], createdAt: 1, delivery: "stored" },
+			to,
+		);
+		expect(delivered).toBe(false);
+		expect(fetched).toBe(false);
+	});
 });

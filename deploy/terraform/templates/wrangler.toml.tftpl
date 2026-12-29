@@ -73,8 +73,8 @@ PIKA_NODES_INSECURE = ${jsonencode(pika_nodes_insecure ? "true" : "false")}
 PIKA_RELAY_ENABLED = ${jsonencode(pika_relay_enabled ? "true" : "false")}
 PIKA_AGENT_ENABLED = ${jsonencode(pika_agent_enabled ? "true" : "false")}
 PIKA_PUBLIC_ENABLED = ${jsonencode(pika_public_enabled ? "true" : "false")}
-PIKA_CLOUD_CONV_ENABLED = ${jsonencode(pika_cloud_conv_enabled ? "true" : "false")}
-PIKA_CLOUD_CONV_ACCEPT_NEW = ${jsonencode(pika_cloud_conv_accept_new ? "true" : "false")}
+PIKA_CLOUD_CONV_ENABLED = ${jsonencode(enable_cloud_conv && !pika_cloud_conv_drain_mode && !pika_cloud_conv_pause_exec ? "true" : "false")}
+PIKA_CLOUD_CONV_ACCEPT_NEW = ${jsonencode(enable_cloud_conv && !pika_cloud_conv_drain_mode && !pika_cloud_conv_pause_exec ? "true" : "false")}
 PIKA_CLOUD_CONV_PAUSE_EXEC = ${jsonencode(pika_cloud_conv_pause_exec ? "true" : "false")}
 PIKA_CLOUD_CONV_DRAIN_MODE = ${jsonencode(pika_cloud_conv_drain_mode ? "true" : "false")}
 PIKA_CLOUD_CONV_INSECURE = ${jsonencode(pika_cloud_conv_insecure ? "true" : "false")}%{ if cloudflare_turn_key_id != "" }

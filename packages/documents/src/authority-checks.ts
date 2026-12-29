@@ -35,7 +35,8 @@ export function requireAgent(agent: AgentRef): AgentRef {
 		throw new DocumentError("invalid_request", "Malformed agent");
 	}
 	const { sessionId, name, nodeId, agentId, conversationId } = agent;
-	const ref = { sessionId, name: name.slice(0, 120), ...(nodeId && { nodeId }), ...(agentId && { agentId }), ...(conversationId && { conversationId }) };
+	const botId = typeof agent.botId === "string" && /^[A-Za-z0-9_.:-]{1,128}$/.test(agent.botId) ? agent.botId : undefined;
+	const ref = { sessionId, name: name.slice(0, 120), ...(nodeId && { nodeId }), ...(agentId && { agentId }), ...(conversationId && { conversationId }), ...(botId && { botId }) };
 	if (JSON.stringify(ref).length > 2_000) throw new DocumentError("invalid_request", "Malformed agent");
 	return ref;
 }
