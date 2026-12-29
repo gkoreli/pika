@@ -329,6 +329,9 @@ interface ActiveCouncilRun {
 	cancel: (reason: string) => void;
 }
 
+/** Registry loads (`pi` identities) that already carry council. Keyed by `pi`, not the
+ *  shared event bus: Pi rebuilds the registry on `session.reload()` with the same bus,
+ *  so a bus-scoped guard would skip re-registration and lose the council tool/command. */
 const registeredTargets = new WeakSet<object>();
 
 function hasCouncilBranchState(branch: readonly SessionEntry[] | undefined): boolean {
@@ -355,11 +358,11 @@ function toSnapshot(run: ActiveCouncilRun, status: string, running: boolean): Or
 }
 
 export function registerCouncil(pi: ExtensionAPI, kernel: OrchestrationKernel): void {
-	// Deduplicate across extension facades belonging to the same Pi session (e.g. orchestration/index.ts
-	// + optional orchestration/council.ts both share one `pi.events` bus).
-	const dedupeKey: object = (pi.events as object | undefined) ?? pi;
-	if (registeredTargets.has(dedupeKey)) return;
-	registeredTargets.add(dedupeKey);
+	// Deduplicate per registry load (`pi` identity). A second load on the same host and
+	// shared event bus (session.reload()) gets a fresh `pi` and re-registers cleanly;
+	// Pi tears down the old load's handlers/subscriptions on reload, so no duplicates leak.
+	if (registeredTargets.has(pi)) return;
+	registeredTargets.add(pi);
 
 	const activeRuns = new Map<string, ActiveCouncilRun>();
 	let currentSessionId: string | undefined;

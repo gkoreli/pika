@@ -1,6 +1,8 @@
 # Orchestration
 
-Unified, headless Pika-native orchestration kernel replacing the legacy `subagents`, `delegation`, `herder`, and `council` modules with one cohesive runtime (`WorkerRuntime`), one reusable git worktree pool (`WorktreePool`), four unified LLM tools, and one host bridge (`OrchestrationHostBridge`).
+Unified, headless Pika-native orchestration kernel replacing the legacy `subagents`, `delegation`, `herder`, and `council` modules with one cohesive runtime (`WorkerRuntime`), one reusable git worktree pool (`WorktreePool`), and one host bridge (`OrchestrationHostBridge`).
+
+Core is strictly **`Worker` + `Board`** (`worker` / `board` tools, `/agents`, `/swarm`, `/foreman` modes). `Herder`, `Foreman Arena`, and `council` are decoupled opt-in extensions strictly on top of that core (RFC-016 Phase C), each with a single manifest entry enabled via `optionalModules` / `PIKA_OPTIONAL_MODULES`: `herder` (`./herder.ts`), `arena` (`./arena.ts`), `council` (`./council.ts`). Without them, no `herder` / `foreman_*` / `council` tools or commands are registered and Foreman runs direct `worker_slot` dispatch only.
 
 ## Architecture
 
@@ -15,19 +17,19 @@ Unified, headless Pika-native orchestration kernel replacing the legacy `subagen
 | --- | --- |
 | `worker` | `spawn \| status \| wait \| steer \| resume \| stop` — run foreground/background workers with optional `isolation: "worktree"` auto-land, `cardId` board linking, and Foreman `worker_slot` selection. |
 | `board` | `list \| add \| update \| drop \| prune` — Swarm/Foreman Kanban board directly linked to `WorkerRuntime` (`drop` stops linked workers; Foreman worker completions stay open as `todo` awaiting coordinator review; child workers receive a restricted view; Arena candidates are excluded). |
-| `foreman_arena` / `foreman_verdict` | Headless Blind Arena tools active while Foreman Arena is enabled: parallel quota-paired coding runs in pinned isolated worktrees, redacted A/B previews, blind verdict & adoption recording (`foreman-arena` v1 session entries). |
-| `herder` | `start \| plan \| launch \| integrate \| review \| status \| deliver \| abort \| findings` — durable verified coding runs with goal approval (`StructuredUiBridge` or propose-only policy), DAG step execution on `WorkerRuntime` (with Foreman worker routing & paused main-agent integration review), check & verifier gates, atomic delivery/rollback, and audit findings picker. |
-| `council` | Opt-in (`optionalModules: ["council"]` or `PIKA_OPTIONAL_MODULES=council`) two-round blinded deliberation across three pinned read-only advisors (`caspar` on `magpie/gemini-4-carbon` high, `melchior` on `magpie/gpt-6.3-astra` max, `balthasar` on `magpie/claude-fable-5-2` high) running directly on `WorkerRuntime`. |
+| `foreman_arena` / `foreman_verdict` | **Opt-in `arena`** — headless Blind Arena tools active while Foreman Arena is enabled: parallel quota-paired coding runs in pinned isolated worktrees, redacted A/B previews, blind verdict & adoption recording (`foreman-arena` v1 session entries). |
+| `herder` | **Opt-in `herder`** — `start \| plan \| launch \| integrate \| review \| status \| deliver \| abort \| findings` — durable verified coding runs with goal approval (`StructuredUiBridge` or propose-only policy), DAG step execution on `WorkerRuntime` (with Foreman worker routing & paused main-agent integration review), check & verifier gates, atomic delivery/rollback, and audit findings picker. |
+| `council` | **Opt-in `council`** (single entry `./council.ts`) — two-round blinded deliberation across three pinned read-only advisors (`caspar` on `magpie/gemini-4-carbon` high, `melchior` on `magpie/gpt-6.3-astra` max, `balthasar` on `magpie/claude-fable-5-2` high) running directly on `WorkerRuntime`. |
 
 ## Slash Commands
 
 - `/agents [list | status | model [role [model|reset]]]` — inspect roles, session worker status, and per-role model overrides.
 - `/swarm [on | off | status | board [clear] | default [on | off]]` — toggle prompt-cache-safe Swarm mode, inspect or prune the board, or set the new-session default.
-- `/foreman [on | off | status | board [clear] | arena [on|off|status] | concurrency [N] | <provider/model> ... [thinking]]` — toggle headless Foreman mode with an approved worker pool (remembered in `<agentDir>/foreman.json`), Blind Arena enabled by default, and mandatory coordinator/main-agent review gates.
-- `/herder [<goal> | status | resume | deliver | abort | clean | help]` — start or manage a durable, verified Herder run.
-- `/herder-improve` — read-only repository audit for prioritized improvements feeding into a Herder run.
-- `/herder-simplify` — read-only repository audit for complexity reduction feeding into a Herder run.
-- `/council [<topic> | status | stop [councilId]]` — convene or manage the opt-in three-model technical council.
+- `/foreman [on | off | status | board [clear] | arena [on|off|status] | concurrency [N] | <provider/model> ... [thinking]]` — toggle headless Foreman mode with an approved worker pool (remembered in `<agentDir>/foreman.json`), Blind Arena enabled by default when the `arena` module is on, and mandatory coordinator/main-agent review gates.
+- `/herder [<goal> | status | resume | deliver | abort | clean | help]` — **opt-in `herder`**: start or manage a durable, verified Herder run.
+- `/herder-improve` — **opt-in `herder`**: read-only repository audit for prioritized improvements feeding into a Herder run.
+- `/herder-simplify` — **opt-in `herder`**: read-only repository audit for complexity reduction feeding into a Herder run.
+- `/council [<topic> | status | stop [councilId]]` — **opt-in `council`**: convene or manage the three-model technical council.
 
 ## Verification
 

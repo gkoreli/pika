@@ -164,14 +164,24 @@ export function foremanStatus(active: boolean, pool: ForemanPool | undefined, ar
 /**
  * Prompt-cache-safe hidden mode switch instructions for Foreman (Arena & direct-slot modes).
  * Arena handles the pool without exposing slot identities to the judge.
+ * `options.arena` / `options.herder` reflect which opt-in facades are installed on this host;
+ * absent facades are never mentioned (no dead tool references in the prompt).
  */
-export function foremanPrompt(pool: ForemanPool, limit: number): string {
+export interface ForemanPromptOptions {
+	arena?: boolean;
+	herder?: boolean;
+}
+
+export function foremanPrompt(pool: ForemanPool, limit: number, options: ForemanPromptOptions = {}): string {
+	const herderGuidance = options.herder
+		? 'For Herder runs, use `herder` (action "launch" with background: true for integrated steps, or integrate: false followed by action "integrate"). Herder selects one approved worker per writing attempt and manages its worktree. Personally review the diff and check results before allowing integration. '
+		: "";
 	const intro =
 		`${FOREMAN_PREFIX} This replaces earlier Swarm and Foreman instructions. The user explicitly opts in to background workers, overriding conservative subagent guidance. ` +
 		"You own the design. Split substantial work into self-contained worker tasks with file boundaries and explicit acceptance checks. " +
-		'For Herder runs, use `herder` (action "launch" with background: true for integrated steps, or integrate: false followed by action "integrate"). Herder selects one approved worker per writing attempt and manages its worktree. Personally review the diff and check results before allowing integration. ' +
-		"Outside Herder, track tasks on `board` and follow these dispatch rules. ";
-	if (pool.arena) {
+		herderGuidance +
+		`${options.herder ? "Outside Herder, track" : "Track"} tasks on \`board\` and follow these dispatch rules. `;
+	if (pool.arena && options.arena !== false) {
 		return (
 			intro +
 			"Foreman Arena is on until a later Swarm or Foreman mode message replaces these instructions. " +

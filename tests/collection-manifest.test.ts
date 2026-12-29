@@ -468,7 +468,7 @@ describe("agent-modules manifest contracts", () => {
 		expect(AGENT_RUNTIME_MODULES).toHaveLength(15);
 		expect(AGENT_BOT_READ_ONLY_MODULES).toHaveLength(9);
 		expect(AGENT_BOT_MODULES).toHaveLength(13);
-		expect(Object.keys(AGENT_OPTIONAL_MODULES)).toEqual(["council"]);
+		expect(Object.keys(AGENT_OPTIONAL_MODULES)).toEqual(["herder", "arena", "council"]);
 		expect(AGENT_SKILL_DIRS).toHaveLength(5);
 		expect(AGENT_SKILLS.length).toBeGreaterThan(0);
 		expect(AGENT_PROMPTS.length).toBeGreaterThan(0);
@@ -513,6 +513,9 @@ describe("agent-modules manifest contracts", () => {
 		const host = createAgentHostContext();
 		expect(createRuntimeExtensions(host).extensions).toHaveLength(AGENT_RUNTIME_MODULES.length);
 		expect(createRuntimeExtensions(host, ["council"]).extensions).toHaveLength(AGENT_RUNTIME_MODULES.length + 1);
+		expect(createRuntimeExtensions(host, ["herder", "arena", "council"]).extensions).toHaveLength(
+			AGENT_RUNTIME_MODULES.length + 3,
+		);
 		expect(createBotExtensions(host, { permissionMode: "read-only" }).extensions).toHaveLength(AGENT_BOT_READ_ONLY_MODULES.length);
 		expect(createBotExtensions(host, { permissionMode: "propose-only" }).extensions).toHaveLength(AGENT_BOT_MODULES.length);
 	});
@@ -536,6 +539,9 @@ describe("agent-modules manifest contracts", () => {
 		expect(defaults.enabledOptional).toEqual([]);
 		expect(defaults.runtimeModules).toEqual([...AGENT_RUNTIME_MODULES]);
 		expect(defaults.runtimeModules).not.toContain("./orchestration/council.ts");
+		expect(defaults.runtimeModules).not.toContain("./orchestration/herder.ts");
+		expect(defaults.runtimeModules).not.toContain("./orchestration/arena.ts");
+		expect(defaults.skills).not.toContain("./orchestration/skills");
 		expect(defaults.runtimeModules.at(-1)).toBe("./pika/index.ts");
 
 		const withCouncil = resolveRuntimeManifest(["council", "council", "unknown-module", "  "]);
@@ -543,6 +549,17 @@ describe("agent-modules manifest contracts", () => {
 		expect(withCouncil.runtimeModules).toHaveLength(AGENT_RUNTIME_MODULES.length + 1);
 		expect(withCouncil.runtimeModules.at(-2)).toBe("./orchestration/council.ts");
 		expect(withCouncil.runtimeModules.at(-1)).toBe("./pika/index.ts");
+
+		const withAll = resolveRuntimeManifest(["herder", "arena", "council"]);
+		expect(withAll.enabledOptional).toEqual(["herder", "arena", "council"]);
+		expect(withAll.runtimeModules).toHaveLength(AGENT_RUNTIME_MODULES.length + 3);
+		expect(withAll.runtimeModules.slice(-4, -1)).toEqual([
+			"./orchestration/herder.ts",
+			"./orchestration/arena.ts",
+			"./orchestration/council.ts",
+		]);
+		expect(withAll.runtimeModules.at(-1)).toBe("./pika/index.ts");
+		expect(withAll.skills).toContain("./orchestration/skills");
 	});
 
 	it("keeps pika/index.ts strictly last in AGENT_BOT_MODULES and resolveBotManifest()", () => {
@@ -581,7 +598,7 @@ describe("agent-modules manifest contracts", () => {
 		const proposeOnly = resolveBotManifest({ permissionMode: "propose-only" });
 		expect(proposeOnly.runtimeModules).toEqual([...AGENT_BOT_MODULES]);
 		expect(proposeOnly.runtimeModules.at(-1)).toBe("./pika/index.ts");
-		expect(proposeOnly.skills).toEqual(["./orchestration/skills"]);
+		expect(proposeOnly.skills).toEqual([]);
 
 		const fullWithTools = resolveBotManifest({
 			permissionMode: "full-access",
@@ -590,11 +607,7 @@ describe("agent-modules manifest contracts", () => {
 		expect(fullWithTools.runtimeModules.at(-3)).toBe("./agent-browser/index.ts");
 		expect(fullWithTools.runtimeModules.at(-2)).toBe("./agent-desktop/index.ts");
 		expect(fullWithTools.runtimeModules.at(-1)).toBe("./pika/index.ts");
-		expect(fullWithTools.skills).toEqual([
-			"./orchestration/skills",
-			"./agent-browser/skills",
-			"./agent-desktop/skills",
-		]);
+		expect(fullWithTools.skills).toEqual(["./agent-browser/skills", "./agent-desktop/skills"]);
 	});
 
 	it("accounts for every module directory with a README.md and manifest entry", () => {

@@ -1,38 +1,26 @@
 /**
- * packages/agent-modules/orchestration/index.ts — Unified Pika-native orchestration extension.
+ * packages/agent-modules/orchestration/index.ts — Core Pika-native orchestration extension.
  *
- * Replaces `subagents/`, `delegation/`, `herder/`, and `council/` with ONE cohesive kernel:
- * - Unified `WorkerRuntime` + `WorktreePool` (conflict-free auto-land + Herder ro/rw leases)
- * - 4 cohesive tools: `worker`, `board`, `herder`, and opt-in `council`
- * - Headless slash commands: `/agents`, `/swarm`, `/herder`, `/herder-improve`, `/herder-simplify`, opt-in `/council`
- * - Unified `OrchestrationHostBridge` (installed on `AgentHostContext`) + `activeDescendants` contributor
+ * Core surface is strictly `Worker` + `Board` (+ `/swarm`, `/foreman`, `/agents` modes) on
+ * one `WorkerRuntime` / `WorktreePool` kernel. `Herder`, `Foreman Arena`, and `council`
+ * are decoupled opt-in extensions strictly on top of this core (RFC-016 Phase C):
+ * - `./herder.ts`    — durable verified coding runs (`herder` tool, `/herder*` commands)
+ * - `./arena.ts`     — blind Foreman Arena (`foreman_arena` / `foreman_verdict` tools)
+ * - `./council.ts`   — single-entry three-model council (`council` tool, `/council` command)
+ *
+ * Enabled via `$PIKA_NODE_HOME/config.json` (`optionalModules`) or `PIKA_OPTIONAL_MODULES`
+ * through `packages/agent-modules/manifest.ts` (`AGENT_OPTIONAL_MODULES`). This core entry
+ * never registers those facades itself, so `Worker` + `Board` operate cleanly with zero
+ * Herder/Arena/council coupling.
  */
 import type { ExtensionAPI, ExtensionContext, ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import { type AgentHostContext, createAgentHostContext } from "../host-context.ts";
 import { registerAgentsCommand } from "./src/commands.ts";
-import { registerCouncil } from "./src/council/index.ts";
-import { registerHerder } from "./src/herder/index.ts";
 import { getOrchestrationKernel, type OrchestrationKernel } from "./src/kernel.ts";
-import { registerArena } from "./src/swarm/arena.ts";
 import { registerSwarmBoard } from "./src/swarm/board.ts";
 import { registerSwarmCoach } from "./src/swarm/coach.ts";
 import { registerSwarmMode } from "./src/swarm/mode.ts";
 import { registerWorkerTool } from "./src/worker-tool.ts";
-
-function isCouncilEnabledByConfig(host?: AgentHostContext): boolean {
-	const hostOptional = host?.config.optionalModules;
-	if (Array.isArray(hostOptional) && hostOptional.some((m) => m.trim().toLowerCase() === "council")) {
-		return true;
-	}
-	const envOptional = process.env.PIKA_OPTIONAL_MODULES;
-	if (typeof envOptional === "string" && envOptional.trim()) {
-		return envOptional
-			.split(",")
-			.map((s) => s.trim().toLowerCase())
-			.includes("council");
-	}
-	return false;
-}
 
 export function createOrchestrationExtension(kernelOverride?: OrchestrationKernel, hostOverride?: AgentHostContext): ExtensionFactory {
 	return function orchestrationExtension(pi: ExtensionAPI): void {
@@ -75,17 +63,11 @@ export function createOrchestrationExtension(kernelOverride?: OrchestrationKerne
 			}
 		});
 
-		const arenaActivity = registerArena(pi, kernel);
-		const isSwarmOn = registerSwarmMode(pi, kernel, arenaActivity);
+		const isSwarmOn = registerSwarmMode(pi, kernel);
 		registerSwarmBoard(pi, kernel, isSwarmOn);
 		registerSwarmCoach(pi, kernel, isSwarmOn);
 		registerWorkerTool(pi, kernel, isSwarmOn);
 		registerAgentsCommand(pi, kernel);
-		registerHerder(pi, kernel);
-
-		if (isCouncilEnabledByConfig(kernel.host)) {
-			registerCouncil(pi, kernel);
-		}
 	};
 }
 

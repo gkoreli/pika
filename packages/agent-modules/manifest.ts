@@ -11,10 +11,11 @@
  *   `orchestration`, `processes`, or `scratch`) for `permissionMode: "read-only"`
  *   and inserts optional `agent-browser` / `agent-desktop` strictly before
  *   `./pika/index.ts`.
- * - `AGENT_OPTIONAL_MODULES` lists opt-in runtime modules (currently `council`
- *   from `./orchestration/council.ts`) loaded only when explicitly enabled via
- *   `$PIKA_NODE_HOME/config.json` (`optionalModules`) or `PIKA_OPTIONAL_MODULES`,
- *   always inserted before `./pika/index.ts`.
+ * - `AGENT_OPTIONAL_MODULES` lists opt-in runtime modules (`herder`, `arena`, and
+ *   `council` from `./orchestration/{herder,arena,council}.ts`) loaded only when
+ *   explicitly enabled via `$PIKA_NODE_HOME/config.json` (`optionalModules`) or
+ *   `PIKA_OPTIONAL_MODULES`, always inserted before `./pika/index.ts`. The core
+ *   `./orchestration/index.ts` entry is `Worker` + `Board` only (RFC-016 Phase C).
  * - `createRuntimeExtensions` and `createBotExtensions` statically instantiate
  *   each module's typed `createModule(host: AgentHostContext): ExtensionFactory`
  *   with zero dynamic path loading and zero `Symbol.for` process globals.
@@ -33,7 +34,9 @@ import type { AgentHostContext, AgentModuleFactory } from "./host-context.ts";
 import { createModule as createLanguageModule } from "./language/index.ts";
 import { createModule as createMagpieProviderModule } from "./magpie-provider/index.ts";
 import { createModule as createMoltModule } from "./molt/index.ts";
+import { createModule as createArenaModule } from "./orchestration/arena.ts";
 import { createModule as createCouncilModule } from "./orchestration/council.ts";
+import { createModule as createHerderModule } from "./orchestration/herder.ts";
 import { createModule as createOrchestrationModule } from "./orchestration/index.ts";
 import { createModule as createPikaModule } from "./pika/index.ts";
 import { createModule as createProcessesModule } from "./processes/index.ts";
@@ -95,6 +98,8 @@ export const AGENT_MODULE_FACTORIES: Readonly<Record<string, AgentModuleFactory>
 	"./spokesman/index.ts": createSpokesmanModule,
 	"./bot/index.ts": createBotModule,
 	"./orchestration/index.ts": createOrchestrationModule,
+	"./orchestration/herder.ts": createHerderModule,
+	"./orchestration/arena.ts": createArenaModule,
 	"./orchestration/council.ts": createCouncilModule,
 	"./session-name/index.ts": createSessionNameModule,
 	"./agent-browser/index.ts": createAgentBrowserModule,
@@ -129,6 +134,13 @@ export interface OptionalAgentModule {
 }
 
 export const AGENT_OPTIONAL_MODULES = {
+	herder: {
+		entry: "./orchestration/herder.ts",
+		skills: ["./orchestration/skills"],
+	},
+	arena: {
+		entry: "./orchestration/arena.ts",
+	},
 	council: {
 		entry: "./orchestration/council.ts",
 	},
@@ -144,8 +156,8 @@ export const AGENT_SKILL_DIRS = [
 	"./writer/prompts",
 ] as const;
 
+/** Always-on skill dirs. Orchestration Herder audit skills ship with the opt-in `herder` module. */
 export const AGENT_SKILLS = [
-	"./orchestration/skills",
 	"./agent-browser/skills",
 	"./agent-desktop/skills",
 ] as const;
@@ -267,7 +279,8 @@ export function resolveBotManifest(options: ResolveBotManifestOptions = {}): {
 	const coreWithoutPika = base.slice(0, -1);
 	const pikaEntry = base.at(-1)!;
 	const extras: string[] = [];
-	const skills: string[] = mode === "read-only" ? [] : ["./orchestration/skills"];
+	// Bots never load Herder/audit skills (RFC-016 Phase C: Herder is a Human opt-in).
+	const skills: string[] = [];
 
 	if (includeBrowser) {
 		extras.push("./agent-browser/index.ts");

@@ -180,12 +180,22 @@ function handleBoardSubcommand(
 /**
  * Registers mutually exclusive `/swarm` and `/foreman` commands.
  * Returns `isDelegationOn(ctx)` which is true while either Swarm or Foreman mode is active (used by Board and Coach).
+ *
+ * Arena is an opt-in facade (`orchestration/arena.ts`): when it is not installed on this
+ * host, Foreman runs direct `worker_slot` dispatch only — no `foreman_arena` tools, no
+ * Arena prompt section, and `/foreman arena|concurrency` replies that Arena is unavailable.
+ * `arenaActivity` remains accepted for direct test composition; otherwise the live callback
+ * is read from `kernel.arenaActivity` (installed by the arena facade).
  */
 export function registerSwarmMode(
 	pi: ExtensionAPI,
 	kernel: OrchestrationKernel,
 	arenaActivity?: (ctx: ExtensionContext) => string,
 ): (ctx: ExtensionContext) => boolean {
+	const arenaInstalled = () => kernel.isExtensionInstalled("arena") || arenaActivity !== undefined;
+	const liveArenaActivity = (ctx: ExtensionContext): string => (arenaActivity ?? kernel.arenaActivity)?.(ctx) ?? "";
+	const withArenaEnabled = (pool: ForemanPool, enabled: boolean): ForemanPool =>
+		withArena(pool, enabled && arenaInstalled());
 	let configured = true;
 	let currentCtx: ExtensionContext | undefined;
 	let cachedMode: { sessionId: string; coordinator: boolean; active: DelegationMode } | undefined;
@@ -247,7 +257,7 @@ export function registerSwarmMode(
 	}
 
 	function arenaStatus(ctx: ExtensionContext): string {
-		return `Arena is on. Concurrency limit: ${arenaConcurrency(ctx)}. ${arenaActivity?.(ctx) ?? ""}`.trimEnd();
+		return `Arena is on. Concurrency limit: ${arenaConcurrency(ctx)}. ${liveArenaActivity(ctx)}`.trimEnd();
 	}
 
 	const setStatus = (ctx: ExtensionContext, active: DelegationMode) => {
@@ -348,7 +358,14 @@ export function registerSwarmMode(
 		if (state.base) event.systemPromptOptions.sections[NAME] = SECTION_TEXT;
 		const base = state.base ? ON_TEXT : OFF_TEXT;
 		const next =
-			state.active === NAME ? ON_TEXT : state.active === "off" ? OFF_TEXT : foremanPrompt(state.active, arenaConcurrency(ctx));
+			state.active === NAME
+				? ON_TEXT
+				: state.active === "off"
+					? OFF_TEXT
+					: foremanPrompt(state.active, arenaConcurrency(ctx), {
+							arena: arenaInstalled(),
+							herder: kernel.isExtensionInstalled("herder"),
+						});
 		const seen = readSeen(ctx, base);
 		const told = seen ?? readTold(ctx, base);
 		if (told === next && (seen !== undefined || next === base)) return undefined;
@@ -438,6 +455,10 @@ export function registerSwarmMode(
 			}
 
 			if (keyword === "concurrency") {
+				if (!arenaInstalled()) {
+					notify(ctx, "Foreman Arena is not enabled on this host. Enable the opt-in \"arena\" module (optionalModules) to use Arena concurrency.", "warning");
+					return;
+				}
 				const current = arenaConcurrency(ctx);
 				const value = rest.length === 0 ? current : Number(rest[0]);
 				if (rest.length > 1 || (rest.length === 1 && !/^[1-9]\d*$/.test(rest[0]!)) || !Number.isSafeInteger(value)) {
@@ -450,6 +471,10 @@ export function registerSwarmMode(
 			}
 
 			if (keyword === "arena") {
+				if (!arenaInstalled()) {
+					notify(ctx, "Foreman Arena is not enabled on this host. Enable the opt-in \"arena\" module (optionalModules) to use Blind Arena; Foreman direct worker dispatch still works.", "warning");
+					return;
+				}
 				const action = rest[0]?.toLowerCase() ?? "status";
 				if (rest.length > 1 || !["on", "off", "status"].includes(action)) {
 					notify(ctx, `Usage: ${ARENA_USAGE}`, "warning");
@@ -464,7 +489,7 @@ export function registerSwarmMode(
 					notify(ctx, enabled ? `Foreman ${arenaStatus(ctx)}` : "Foreman Arena is off.");
 					return;
 				}
-				activateForeman(ctx, active, withArena(active, action === "on"));
+				activateForeman(ctx, active, withArenaEnabled(active, action === "on"));
 				notify(
 					ctx,
 					action === "on"
@@ -537,8 +562,9 @@ export function registerSwarmMode(
 				return;
 			}
 
-			// Each fresh activation enables Arena by default. Pool edits while already in Foreman preserve the Arena setting.
-			next = withArena(next, !on || active.arena === true);
+			// Each fresh activation enables Arena by default when the arena facade is installed;
+			// without it Foreman stays direct-dispatch only. Pool edits while already in Foreman preserve the setting.
+			next = withArenaEnabled(next, !on || active.arena === true);
 			activateForeman(ctx, active, next);
 			notify(ctx, foremanStatus(true, next, arenaStatus(ctx)));
 

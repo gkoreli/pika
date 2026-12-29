@@ -194,7 +194,7 @@ describe("Council direct WorkerRuntime deliberation", () => {
 		await runtime.disposeSession("council-stop-1");
 	});
 
-	it("deduplicates registration across distinct ExtensionAPI facades sharing one events bus so council_stop still cancels", async () => {
+	it("re-registers cleanly on a second registry load sharing the event bus (reload) so council_stop still cancels", async () => {
 		const runtime = new WorkerRuntime({
 			executor: async (ctx) =>
 				new Promise((resolve) => {
@@ -204,18 +204,22 @@ describe("Council direct WorkerRuntime deliberation", () => {
 		const kernel = new OrchestrationKernel(runtime);
 		const h1 = createMockPiHarness({ sessionId: "council-dedupe-1", modelRegistry: fakeModelRegistry() });
 		const h2 = createMockPiHarness({ sessionId: "council-dedupe-1", modelRegistry: fakeModelRegistry() });
-		// Simulate Pi's createExtensionAPI giving two extension files distinct ExtensionAPI objects sharing one events bus.
+		// Simulate Pi's createExtensionAPI giving distinct ExtensionAPI objects per registry
+		// load sharing one events bus (session.reload() rebuilds the registry on the same bus).
+		// Deduplication is per-load (`pi` identity), so the second load must re-register.
 		h2.pi.events = h1.pi.events;
 
 		registerCouncil(h1.pi, kernel);
 		registerCouncil(h2.pi, kernel);
+		// Same-load duplicate is still ignored.
+		registerCouncil(h2.pi, kernel);
 
 		expect(h1.tools.has("council")).toBe(true);
-		expect(h2.tools.has("council")).toBe(false);
-		expect(h2.commands.has("council")).toBe(false);
+		expect(h2.tools.has("council")).toBe(true);
+		expect(h2.commands.has("council")).toBe(true);
 
 		await h1.emitLifecycle("session_start", { reason: "startup" });
-		await h2.emitLifecycle("session_start", { reason: "startup" });
+		await h2.emitLifecycle("session_start", { reason: "reload" });
 
 		const receipt = await h1.tools.get("council").execute(
 			"c-dedupe",
@@ -227,7 +231,7 @@ describe("Council direct WorkerRuntime deliberation", () => {
 		const councilId = receipt.details.councilId as string;
 		expect(kernel.countActive("council-dedupe-1")).toBe(2);
 
-		// Second facade's session_start must NOT have overwritten kernel's stopCouncil handler.
+		// The live load's stopCouncil handler (registered last) must cancel the run.
 		const res = await kernel.bridge.dispatchCommand("council-dedupe-1", { action: "council_stop", councilId });
 		expect(res.ok).toBe(true);
 		expect(kernel.countActive("council-dedupe-1")).toBe(0);

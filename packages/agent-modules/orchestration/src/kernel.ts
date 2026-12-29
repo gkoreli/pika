@@ -1,8 +1,10 @@
 /**
  * kernel.ts — Host-scoped OrchestrationKernel & unified OrchestrationHostBridge.
  *
- * Single source of truth connecting WorkerRuntime, Swarm, Herder, Council, and the Pika Host Bridge.
+ * Single source of truth connecting WorkerRuntime, Swarm, and the Pika Host Bridge.
+ * Herder, Foreman Arena, and Council are opt-in facades layered on top of this kernel.
  */
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { type AgentHostContext, createAgentHostContext, type ForemanPool, getHostForemanPools } from "../../host-context.ts";
 import {
 	createEmptyOrchestrationSnapshot,
@@ -28,6 +30,30 @@ import { WorkerRuntime } from "./runtime.ts";
 import { clampUtf8, errorMessage } from "./types.ts";
 
 const KERNEL_STATE_KEY = "orchestration.kernel";
+const EXTENSIONS_STATE_KEY = "orchestration.extensions";
+
+export type OrchestrationExtensionName = "herder" | "arena" | "council";
+
+/** Per-load registry of opt-in facades installed into one extension registry (`pi`).
+ *  Keyed by the `pi` object identity (one per `session.reload()` load), NOT by host:
+ *  Pi rebuilds the registry on reload with the same host and shared event bus, so a
+ *  host-lifetime marker would skip re-registration and the tools would vanish. */
+const loadInstalledExtensions = new WeakMap<object, Set<OrchestrationExtensionName>>();
+
+function loadExtensionsFor(pi: object): Set<OrchestrationExtensionName> {
+	let installed = loadInstalledExtensions.get(pi);
+	if (!installed) {
+		installed = new Set<OrchestrationExtensionName>();
+		loadInstalledExtensions.set(pi, installed);
+	}
+	return installed;
+}
+
+/** Names of opt-in facades present in this load's registry — used only to keep the
+ *  always-on Foreman prompt/status flags honest on the current load. */
+function currentLoadExtensions(host: AgentHostContext): Set<OrchestrationExtensionName> {
+	return host.getOrCreateState(EXTENSIONS_STATE_KEY, () => new Set<OrchestrationExtensionName>());
+}
 const DEFAULT_SNAPSHOT_THROTTLE_MS = 150;
 
 // Wire-contract bounds mirroring `orchestrationStateSnapshotSchema` in `@pika/protocol`.
@@ -457,6 +483,8 @@ export class OrchestrationKernel {
 	readonly host: AgentHostContext;
 	readonly runtime: WorkerRuntime;
 	readonly bridge: OrchestrationHostBridge;
+	/** Live Arena activity callback installed by the opt-in arena facade; empty when Arena is not loaded. */
+	arenaActivity?: (ctx: ExtensionContext) => string;
 	private readonly snapshotThrottleMs: number;
 	private readonly sessions = new Map<string, SessionState>();
 	private readonly listeners = new Set<(snapshot: OrchestrationStateSnapshot) => void>();
@@ -543,6 +571,27 @@ export class OrchestrationKernel {
 		return () => {
 			this.foremanListeners.delete(listener);
 		};
+	}
+
+	/** Claims an opt-in facade for one registry load (`pi`). Returns false if this load
+	 *  already registered it. A reload builds a fresh `pi`, so the claim succeeds again
+	 *  and the facade re-registers cleanly. */
+	claimExtensionLoad(pi: ExtensionAPI, name: OrchestrationExtensionName): boolean {
+		const installed = loadExtensionsFor(pi);
+		if (installed.has(name)) return false;
+		installed.add(name);
+		currentLoadExtensions(this.host).add(name);
+		return true;
+	}
+
+	/** Whether this load's registry already carries the facade (facade entry dedupe only). */
+	isExtensionLoaded(pi: ExtensionAPI, name: OrchestrationExtensionName): boolean {
+		return loadExtensionsFor(pi).has(name);
+	}
+
+	/** Whether the facade is present in the current load — drives Foreman prompt/status honesty. */
+	isExtensionInstalled(name: OrchestrationExtensionName): boolean {
+		return currentLoadExtensions(this.host).has(name);
 	}
 
 	private adjustRefCount(map: Map<string, number>, key: string | undefined, delta: number): void {
