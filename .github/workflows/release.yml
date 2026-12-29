@@ -207,67 +207,24 @@ jobs:
             fi
           fi
 
-          build_number="$(
-            EXPECTED_VERSION="$version" EXPECTED_REPO="$GH_REPO" node --input-type=module -e '
-              import fs from "node:fs";
-              import path from "node:path";
+          # Single-source lockstep contract (COMPATIBILITY.md §2.3): scripts/bump-version.mjs verifies
+          # every versioned package.json (including standalone "workers/pika-conv/package.json" and
+          # allowlisted unversioned packages/docs-script/package.json), all 6 Cargo.toml manifests,
+          # all 3 Cargo.lock workspace entries, packages/pika-node/src/paths.ts, and
+          # packages/pika-node/src/upgrade.ts. Fail closed on any drift.
+          node scripts/bump-version.mjs --check
 
-              const expected = process.env.EXPECTED_VERSION;
+          build_number="$(
+            EXPECTED_REPO="$GH_REPO" node --input-type=module -e '
+              import fs from "node:fs";
+
               const expectedRepo = process.env.EXPECTED_REPO;
               const failures = [];
 
-              const cargoFiles = [
-                "crates/edge-store/Cargo.toml",
-                "crates/pika-core/Cargo.toml",
-                "crates/pika-backend/Cargo.toml",
-                "crates/pika-server/Cargo.toml",
-                "crates/pika-rtc-helper/Cargo.toml",
-                "workers/pika-edge/Cargo.toml",
-              ];
-              for (const file of cargoFiles) {
-                const txt = fs.readFileSync(file, "utf8");
-                const m = /^version\s*=\s*"([^"]+)"/m.exec(txt);
-                const actual = m?.[1] ?? "<missing>";
-                if (actual !== expected) {
-                  failures.push(`${file}: version=${actual}, expected ${expected}`);
-                }
-              }
-
-              // Dynamically discover every package.json across the workspace; fail closed if any package lacks
-              // a version string unless explicitly allowlisted as unversioned. Always require standalone workers/pika-conv.
-              const UNVERSIONED_ALLOWLIST = new Set(["packages/docs-script/package.json"]);
-              const pkgSet = new Set(["package.json", "e2e/package.json", "workers/pika-conv/package.json"]);
-              for (const parent of ["packages", "apps", "workers"]) {
-                if (!fs.existsSync(parent)) continue;
-                for (const entry of fs.readdirSync(parent, { withFileTypes: true })) {
-                  if (!entry.isDirectory()) continue;
-                  const candidate = path.posix.join(parent, entry.name, "package.json");
-                  if (!fs.existsSync(candidate)) continue;
-                  pkgSet.add(candidate);
-                }
-              }
-              const pkgFiles = [...pkgSet].sort();
-              let checkedPkgs = 0;
-              for (const file of pkgFiles) {
-                const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
-                if (UNVERSIONED_ALLOWLIST.has(file) && parsed.version === undefined) {
-                  continue;
-                }
-                checkedPkgs++;
-                const actual = typeof parsed.version === "string" && parsed.version.length > 0 ? parsed.version : "<missing>";
-                if (actual !== expected) {
-                  failures.push(`${file}: version=${actual}, expected ${expected}`);
-                }
-              }
-
               const pathsSrc = fs.readFileSync("packages/pika-node/src/paths.ts", "utf8");
-              const srcVersion = /export\s+const\s+VERSION\s*=\s*"([^"]+)"/.exec(pathsSrc)?.[1] ?? "<missing>";
-              if (srcVersion !== expected) {
-                failures.push(`packages/pika-node/src/paths.ts: VERSION=${srcVersion}, expected ${expected}`);
-              }
-              const srcBuild = Number(/export\s+const\s+BUILD_NUMBER\s*=\s*(\d+)/.exec(pathsSrc)?.[1] ?? "0");
-              if (!Number.isSafeInteger(srcBuild) || srcBuild < 1) {
-                failures.push(`packages/pika-node/src/paths.ts: invalid BUILD_NUMBER=${srcBuild}`);
+              const srcBuild = /export\s+const\s+BUILD_NUMBER\s*=\s*(\d+)/.exec(pathsSrc)?.[1] ?? "";
+              if (!/^[1-9]\d*$/.test(srcBuild)) {
+                failures.push(`packages/pika-node/src/paths.ts: invalid BUILD_NUMBER=${srcBuild || "<missing>"}`);
               }
 
               const upgradeSrc = fs.readFileSync("packages/pika-node/src/upgrade.ts", "utf8");
@@ -280,8 +237,7 @@ jobs:
                 for (const f of failures) console.error(`::error::${f}`);
                 process.exit(1);
               }
-              console.error(`Verified lockstep release v${expected} (BUILD_NUMBER=${srcBuild}) across ${cargoFiles.length + checkedPkgs + 2} sources (${UNVERSIONED_ALLOWLIST.size} allowlisted unversioned).`);
-              process.stdout.write(String(srcBuild));
+              process.stdout.write(srcBuild);
             '
           )"
 

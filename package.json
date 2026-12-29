@@ -12,7 +12,7 @@
 	},
 	"scripts": {
 		"test": "pnpm run test:gates && pnpm run test:protocol && pnpm run test:outbox && pnpm run test:documents && pnpm run test:agent-modules && pnpm run test:node && pnpm run test:web && pnpm run test:desktop",
-		"test:gates": "vitest run tests/collection-manifest.test.ts tests/agent-modules-headless.test.ts tests/design-system-gate.test.ts",
+		"test:gates": "vitest run tests/collection-manifest.test.ts tests/agent-modules-headless.test.ts tests/design-system-gate.test.ts tests/bump-version.test.ts",
 		"test:protocol": "pnpm --filter @pika/protocol test",
 		"test:outbox": "pnpm --filter @pika/outbox test",
 		"test:documents": "pnpm --filter @pika/documents --filter @pika/docs-script --filter @pika/docs-worker --filter @pika/docs-slides --filter @pika/docs-diagram --filter @pika/raster-worker test",
@@ -40,6 +40,8 @@
 		"worker:test": "cargo test --locked --manifest-path workers/pika-edge/Cargo.toml",
 		"worker:check": "cargo check --locked --target wasm32-unknown-unknown --manifest-path workers/pika-edge/Cargo.toml",
 		"worker:clippy": "cargo clippy --locked --manifest-path workers/pika-edge/Cargo.toml --all-targets -- -D warnings",
+		"release:bump": "node scripts/bump-version.mjs",
+		"release:check-versions": "node scripts/bump-version.mjs --check",
 		"check": "pnpm run lint && pnpm run typecheck && pnpm run test && pnpm run rust:test && pnpm run rust:clippy && pnpm run worker:test && pnpm run worker:check"
 	},
 	"devDependencies": {

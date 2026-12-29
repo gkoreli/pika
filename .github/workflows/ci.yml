@@ -169,6 +169,9 @@ jobs:
       - name: Run architecture gates
         run: pnpm run test:gates
 
+      - name: Verify lockstep release versions
+        run: pnpm run release:check-versions
+
       - name: Run protocol tests
         run: pnpm run test:protocol
 

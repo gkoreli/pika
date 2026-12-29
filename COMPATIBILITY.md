@@ -103,7 +103,19 @@ Once Pika reaches **`1.0.0+`**, follow strict **SemVer 2.0.0**:
 
 By default, Pika bumps **in lockstep** across the monorepo so Server, Web, Desktop, Protocol, Agent Modules, and `pika-node` share one clear release version (unless the user explicitly requests a targeted single-component bump).
 
-When the user approves a version bump, update **all** applicable sources of truth:
+When the user approves a version bump, run the deterministic one-command bump tool instead of editing files by hand:
+
+```bash
+pnpm run release:bump patch            # X.Y.Z -> X.Y.(Z+1), BUILD_NUMBER + 1
+pnpm run release:bump minor            # X.Y.Z -> X.(Y+1).0, BUILD_NUMBER + 1
+pnpm run release:bump major            # X.Y.Z -> (X+1).0.0, BUILD_NUMBER + 1
+pnpm run release:bump 0.11.0 --build 14 --dry-run  # explicit SemVer/build preview, writes nothing
+pnpm run release:check-versions        # read-only lockstep verification
+```
+
+`scripts/bump-version.mjs` updates every lockstep source below, refuses to write when the current tree is already drifted or any expected literal is missing/duplicated, validates the planned tree in memory before writing, and re-runs `--check` after writing. `--dry-run` prints the exact planned version, `BUILD_NUMBER`, and file list while writing zero files. `--build <N>` accepts only a strictly larger positive integer `BUILD_NUMBER`, and an explicit SemVer target must be strictly greater than the current version. Version facts live in one place: helper files that need the release version (`apps/desktop/src/main/rtcHelper.ts`, `apps/desktop/scripts/build-mac.mjs`, `crates/pika-rtc-helper/scripts/package-macos-app.sh`, `scripts/stage-node-workspace.mjs`, `packages/pika-node/tests/link.e2e.test.ts`) derive it dynamically from the package/crate manifest or `paths.ts`, and `packages/pika-node/src/upgrade.ts` reads `VERSION`/`BUILD_NUMBER` from `paths.ts`.
+
+The script updates these sources of truth in lockstep:
 
 - **Rust workspace & Cloudflare Worker**
   - `crates/edge-store/Cargo.toml`
@@ -112,9 +124,10 @@ When the user approves a version bump, update **all** applicable sources of trut
   - `crates/pika-server/Cargo.toml`
   - `crates/pika-rtc-helper/Cargo.toml`
   - `workers/pika-edge/Cargo.toml`
-  - Refresh `Cargo.lock` and `workers/pika-edge/Cargo.lock` when workspace package versions change.
+  - Refresh the workspace package entries in `Cargo.lock`, `workers/pika-edge/Cargo.lock`, and `crates/pika-rtc-helper/Cargo.lock` when workspace package versions change (`scripts/bump-version.mjs` edits them offline; never touch unrelated external dependency versions, `pnpm-lock.yaml`, or `crates/typst-wasm/Cargo.toml`).
 - **JS/TS workspace**
   - `package.json`
+  - Every workspace package under `packages/*`, `apps/*`, `workers/*`, plus `e2e/package.json` (discovered dynamically; `packages/docs-script/package.json` is the explicit allowlisted unversioned package)
   - `packages/protocol/package.json`
   - `packages/agent-modules/package.json`
   - `packages/pika-node/package.json`
