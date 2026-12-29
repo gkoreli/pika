@@ -353,8 +353,8 @@ mod entrypoints {
     use crate::zstd_codec::StructuredZstdCodec;
     use crate::{
         HEADER_EXPLICIT_MOUNT, HEADER_INTERNAL_JOB, HEADER_PIKA_UID, HEADER_REQ_ID,
-        INTERNAL_JOB_HEADER_VALUE, WorkerAssetsBackend, is_cloud_conv_internal_route,
-        is_internal_route, is_tail_ingest_route, resolve_worker_request, worker_config_from_env,
+        INTERNAL_JOB_HEADER_VALUE, WorkerAssetsBackend, is_internal_route, is_tail_ingest_route,
+        resolve_worker_request, worker_config_from_env,
     };
 
     thread_local! {
@@ -2618,20 +2618,24 @@ mod entrypoints {
 
         if is_internal_route(&resolved.rel_path)
             && !is_tail_ingest_route(&resolved.rel_path)
-            && !is_cloud_conv_internal_route(&resolved.rel_path)
+            && !crate::cloud_edge::is_edge_cloud_internal_route(&resolved.rel_path)
         {
             return json_err(404, &req_id, "not_found");
         }
 
-        // Handle the exact 7 `/__internal/cloud-conv/*` callbacks BEFORE tenant allowlist / PikaDO
-        // opening so dynamic HMAC `401` triggers ZERO PikaDO calls.
-        if is_cloud_conv_internal_route(&resolved.rel_path) {
-            let matched = match match_route(&resolved.rel_path) {
-                RouteMatch::Matched(m) => m,
-                _ => return json_err(404, &req_id, "not_found"),
-            };
+        // Handle all `/__internal/cloud-conv/*` and `/__internal/cloud-agent` callbacks BEFORE
+        // tenant allowlist / PikaDO opening so dynamic HMAC `401` triggers ZERO PikaDO calls.
+        if let Some(cloud_internal_route) =
+            crate::cloud_edge::match_edge_cloud_internal_route(&resolved.rel_path)
+        {
             return match crate::cloud_edge::wasm::handle_edge_cloud_internal_route(
-                &mut req, &env, &cfg, &resolved, &matched, &query, &req_id,
+                &mut req,
+                &env,
+                &cfg,
+                &resolved,
+                &cloud_internal_route,
+                &query,
+                &req_id,
             )
             .await?
             {
@@ -2675,7 +2679,58 @@ mod entrypoints {
 
         // Stage 1: Structural `matchit 0.7` route match (shared with Native & PikaDO).
         let matched = match match_route(&resolved.rel_path) {
-            RouteMatch::NotFound => return json_err(404, &req_id, "not_found"),
+            RouteMatch::NotFound => {
+                // RFC-016 §4.2: Owner `POST /api/v1/cloud/conversations/:id/release`
+                if let Some(conv_id) =
+                    crate::cloud_edge::match_edge_cloud_release_route(&resolved.rel_path)
+                {
+                    if !cfg.cloud_conv_enabled && !cfg.cloud_conv_drain_mode {
+                        return api_err_response(
+                            ApiError::new(404, "cloud_conv_disabled"),
+                            &req_id,
+                        );
+                    }
+                    let stub = env.durable_object("PIKA_DO")?.get_by_name(&resolved.uid)?;
+                    if let Some(resp) = authenticate_edge_owner_and_csrf(
+                        &req,
+                        &env,
+                        Some(&stub),
+                        &cfg,
+                        &resolved.uid,
+                        &method_str,
+                        host_hdr.as_deref(),
+                        is_https,
+                        &req_id,
+                        true,
+                    )
+                    .await?
+                    {
+                        return Ok(resp);
+                    }
+                    if method_str != "POST" {
+                        return api_err_response(ApiError::method_not_allowed("POST"), &req_id);
+                    }
+                    if !validate_cloud_uid(&resolved.uid) {
+                        return api_err_response(
+                            ApiError::new(400, "unsupported_cloud_uid").with_message(
+                                "Cloud conversations do not support tenant UIDs containing '%'",
+                            ),
+                            &req_id,
+                        );
+                    }
+                    return crate::cloud_edge::wasm::handle_edge_cloud_conversation_release(
+                        req,
+                        &env,
+                        &stub,
+                        &cfg,
+                        &resolved.uid,
+                        conv_id,
+                        &req_id,
+                    )
+                    .await;
+                }
+                return json_err(404, &req_id, "not_found");
+            }
             RouteMatch::UiFallback => {
                 if !matches!(req.method(), Method::Get | Method::Head) {
                     return api_err_response(ApiError::method_not_allowed("GET, HEAD"), &req_id);
@@ -3111,7 +3166,53 @@ mod entrypoints {
             }
         }
         let fwd_req = Request::new_with_init(url.as_str(), &init)?;
-        let response = stub.fetch_with_request(fwd_req).await?;
+        let mut response = stub.fetch_with_request(fwd_req).await?;
+        // RFC-016 §2.2: Immediately fan out epoch-fenced `POST /__internal/pause-cutoff` to all
+        // pending active Bot `ConversationDO`s in `ctx.wait_until(...)` after Bot stop/pause commits!
+        if matches!(matched.id, RouteId::OwnerBotStop | RouteId::OwnerBotPause)
+            && cfg.cloud_conv_any_active()
+            && (200..300).contains(&response.status_code())
+        {
+            let status = response.status_code();
+            let resp_hdrs: Vec<(String, String)> = response.headers().entries().collect();
+            let body_bytes = read_response_bounded(&mut response, 128 * 1024)
+                .await
+                .unwrap_or_default();
+            if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&body_bytes)
+                && let Some(bot_id) = parsed
+                    .get("botId")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                && let Some(bot_epoch) = parsed.get("botEpoch").and_then(serde_json::Value::as_i64)
+                && let Some(pending) = parsed
+                    .get("pendingCloudAborts")
+                    .and_then(serde_json::Value::as_array)
+            {
+                let conv_ids: Vec<String> = pending
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .collect();
+                if !conv_ids.is_empty() {
+                    let uid = resolved.uid.clone();
+                    let bg_req_id = req_id.clone();
+                    let bg_cfg = cfg.clone();
+                    ctx.wait_until(async move {
+                        crate::cloud_edge::wasm::dispatch_bot_pause_cutoffs(
+                            &env,
+                            &bg_cfg,
+                            &uid,
+                            &bg_req_id,
+                            &bot_id,
+                            bot_epoch,
+                            conv_ids,
+                        )
+                        .await;
+                    });
+                }
+            }
+            return streamed_response(status, resp_hdrs, body_bytes);
+        }
         // `PikaDO` closes its own sockets of a revoked session or token; live documents are in another Worker.
         if cfg.documents_enabled
             && matched.id.revokes_owner_credentials(&method_str)

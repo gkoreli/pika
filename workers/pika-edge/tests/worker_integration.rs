@@ -1283,9 +1283,12 @@ async fn group11_tier5_worker_adversarial_regressions() {
     assert_eq!(h.get_hdrs("/api/node/ws", vec![("upgrade", "websocket"), ("authorization", &pko_auth)]).await.status, 401);
 
     // W3a-W3f: Memory & Dream SPEC contract, invalid scopeKey, redaction, budgets, owner routes
-    let legacy_bad = h.post_json("/api/node/agent/memory/notes", auth_h(), json!({"expectedRevision": 0, "scopeKey": "project:arbitrary-forged-scope", "category": "feedback", "title": "Forged", "hook": "Forged", "body": "should fail"})).await;
+    let legacy_bad = h.post_json("/api/node/agent/memory/notes", auth_h(), json!({"expectedRevision": 0, "scopeKey": "forged:arbitrary-scope", "category": "feedback", "title": "Forged", "hook": "Forged", "body": "should fail"})).await;
     assert_eq!(legacy_bad.status, 400);
     assert_eq!(json_body(&legacy_bad)["error"], "bad_request");
+    let slash_bad = h.post_json("/api/node/agent/memory/notes", auth_h(), json!({"expectedRevision": 0, "scopeKey": "project:bad/slash", "category": "feedback", "title": "Bad", "hook": "Bad", "body": "should fail"})).await;
+    assert_eq!(slash_bad.status, 400);
+    assert_eq!(json_body(&slash_bad)["error"], "bad_request");
 
     let secret_sk = "sk-ant-api03-123456789012345678901234567890";
     let secret_pko = "pko_abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG";
@@ -1664,11 +1667,14 @@ async fn group12_spec_contract_parity_regressions() {
         .post_json("/api/v1/workspace/project-keys", ck(), json!({"items": [
             {"repository": "https://GitHub.com/org/my-repo.git/", "project": "x", "node": node_id},
             {"project": "proj-parity", "node": node_id},
+            {"rootPath": "/tmp/proj-parity", "node": node_id},
             {"repository": "git@github.com:org/my-repo.git", "project": "x", "node": node_id}
         ]}))
         .await;
     assert_eq!(pkeys.status, 200);
-    assert_eq!(json_body(&pkeys)["keys"], json!(["repo:https://github.com/org/my-repo", format!("local:proj-parity@node:{node_id}"), null]));
+    // Legacy `local:<name>@node:<id>` Deck keys are retired in 0.11.0 (items without `rootPath` return `null`).
+    let expected_local_key = pika_core::util::local_project_key(&node_id, "/tmp/proj-parity");
+    assert_eq!(json_body(&pkeys)["keys"], json!(["repo:https://github.com/org/my-repo", null, expected_local_key, null]));
     assert_eq!(h.get_cookie("/api/v1/deck/projects", &cookie).await.status, 404);
 
     let dp_path = "/api/v1/workspace/projects/repo%3Ahttps%3A%2F%2Fgithub.com%2Forg%2Fmy-repo";
@@ -1680,9 +1686,13 @@ async fn group12_spec_contract_parity_regressions() {
     assert_eq!(json_body(&h.patch_json(dp_path, ck(), json!({"collapsed": true})).await)["collapsed"], true);
     assert_eq!(json_body(&h.delete_hdrs(dp_path, ck()).await), json!({ "deleted": true }));
 
-    let bad_dp = h.patch_json("/api/v1/workspace/projects/bad-key", ck(), json!({"collapsed": true})).await;
-    assert_eq!(bad_dp.status, 400);
-    assert_eq!(json_body(&bad_dp)["error"], "invalid");
+    // Retired Deck key rejected with 400 invalid; unknown logical ID rejected with 404 not_found.
+    let bad_deck_dp = h.patch_json("/api/v1/workspace/projects/local%3Aproj-parity%40node%3Aabc", ck(), json!({"collapsed": true})).await;
+    assert_eq!(bad_deck_dp.status, 400);
+    assert_eq!(json_body(&bad_deck_dp)["error"], "invalid");
+    let missing_logical_dp = h.patch_json("/api/v1/workspace/projects/unknown-proj-id", ck(), json!({"collapsed": true})).await;
+    assert_eq!(missing_logical_dp.status, 404);
+    assert_eq!(json_body(&missing_logical_dp)["error"], "not_found");
 
     // Delete node + session/project deletion previews & deletes
     assert_eq!(h.delete_hdrs(&format!("/api/v1/nodes/{dev_id}"), ck()).await.status, 204);

@@ -1280,7 +1280,11 @@ fn audit_18_every_lease_statement_leaves_out_private_sessions() {
         let is_lease = |sql: &String| sql.contains("_hs(id)") && sql.contains("s.entry_count");
         statements.extend(rec.take().into_iter().map(|q| q.sql).filter(is_lease));
     }
-    assert_eq!(statements.len(), 3, "by project key, by one repository, and by several");
+    assert_eq!(
+        statements.len(),
+        4,
+        "by local project key, by logical/repo project key, by one repository, and by several"
+    );
 }
 
 // =========================================================================

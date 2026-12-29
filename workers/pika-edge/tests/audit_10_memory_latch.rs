@@ -154,7 +154,7 @@ fn read(h: &WorkerHarness, id: &str) -> Result<Value, ApiError> {
         &h.clock,
         &CloudMemoryReadRpcReq {
             conversation_id: id.to_owned(),
-            query: None,
+            ..Default::default()
         },
     )
     .into_result()
@@ -166,8 +166,7 @@ fn note(id: &str, task_id: &str) -> CloudMemoryCreateRpcReq {
         task_id: task_id.to_owned(),
         title: format!("Note {task_id}"),
         body: "Prefers concise answers.".to_owned(),
-        hook: None,
-        category: None,
+        ..Default::default()
     }
 }
 

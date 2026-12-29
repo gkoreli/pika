@@ -1,11 +1,558 @@
 //! Cloudflare `EdgeWorker`, `QueueWorker`, and 15-min Cron orchestration for Cloud Conversations
-//! (`RFC-010` §4.1.3, §4.1.4, §4.2–§4.4).
+//! (`RFC-010` §4.1.3, §4.1.4, §4.2–§4.4) and `RFC-014`/`RFC-015`/`RFC-016` Phase A control plane.
 //!
 //! Strictly adheres to `workers/pika-edge/tests/static_boundaries.rs`:
 //! - Avoids whole-body WASM FFI buffering and request cloning across the JS boundary.
 //! - Uses pure-JS `env.service("PIKA_CONV")?.into_rpc::<worker_sys::Fetcher>()` for streaming
 //!   passthrough (`/messages`, `/events`, `/export`, `/commands`), consuming ZERO `IsolateMemoryPool`
 //!   permits and performing ZERO WASM body copies.
+
+use std::collections::BTreeMap;
+
+use pika_backend::ApiError;
+use pika_backend::route_table::{MatchedRoute, RouteMatch, match_route};
+use pika_backend::routing::normalize_path;
+use pika_backend::split_rpc::{
+    CloudConvApprovalSnapshotRpcReq, CloudConvApprovalSnapshotRpcResp, CloudConvLatchRpcReq,
+    CloudLatchSource,
+};
+use pika_core::catalog::{
+    BotAutomationV2Row, BotV2Row, CloudConversationRow, CloudDataAccessMode, CloudLifecycleState,
+    CloudOwnerKind, CloudTrustClass, WAIT_ONLINE_BODY, WAIT_TIMEOUT_BODY, WaitRow, WaitState,
+};
+use pika_core::policy::{NodeCloudControlMode, PolicyEffect, TriggerKind, TrustClass};
+use pika_core::util::local_project_key;
+use pika_backend::serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+/// All `Conv -> Edge` internal HMAC-authenticated routes handled by `EdgeWorker` (`RFC-010` +
+/// `RFC-016` Phase A).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EdgeCloudInternalRoute {
+    Backend(MatchedRoute),
+    Latch,
+    ApprovalProjection,
+    PauseCutoffAck,
+    PolicyDecision,
+    Waits,
+    CloudAgent,
+}
+
+impl EdgeCloudInternalRoute {
+    pub fn allows_method(&self, method: &str) -> bool {
+        match self {
+            Self::Backend(m) => m.id.allows_method(method),
+            Self::Latch
+            | Self::ApprovalProjection
+            | Self::PauseCutoffAck
+            | Self::PolicyDecision
+            | Self::Waits
+            | Self::CloudAgent => method == "POST",
+        }
+    }
+
+    pub const fn allow_header(&self) -> &'static str {
+        match self {
+            Self::Backend(m) => m.id.allow_header(),
+            Self::Latch
+            | Self::ApprovalProjection
+            | Self::PauseCutoffAck
+            | Self::PolicyDecision
+            | Self::Waits
+            | Self::CloudAgent => "POST",
+        }
+    }
+}
+
+/// Matches both the original `RFC-010` `/__internal/cloud-conv/*` callbacks and the `RFC-016`
+/// Phase A internal callbacks (`latch`, `approval-projection`, `pause-cutoff-ack`,
+/// `policy-decision`, `waits`, and `/__internal/cloud-agent`).
+pub fn match_edge_cloud_internal_route(rel_path: &str) -> Option<EdgeCloudInternalRoute> {
+    let trimmed = normalize_path(rel_path).trim_start_matches('/');
+    match trimmed {
+        "__internal/cloud-conv/latch" => return Some(EdgeCloudInternalRoute::Latch),
+        "__internal/cloud-conv/approval-projection" => {
+            return Some(EdgeCloudInternalRoute::ApprovalProjection);
+        }
+        "__internal/cloud-conv/pause-cutoff-ack" => {
+            return Some(EdgeCloudInternalRoute::PauseCutoffAck);
+        }
+        "__internal/cloud-conv/policy-decision" => {
+            return Some(EdgeCloudInternalRoute::PolicyDecision);
+        }
+        "__internal/cloud-conv/waits" => return Some(EdgeCloudInternalRoute::Waits),
+        "__internal/cloud-agent" => return Some(EdgeCloudInternalRoute::CloudAgent),
+        _ => {}
+    }
+    if pika_backend::routing::is_cloud_conv_internal_route(rel_path)
+        && let RouteMatch::Matched(m) = match_route(rel_path)
+    {
+        return Some(EdgeCloudInternalRoute::Backend(m));
+    }
+    None
+}
+
+/// Returns `true` for any `Conv -> Edge` internal route authenticated with `c2e` HMAC.
+pub fn is_edge_cloud_internal_route(rel_path: &str) -> bool {
+    match_edge_cloud_internal_route(rel_path).is_some()
+}
+
+/// Matches owner `POST /api/v1/cloud/conversations/:id/release` and returns the raw `:id` segment.
+pub fn match_edge_cloud_release_route(rel_path: &str) -> Option<&str> {
+    let norm = normalize_path(rel_path);
+    let rest = norm.strip_prefix("/api/v1/cloud/conversations/")?;
+    let conv_id = rest.strip_suffix("/release")?;
+    if conv_id.is_empty() || conv_id.contains('/') {
+        return None;
+    }
+    Some(conv_id)
+}
+
+/// Edge-level Cloud Conversation action used for exhaustive [`CloudLifecycleState`] checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloudConvEdgeAction {
+    GetMeta,
+    GetLiveRead,
+    PostMessage,
+    PostCommand,
+    Patch,
+    Seal,
+    ArchiveRepair,
+    Release,
+    IngestBatch,
+}
+
+/// Exhaustive [`CloudLifecycleState`] gate for `EdgeWorker` (`RFC-016` Phase A):
+/// - `Released` returns **`410 conversation_released`** for new messages, commands, PATCH, seal,
+///   archive-repair, and ingest batches while still allowing `GET` metadata/export and idempotent
+///   `Release` (and `DELETE` bypasses this gate directly).
+/// - `Sealed` returns `409 conversation_sealed` for mutating actions while allowing reads & idempotent `Seal`.
+/// - `Initializing` returns `409 conversation_initializing` for live reads & mutations.
+/// - `Deleting` returns `410 conversation_deleted`.
+pub fn check_cloud_conv_lifecycle_for_action(
+    state: CloudLifecycleState,
+    action: CloudConvEdgeAction,
+) -> Result<(), ApiError> {
+    match state {
+        CloudLifecycleState::Active => Ok(()),
+        CloudLifecycleState::Initializing => match action {
+            CloudConvEdgeAction::GetMeta | CloudConvEdgeAction::IngestBatch => Ok(()),
+            CloudConvEdgeAction::GetLiveRead
+            | CloudConvEdgeAction::PostMessage
+            | CloudConvEdgeAction::PostCommand
+            | CloudConvEdgeAction::Patch
+            | CloudConvEdgeAction::Seal
+            | CloudConvEdgeAction::ArchiveRepair
+            | CloudConvEdgeAction::Release => Err(ApiError::new(409, "conversation_initializing")),
+        },
+        CloudLifecycleState::Sealed => match action {
+            CloudConvEdgeAction::GetMeta
+            | CloudConvEdgeAction::GetLiveRead
+            | CloudConvEdgeAction::Seal => Ok(()),
+            CloudConvEdgeAction::PostMessage
+            | CloudConvEdgeAction::PostCommand
+            | CloudConvEdgeAction::Patch
+            | CloudConvEdgeAction::ArchiveRepair
+            | CloudConvEdgeAction::Release
+            | CloudConvEdgeAction::IngestBatch => Err(ApiError::new(409, "conversation_sealed")),
+        },
+        CloudLifecycleState::Released => match action {
+            CloudConvEdgeAction::GetMeta | CloudConvEdgeAction::Release => Ok(()),
+            CloudConvEdgeAction::GetLiveRead
+            | CloudConvEdgeAction::PostMessage
+            | CloudConvEdgeAction::PostCommand
+            | CloudConvEdgeAction::Patch
+            | CloudConvEdgeAction::Seal
+            | CloudConvEdgeAction::ArchiveRepair
+            | CloudConvEdgeAction::IngestBatch => Err(ApiError::new(410, "conversation_released")),
+        },
+        CloudLifecycleState::Deleting => Err(ApiError::new(410, "conversation_deleted")),
+    }
+}
+
+/// Parses and normalizes `POST /__internal/cloud-conv/latch` payloads from `workers/pika-conv`
+/// into [`CloudConvLatchRpcReq`], validating `conversationId` against the HMAC-authenticated
+/// `expected_conv_id` and mapping generic `"tool"` reasons to the mode's default latch source.
+pub fn parse_cloud_conv_latch_body(
+    body: &[u8],
+    expected_conv_id: &str,
+) -> Result<CloudConvLatchRpcReq, ApiError> {
+    let mut val: Value = serde_json::from_slice(body)
+        .map_err(|_| ApiError::bad_request("invalid latch JSON body"))?;
+    let Some(obj) = val.as_object_mut() else {
+        return Err(ApiError::bad_request("latch body must be a JSON object"));
+    };
+    if let Some(body_cid) = obj.get("conversationId").and_then(Value::as_str)
+        && body_cid != expected_conv_id
+    {
+        return Err(ApiError::bad_request(
+            "conversationId header/body mismatch",
+        ));
+    }
+    obj.insert(
+        "conversationId".to_owned(),
+        Value::String(expected_conv_id.to_owned()),
+    );
+    let raw_mode = obj
+        .get("mode")
+        .or_else(|| obj.get("targetMode"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let raw_source = obj
+        .get("source")
+        .or_else(|| obj.get("reason"))
+        .and_then(Value::as_str);
+    if matches!(raw_source, None | Some("") | Some("tool")) {
+        let inferred = match CloudDataAccessMode::parse(raw_mode) {
+            Ok(CloudDataAccessMode::PrivateMemory) => CloudLatchSource::Memory,
+            Ok(CloudDataAccessMode::ExternalTools) => CloudLatchSource::NodeTools,
+            _ => {
+                return Err(ApiError::bad_request("invalid latch mode"));
+            }
+        };
+        obj.remove("reason");
+        obj.insert(
+            "source".to_owned(),
+            serde_json::to_value(inferred).unwrap_or(Value::String("memory".to_owned())),
+        );
+    }
+    serde_json::from_value(val).map_err(|_| ApiError::bad_request("invalid latch JSON body"))
+}
+
+/// Parses `POST /api/v1/cloud/conversations/:id/commands` (`type: "approval_approve"`) into
+/// [`CloudConvApprovalSnapshotRpcReq`], validating `approvalId` and optional `nodeCeiling`.
+pub fn parse_approval_snapshot_rpc_req(
+    conv_id: &str,
+    cmd_val: &Value,
+) -> Result<CloudConvApprovalSnapshotRpcReq, ApiError> {
+    let Some(approval_id) = cmd_val
+        .get("approvalId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+    else {
+        return Err(ApiError::bad_request(
+            "approvalId is required for approval_approve",
+        ));
+    };
+    let node_ceiling = match cmd_val.get("nodeCeiling") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            serde_json::from_value::<NodeCloudControlMode>(v.clone())
+                .map_err(|_| ApiError::bad_request("invalid nodeCeiling"))?,
+        ),
+    };
+    Ok(CloudConvApprovalSnapshotRpcReq {
+        approval_id: approval_id.to_owned(),
+        conversation_id: Some(conv_id.to_owned()),
+        trigger_kind: None,
+        target_doc_id: None,
+        target_room: None,
+        node_ceiling,
+    })
+}
+
+/// Formats an error response body for `POST /__internal/cloud-conv/latch`, hoisting
+/// `details.dataAccessMode` to top-level `dataAccessMode` on `409` so `ConversationDO`
+/// immediately refreshes its local read-through cache (`RFC-016` Phase A / P2 #10).
+pub fn format_latch_error_body(api: &ApiError) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("error".to_owned(), Value::String(api.code.clone()));
+    if !api.message.is_empty() {
+        obj.insert("message".to_owned(), Value::String(api.message.clone()));
+    }
+    if let Some(ref details) = api.details {
+        obj.insert("details".to_owned(), details.as_ref().clone());
+        if api.status == 409
+            && let Some(mode) = details.get("dataAccessMode").and_then(Value::as_str)
+        {
+            obj.insert("dataAccessMode".to_owned(), Value::String(mode.to_owned()));
+        }
+    }
+    Value::Object(obj)
+}
+
+/// Internal `EdgeWorker -> PikaDO` RPC payload for `POST /__internal/cloud-agent-nodes`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(crate = "pika_backend::serde", rename_all = "camelCase")]
+pub struct CloudAgentNodesRpcReq {
+    pub conversation_id: String,
+    #[serde(default)]
+    pub include_nodes: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_key: Option<String>,
+}
+
+/// Outcome of dispatching `POST /__internal/admit` to `ConversationDO`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InternalAdmitSendOutcome {
+    /// `2xx`: admitted, deduplicated, or stale-epoch discarded cleanly.
+    Delivered,
+    /// Permanent failure (`400`, `404`, `409`, `410`, `413`): dead-letter/cancel, never spin.
+    PermanentReject,
+    /// Transient failure (`429`, `5xx`, network/timeout): retry with backoff.
+    TransientRetry,
+}
+
+/// Classifies an HTTP status from `ConversationDO POST /__internal/admit`.
+pub const fn classify_internal_admit_http_status(status: u16) -> InternalAdmitSendOutcome {
+    match status {
+        200..=299 => InternalAdmitSendOutcome::Delivered,
+        400 | 404 | 409 | 410 | 413 => InternalAdmitSendOutcome::PermanentReject,
+        _ => InternalAdmitSendOutcome::TransientRetry,
+    }
+}
+
+/// Resolves the authoritative restored `TriggerKind` for a waking `wait_fired` admission:
+/// - Restores `wait.trigger_kind` verbatim whenever it parses and matches `conv.trust_class`.
+/// - For Bot conversations lacking a valid frozen `trigger_kind`, fails closed strictly to
+///   `TriggerKind::LookAround` (`owner_trusted`) or `TriggerKind::ExternalWebhook`
+///   (`untrusted_external`) — NEVER upgrading to `owner_chat` or `owner_schedule`!
+pub fn resolve_wait_fired_trigger_kind(
+    wait: &WaitRow,
+    conv: &CloudConversationRow,
+) -> TriggerKind {
+    let expected_trust = match conv.trust_class {
+        CloudTrustClass::OwnerTrusted => TrustClass::OwnerTrusted,
+        CloudTrustClass::UntrustedExternal => TrustClass::UntrustedExternal,
+    };
+    if let Some(tk) = wait
+        .trigger_kind
+        .as_deref()
+        .and_then(TriggerKind::parse)
+        .filter(|tk| tk.expected_trust_class() == expected_trust)
+    {
+        return tk;
+    }
+    if conv.owner_kind == CloudOwnerKind::Human && conv.bot_id.is_none() {
+        return match conv.trust_class {
+            CloudTrustClass::OwnerTrusted => TriggerKind::OwnerChat,
+            CloudTrustClass::UntrustedExternal => TriggerKind::ExternalWebhook,
+        };
+    }
+    match conv.trust_class {
+        CloudTrustClass::OwnerTrusted => TriggerKind::LookAround,
+        CloudTrustClass::UntrustedExternal => TriggerKind::ExternalWebhook,
+    }
+}
+
+/// Builds the `POST /__internal/admit` body for a waking `PikaDO` Wait (`WaitLifecycle.tla`).
+///
+/// Restores `triggerKind`, `targetDocId`, `targetRoom`, and **`botEpoch` strictly from the frozen
+/// `WaitRow`** (NEVER replacing a pre-Pause epoch-1 wait with a post-Resume `bot.bot_epoch`), and
+/// attaches per-turn resolved `toolEffects` + `allowedMemoryScopes` computed from the restored
+/// issuing trigger.
+pub fn build_wait_fired_admit_body(
+    wait: &WaitRow,
+    conv: &CloudConversationRow,
+    turn_policy: Option<&(BTreeMap<String, PolicyEffect>, Vec<String>)>,
+) -> Value {
+    let trigger_kind = resolve_wait_fired_trigger_kind(wait, conv);
+    let default_body = match wait.state {
+        WaitState::WakingEvent => WAIT_ONLINE_BODY,
+        _ => WAIT_TIMEOUT_BODY,
+    };
+    let content = wait
+        .outbox_body
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(default_body);
+
+    let mut body = json!({
+        "producer": wait.producer,
+        "occurrenceId": wait.occurrence_id,
+        "recipient": wait.conversation_id,
+        "admissionId": format!("adm_{}", wait.wait_id),
+        "kind": "wait_fired",
+        "triggerKind": trigger_kind.as_str(),
+        "trustClass": conv.trust_class.as_str(),
+        "content": content,
+        "whenBusy": "followUp",
+    });
+    if let Some(ref pid) = conv.project_id {
+        body["projectId"] = Value::String(pid.clone());
+    }
+    if let Some(doc_id) = wait
+        .target_doc_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        body["targetDocId"] = Value::String(doc_id.to_owned());
+    }
+    if let Some(room) = wait
+        .target_room
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        body["targetRoom"] = Value::String(room.to_owned());
+    }
+    if let Some(epoch) = wait.bot_epoch
+        && epoch >= 1
+    {
+        body["botEpoch"] = Value::from(epoch);
+    } else if conv.bot_id.is_some() || wait.bot_id.is_some() {
+        // Fail closed for legacy Bot waits missing frozen `bot_epoch`: stamp minimum epoch 1
+        // so any post-Pause `convMinEpoch >= 2` fences it cleanly.
+        body["botEpoch"] = Value::from(1);
+    }
+    if let Some((tool_effects, allowed_memory_scopes)) = turn_policy {
+        body["toolEffects"] = json!(tool_effects);
+        body["allowedMemoryScopes"] = json!(allowed_memory_scopes);
+    }
+    body
+}
+
+/// Builds the `POST /__internal/admit` body for a claimed Bot Automation schedule slot
+/// (`RFC-016` §3.1).
+pub fn build_schedule_admit_body(
+    auto: &BotAutomationV2Row,
+    bot: &BotV2Row,
+    conv_id: &str,
+    occurrence_id: &str,
+    admission_id: &str,
+) -> Value {
+    let trigger_kind = if auto.trigger_kind == "look_around" {
+        "look_around"
+    } else {
+        "owner_schedule"
+    };
+    let content = if auto.prompt.trim().is_empty() {
+        format!("Scheduled automation: {}", auto.name)
+    } else {
+        auto.prompt.clone()
+    };
+    let mut body = json!({
+        "producer": "schedule",
+        "occurrenceId": occurrence_id,
+        "recipient": conv_id,
+        "admissionId": admission_id,
+        "kind": "schedule",
+        "triggerKind": trigger_kind,
+        "trustClass": "owner_trusted",
+        "botEpoch": bot.bot_epoch.max(1),
+        "content": content,
+        "whenBusy": "followUp",
+    });
+    if let Some(ref pid) = auto.project_id {
+        body["projectId"] = Value::String(pid.clone());
+    }
+    body
+}
+
+/// Builds the forwarded `ConversationDO POST /commands` payload for `approval_approve`, strictly
+/// binding the authoritative `PikaDO` snapshot's immutable `(approvalId, frozenPolicyTarget)`
+/// (NEVER `targetSummary`!).
+pub fn build_approval_approve_command(snap: &CloudConvApprovalSnapshotRpcResp) -> Value {
+    json!({
+        "type": "approval_approve",
+        "approvalId": snap.approval_id,
+        "snapshot": {
+            "approvalId": snap.approval_id,
+            "frozenPolicyTarget": snap.frozen_policy_target.clone().unwrap_or(Value::Null),
+            "snapPaused": snap.snap_paused,
+            "snapEpoch": snap.snap_epoch,
+            "snapPolicyEffect": snap.snap_policy_effect,
+        },
+    })
+}
+
+/// Merges Bot policy & persona fields hydrated from `PikaDO /__internal/cloud-conv-config` into
+/// the `ConversationDO /__internal/init` body when present (`RFC-016` Phase A).
+pub fn merge_bot_config_into_init_body(init_body: &mut Value, config: &Value) {
+    let Some(dest) = init_body.as_object_mut() else {
+        return;
+    };
+    let Some(src) = config.as_object() else {
+        return;
+    };
+    for key in [
+        "ownerKind",
+        "botId",
+        "trustClass",
+        "projectId",
+        "botEpoch",
+        "soulMd",
+        "toolEffects",
+        "allowedMemoryScopes",
+        "triggerKind",
+    ] {
+        if let Some(v) = src.get(key)
+            && !v.is_null()
+        {
+            dest.insert(key.to_owned(), v.clone());
+        }
+    }
+}
+
+/// Filters `PikaDO` `http_nodes_list` output and known checkouts to online `"cloud_agent_v1"`
+/// nodes, optionally filtering checkouts by `repoKey` and/or `folderKey` (`RFC-016` Phase A / P2 #12).
+pub fn filter_online_cloud_agent_v1_nodes(
+    nodes_resp: &Value,
+    checkouts: &[Value],
+    repo_key: Option<&str>,
+    folder_key: Option<&str>,
+) -> Value {
+    let mut online_ids = std::collections::BTreeSet::new();
+    let nodes: Vec<Value> = nodes_resp
+        .get("items")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter(|item| {
+                    item.get("online").and_then(Value::as_bool) == Some(true)
+                        && item.get("cloudAgentV1").and_then(Value::as_bool) == Some(true)
+                })
+                .inspect(|item| {
+                    if let Some(id) = item.get("id").and_then(Value::as_str) {
+                        online_ids.insert(id.to_owned());
+                    }
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let clean_repo = repo_key.map(str::trim).filter(|s| !s.is_empty());
+    let clean_folder = folder_key.map(str::trim).filter(|s| !s.is_empty());
+    let filtered_checkouts: Vec<Value> = checkouts
+        .iter()
+        .filter(|ck| {
+            let Some(nid) = ck.get("nodeId").and_then(Value::as_str) else {
+                return false;
+            };
+            if !online_ids.contains(nid) {
+                return false;
+            }
+            let ck_repo = ck.get("projectKey").and_then(Value::as_str);
+            let ck_root = ck.get("projectRoot").and_then(Value::as_str);
+            if let Some(rk) = clean_repo
+                && ck_repo != Some(rk)
+            {
+                return false;
+            }
+            if let Some(fk) = clean_folder {
+                let matches_key = ck_repo == Some(fk);
+                let matches_root = ck_root.is_some_and(|root| local_project_key(nid, root) == fk);
+                if !matches_key && !matches_root {
+                    return false;
+                }
+            }
+            true
+        })
+        .cloned()
+        .collect();
+
+    json!({
+        "nodes": nodes,
+        "checkouts": filtered_checkouts,
+        "truncated": false,
+    })
+}
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod wasm {
@@ -32,19 +579,24 @@ pub(crate) mod wasm {
     use pika_backend::serde::de::DeserializeOwned;
     use pika_backend::split_rpc::{
         CloudConvAccessRpcReq, CloudConvAccessRpcResp, CloudConvActivateRpcReq,
-        CloudConvActivateRpcResp, CloudConvConfigRpcReq, CloudConvCreateRpcReq,
-        CloudConvCreateRpcResp, CloudConvDeleteRpcReq, CloudConvDeleteRpcResp, CloudConvListRpcReq,
-        CloudConvListRpcResp, CloudConvMetaRpcReq, CloudConvPatchRpcReq, CloudConvPatchRpcResp,
-        CloudConvRepairBeginRpcReq, CloudConvRepairBeginRpcResp, CloudConvRepairCompleteRpcReq,
-        CloudConvRepairCompleteRpcResp, CloudConvSealRpcReq, CloudConvSealRpcResp,
-        CloudConvSyncPurgeDoneRpcReq, CloudConvSyncPurgeDoneRpcResp, CloudDoRpcResult,
-        CloudMagpieCredsResp, CloudMaintBeginRpcReq, CloudMaintCommitRpcReq, CloudMemoryReadRpcReq,
-        CloudModelSourcesResp, MAX_CLOUD_MODEL_PROBE_CONCURRENCY, ReconcileAlarmResp,
-        build_cloud_magpie_quota_response, build_cloud_models_response,
-        check_config_sync_upstream_result, is_cloud_purge_confirmed, merge_cloud_conv_status,
-        normalize_direct_provider_models_list, normalize_magpie_models_list,
-        parse_cloud_memory_create_body, parse_conv_do_upstream_error,
-        parse_conv_status_active_context_tokens,
+        CloudConvActivateRpcResp, CloudConvApprovalProjectionRpcReq,
+        CloudConvApprovalSnapshotRpcResp, CloudConvBeginReleaseRpcReq,
+        CloudConvBeginReleaseRpcResp, CloudConvBeginSealRpcReq, CloudConvBeginSealRpcResp,
+        CloudConvClearSealBarrierRpcReq, CloudConvClearSealBarrierRpcResp, CloudConvConfigRpcReq,
+        CloudConvCreateRpcReq, CloudConvCreateRpcResp, CloudConvDeleteRpcReq,
+        CloudConvDeleteRpcResp, CloudConvListRpcReq, CloudConvListRpcResp, CloudConvMetaRpcReq,
+        CloudConvPatchRpcReq, CloudConvPatchRpcResp, CloudConvPauseCutoffAckRpcReq,
+        CloudConvPauseCutoffAckRpcResp, CloudConvPolicyDecisionRpcReq, CloudConvReleaseRpcReq,
+        CloudConvReleaseRpcResp, CloudConvRepairBeginRpcReq, CloudConvRepairBeginRpcResp,
+        CloudConvRepairCompleteRpcReq, CloudConvRepairCompleteRpcResp, CloudConvSealRpcReq,
+        CloudConvSealRpcResp, CloudConvSyncPurgeDoneRpcReq, CloudConvSyncPurgeDoneRpcResp,
+        CloudConvWaitsRpcReq, CloudDoRpcResult, CloudMagpieCredsResp, CloudMaintBeginRpcReq,
+        CloudMaintCommitRpcReq, CloudMemoryReadRpcReq, CloudModelSourcesResp,
+        MAX_CLOUD_MODEL_PROBE_CONCURRENCY, ReconcileAlarmResp, build_cloud_magpie_quota_response,
+        build_cloud_models_response, check_config_sync_upstream_result, is_cloud_purge_confirmed,
+        merge_cloud_conv_status, normalize_direct_provider_models_list,
+        normalize_magpie_models_list, parse_cloud_memory_create_body,
+        parse_conv_do_upstream_error, parse_conv_status_active_context_tokens,
     };
     use pika_backend::vault::CloudDirectProviderPlain;
     use pika_backend::{ApiError, DoRpcError};
@@ -52,6 +604,7 @@ pub(crate) mod wasm {
         CloudLifecycleState, CloudMaintenanceBegin, CloudMaintenanceCommitOutcome,
         CloudPurgeResult, CloudRepairResult, CloudSealManifest,
     };
+    use pika_core::policy::TriggerKind;
     use pika_core::traits::Clock;
     use serde_json::{Value, json};
     use wasm_bindgen::{JsCast, JsValue};
@@ -61,6 +614,13 @@ pub(crate) mod wasm {
         Result, Stub, console_log, console_warn,
     };
 
+    use super::{
+        CloudAgentNodesRpcReq, CloudConvEdgeAction, EdgeCloudInternalRoute,
+        InternalAdmitSendOutcome, build_approval_approve_command,
+        check_cloud_conv_lifecycle_for_action, classify_internal_admit_http_status,
+        format_latch_error_body, merge_bot_config_into_init_body, parse_approval_snapshot_rpc_req,
+        parse_cloud_conv_latch_body,
+    };
     use crate::platform::{WasmClock, read_request_bounded, read_response_bounded, streamed_response};
     use crate::{HEADER_INTERNAL_JOB, HEADER_PIKA_UID, HEADER_REQ_ID, INTERNAL_JOB_HEADER_VALUE};
 
@@ -869,9 +1429,34 @@ pub(crate) mod wasm {
                     CloudConvCreateRpcResp::NeedsInit {
                         conversation,
                         init_nonce,
-                        init_body,
+                        mut init_body,
                         ..
                     } => {
+                        if conversation.bot_id.is_some() {
+                            let cfg_val: Value = match call_do_cloud_rpc(
+                                stub,
+                                uid,
+                                req_id,
+                                "/__internal/cloud-conv-config",
+                                &CloudConvConfigRpcReq {
+                                    uid: uid.to_owned(),
+                                    conversation_id: conversation.id.clone(),
+                                    trigger_kind: None,
+                                    target_doc_id: None,
+                                    target_room: None,
+                                },
+                                256 * 1024,
+                            )
+                            .await
+                            {
+                                Ok(v) => v,
+                                Err(api) => return api_err_resp(api, req_id),
+                            };
+                            if cfg_val.get("botDeleted").and_then(Value::as_bool) == Some(true) {
+                                return api_err_resp(ApiError::new(404, "bot_not_found"), req_id);
+                            }
+                            merge_bot_config_into_init_body(&mut init_body, &cfg_val);
+                        }
                         let init_res = call_pika_conv_json(
                             env,
                             cfg,
@@ -1061,11 +1646,11 @@ pub(crate) mod wasm {
                         Ok(a) => a,
                         Err(api) => return api_err_resp(api, req_id),
                     };
-                    if access.conversation.lifecycle_state == CloudLifecycleState::Sealed {
-                        return api_err_resp(ApiError::new(409, "conversation_sealed"), req_id);
-                    }
-                    if access.conversation.lifecycle_state != CloudLifecycleState::Active {
-                        return api_err_resp(ApiError::new(409, "conversation_initializing"), req_id);
+                    if let Err(api) = check_cloud_conv_lifecycle_for_action(
+                        access.conversation.lifecycle_state,
+                        CloudConvEdgeAction::Patch,
+                    ) {
+                        return api_err_resp(api, req_id);
                     }
                     let status_res = call_pika_conv_json(
                         env,
@@ -1109,6 +1694,9 @@ pub(crate) mod wasm {
                 .await
                 {
                     Ok(v) => v,
+                    Err(api) if api.code == "conversation_released" => {
+                        return api_err_resp(ApiError::new(410, "conversation_released"), req_id);
+                    }
                     Err(api) => return api_err_resp(api, req_id),
                 };
 
@@ -1226,12 +1814,15 @@ pub(crate) mod wasm {
                     return api_err_resp(api, req_id);
                 }
 
-                let access: CloudConvAccessRpcResp = match call_do_cloud_rpc(
+                // Atomic `PikaBeginSeal` barrier (`WaitLifecycle.tla`, P1 #2): fence active/waking
+                // waits in `PikaDO` BEFORE calling `ConversationDO /__internal/seal` so a Wait
+                // conflict never irreversibly bricks `ConversationDO`!
+                let begin: CloudConvBeginSealRpcResp = match call_do_cloud_rpc(
                     stub,
                     uid,
                     req_id,
-                    "/__internal/cloud-conv-get",
-                    &CloudConvAccessRpcReq {
+                    "/__internal/cloud-conv-begin-seal",
+                    &CloudConvBeginSealRpcReq {
                         id: conv_id.to_owned(),
                     },
                     64 * 1024,
@@ -1241,28 +1832,16 @@ pub(crate) mod wasm {
                     Ok(v) => v,
                     Err(api) => return api_err_resp(api, req_id),
                 };
-                match access.conversation.lifecycle_state {
-                    CloudLifecycleState::Sealed => {
-                        let already = CloudConvSealRpcResp {
-                            id: access.conversation.id,
-                            lifecycle_state: CloudLifecycleState::Sealed,
-                            sealed_entry_id: access.conversation.sealed_entry_id.unwrap_or(0),
-                            sealed_entry_count: access.conversation.sealed_entry_count.unwrap_or(0),
-                            sealed_inbox_count: access.conversation.sealed_inbox_count.unwrap_or(0),
-                            sealed_sha256: access.conversation.sealed_sha256.unwrap_or_default(),
-                        };
-                        return json_resp(200, req_id, Vec::new(), &already);
-                    }
-                    CloudLifecycleState::Initializing => {
-                        return api_err_resp(
-                            ApiError::new(409, "conversation_initializing"),
-                            req_id,
-                        );
-                    }
-                    CloudLifecycleState::Deleting => {
-                        return api_err_resp(ApiError::new(410, "conversation_deleted"), req_id);
-                    }
-                    CloudLifecycleState::Active => {}
+                if begin.already_in_target_state {
+                    let already = CloudConvSealRpcResp {
+                        id: begin.conversation.id,
+                        lifecycle_state: CloudLifecycleState::Sealed,
+                        sealed_entry_id: begin.conversation.sealed_entry_id.unwrap_or(0),
+                        sealed_entry_count: begin.conversation.sealed_entry_count.unwrap_or(0),
+                        sealed_inbox_count: begin.conversation.sealed_inbox_count.unwrap_or(0),
+                        sealed_sha256: begin.conversation.sealed_sha256.unwrap_or_default(),
+                    };
+                    return json_resp(200, req_id, Vec::new(), &already);
                 }
 
                 let (st, bytes) = match call_pika_conv_json(
@@ -1281,9 +1860,33 @@ pub(crate) mod wasm {
                 .await
                 {
                     Ok(v) => v,
-                    Err(api) => return api_err_resp(api, req_id),
+                    Err(api) => {
+                        let _ = call_do_cloud_rpc::<_, CloudConvClearSealBarrierRpcResp>(
+                            stub,
+                            uid,
+                            req_id,
+                            "/__internal/cloud-conv-clear-seal-barrier",
+                            &CloudConvClearSealBarrierRpcReq {
+                                id: conv_id.to_owned(),
+                            },
+                            16 * 1024,
+                        )
+                        .await;
+                        return api_err_resp(api, req_id);
+                    }
                 };
                 if !(200..300).contains(&st) {
+                    let _ = call_do_cloud_rpc::<_, CloudConvClearSealBarrierRpcResp>(
+                        stub,
+                        uid,
+                        req_id,
+                        "/__internal/cloud-conv-clear-seal-barrier",
+                        &CloudConvClearSealBarrierRpcReq {
+                            id: conv_id.to_owned(),
+                        },
+                        16 * 1024,
+                    )
+                    .await;
                     return api_err_resp(
                         parse_conv_do_upstream_error(st, &bytes, "cloud_conv_seal_failed"),
                         req_id,
@@ -1292,6 +1895,17 @@ pub(crate) mod wasm {
                 let manifest: CloudSealManifest = match serde_json::from_slice(&bytes) {
                     Ok(m) => m,
                     Err(_) => {
+                        let _ = call_do_cloud_rpc::<_, CloudConvClearSealBarrierRpcResp>(
+                            stub,
+                            uid,
+                            req_id,
+                            "/__internal/cloud-conv-clear-seal-barrier",
+                            &CloudConvClearSealBarrierRpcReq {
+                                id: conv_id.to_owned(),
+                            },
+                            16 * 1024,
+                        )
+                        .await;
                         return api_err_resp(
                             ApiError::new(502, "cloud_conv_seal_invalid_manifest"),
                             req_id,
@@ -1342,6 +1956,9 @@ pub(crate) mod wasm {
                 .await
                 {
                     Ok(v) => v,
+                    Err(api) if api.code == "conversation_released" => {
+                        return api_err_resp(ApiError::new(410, "conversation_released"), req_id);
+                    }
                     Err(api) => return api_err_resp(api, req_id),
                 };
 
@@ -1413,8 +2030,11 @@ pub(crate) mod wasm {
                     Ok(a) => a,
                     Err(api) => return api_err_resp(api, req_id),
                 };
-                if access.conversation.lifecycle_state == CloudLifecycleState::Initializing {
-                    return api_err_resp(ApiError::new(409, "conversation_initializing"), req_id);
+                if let Err(api) = check_cloud_conv_lifecycle_for_action(
+                    access.conversation.lifecycle_state,
+                    CloudConvEdgeAction::GetLiveRead,
+                ) {
+                    return api_err_resp(api, req_id);
                 }
                 proxy_to_pika_conv_streaming(
                     req, env, cfg, uid, conv_id, "/messages", raw_query, "", req_id, false,
@@ -1462,20 +2082,11 @@ pub(crate) mod wasm {
                     Ok(a) => a,
                     Err(api) => return api_err_resp(api, req_id),
                 };
-                match access.conversation.lifecycle_state {
-                    CloudLifecycleState::Active => {}
-                    CloudLifecycleState::Sealed => {
-                        return api_err_resp(ApiError::new(409, "conversation_sealed"), req_id);
-                    }
-                    CloudLifecycleState::Initializing => {
-                        return api_err_resp(
-                            ApiError::new(409, "conversation_initializing"),
-                            req_id,
-                        );
-                    }
-                    CloudLifecycleState::Deleting => {
-                        return api_err_resp(ApiError::new(410, "conversation_deleted"), req_id);
-                    }
+                if let Err(api) = check_cloud_conv_lifecycle_for_action(
+                    access.conversation.lifecycle_state,
+                    CloudConvEdgeAction::PostMessage,
+                ) {
+                    return api_err_resp(api, req_id);
                 }
                 proxy_to_pika_conv_streaming(
                     req, env, cfg, uid, conv_id, "/messages", raw_query, "", req_id, false,
@@ -1499,9 +2110,14 @@ pub(crate) mod wasm {
                     .get("type")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                if !matches!(cmd_type, "abort" | "compact" | "continue") {
+                if !matches!(
+                    cmd_type,
+                    "abort" | "compact" | "continue" | "approval_approve" | "approval_deny"
+                ) {
                     return api_err_resp(
-                        ApiError::bad_request("command type must be abort, compact, or continue"),
+                        ApiError::bad_request(
+                            "command type must be abort, compact, continue, approval_approve, or approval_deny",
+                        ),
                         req_id,
                     );
                 }
@@ -1521,30 +2137,81 @@ pub(crate) mod wasm {
                     Ok(a) => a,
                     Err(api) => return api_err_resp(api, req_id),
                 };
-                match access.conversation.lifecycle_state {
-                    CloudLifecycleState::Active => {
-                        if cfg.cloud_conv_drain_mode && matches!(cmd_type, "compact" | "continue") {
+                if let Err(api) = check_cloud_conv_lifecycle_for_action(
+                    access.conversation.lifecycle_state,
+                    CloudConvEdgeAction::PostCommand,
+                ) {
+                    return api_err_resp(api, req_id);
+                }
+                if cfg.cloud_conv_drain_mode
+                    && matches!(cmd_type, "compact" | "continue" | "approval_approve")
+                {
+                    return api_err_resp(
+                        ApiError::new(409, "cloud_conv_drain_mode").with_message(
+                            "compact, continue, and approval_approve commands are blocked in drain mode",
+                        ),
+                        req_id,
+                    );
+                }
+
+                // Two-await Edge approval snapshot (`RFC-014` §5, `ApprovalToolPark.tla`):
+                // First await fetches authoritative `(approvalId, frozenPolicyTarget, snapPaused,
+                // snapEpoch, snapPolicyEffect)` from `PikaDO`; second await forwards it to
+                // `ConversationDO /commands`.
+                let forward_body: Value = match cmd_type {
+                    "approval_approve" => {
+                        let snap_req = match parse_approval_snapshot_rpc_req(conv_id, &cmd_val) {
+                            Ok(r) => r,
+                            Err(api) => return api_err_resp(api, req_id),
+                        };
+                        let snap: CloudConvApprovalSnapshotRpcResp = match call_do_cloud_rpc(
+                            stub,
+                            uid,
+                            req_id,
+                            "/__internal/cloud-conv-approval-snapshot",
+                            &snap_req,
+                            64 * 1024,
+                        )
+                        .await
+                        {
+                            Ok(s) => s,
+                            Err(api) => return api_err_resp(api, req_id),
+                        };
+                        build_approval_approve_command(&snap)
+                    }
+                    "approval_deny" => {
+                        let Some(approval_id) = cmd_val
+                            .get("approvalId")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && s.len() <= 128)
+                        else {
                             return api_err_resp(
-                                ApiError::new(409, "cloud_conv_drain_mode").with_message(
-                                    "compact and continue commands are blocked in drain mode",
-                                ),
+                                ApiError::bad_request("approvalId is required for approval_deny"),
                                 req_id,
                             );
+                        };
+                        let reason_opt = match cmd_val.get("reason") {
+                            None | Some(Value::Null) => None,
+                            Some(Value::String(s)) => Some(s.clone()),
+                            Some(_) => {
+                                return api_err_resp(
+                                    ApiError::bad_request("reason must be a string"),
+                                    req_id,
+                                );
+                            }
+                        };
+                        let mut deny_body = json!({
+                            "type": "approval_deny",
+                            "approvalId": approval_id,
+                        });
+                        if let Some(reason) = reason_opt {
+                            deny_body["reason"] = Value::String(reason);
                         }
+                        deny_body
                     }
-                    CloudLifecycleState::Sealed => {
-                        return api_err_resp(ApiError::new(409, "conversation_sealed"), req_id);
-                    }
-                    CloudLifecycleState::Initializing => {
-                        return api_err_resp(
-                            ApiError::new(409, "conversation_initializing"),
-                            req_id,
-                        );
-                    }
-                    CloudLifecycleState::Deleting => {
-                        return api_err_resp(ApiError::new(410, "conversation_deleted"), req_id);
-                    }
-                }
+                    _ => cmd_val,
+                };
 
                 let (st, bytes) = match call_pika_conv_json(
                     env,
@@ -1555,7 +2222,7 @@ pub(crate) mod wasm {
                     "/commands",
                     "",
                     req_id,
-                    Some(&cmd_val),
+                    Some(&forward_body),
                     Some(Duration::from_secs(20)),
                     64 * 1024,
                 )
@@ -1591,8 +2258,11 @@ pub(crate) mod wasm {
                     Ok(a) => a,
                     Err(api) => return api_err_resp(api, req_id),
                 };
-                if access.conversation.lifecycle_state == CloudLifecycleState::Initializing {
-                    return api_err_resp(ApiError::new(409, "conversation_initializing"), req_id);
+                if let Err(api) = check_cloud_conv_lifecycle_for_action(
+                    access.conversation.lifecycle_state,
+                    CloudConvEdgeAction::GetLiveRead,
+                ) {
+                    return api_err_resp(api, req_id);
                 }
                 proxy_to_pika_conv_streaming(
                     req, env, cfg, uid, conv_id, "/export", raw_query, "", req_id, false,
@@ -1616,8 +2286,11 @@ pub(crate) mod wasm {
                     Ok(a) => a,
                     Err(api) => return api_err_resp(api, req_id),
                 };
-                if access.conversation.lifecycle_state == CloudLifecycleState::Initializing {
-                    return api_err_resp(ApiError::new(409, "conversation_initializing"), req_id);
+                if let Err(api) = check_cloud_conv_lifecycle_for_action(
+                    access.conversation.lifecycle_state,
+                    CloudConvEdgeAction::GetLiveRead,
+                ) {
+                    return api_err_resp(api, req_id);
                 }
                 proxy_to_pika_conv_streaming(
                     req, env, cfg, uid, conv_id, "/events", raw_query, "", req_id, true,
@@ -1625,6 +2298,340 @@ pub(crate) mod wasm {
                 .await
             }
             _ => api_err_resp(ApiError::new(404, "not_found"), req_id),
+        }
+    }
+
+    /// Owner `POST /api/v1/cloud/conversations/:id/release` (`RFC-016` §4.2, `Astra F4`):
+    /// 1. Freeze/drain check inside `ConversationDO POST /__internal/release` (zero live tasks,
+    ///    empty inbox, zero open/executing/dirty approvals, zero unprojected archive bytes).
+    /// 2. `PikaDO /__internal/cloud-conv-release` (checks zero active/waking waits, transitions
+    ///    `active -> released` keeping R2 archive until `archive_expires_at_ms`, queues DO purge).
+    /// 3. Best-effort immediate `ConversationDO POST /__internal/purge` + `sync-purge-done`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn handle_edge_cloud_conversation_release(
+        mut req: Request,
+        env: &Env,
+        stub: &Stub,
+        cfg: &WorkerConfig,
+        uid: &str,
+        conv_id: &str,
+        req_id: &str,
+    ) -> Result<Response> {
+        if !validate_conversation_id(conv_id) {
+            return api_err_resp(ApiError::new(400, "invalid_conversation_id"), req_id);
+        }
+        let body_bytes = match read_request_bounded(&mut req, MAX_CLOUD_CONTROL_BODY_BYTES).await {
+            Ok(b) => b,
+            Err(413) => return api_err_resp(ApiError::payload_too_large(), req_id),
+            Err(_) => return api_err_resp(ApiError::bad_request("invalid body"), req_id),
+        };
+        let retention_ms: Option<i64> = if body_bytes.is_empty() {
+            None
+        } else {
+            let parsed: Value = match serde_json::from_slice(&body_bytes) {
+                Ok(v) => v,
+                Err(_) => return api_err_resp(ApiError::bad_request("invalid JSON body"), req_id),
+            };
+            match parsed.get("retentionMs") {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_i64() {
+                    Some(ms) if ms > 0 => Some(ms),
+                    _ => {
+                        return api_err_resp(
+                            ApiError::bad_request("retentionMs must be a positive integer"),
+                            req_id,
+                        );
+                    }
+                },
+            }
+        };
+
+        // Atomic `PikaBeginRelease` barrier (`WaitLifecycle.tla`, P1 #2): fence active/waking
+        // waits in `PikaDO` BEFORE calling `ConversationDO /__internal/release`!
+        let begin: CloudConvBeginReleaseRpcResp = match call_do_cloud_rpc(
+            stub,
+            uid,
+            req_id,
+            "/__internal/cloud-conv-begin-release",
+            &CloudConvBeginReleaseRpcReq {
+                id: conv_id.to_owned(),
+            },
+            64 * 1024,
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(api) => return api_err_resp(api, req_id),
+        };
+
+        if !begin.already_in_target_state {
+            let (st, bytes) = match call_pika_conv_json(
+                env,
+                cfg,
+                uid,
+                conv_id,
+                "POST",
+                "/__internal/release",
+                "",
+                req_id,
+                Some(&json!({})),
+                Some(Duration::from_secs(25)),
+                64 * 1024,
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(api) => {
+                    let _ = call_do_cloud_rpc::<_, CloudConvClearSealBarrierRpcResp>(
+                        stub,
+                        uid,
+                        req_id,
+                        "/__internal/cloud-conv-clear-seal-barrier",
+                        &CloudConvClearSealBarrierRpcReq {
+                            id: conv_id.to_owned(),
+                        },
+                        16 * 1024,
+                    )
+                    .await;
+                    return api_err_resp(api, req_id);
+                }
+            };
+            if !(200..300).contains(&st) {
+                let _ = call_do_cloud_rpc::<_, CloudConvClearSealBarrierRpcResp>(
+                    stub,
+                    uid,
+                    req_id,
+                    "/__internal/cloud-conv-clear-seal-barrier",
+                    &CloudConvClearSealBarrierRpcReq {
+                        id: conv_id.to_owned(),
+                    },
+                    16 * 1024,
+                )
+                .await;
+                return api_err_resp(
+                    parse_conv_do_upstream_error(st, &bytes, "cloud_conv_release_failed"),
+                    req_id,
+                );
+            }
+        }
+
+        let released: CloudConvReleaseRpcResp = match call_do_cloud_rpc(
+            stub,
+            uid,
+            req_id,
+            "/__internal/cloud-conv-release",
+            &CloudConvReleaseRpcReq {
+                id: conv_id.to_owned(),
+                retention_ms,
+            },
+            64 * 1024,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(api) => return api_err_resp(api, req_id),
+        };
+
+        // Best-effort immediate runtime-only DO purge (R2 archive stays intact until TTL!).
+        if !released.already_released
+            && let Ok((st, bytes)) = call_pika_conv_json(
+                env,
+                cfg,
+                uid,
+                &released.id,
+                "POST",
+                "/__internal/purge",
+                "",
+                req_id,
+                Some(&json!({})),
+                Some(CLOUD_SYNC_PURGE_TIMEOUT),
+                16 * 1024,
+            )
+            .await
+            && is_cloud_purge_confirmed(st, &bytes)
+        {
+            let _ = call_do_cloud_rpc::<_, CloudConvSyncPurgeDoneRpcResp>(
+                stub,
+                uid,
+                req_id,
+                "/__internal/cloud-conv-sync-purge-done",
+                &CloudConvSyncPurgeDoneRpcReq {
+                    id: released.id.clone(),
+                    init_nonce: released.init_nonce.clone(),
+                },
+                16 * 1024,
+            )
+            .await;
+        }
+
+        json_resp(200, req_id, Vec::new(), &released)
+    }
+
+    /// Outcome of sending `POST /__internal/pause-cutoff` to a Bot's `ConversationDO`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum PauseCutoffSendOutcome {
+        Acked,
+        Holding,
+        NotFoundOrGone,
+        Failed,
+    }
+
+    pub(crate) async fn send_pause_cutoff_to_conv(
+        env: &Env,
+        cfg: &WorkerConfig,
+        uid: &str,
+        conv_id: &str,
+        bot_id: &str,
+        abort_epoch: i64,
+        req_id: &str,
+    ) -> PauseCutoffSendOutcome {
+        match call_pika_conv_json(
+            env,
+            cfg,
+            uid,
+            conv_id,
+            "POST",
+            "/__internal/pause-cutoff",
+            "",
+            req_id,
+            Some(&json!({
+                "botId": bot_id,
+                "abortEpoch": abort_epoch,
+            })),
+            Some(CLOUD_MAINT_CALL_TIMEOUT),
+            16 * 1024,
+        )
+        .await
+        {
+            Ok((st, bytes)) if (200..300).contains(&st) => {
+                let acked = serde_json::from_slice::<Value>(&bytes)
+                    .ok()
+                    .and_then(|v| v.get("acked").and_then(Value::as_bool))
+                    .unwrap_or(false);
+                if acked {
+                    PauseCutoffSendOutcome::Acked
+                } else {
+                    PauseCutoffSendOutcome::Holding
+                }
+            }
+            Ok((404 | 410, _)) => PauseCutoffSendOutcome::NotFoundOrGone,
+            _ => PauseCutoffSendOutcome::Failed,
+        }
+    }
+
+    /// Dispatches `POST /__internal/admit` signed with `e2c` HMAC to `ConversationDO` (`RFC-016`
+    /// §3.1–3.2, `WaitLifecycle.tla` / `InternalAdmissionInbox.tla`).
+    pub(crate) async fn send_internal_admit_to_conv(
+        env: &Env,
+        cfg: &WorkerConfig,
+        uid: &str,
+        conv_id: &str,
+        body: &Value,
+        req_id: &str,
+    ) -> InternalAdmitSendOutcome {
+        match call_pika_conv_json(
+            env,
+            cfg,
+            uid,
+            conv_id,
+            "POST",
+            "/__internal/admit",
+            "",
+            req_id,
+            Some(body),
+            Some(CLOUD_MAINT_CALL_TIMEOUT),
+            16 * 1024,
+        )
+        .await
+        {
+            Ok((st, _)) => classify_internal_admit_http_status(st),
+            Err(_) => InternalAdmitSendOutcome::TransientRetry,
+        }
+    }
+
+    /// Dispatches `POST /__internal/init` signed with `e2c` HMAC (`scopeExtra = init_nonce`)
+    /// to initialize a fresh Bot schedule `ConversationDO` (`RFC-016` §3.1).
+    pub(crate) async fn send_init_to_conv(
+        env: &Env,
+        cfg: &WorkerConfig,
+        uid: &str,
+        conv_id: &str,
+        init_nonce: &str,
+        init_body: &Value,
+        req_id: &str,
+    ) -> bool {
+        matches!(
+            call_pika_conv_json(
+                env,
+                cfg,
+                uid,
+                conv_id,
+                "POST",
+                "/__internal/init",
+                init_nonce,
+                req_id,
+                Some(init_body),
+                Some(CLOUD_MAINT_CALL_TIMEOUT),
+                16 * 1024,
+            )
+            .await,
+            Ok((st, _)) if (200..300).contains(&st)
+        )
+    }
+
+    /// Best-effort immediate `POST /__internal/pause-cutoff` fan-out from `EdgeWorker` after
+    /// `POST /api/v1/bots/:id/{stop,pause}` commits in `PikaDO` (`RFC-016` §2.2).
+    pub(crate) async fn dispatch_bot_pause_cutoffs(
+        env: &Env,
+        cfg: &WorkerConfig,
+        uid: &str,
+        req_id: &str,
+        bot_id: &str,
+        abort_epoch: i64,
+        conv_ids: Vec<String>,
+    ) {
+        let Ok(ns) = env.durable_object("PIKA_DO") else {
+            return;
+        };
+        let Ok(stub) = ns.get_by_name(uid) else {
+            return;
+        };
+        let results: Vec<(String, PauseCutoffSendOutcome)> = stream::iter(conv_ids)
+            .map(|cid| async move {
+                let out = send_pause_cutoff_to_conv(
+                    env,
+                    cfg,
+                    uid,
+                    &cid,
+                    bot_id,
+                    abort_epoch,
+                    req_id,
+                )
+                .await;
+                (cid, out)
+            })
+            .buffer_unordered(4)
+            .collect()
+            .await;
+
+        for (cid, outcome) in results {
+            if matches!(
+                outcome,
+                PauseCutoffSendOutcome::Acked | PauseCutoffSendOutcome::NotFoundOrGone
+            ) {
+                let _ = call_do_cloud_rpc::<_, CloudConvPauseCutoffAckRpcResp>(
+                    &stub,
+                    uid,
+                    req_id,
+                    "/__internal/cloud-conv-pause-cutoff-ack",
+                    &CloudConvPauseCutoffAckRpcReq {
+                        conversation_id: cid,
+                        abort_epoch,
+                    },
+                    16 * 1024,
+                )
+                .await;
+            }
         }
     }
 
@@ -1654,16 +2661,16 @@ pub(crate) mod wasm {
         env: &Env,
         cfg: &WorkerConfig,
         resolved: &pika_backend::routing::ResolvedRoute,
-        matched: &MatchedRoute,
+        route: &EdgeCloudInternalRoute,
         raw_query: &str,
         req_id: &str,
     ) -> Result<CloudInternalDispatchOutcome> {
         let method_str = req.method().to_string();
 
         // 1. Method check (405 Allow)
-        if !matched.id.allows_method(&method_str) {
+        if !route.allows_method(&method_str) {
             return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
-                ApiError::method_not_allowed(matched.id.allow_header()),
+                ApiError::method_not_allowed(route.allow_header()),
                 req_id,
             )?));
         }
@@ -1690,51 +2697,59 @@ pub(crate) mod wasm {
         // NEVER return query parse errors BEFORE verifying protocol header (400) & HMAC (401)!
         let qp_opt = QueryParams::parse_strict(raw_query).ok();
 
-        let (conv_id, require_scope_extra): (String, bool) = match matched.id {
-            RouteId::InternalCloudConvMeta => (
-                matched.param_raw("id").unwrap_or("").to_owned(),
-                false,
-            ),
-            RouteId::InternalCloudConvConfig => {
+        let (conv_id, require_scope_extra): (String, bool) = match route {
+            EdgeCloudInternalRoute::Backend(matched) => match matched.id {
+                RouteId::InternalCloudConvMeta => (
+                    matched.param_raw("id").unwrap_or("").to_owned(),
+                    false,
+                ),
+                RouteId::InternalCloudConvConfig => {
+                    let cid = find_hdr(HEADER_CONV_ID)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| qp_opt.as_ref().and_then(|q| q.get("conversationId")))
+                        .unwrap_or("")
+                        .to_owned();
+                    (cid, false)
+                }
+                RouteId::InternalCloudConvMemory if method_str == "GET" => {
+                    let cid = find_hdr(HEADER_CONV_ID)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| qp_opt.as_ref().and_then(|q| q.get("conversationId")))
+                        .unwrap_or("")
+                        .to_owned();
+                    (cid, false)
+                }
+                RouteId::InternalCloudConvMemory
+                | RouteId::InternalCloudConvIngestStageLine => {
+                    let cid = find_hdr(HEADER_CONV_ID)
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .to_owned();
+                    (cid, false)
+                }
+                RouteId::InternalCloudConvIngestBatch => {
+                    let cid = find_hdr(HEADER_CONV_ID)
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .to_owned();
+                    (cid, true)
+                }
+                _ => unreachable!(),
+            },
+            EdgeCloudInternalRoute::Latch
+            | EdgeCloudInternalRoute::ApprovalProjection
+            | EdgeCloudInternalRoute::PauseCutoffAck
+            | EdgeCloudInternalRoute::PolicyDecision
+            | EdgeCloudInternalRoute::Waits
+            | EdgeCloudInternalRoute::CloudAgent => {
                 let cid = find_hdr(HEADER_CONV_ID)
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| qp_opt.as_ref().and_then(|q| q.get("conversationId")))
                     .unwrap_or("")
                     .to_owned();
                 (cid, false)
             }
-            RouteId::InternalCloudConvMemory if method_str == "GET" => {
-                let cid = find_hdr(HEADER_CONV_ID)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| qp_opt.as_ref().and_then(|q| q.get("conversationId")))
-                    .unwrap_or("")
-                    .to_owned();
-                (cid, false)
-            }
-            RouteId::InternalCloudConvMemory => {
-                let cid = find_hdr(HEADER_CONV_ID)
-                    .map(str::trim)
-                    .unwrap_or("")
-                    .to_owned();
-                (cid, false)
-            }
-            RouteId::InternalCloudConvIngestStageLine => {
-                let cid = find_hdr(HEADER_CONV_ID)
-                    .map(str::trim)
-                    .unwrap_or("")
-                    .to_owned();
-                (cid, false)
-            }
-            RouteId::InternalCloudConvIngestBatch => {
-                let cid = find_hdr(HEADER_CONV_ID)
-                    .map(str::trim)
-                    .unwrap_or("")
-                    .to_owned();
-                (cid, true)
-            }
-            _ => unreachable!(),
         };
 
         // 3 & 4. Protocol header (400) + Dynamic HMAC & ±300 s timestamp (401) — ZERO PikaDO calls!
@@ -1778,13 +2793,17 @@ pub(crate) mod wasm {
         }
 
         // 6. Business handlers
-        match matched.id {
-            RouteId::InternalCloudConvIngestStageLine => {
+        match route {
+            EdgeCloudInternalRoute::Backend(matched)
+                if matched.id == RouteId::InternalCloudConvIngestStageLine =>
+            {
                 Ok(CloudInternalDispatchOutcome::DelegateStageLine {
                     uid: resolved.uid.clone(),
                 })
             }
-            RouteId::InternalCloudConvIngestBatch => {
+            EdgeCloudInternalRoute::Backend(matched)
+                if matched.id == RouteId::InternalCloudConvIngestBatch =>
+            {
                 let scope_str = if !verified.scope_extra.is_empty() {
                     verified.scope_extra.as_str()
                 } else {
@@ -1822,10 +2841,12 @@ pub(crate) mod wasm {
                         )?));
                     }
                 };
-                if access.conversation.lifecycle_state == CloudLifecycleState::Sealed {
+                if let Err(api) = check_cloud_conv_lifecycle_for_action(
+                    access.conversation.lifecycle_state,
+                    CloudConvEdgeAction::IngestBatch,
+                ) {
                     return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
-                        ApiError::new(409, "conversation_sealed"),
-                        req_id,
+                        api, req_id,
                     )?));
                 }
                 if access.conversation.archive_epoch != archive_epoch {
@@ -1843,7 +2864,9 @@ pub(crate) mod wasm {
                     archive_epoch,
                 })
             }
-            RouteId::InternalCloudConvConfig => {
+            EdgeCloudInternalRoute::Backend(matched)
+                if matched.id == RouteId::InternalCloudConvConfig =>
+            {
                 let qp = match qp_opt {
                     Some(q) => q,
                     None => match QueryParams::parse_strict(raw_query) {
@@ -1869,6 +2892,32 @@ pub(crate) mod wasm {
                         req_id,
                     )?));
                 }
+                let trigger_kind = match qp.get("triggerKind") {
+                    Some(raw) if !raw.trim().is_empty() => {
+                        match serde_json::from_value::<TriggerKind>(Value::String(
+                            raw.trim().to_owned(),
+                        )) {
+                            Ok(tk) => Some(tk),
+                            Err(_) => {
+                                return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                                    ApiError::bad_request("invalid triggerKind"),
+                                    req_id,
+                                )?));
+                            }
+                        }
+                    }
+                    _ => None,
+                };
+                let target_doc_id = qp
+                    .get("targetDocId")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let target_room = qp
+                    .get("targetRoom")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
                 let stub = env.durable_object("PIKA_DO")?.get_by_name(&resolved.uid)?;
                 let val: Value = match call_do_cloud_rpc(
                     &stub,
@@ -1878,6 +2927,9 @@ pub(crate) mod wasm {
                     &CloudConvConfigRpcReq {
                         uid: resolved.uid.clone(),
                         conversation_id: conv_id,
+                        trigger_kind,
+                        target_doc_id,
+                        target_room,
                     },
                     256 * 1024,
                 )
@@ -1897,7 +2949,9 @@ pub(crate) mod wasm {
                     &val,
                 )?))
             }
-            RouteId::InternalCloudConvMeta => {
+            EdgeCloudInternalRoute::Backend(matched)
+                if matched.id == RouteId::InternalCloudConvMeta =>
+            {
                 let body_bytes = match read_request_bounded(req, MAX_CLOUD_CONTROL_BODY_BYTES).await {
                     Ok(b) => b,
                     Err(413) => {
@@ -1948,7 +3002,9 @@ pub(crate) mod wasm {
                     &val,
                 )?))
             }
-            RouteId::InternalCloudConvMemory if method_str == "GET" => {
+            EdgeCloudInternalRoute::Backend(matched)
+                if matched.id == RouteId::InternalCloudConvMemory && method_str == "GET" =>
+            {
                 let qp = match qp_opt {
                     Some(q) => q,
                     None => match QueryParams::parse_strict(raw_query) {
@@ -1983,6 +3039,10 @@ pub(crate) mod wasm {
                     &CloudMemoryReadRpcReq {
                         conversation_id: conv_id,
                         query: mem_q.query,
+                        scope_key: mem_q.scope_key,
+                        trigger_kind: mem_q.trigger_kind,
+                        target_room: mem_q.target_room,
+                        owner_approved: mem_q.owner_approved,
                     },
                     128 * 1024,
                 )
@@ -2002,7 +3062,9 @@ pub(crate) mod wasm {
                     &val,
                 )?))
             }
-            RouteId::InternalCloudConvMemory => {
+            EdgeCloudInternalRoute::Backend(matched)
+                if matched.id == RouteId::InternalCloudConvMemory =>
+            {
                 // POST /__internal/cloud-conv/memory
                 let body_bytes = match read_request_bounded(req, MAX_CLOUD_CONTROL_BODY_BYTES).await {
                     Ok(b) => b,
@@ -2059,7 +3121,389 @@ pub(crate) mod wasm {
                     &resp_val,
                 )?))
             }
-            _ => unreachable!(),
+            EdgeCloudInternalRoute::Latch => {
+                let body_bytes = match read_request_bounded(req, MAX_CLOUD_CONTROL_BODY_BYTES).await {
+                    Ok(b) => b,
+                    Err(413) => {
+                        return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                            ApiError::payload_too_large(),
+                            req_id,
+                        )?));
+                    }
+                    Err(_) => {
+                        return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                            ApiError::bad_request("invalid body"),
+                            req_id,
+                        )?));
+                    }
+                };
+                let latch_req = match parse_cloud_conv_latch_body(&body_bytes, &conv_id) {
+                    Ok(r) => r,
+                    Err(api) => {
+                        return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                            api, req_id,
+                        )?));
+                    }
+                };
+                let stub = env.durable_object("PIKA_DO")?.get_by_name(&resolved.uid)?;
+                let val: Value = match call_do_cloud_rpc(
+                    &stub,
+                    &resolved.uid,
+                    req_id,
+                    "/__internal/cloud-conv-latch",
+                    &latch_req,
+                    32 * 1024,
+                )
+                .await
+                {
+                    Ok(v) => v,
+                    Err(api) => {
+                        let body = format_latch_error_body(&api);
+                        return Ok(CloudInternalDispatchOutcome::Responded(json_resp(
+                            api.status,
+                            req_id,
+                            Vec::new(),
+                            &body,
+                        )?));
+                    }
+                };
+                Ok(CloudInternalDispatchOutcome::Responded(json_resp(
+                    200,
+                    req_id,
+                    Vec::new(),
+                    &val,
+                )?))
+            }
+            EdgeCloudInternalRoute::ApprovalProjection => {
+                let body_bytes = match read_request_bounded(req, MAX_CLOUD_CONTROL_BODY_BYTES).await {
+                    Ok(b) => b,
+                    Err(413) => {
+                        return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                            ApiError::payload_too_large(),
+                            req_id,
+                        )?));
+                    }
+                    Err(_) => {
+                        return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                            ApiError::bad_request("invalid body"),
+                            req_id,
+                        )?));
+                    }
+                };
+                let mut proj_req: CloudConvApprovalProjectionRpcReq =
+                    match serde_json::from_slice(&body_bytes) {
+                        Ok(v) => v,
+                        Err(_) => {
+                            return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                                ApiError::bad_request("invalid approval projection JSON body"),
+                                req_id,
+                            )?));
+                        }
+                    };
+                if let Some(ref body_cid) = proj_req.conv_id
+                    && body_cid != &conv_id
+                {
+                    return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                        ApiError::bad_request("conversationId header/body mismatch"),
+                        req_id,
+                    )?));
+                }
+                proj_req.conv_id = Some(conv_id);
+                let stub = env.durable_object("PIKA_DO")?.get_by_name(&resolved.uid)?;
+                let val: Value = match call_do_cloud_rpc(
+                    &stub,
+                    &resolved.uid,
+                    req_id,
+                    "/__internal/cloud-conv-approval-projection",
+                    &proj_req,
+                    32 * 1024,
+                )
+                .await
+                {
+                    Ok(v) => v,
+                    Err(api) => {
+                        return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                            api, req_id,
+                        )?));
+                    }
+                };
+                Ok(CloudInternalDispatchOutcome::Responded(json_resp(
+                    200,
+                    req_id,
+                    Vec::new(),
+                    &val,
+                )?))
+            }
+            EdgeCloudInternalRoute::PauseCutoffAck => {
+                let body_bytes = match read_request_bounded(req, MAX_CLOUD_CONTROL_BODY_BYTES).await {
+                    Ok(b) => b,
+                    Err(413) => {
+                        return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                            ApiError::payload_too_large(),
+                            req_id,
+                        )?));
+                    }
+                    Err(_) => {
+                        return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                            ApiError::bad_request("invalid body"),
+                            req_id,
+                        )?));
+                    }
+                };
+                let ack_req: CloudConvPauseCutoffAckRpcReq =
+                    match serde_json::from_slice(&body_bytes) {
+                        Ok(v) => v,
+                        Err(_) => {
+                            return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                                ApiError::bad_request("invalid pause cutoff ack JSON body"),
+                                req_id,
+                            )?));
+                        }
+                    };
+                if ack_req.conversation_id != conv_id {
+                    return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                        ApiError::bad_request("conversationId header/body mismatch"),
+                        req_id,
+                    )?));
+                }
+                let stub = env.durable_object("PIKA_DO")?.get_by_name(&resolved.uid)?;
+                let val: Value = match call_do_cloud_rpc(
+                    &stub,
+                    &resolved.uid,
+                    req_id,
+                    "/__internal/cloud-conv-pause-cutoff-ack",
+                    &ack_req,
+                    32 * 1024,
+                )
+                .await
+                {
+                    Ok(v) => v,
+                    Err(api) => {
+                        return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                            api, req_id,
+                        )?));
+                    }
+                };
+                Ok(CloudInternalDispatchOutcome::Responded(json_resp(
+                    200,
+                    req_id,
+                    Vec::new(),
+                    &val,
+                )?))
+            }
+            EdgeCloudInternalRoute::PolicyDecision => {
+                let body_bytes = match read_request_bounded(req, MAX_CLOUD_CONTROL_BODY_BYTES).await {
+                    Ok(b) => b,
+                    Err(413) => {
+                        return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                            ApiError::payload_too_large(),
+                            req_id,
+                        )?));
+                    }
+                    Err(_) => {
+                        return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                            ApiError::bad_request("invalid body"),
+                            req_id,
+                        )?));
+                    }
+                };
+                let policy_req: CloudConvPolicyDecisionRpcReq =
+                    match serde_json::from_slice(&body_bytes) {
+                        Ok(v) => v,
+                        Err(_) => {
+                            return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                                ApiError::bad_request("invalid policy decision JSON body"),
+                                req_id,
+                            )?));
+                        }
+                    };
+                if policy_req.conversation_id != conv_id {
+                    return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                        ApiError::bad_request("conversationId header/body mismatch"),
+                        req_id,
+                    )?));
+                }
+                let stub = env.durable_object("PIKA_DO")?.get_by_name(&resolved.uid)?;
+                let val: Value = match call_do_cloud_rpc(
+                    &stub,
+                    &resolved.uid,
+                    req_id,
+                    "/__internal/cloud-conv-policy-decision",
+                    &policy_req,
+                    64 * 1024,
+                )
+                .await
+                {
+                    Ok(v) => v,
+                    Err(api) => {
+                        return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                            api, req_id,
+                        )?));
+                    }
+                };
+                Ok(CloudInternalDispatchOutcome::Responded(json_resp(
+                    200,
+                    req_id,
+                    Vec::new(),
+                    &val,
+                )?))
+            }
+            EdgeCloudInternalRoute::Waits => {
+                let body_bytes = match read_request_bounded(req, MAX_CLOUD_CONTROL_BODY_BYTES).await {
+                    Ok(b) => b,
+                    Err(413) => {
+                        return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                            ApiError::payload_too_large(),
+                            req_id,
+                        )?));
+                    }
+                    Err(_) => {
+                        return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                            ApiError::bad_request("invalid body"),
+                            req_id,
+                        )?));
+                    }
+                };
+                let waits_req: CloudConvWaitsRpcReq = match serde_json::from_slice(&body_bytes) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                            ApiError::bad_request("invalid waits JSON body"),
+                            req_id,
+                        )?));
+                    }
+                };
+                if waits_req.conversation_id != conv_id {
+                    return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                        ApiError::bad_request("conversationId header/body mismatch"),
+                        req_id,
+                    )?));
+                }
+                let stub = env.durable_object("PIKA_DO")?.get_by_name(&resolved.uid)?;
+                let val: Value = match call_do_cloud_rpc(
+                    &stub,
+                    &resolved.uid,
+                    req_id,
+                    "/__internal/cloud-conv-waits",
+                    &waits_req,
+                    64 * 1024,
+                )
+                .await
+                {
+                    Ok(v) => v,
+                    Err(api) => {
+                        return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                            api, req_id,
+                        )?));
+                    }
+                };
+                Ok(CloudInternalDispatchOutcome::Responded(json_resp(
+                    200,
+                    req_id,
+                    Vec::new(),
+                    &val,
+                )?))
+            }
+            EdgeCloudInternalRoute::CloudAgent => {
+                let body_bytes = match read_request_bounded(req, MAX_CLOUD_CONTROL_BODY_BYTES).await {
+                    Ok(b) => b,
+                    Err(413) => {
+                        return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                            ApiError::payload_too_large(),
+                            req_id,
+                        )?));
+                    }
+                    Err(_) => {
+                        return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                            ApiError::bad_request("invalid body"),
+                            req_id,
+                        )?));
+                    }
+                };
+                let payload: Value = match serde_json::from_slice(&body_bytes) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                            ApiError::bad_request("invalid cloud-agent JSON body"),
+                            req_id,
+                        )?));
+                    }
+                };
+                if let Some(body_cid) = payload.get("conversationId").and_then(Value::as_str)
+                    && body_cid != conv_id
+                {
+                    return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                        ApiError::bad_request("conversationId header/body mismatch"),
+                        req_id,
+                    )?));
+                }
+                let Some(op) = payload
+                    .get("op")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                        ApiError::bad_request("op is required"),
+                        req_id,
+                    )?));
+                };
+                let params = payload.get("params").and_then(Value::as_object);
+                let repo_key = params
+                    .and_then(|p| p.get("repoKey"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let folder_key = params
+                    .and_then(|p| p.get("folderKey"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+
+                // Always enforce conversation lifecycle (`410 conversation_released` / `409
+                // conversation_sealed`) and Bot pause (`409 bot_paused`) in `PikaDO` BEFORE
+                // answering `node.capabilities` or returning `501` (`RFC-016` Phase A / P2 #12).
+                let stub = env.durable_object("PIKA_DO")?.get_by_name(&resolved.uid)?;
+                let nodes_val: Value = match call_do_cloud_rpc(
+                    &stub,
+                    &resolved.uid,
+                    req_id,
+                    "/__internal/cloud-agent-nodes",
+                    &CloudAgentNodesRpcReq {
+                        conversation_id: conv_id,
+                        include_nodes: op == "node.capabilities",
+                        repo_key,
+                        folder_key,
+                    },
+                    256 * 1024,
+                )
+                .await
+                {
+                    Ok(v) => v,
+                    Err(api) => {
+                        return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                            api, req_id,
+                        )?));
+                    }
+                };
+                if op == "node.capabilities" {
+                    return Ok(CloudInternalDispatchOutcome::Responded(json_resp(
+                        200,
+                        req_id,
+                        Vec::new(),
+                        &nodes_val,
+                    )?));
+                }
+                Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                    ApiError::new(501, "cloud_agent_node_dispatch_not_wired").with_message(
+                        format!("cloud_agent op \"{op}\" dispatch to pika-node is not wired in Phase A"),
+                    ),
+                    req_id,
+                )?))
+            }
+            EdgeCloudInternalRoute::Backend(_) => unreachable!(),
         }
     }
 

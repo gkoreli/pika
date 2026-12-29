@@ -402,9 +402,14 @@ async fn busy_fixture() -> Fixture {
 // =========================================================================
 
 const PUBLISHED: Allowed = allow(
-    "FROM projects WHERE published = 1",
-    "SCAN projects USING COVERING INDEX idx_projects_published",
-    "the partial index has only the published projects",
+    "FROM project_repos pr JOIN projects p ON p.id = pr.project_id WHERE p.published = 1",
+    "SCAN pr USING INDEX idx_project_repos_repo_key",
+    "scans project_repos by repo_key to collect published physical keys",
+);
+const REBOUND_REPO: Allowed = allow(
+    "FROM project_repos WHERE repo_key = ?1 AND rebound_to IS NOT NULL",
+    "USE TEMP B-TREE FOR ORDER BY",
+    "sorts at most the few project_repos links for one repo_key",
 );
 const NODES: Allowed = allow("FROM nodes", "SCAN nodes", "a user has a handful of nodes, and at most 500 are read");
 
@@ -518,10 +523,19 @@ fn list_cases(f: &Fixture) -> Vec<Case> {
         }
     }
     let second = local_project_key(&f.node_id, "/w/second");
-    f.h.exec("INSERT INTO projects (key, published, updated_at) VALUES (?1, 1, 1)", &[text(&second)]);
+    let second_pid = catalog::deterministic_legacy_project_id(&second);
+    f.h.exec(
+        "INSERT INTO projects (id, published, created_at, updated_at) VALUES (?1, 1, 1, 1)",
+        &[text(&second_pid)],
+    );
+    f.h.exec(
+        "INSERT INTO project_repos (project_id, repo_key, is_legacy_default, created_at, updated_at) VALUES (?1, ?2, 1, 1, 1)",
+        &[text(&second_pid), text(&second)],
+    );
     let query = SessionListQuery::default();
     cases.push(list_case(f, ReadScope::Public, "of two projects", query, BY_PUBLISHED_PROJECT, MERGED_PROJECTS));
-    f.h.exec("DELETE FROM projects WHERE key = ?1", &[text(&second)]);
+    f.h.exec("DELETE FROM project_repos WHERE project_id = ?1", &[text(&second_pid)]);
+    f.h.exec("DELETE FROM projects WHERE id = ?1", &[text(&second_pid)]);
     cases
 }
 
@@ -550,6 +564,7 @@ fn lease_case(f: &Fixture, scope_key: &str, what: &str, uses: (&'static str, &'s
 /// The set alone and in every lease; `list_cases` and `search_cases` have it too.
 fn hidden_set_cases(f: &Fixture) -> Vec<Case> {
     const SPELLINGS: &[Allowed] = &[
+        REBOUND_REPO,
         allow("repos(repository)", "repos: SCAN repos", "the queue of the recursion"),
         allow("repos(repository)", "SCAN repos", "one row for each repository, found by a search"),
     ];
@@ -562,8 +577,8 @@ fn hidden_set_cases(f: &Fixture) -> Vec<Case> {
     assert_eq!(hidden.iter().map(String::as_str).collect::<BTreeSet<_>>(), BTreeSet::from(["dream", "hidden"]));
     let mut cases = vec![case("the hidden set", rec.take(), &[HIDDEN_SET_USES], &[HIDDEN_SET])];
 
-    let by_key = ("s.project_key = ?1", "SEARCH s USING INDEX sessions_project_key (project_key=?)");
-    cases.push(lease_case(f, &f.project_key(), "a local project", by_key, &[]));
+    let by_key = ("s.project_key = ?2", "SEARCH s USING INDEX sessions_project_key (project_key=?)");
+    cases.push(lease_case(f, &f.project_key(), "a local project", by_key, &[REBOUND_REPO]));
     // A repository also finds the sessions of a build that stored no key.
     f.h.exec("UPDATE sessions SET project_key = NULL, repository = ?1", &[text(REPO)]);
     let repo_key = format!("repo:{REPO}");
@@ -991,11 +1006,10 @@ const MAINTENANCE: &[Allowed] = &[
     allow("DELETE FROM join_tickets", "SCAN join_tickets", "one row for each open invitation of a node"),
     allow("UPDATE join_tickets", "SCAN join_tickets", "one row for each open invitation of a node"),
     allow(
-        "DELETE FROM bot_webhook_deliveries",
-        "SCAN bot_webhook_deliveries USING INDEX idx_bot_webhook_deliveries_node",
-        "grows with the deliveries of the last week",
+        "DELETE FROM bot_webhook_outbox",
+        "SCAN bot_webhook_outbox",
+        "grows with the terminal webhook outbox rows of the last week",
     ),
-    allow("DELETE FROM bot_runs", "SCAN bot_runs", "grows with the runs of the last month"),
     allow("FROM node_channels WHERE last_seen_at <= ?1", "SCAN node_channels", "one row for each open channel"),
     allow(
         "SELECT COUNT(*) FROM node_channels",
@@ -1008,9 +1022,14 @@ const MAINTENANCE: &[Allowed] = &[
     allow("SELECT 1 FROM object_intents", "SCAN object_intents", "one row for each upload that is not committed"),
     allow("SELECT MIN(expires_at) FROM object_intents", "SEARCH object_intents USING PRIMARY KEY", "one row for each upload that is not committed"),
     allow(
-        "SELECT MIN(received_at) FROM bot_webhook_deliveries",
-        "SEARCH bot_webhook_deliveries USING COVERING INDEX idx_bot_webhook_deliveries_node",
-        "grows with the deliveries of the last week, as the DELETE before it; the index holds no payload",
+        "SELECT MIN(created_at) FROM bot_webhook_outbox",
+        "SEARCH bot_webhook_outbox USING PRIMARY KEY",
+        "grows with the terminal webhook outbox rows of the last week, as the DELETE before it",
+    ),
+    allow(
+        "FROM cloud_conversations WHERE lifecycle_state = 'released' AND archive_expires_at_ms <= ?1",
+        "USE TEMP B-TREE FOR ORDER BY",
+        "searches idx_cloud_conversations_released_expiry, then tie-breaks by id",
     ),
     allow("SELECT MIN(claimed_at) FROM join_tickets", "SEARCH join_tickets USING PRIMARY KEY", "one row for each open invitation of a node"),
     allow("SELECT MIN(expires_at) FROM flush_leases WHERE expires_at", "SEARCH flush_leases USING PRIMARY KEY", "one row for each running job"),
@@ -1018,6 +1037,12 @@ const MAINTENANCE: &[Allowed] = &[
     allow("SELECT MIN(at) FROM index_dead_doc", "SEARCH index_dead_doc USING PRIMARY KEY", "grows with the tombstones, which compaction purges"),
     allow("SELECT MIN(day) FROM visitor_views", "SEARCH visitor_views USING PRIMARY KEY", "stops at the first row, because the key begins with the day"),
 ];
+
+const PLAN_WAKING_WAITS: Allowed = allow(
+    "FROM waits WHERE state IN ('waking_event', 'waking_deadline')",
+    "USE TEMP B-TREE FOR ORDER BY",
+    "searches idx_waits_state_deadline on waking states, sorts by updated_at",
+);
 
 /// The purge of tombstones, which an idle tick leaves out.
 const OLDEST_LEASE: Allowed =
@@ -1042,7 +1067,13 @@ fn plan_case(f: &Fixture, what: &str) -> Case {
     );
     let uses = [(DUE, BY_PRICE_GEN), rooms];
     let uses = if what == "idle" { &uses[..] } else { &uses[..1] };
-    case(format!("plan of a {what} alarm"), rec.take(), uses, &[MAINTENANCE, SPLITS, &[OLDEST_LEASE]])
+    let busy_rebind: &[Allowed] = if what == "busy" { &[REBOUND_REPO] } else { &[] };
+    case(
+        format!("plan of a {what} alarm"),
+        rec.take(),
+        uses,
+        &[MAINTENANCE, SPLITS, &[OLDEST_LEASE, PLAN_WAKING_WAITS], busy_rebind],
+    )
 }
 
 async fn tick_case(f: &Fixture, what: &str, allowed: &[Allowed]) -> Case {
@@ -1084,6 +1115,7 @@ async fn audit_19_alarm_tick() {
 
 const BUSY_TICK: &[Allowed] = &[
     OLDEST_LEASE,
+    REBOUND_REPO,
     allow("INSERT OR REPLACE INTO object_intents", "SCAN 2-ROW VALUES CLAUSE", "the rows of the statement, no table"),
     allow("INSERT OR REPLACE INTO object_intents", "SCAN 3-ROW VALUES CLAUSE", "the rows of the statement, no table"),
     allow("DELETE FROM flush_leases WHERE expires_at", "SCAN flush_leases", "one row for each running job"),
@@ -1109,7 +1141,7 @@ async fn ingest_case(f: &mut Fixture) -> Case {
     let queries = f
         .recorded_ingest(vec![("session:root", turn(1)), ("session:new", new), ("herder:run-1", vec![run_started()])])
         .await;
-    case("ingest of one more batch", queries, &[BY_STREAM_KEY], &[INGEST, ANCESTORS_BY_ID])
+    case("ingest of one more batch", queries, &[BY_STREAM_KEY], &[INGEST, &[REBOUND_REPO], ANCESTORS_BY_ID])
 }
 
 /// The same on the Edge, where the Durable Object answers one call after the other.
@@ -1129,7 +1161,7 @@ async fn edge_ingest_case(f: &mut Fixture) -> Case {
     let body = serde_json::to_vec(&rpc).unwrap();
     let (resp, _) = do_commit_batch(&h.engine_cfg, &rec, &h.codec, &h.clock, &h.prices, &h.sems, &body).await.unwrap();
     assert!(matches!(resp, CommitBatchRpcResp::Committed { .. }), "{resp:?}");
-    case("ingest on the Edge", rec.take(), &[BY_STREAM_KEY], &[INGEST, ANCESTORS])
+    case("ingest on the Edge", rec.take(), &[BY_STREAM_KEY], &[INGEST, &[REBOUND_REPO], ANCESTORS])
 }
 
 #[tokio::test]
@@ -1246,4 +1278,135 @@ fn audit_19_limits_of_durable_objects_are_in_force() {
     assert!(compound.contains("too many terms in compound SELECT"), "{compound}");
     let pattern = like(51).expect("a pattern of 51 bytes");
     assert!(pattern.contains("pattern too complex"), "{pattern}");
+}
+
+// =========================================================================
+// 0.11.0 Control-Plane Tables & Indexes (`RFC-016` Phase A)
+// =========================================================================
+
+#[test]
+fn audit_19_v011_control_plane_query_plans() {
+    let h = limited_harness();
+    let rec = RecordingMeta::new(&h.meta);
+
+    // 1. Logical projects + M:N project_repos lookups use partial/secondary indexes.
+    rec.read(|r| {
+        let _ = catalog::resolve_legacy_physical_project_id(r, "repo:https://example.com/team/repo")?;
+        let _ = catalog::resolve_project_key_rebind(r, "repo:https://example.com/team/repo")?;
+        Ok(())
+    })
+    .unwrap();
+    let proj_case = case(
+        "0.11.0 project_repos lookups",
+        rec.take(),
+        &[
+            (
+                "FROM project_repos WHERE repo_key = ?1 AND is_legacy_default = 1",
+                "SEARCH project_repos USING INDEX idx_project_repos_legacy_default (repo_key=?)",
+            ),
+            (
+                "FROM project_repos WHERE repo_key = ?1 AND rebound_to IS NOT NULL",
+                "SEARCH project_repos USING INDEX idx_project_repos_repo_key (repo_key=?)",
+            ),
+        ],
+        &[&[REBOUND_REPO]],
+    );
+    proj_case.check(&h.meta);
+    assert_broken_without("idx_project_repos_legacy_default", &[proj_case], &["0.11.0 project_repos lookups"]);
+
+    // 2. Bot v2 control plane: due automations, due cloud aborts, waking waits, wait deadlines,
+    //    webhook outbox expiry, bot conversations, and attention items.
+    rec.read(|r| {
+        let _ = catalog::list_bot_slugs(r, "bot_1")?;
+        let _ = catalog::list_due_bot_automations(r, NOW_MS, 16)?;
+        let _ = catalog::list_due_cloud_aborts(r, NOW_MS, 16)?;
+        let _ = catalog::list_waking_waits(r, 16)?;
+        let _ = catalog::next_wait_deadline_ms(r)?;
+        let _ = catalog::list_bot_conversations(r, "bot_1", true, 16)?;
+        Ok(())
+    })
+    .unwrap();
+    let bot_reads = case(
+        "0.11.0 bot & waits indexed reads",
+        rec.take(),
+        &[
+            ("FROM bot_slugs WHERE bot_id = ?1", "SEARCH bot_slugs USING INDEX idx_bot_slugs_bot_status (bot_id=?)"),
+            (
+                "FROM bot_automations a JOIN bots b ON b.bot_id = a.bot_id",
+                "SEARCH a USING INDEX idx_bot_automations_next_run (next_run_at>? AND next_run_at<?)",
+            ),
+            (
+                "FROM cloud_abort_outbox WHERE status = 'pending' AND next_retry_at <= ?1",
+                "SEARCH cloud_abort_outbox USING INDEX idx_cloud_abort_outbox_pending_retry (next_retry_at<?)",
+            ),
+            (
+                "FROM waits WHERE state IN ('waking_event', 'waking_deadline')",
+                "SEARCH waits USING INDEX idx_waits_state_deadline (state=?)",
+            ),
+            (
+                "SELECT MIN(deadline_ms) FROM waits WHERE state = 'active'",
+                "SEARCH waits USING COVERING INDEX idx_waits_state_deadline (state=?)",
+            ),
+            (
+                "FROM cloud_conversations WHERE bot_id = ?1",
+                "SEARCH cloud_conversations USING INDEX idx_cloud_conversations_bot_active (bot_id=? AND lifecycle_state=?)",
+            ),
+        ],
+        &[&[
+            PLAN_WAKING_WAITS,
+            allow(
+                "FROM cloud_conversations WHERE bot_id = ?1",
+                "USE TEMP B-TREE FOR ORDER BY",
+                "sorts one bot's conversations by updated_at after idx_cloud_conversations_bot_active",
+            ),
+        ]],
+    );
+    bot_reads.check(&h.meta);
+    for idx in [
+        "idx_bot_slugs_bot_status",
+        "idx_bot_automations_next_run",
+        "idx_cloud_abort_outbox_pending_retry",
+        "idx_waits_state_deadline",
+        "idx_cloud_conversations_bot_active",
+    ] {
+        assert_broken_without(idx, std::slice::from_ref(&bot_reads), &["0.11.0 bot & waits indexed reads"]);
+    }
+
+    // 3. Write/maintenance queries on webhook outbox expiry, released archive sweep, and waits.
+    rec.tx(|tx| {
+        let _ = catalog::expire_bot_webhook_outbox(tx, NOW_MS)?;
+        let _ = catalog::expire_released_cloud_archives_tx(tx, &h.engine_cfg, UID, NOW_MS, 16)?;
+        Ok(())
+    })
+    .unwrap();
+    let bot_maint = case(
+        "0.11.0 outbox & released archive maintenance",
+        rec.take(),
+        &[
+            (
+                "UPDATE bot_webhook_outbox SET status = 'expired'",
+                "SEARCH bot_webhook_outbox USING INDEX idx_bot_webhook_outbox_pending (status=? AND expires_at<?)",
+            ),
+            (
+                "FROM cloud_conversations WHERE lifecycle_state = 'released' AND archive_expires_at_ms <= ?1",
+                "SEARCH cloud_conversations USING INDEX idx_cloud_conversations_list (lifecycle_state=?)",
+            ),
+        ],
+        &[&[allow(
+            "FROM cloud_conversations WHERE lifecycle_state = 'released' AND archive_expires_at_ms <= ?1",
+            "USE TEMP B-TREE FOR ORDER BY",
+            "searches idx_cloud_conversations_list on lifecycle_state = 'released', then sorts due rows",
+        )]],
+    );
+    bot_maint.check(&h.meta);
+    assert_broken_without(
+        "idx_bot_webhook_outbox_pending",
+        std::slice::from_ref(&bot_maint),
+        &["0.11.0 outbox & released archive maintenance"],
+    );
+    assert_broken_without(
+        "idx_cloud_conversations_list",
+        &[bot_maint],
+        &["0.11.0 outbox & released archive maintenance"],
+    );
 }

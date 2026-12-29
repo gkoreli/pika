@@ -212,7 +212,18 @@ impl ScopeCase {
     fn insert(&self, f: &Fixture, sessions: &[(&str, Option<&str>)]) {
         if self.project.is_some() {
             let scope = format!("local:dreamt@{}", f.node);
-            f.h.meta.tx(|tx| catalog::upsert_project_key_rebind(tx, &self.key, &scope, 1)).unwrap();
+            f.h.meta
+                .tx(|tx| {
+                    catalog::upsert_project_key_rebind(tx, &self.key, &scope, 1)?;
+                    // Seed legacy physical scope row so `stored_scope` resolves to the legacy
+                    // `local:<project>@<device>` key instead of a fresh logical `project:<id>`.
+                    tx.execute(
+                        "INSERT OR IGNORE INTO memory_scopes (key, kind, label, created_at, updated_at) VALUES (?1, 'project', 'dreamt', 1, 1)",
+                        &[text(&scope)],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
         }
         for (i, (id, parent)) in sessions.iter().enumerate() {
             let sid = i as i64 + 1;

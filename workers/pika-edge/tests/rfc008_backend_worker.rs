@@ -198,10 +198,16 @@ async fn rfc008_first_remote_adopt_local_candidates_and_atomic_rebind_surviving_
                 "INSERT INTO memory_checkpoints (scope_key, session_id, seq) VALUES (?1, 's-local-1', 7)",
                 &[SqlVal::Text(local_key.clone())],
             )?;
-            // Pin `local_key` in the workspace sidebar to verify `adopt-local` carries over `projects.in_workspace`
+            // Seed logical `projects` + `project_repos` entry for `local_key` to verify `adopt-local`
+            // carries over `name`/`collapsed` onto the target logical project and records `rebound_to`.
+            let old_pid = pika_core::catalog::deterministic_legacy_project_id(&local_key);
             tx.execute(
-                "INSERT INTO projects (key, name, collapsed, published, in_workspace, updated_at) VALUES (?1, 'App Pin', 1, 0, 1, 1)",
-                &[SqlVal::Text(local_key.clone())],
+                "INSERT INTO projects (id, name, collapsed, published, created_at, updated_at) VALUES (?1, 'App Pin', 1, 0, 1, 1)",
+                &[SqlVal::Text(old_pid.clone())],
+            )?;
+            tx.execute(
+                "INSERT INTO project_repos (project_id, repo_key, is_legacy_default, rebound_to, created_at, updated_at) VALUES (?1, ?2, 1, NULL, 1, 1)",
+                &[SqlVal::Text(old_pid), SqlVal::Text(local_key.clone())],
             )?;
             Ok(())
         })
@@ -231,17 +237,22 @@ async fn rfc008_first_remote_adopt_local_candidates_and_atomic_rebind_surviving_
     assert_eq!((&ab["reboundSessions"], &ab["reboundHerderRuns"], &ab["reboundMemoryScopes"]), (&json!(1), &json!(1), &json!(1)));
     assert!(json_body(&h.get("/api/v1/projects/adopt-candidates").await)["candidates"].as_array().unwrap().is_empty());
 
+    let target_pid = pika_core::catalog::deterministic_legacy_project_id(repo_key);
+    let target_scope = format!("project:{target_pid}");
     assert_eq!(h.query_opt_str("SELECT project_key FROM sessions WHERE id = 's-local-1'", &[]), Some(repo_key.into()));
     assert_eq!(h.query_opt_str("SELECT project_key FROM herder_runs WHERE run_id = 'run-local-1'", &[]), Some(repo_key.into()));
-    assert_eq!(h.query_opt_str("SELECT scope_key FROM memory_notes WHERE id = 'mem-1'", &[]), Some(repo_key.into()));
+    assert_eq!(h.query_opt_str("SELECT scope_key FROM memory_notes WHERE id = 'mem-1'", &[]), Some(target_scope.clone()));
     assert_eq!(
-        h.query_i64("SELECT seq FROM memory_checkpoints WHERE scope_key = ?1 AND session_id = 's-local-1'", &[SqlVal::Text(repo_key.into())]),
+        h.query_i64("SELECT seq FROM memory_checkpoints WHERE scope_key = ?1 AND session_id = 's-local-1'", &[SqlVal::Text(target_scope)]),
         7
     );
     assert_eq!(h.query_i64("SELECT COUNT(*) FROM memory_scopes WHERE key = ?1", &[SqlVal::Text(local_key.clone())]), 0);
-    assert_eq!(h.query_i64("SELECT in_workspace FROM projects WHERE key = ?1", &[SqlVal::Text(local_key)]), 0);
-    assert_eq!(h.query_i64("SELECT in_workspace FROM projects WHERE key = ?1", &[SqlVal::Text(repo_key.into())]), 1);
-    assert_eq!(h.query_opt_str("SELECT name FROM projects WHERE key = ?1", &[SqlVal::Text(repo_key.into())]), Some("App Pin".into()));
+    assert_eq!(
+        h.query_opt_str("SELECT rebound_to FROM project_repos WHERE repo_key = ?1 AND rebound_to IS NOT NULL", &[SqlVal::Text(local_key)]),
+        Some(repo_key.into())
+    );
+    assert_eq!(h.query_opt_str("SELECT name FROM projects WHERE id = ?1", &[SqlVal::Text(target_pid.clone())]), Some("App Pin".into()));
+    assert_eq!(h.query_i64("SELECT collapsed FROM projects WHERE id = ?1", &[SqlVal::Text(target_pid)]), 1);
 
     // Must survive `reindex_user`
     run_reindex(&h).await;
@@ -305,15 +316,20 @@ async fn rfc008_sessions_filters_ambiguous_delete_and_publishing_conflicts() {
     );
     assert_eq!(item_ids(&json_body(&h.get("/api/public/sessions").await)), vec!["s-a"]);
 
-    // 3. Removed legacy publishing conflicts & short-name project delete routes return 404
+    // 3. Removed legacy publishing conflicts & short-name session-deletion preview routes return 404.
+    //    `DELETE /api/v1/projects/:id` now deletes logical project metadata only (`200 { deleted: false }`
+    //    for unknown ID `"api"`, never deleting sessions by short name).
     for (method, path) in [
         ("GET", "/api/v1/settings/publishing/conflicts"),
         ("GET", "/api/v1/projects/api/deletion"),
-        ("DELETE", "/api/v1/projects/api"),
     ] {
         let resp = h.call(path, method, vec![], vec![]).await;
         assert_eq!(resp.status, 404, "{method} {path}");
     }
+    let del_unknown_proj = h.delete("/api/v1/projects/api").await;
+    assert_eq!(del_unknown_proj.status, 200);
+    assert_eq!(json_body(&del_unknown_proj), json!({ "deleted": false }));
+    assert_eq!(json_body(&h.get("/api/v1/sessions?kind=all").await)["items"].as_array().unwrap().len(), 4);
 
     // 5. Canonical `projectKey` delete preview lists `crossProjectChildren` & excludes plain `/fork`
     let plan_a = h.get(&format!("/api/v1/projects/deletion?projectKey={encoded_key_a}")).await;

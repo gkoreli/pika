@@ -920,7 +920,7 @@ async fn cloud_lifecycle_ingest_ownership_session_protection_memory_and_maintena
         &h.clock,
         &CloudMemoryReadRpcReq {
             conversation_id: conv_id.clone(),
-            query: None,
+            ..Default::default()
         },
     )
     .into_result()
@@ -936,6 +936,9 @@ async fn cloud_lifecycle_ingest_ownership_session_protection_memory_and_maintena
         &CloudConvConfigRpcReq {
             uid: DEFAULT_UID.to_owned(),
             conversation_id: conv_id.clone(),
+            trigger_kind: None,
+            target_doc_id: None,
+            target_room: None,
         },
     )
     .into_result()
@@ -1757,7 +1760,7 @@ fn astra_p0_03_p1_01_p1_02_patch_roundtrip_tools_mode_and_context_window() {
         &h.clock,
         &CloudMemoryReadRpcReq {
             conversation_id: cid_priv.clone(),
-            query: None,
+            ..Default::default()
         },
     )
     .into_result()
@@ -2706,6 +2709,9 @@ fn opus_p1_3_p2_8_p2_10_and_astra_p1_05_p1_10_provider_routing_least_privilege_a
         &CloudConvConfigRpcReq {
             uid: DEFAULT_UID.to_owned(),
             conversation_id: magpie_conv.id.clone(),
+            trigger_kind: None,
+            target_doc_id: None,
+            target_room: None,
         },
     )
     .into_result()
@@ -2789,6 +2795,9 @@ fn opus_p1_3_p2_8_p2_10_and_astra_p1_05_p1_10_provider_routing_least_privilege_a
         &CloudConvConfigRpcReq {
             uid: DEFAULT_UID.to_owned(),
             conversation_id: magpie_conv.id.clone(),
+            trigger_kind: None,
+            target_doc_id: None,
+            target_room: None,
         },
     )
     .into_result()
@@ -3335,6 +3344,9 @@ fn verifier3_p1_2_and_p2_4_persisted_model_meta_hints_and_hint_patch_revision_ch
         &CloudConvConfigRpcReq {
             uid: DEFAULT_UID.to_owned(),
             conversation_id: init_conv.id.clone(),
+            trigger_kind: None,
+            target_doc_id: None,
+            target_room: None,
         },
     )
     .data
@@ -3423,6 +3435,9 @@ fn verifier3_p1_2_and_p2_4_persisted_model_meta_hints_and_hint_patch_revision_ch
         &CloudConvConfigRpcReq {
             uid: DEFAULT_UID.to_owned(),
             conversation_id: init_conv.id.clone(),
+            trigger_kind: None,
+            target_doc_id: None,
+            target_room: None,
         },
     )
     .data
@@ -3513,6 +3528,9 @@ fn verifier3_p1_2_and_p2_4_persisted_model_meta_hints_and_hint_patch_revision_ch
         &CloudConvConfigRpcReq {
             uid: DEFAULT_UID.to_owned(),
             conversation_id: magpie_conv.id.clone(),
+            trigger_kind: None,
+            target_doc_id: None,
+            target_room: None,
         },
     )
     .data
@@ -3952,6 +3970,9 @@ fn opus_p2_17_config_does_not_swallow_vault_decrypt_or_missing_key_errors() {
             &CloudConvConfigRpcReq {
                 uid: DEFAULT_UID.to_owned(),
                 conversation_id: cid.clone(),
+                trigger_kind: None,
+                target_doc_id: None,
+                target_room: None,
             },
         )
         .into_result()
@@ -3966,6 +3987,9 @@ fn opus_p2_17_config_does_not_swallow_vault_decrypt_or_missing_key_errors() {
             &CloudConvConfigRpcReq {
                 uid: DEFAULT_UID.to_owned(),
                 conversation_id: cid.clone(),
+                trigger_kind: None,
+                target_doc_id: None,
+                target_room: None,
             },
         )
         .into_result()
@@ -3987,6 +4011,9 @@ fn opus_p2_17_config_does_not_swallow_vault_decrypt_or_missing_key_errors() {
         &CloudConvConfigRpcReq {
             uid: DEFAULT_UID.to_owned(),
             conversation_id: conv_magpie,
+            trigger_kind: None,
+            target_doc_id: None,
+            target_room: None,
         },
     )
     .into_result()
