@@ -5,7 +5,6 @@ on:
   push:
     branches:
       - main
-  workflow_call:
   workflow_dispatch:
 
 permissions:
@@ -16,10 +15,10 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  rust-workspace:
-    name: Rust workspace (edge-store + pika-core + pika-backend + pika-server)
+  rust-core:
+    name: Rust core (edge-store + pika-core + wasm32 matrix)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
 
@@ -30,13 +29,13 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Run workspace tests
+      - name: Run edge-store and pika-core tests
         env:
           PIKA_PRICES: off
-        run: cargo test --locked --workspace
+        run: cargo test --locked -p edge-store -p pika-core
 
-      - name: Run clippy
-        run: cargo clippy --locked --no-deps -p edge-store -p pika-core -p pika-backend -p pika --all-targets -- -D warnings
+      - name: Run clippy (edge-store + pika-core)
+        run: cargo clippy --locked --no-deps -p edge-store -p pika-core --all-targets -- -D warnings
 
       - name: Check edge-store feature matrix (native + wasm32)
         run: |
@@ -51,6 +50,27 @@ jobs:
             cargo check --locked -p edge-store --target wasm32-unknown-unknown $flags --all-targets
           done
           cargo clippy --locked -p edge-store --target wasm32-unknown-unknown --all-features --all-targets -- -D warnings
+
+  rust-server:
+    name: Rust server (pika-backend + pika-server)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run pika-backend and pika-server tests
+        env:
+          PIKA_PRICES: off
+        run: cargo test --locked -p pika-backend -p pika
+
+      - name: Run clippy (pika-backend + pika-server)
+        run: cargo clippy --locked --no-deps -p pika-backend -p pika --all-targets -- -D warnings
 
   rust-msrv:
     name: Rust MSRV (1.89)
@@ -127,12 +147,12 @@ jobs:
         run: pnpm run typecheck
 
       - name: Check script syntax
-        run: bash -n scripts/e2e.sh scripts/perf.sh scripts/tf-edge.sh scripts/deploy-edge.sh scripts/install-node.sh
+        run: bash -n scripts/e2e.sh scripts/perf.sh scripts/tf-edge.sh scripts/deploy-edge.sh scripts/install-node.sh scripts/smoke-docker.sh
 
-  agent-modules:
-    name: Protocol, agent modules & headless gates
+  js-packages:
+    name: JS packages (gates, protocol, outbox, agent-modules, documents)
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
 
@@ -144,7 +164,7 @@ jobs:
           cache: pnpm
 
       - name: Install dependencies
-        run: pnpm --filter . --filter @pika/protocol --filter @pika/agent-modules install --frozen-lockfile
+        run: pnpm --filter . --filter @pika/protocol --filter @pika/outbox... --filter @pika/agent-modules --filter @pika/docs-worker... --filter @pika/docs-slides... --filter @pika/docs-diagram... --filter @pika/raster-worker... install --frozen-lockfile
 
       - name: Run architecture gates
         run: pnpm run test:gates
@@ -152,30 +172,16 @@ jobs:
       - name: Run protocol tests
         run: pnpm run test:protocol
 
+      - name: Run outbox tests
+        run: pnpm run test:outbox
+
       - name: Run agent-modules offline test suite
         run: pnpm run test:agent-modules
 
-  documents:
-    name: Documents package & Workers (workers/pika-docs, workers/pika-raster)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: pnpm/action-setup@v4
-
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22.19.0
-          cache: pnpm
-
-      - name: Install dependencies
-        run: pnpm --filter @pika/docs-worker... --filter @pika/docs-slides... --filter @pika/docs-diagram... --filter @pika/raster-worker... install --frozen-lockfile
-
-      - name: Run tests
+      - name: Run documents tests
         run: pnpm run test:documents
 
-      - name: Bundle the Workers (dry run)
+      - name: Bundle the documents Workers (dry run)
         run: pnpm --filter @pika/raster-worker --filter @pika/docs-worker run dry-run
 
   pika-node:
@@ -202,7 +208,31 @@ jobs:
         run: pnpm run test:node
 
   web:
-    name: Web app (Dashboard + Workspace)
+    name: Web app tests (shard ${{ matrix.shard }}/3)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22.19.0
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm --filter @pika/web... install --frozen-lockfile
+
+      - name: Run web tests (shard ${{ matrix.shard }}/3)
+        run: pnpm --filter @pika/web exec vitest run --shard=${{ matrix.shard }}/3
+
+  web-model-and-build:
+    name: Web outbox model (2,000 seeds) & build
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -218,10 +248,10 @@ jobs:
       - name: Install dependencies
         run: pnpm --filter @pika/web... install --frozen-lockfile
 
-      - name: Run tests
-        run: pnpm run test:web
+      - name: Run outbox model suite (2,000 seeds)
+        run: pnpm --filter @pika/web run test:model
 
-      - name: Build
+      - name: Build web app
         run: pnpm run build:web
 
   desktop:
@@ -243,9 +273,6 @@ jobs:
 
       - name: Build web dist for desktop bundle
         run: pnpm run build:web
-
-      - name: Typecheck desktop
-        run: pnpm --filter @pika/desktop typecheck
 
       - name: Run desktop unit tests
         run: pnpm run test:desktop
@@ -359,3 +386,37 @@ jobs:
         run: |
           pnpm --filter . install --frozen-lockfile
           pnpm exec vitest run tests/cloud-conv-infra.test.ts tests/documents-infra.test.ts
+
+  docker-smoke:
+    name: Server container smoke test (linux/${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Build linux/${{ matrix.arch }} image for smoke test
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/${{ matrix.arch }}
+          tags: pika:smoke
+          build-args: PIKA_REVISION=${{ github.sha }}
+          load: true
+          cache-from: type=gha,scope=pika-linux-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=pika-linux-${{ matrix.arch }}
+
+      - name: Run container smoke test
+        env:
+          PIKA_REVISION: ${{ github.sha }}
+        run: ./scripts/smoke-docker.sh --image pika:smoke --revision "${PIKA_REVISION}"
