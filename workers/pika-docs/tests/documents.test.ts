@@ -18,6 +18,7 @@ describe("editing together", () => {
 		await a.flush();
 		await b.flush();
 		await until(() => body(a).toString() === "A one TWO three B" && body(b).toString() === "A one TWO three B", "convergence");
+		await until(() => a.changes.get().length === 1, "the change to show");
 		expect(a.changes.get()).toMatchObject([{ author: { kind: "agent", agent: { name: "Ada", nodeId: "node_1" } }, status: "pending" }]);
 		await until(() => a.presence.get().some((p) => p.label === "Ada"), "the agent to show");
 	});
