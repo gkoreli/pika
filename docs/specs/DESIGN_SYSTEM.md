@@ -31,8 +31,9 @@ The scales are closed. A size outside them is a mistake, not a variant.
 
 - The tab strip of a split is 36, because every stacked group would lose the height again. Status lines and the heads of terminal panes are 24 or 28.
 - 12 is for facts about a thing, 13 for labels and controls, 15 for reading.
-- Headings are 24, 18 and 15 in documents and the large conversation, and 18, 15 and 13 in the docked one. Code in a conversation is 13, and 12 in the docked one.
-- `Send` and `Stop` are round in every composer, and so are chips. Other buttons are not.
+- Headings are 24, 18 and 15 in documents and the large conversation, and 18, 15 and 13 in the docked one. Code in a conversation is 13, and 12 in the docked one. Inline code is a borderless 4px (`rounded-xs`) soft pill, `1px 5px` with `line-height: 1` so rows never grow.
+- `Send` and `Stop` are round in every composer. Chips and inline code take the 4px (`rounded-xs`) corner. Other buttons are not round.
+- The large conversation reads at 680 px (`--container-chat`) at every window size; documents read at their own measure. Telemetry has no strip above the prompt: the standalone context ring in the composer controls opens the popover (switchable speed, tools, tokens, cost and context panels, with Compact inside); the docked ring compacts directly.
 - Icons are line icons of one set. No emoji and no Unicode signs as icons.
 - Numbers that change have digits of equal width.
 
@@ -121,7 +122,7 @@ Typst, LaTeX and web pages keep one row down to 800. They first leave out who is
 | State of the thread | Bar, or the head of the docked agent, and the sign in its sidebar row | Inspector |
 | Folder and branch | Bar; in a draft, its head | Composer |
 | Model, effort and mode | Controls of the composer | Inspector |
-| Use of the context | Strip on top of the large composer; controls of the docked one | Both at once, inspector |
+| Use of the context | Standalone: ring in the composer controls opens the details popover (speed, tools, tokens, cost, context + Compact). Docked: ring in the controls compacts directly | A strip above the prompt, inspector |
 | Changed files | Inspector in `Agent`, sidebar in `Code` and `Writing` | Composer |
 | Subagents, councils, rooms, processes | Inspector | Sidebar |
 | Open comments and changes | Cards; their numbers in the bar | `History`, a panel |

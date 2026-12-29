@@ -132,7 +132,7 @@ export function CompanionAgentPane({
 		>
 			<div
 				data-companion-header=""
-				className={cx("flex h-11 shrink-0 items-center justify-between gap-1 border-b border-line", phone ? "pr-1.5 pl-3" : "px-2")}
+				className={cx("flex h-11 shrink-0 items-center justify-between gap-1 border-b border-line", phone ? "pr-1.5 pl-3" : "pr-2 pl-3")}
 				{...(dragsWindow ? { "data-electron-drag": "" } : {})}
 			>
 				<DropdownMenu>
@@ -152,7 +152,10 @@ export function CompanionAgentPane({
 					>
 						<Avatar kind="agent" working={working} />
 						<span className="min-w-0 truncate font-medium">{activeLabel}</span>
-						{activeSession?.detail?.trim() && <span className="min-w-0 shrink-[100] truncate text-meta text-muted">{sanitize(activeSession.detail.trim())}</span>}
+						{activeSession?.detail?.trim() && <>
+							<span className="shrink-0 text-subtle" aria-hidden="true">·</span>
+							<span className="min-w-0 shrink-[100] truncate text-meta text-muted">{sanitize(activeSession.detail.trim())}</span>
+						</>}
 						{activeSession?.mark && !working && activeSession.mark !== "idle" && <StatusGlyph mark={activeSession.mark} size={14} />}
 						{hasMenuItems && <ChevronDown {...uiIcon(14)} className="shrink-0 text-muted" />}
 					</DropdownMenuTrigger>

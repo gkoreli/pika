@@ -17,7 +17,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSepara
 import { useCopyFeedback } from "../../lib/clipboard";
 import { formatCount, formatDateTime } from "../../lib/format";
 import { classifyImageContent } from "../../lib/safe-image";
-import { formatSpan } from "../../trace/format";
+import { splitSpanParts } from "../../trace/format";
 import { NodeRequestError } from "../channel";
 import { tip } from "../chrome/Tooltips";
 import {
@@ -704,7 +704,7 @@ export const AssistantMessageSurface = memo(function AssistantMessageSurface({
 }: AssistantMessageSurfaceProps) {
 	const metaParts: string[] = [];
 	if (runSummary) {
-		if (runSummary.durationMs > 0) metaParts.push(formatSpan(runSummary.durationMs));
+		if (runSummary.durationMs > 0) { const parts = splitSpanParts(runSummary.durationMs); metaParts.push(parts.unit ? `${parts.value} ${parts.unit}` : parts.value); }
 		if (runSummary.toolCount > 0) metaParts.push(`${formatCount(runSummary.toolCount)} ${runSummary.toolCount === 1 ? "tool" : "tools"}`);
 		if (runSummary.errorCount > 0) metaParts.push(`${runSummary.errorCount} err`);
 	}
@@ -717,9 +717,9 @@ export const AssistantMessageSurface = memo(function AssistantMessageSurface({
 				? surface === "conversation" ? { "data-conversation-streaming": surfaceId } : { "data-agent-streaming": surfaceId }
 				: { "data-agent-assistant": "", ...(entryId ? { "data-entry-id": entryId } : {}) })}
 		>
-			{text && <StreamingMarkdown text={text} streaming={streaming} showCursor={streaming} />}
+			{text && <StreamingMarkdown text={text} streaming={streaming} showCursor={streaming} className={compact ? "pl-7" : undefined} />}
 			{images && images.length > 0 && (
-				<div className="flex flex-wrap gap-2">
+				<div className={cx("flex flex-wrap gap-2", compact && "pl-7")}>
 					{images.map((img, index) => {
 						const check = classifyImageContent(img);
 						return check.kind === "allowed" ? (
@@ -746,7 +746,7 @@ export const AssistantMessageSurface = memo(function AssistantMessageSurface({
 				</div>
 			) : (
 			<>
-			{!streaming && runSummary && <div className="mt-2 border-t border-line/45" aria-hidden="true" />}
+			{!streaming && runSummary && <div className="mt-2" aria-hidden="true" />}
 			<div className="relative mt-1 flex h-[16px] items-center justify-between gap-2" data-assistant-footer-slot={streaming ? "streaming" : "settled"}>
 				<span
 					aria-hidden={!streaming}
@@ -760,11 +760,11 @@ export const AssistantMessageSurface = memo(function AssistantMessageSurface({
 				{!streaming && (
 					<div className="absolute inset-0 flex items-center justify-between gap-2">
 						{runSummary ? (
-							<div className="flex min-w-0 items-center gap-1.5 font-mono text-meta leading-none text-subtle tnum" data-run-checkpoint={entryId ?? surfaceId}>
+							<div className="flex min-w-0 items-center gap-1.5 font-sans text-meta leading-none text-subtle tnum" data-run-checkpoint={entryId ?? surfaceId}>
 								<span>Run #{runSummary.runIndex}</span>
 								{metaParts.length > 0 && (
 									<>
-										<span className="text-line-strong">·</span>
+										<span className="text-subtle">·</span>
 										<span className={cx(runSummary.errorCount > 0 && "text-muted")}>{metaParts.join(" · ")}</span>
 									</>
 								)}
@@ -838,7 +838,7 @@ export const UserPromptBubble = memo(function UserPromptBubble({
 		/>
 	);
 	const mediaNodes = hasRichImages && images && (
-		<div className={cx("flex flex-wrap items-start gap-2", (displayText || parsed.chips.length > 0) && (compact ? "mt-1.5" : "mt-2"))} data-user-images="">
+		<div className={cx("flex flex-wrap items-start gap-2", compact ? "mt-1.5 pl-7" : (displayText || parsed.chips.length > 0) && "mt-2")} data-user-images="">
 			{images.map((img) => {
 				const check =
 					img.data && !failedImages.has(img.key)
@@ -906,10 +906,10 @@ export const UserPromptBubble = memo(function UserPromptBubble({
 					<DockedTurnHead kind="owner" name="You" {...(at !== undefined ? { at } : {})}>
 						{actions}
 					</DockedTurnHead>
-					<MessageContextChips chips={parsed.chips} className="mt-1.5" />
-					{displayText && <p className="mt-1 font-reading text-talk break-words whitespace-pre-wrap text-ink">{displayText}</p>}
+					<MessageContextChips chips={parsed.chips} className="mt-1.5 pl-7" />
+					{displayText && <p className="mt-1 pl-7 font-reading text-talk break-words whitespace-pre-wrap text-ink">{displayText}</p>}
 					{mediaNodes}
-					{showLegacyImageCount && <p className="mt-1 text-meta text-subtle">{imageCount} attached image(s)</p>}
+					{showLegacyImageCount && <p className="mt-1 pl-7 text-meta text-subtle">{imageCount} attached image(s)</p>}
 				</div>
 			) : (
 			<div className="flex items-start gap-2.5 rounded-sm border border-line/70 bg-soft px-3.5 py-2 transition-colors">
@@ -1023,21 +1023,20 @@ export const SessionEntryView = memo(function SessionEntryView({
 });
 
 /**
- * The button has room of its own under the transcript (28 + 2 × 4 px). While it is hidden, the transcript has those
- * 36 px at its end instead (`pb-10`, else `pb-1`, which the last footer hangs into). So the way to the end is equally long
- * with and without it: no text moves when it comes or goes, and it cannot switch itself on and off.
+ * The transcript always ends with `pb-10`, so the floating chip (28 px, centred 8 px above the composer's edge)
+ * never covers the last readable line and no text moves when it comes or goes.
  */
 export function JumpToBottomChip({ visible, hasUnread, onClick }: { visible: boolean; hasUnread: boolean; onClick: () => void }) {
 	if (!visible) return null;
 	return (
-		<div className="flex shrink-0 justify-center py-1" data-jump-room="">
+		<div className="pointer-events-none absolute inset-x-0 bottom-2 z-[2] flex justify-center" data-jump-room="">
 			<button
 				type="button"
 				onClick={onClick}
 				aria-label="Jump to bottom"
 				data-jump-to-bottom=""
 				data-jump-unread={hasUnread ? "true" : "false"}
-				className="hud-pop inline-flex h-7 items-center gap-1.5 rounded-full border border-menu-line bg-float px-3 text-ui font-medium text-ink shadow-[var(--ws-float-shadow,var(--shadow-float))] transition-[background-color,border-color,color,scale] duration-(--dur-micro) ease-(--ease-standard) outline-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph active:scale-[var(--scale-press)] motion-reduce:transition-none"
+				className="hud-pop pointer-events-auto inline-flex h-7 items-center gap-1.5 rounded-full border border-menu-line bg-float px-3 text-ui font-medium text-ink shadow-[var(--ws-float-shadow,var(--shadow-float))] transition-[background-color,border-color,color,scale] duration-(--dur-micro) ease-(--ease-standard) outline-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph active:scale-[var(--scale-press)] motion-reduce:transition-none"
 			>
 				{hasUnread && <span className="size-1.5 shrink-0 rounded-full bg-blue-glyph" data-jump-unread-dot="" aria-hidden="true" />}
 				<span>Jump to bottom</span>
@@ -2221,7 +2220,7 @@ export const AgentThreadTranscriptBody = memo(function AgentThreadTranscriptBody
 					className={isConversation ? "shrink-0 px-5 pb-2" : "shrink-0 border-b border-line bg-red/5 px-5 py-2.5"}
 					{...(isConversation ? { "data-conversation-interrupted": "" } : { "data-agent-interrupted": "" })}
 				>
-					<div className="mx-auto w-full max-w-[720px] xl:max-w-[820px] 2xl:max-w-[900px] min-[1920px]:max-w-[980px]">
+					<div className="mx-auto w-full max-w-chat">
 						<Callout tone="red" title={restart ? "Interrupted by a restart" : isConversation ? "Conversation worker exited unexpectedly" : "Agent worker exited unexpectedly (interrupted)"}>
 							<div className={cx("flex flex-wrap items-center justify-between gap-2", "text-ui")}>
 								<span>
@@ -2285,7 +2284,7 @@ export const AgentThreadTranscriptBody = memo(function AgentThreadTranscriptBody
 						ref={setScrollContainer}
 						className={cx(
 							"min-h-0 flex-1 overflow-y-auto select-text",
-							isDetached ? "pb-1" : "pb-10",
+							"pb-10",
 							isConversation
 								? "px-5 pt-5"
 								: compact
@@ -2294,7 +2293,7 @@ export const AgentThreadTranscriptBody = memo(function AgentThreadTranscriptBody
 						)}
 						{...(isConversation ? { "data-conversation-stream": "" } : { "data-agent-stream": "" })}
 					>
-						<div ref={contentRef} className={cx("mx-auto flex w-full flex-col", isConversation ? "max-w-[720px] gap-2.5 xl:max-w-[820px] 2xl:max-w-[900px] min-[1920px]:max-w-[980px]" : compact ? "gap-2 [&_.ws-working-ring]:text-blue-glyph" : "max-w-[720px] gap-3 xl:max-w-[820px] 2xl:max-w-[900px] min-[1920px]:max-w-[980px]")}>
+						<div ref={contentRef} className={cx("mx-auto flex w-full flex-col", isConversation ? "max-w-chat gap-2.5" : compact ? "gap-2 [&_.ws-working-ring]:text-blue-glyph" : "max-w-chat gap-3")}>
 							{liveThread?.hasMoreBefore && entries.length > 0 && onLoadMore && (
 								<LoadEarlierEntriesButton
 									disabled={!connected || loadingMore}
@@ -2353,7 +2352,7 @@ export const AgentThreadTranscriptBody = memo(function AgentThreadTranscriptBody
 						<div
 							aria-hidden="true"
 							data-stream-fade-bottom=""
-							className={cx("pointer-events-none absolute inset-x-0 z-[1] h-7 bg-gradient-to-t from-[var(--ws-inset,var(--color-page))] to-transparent", isDetached ? "bottom-9" : "bottom-0")}
+							className={cx("pointer-events-none absolute inset-x-0 z-[1] h-7 bg-gradient-to-t from-[var(--ws-inset,var(--color-page))] to-transparent", "bottom-0")}
 						/>
 					)}
 					<JumpToBottomChip visible={isDetached} hasUnread={hasUnread} onClick={() => scrollToBottom()} />
@@ -2537,7 +2536,7 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 								className="min-h-0 flex-1 overflow-y-auto px-5 pt-6 pb-10 select-text"
 								{...(isConversation ? { "data-conversation-stream": "" } : {})}
 							>
-								<div className="mx-auto flex w-full max-w-[720px] flex-col gap-3 xl:max-w-[820px] 2xl:max-w-[900px] min-[1920px]:max-w-[980px]">
+								<div className="mx-auto flex w-full max-w-chat flex-col gap-3">
 									{draft?.content}
 								</div>
 							</div>
@@ -2546,7 +2545,7 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 
 					<div className={cx("shrink-0 bg-[var(--ws-inset,var(--color-page))]", compact ? "border-t border-line px-3 pt-2 pb-3" : "px-5 pt-1 pb-5")}>
 						{activeError && (
-							<div className={cx("mx-auto mb-2 w-full", !compact && "max-w-[720px] xl:max-w-[820px] 2xl:max-w-[900px] min-[1920px]:max-w-[980px]")}>
+							<div className={cx("mx-auto mb-2 w-full", !compact && "max-w-chat")}>
 								<ComposerAlertBanner
 									message={activeError}
 									onDismiss={clearActiveError}

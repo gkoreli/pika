@@ -70,13 +70,14 @@ afterEach(() => {
 });
 
 describe("A docked conversation", () => {
-	it("starts every turn, its text, tables and code at one left edge", () => {
+	it("indents docked prose and bubbles by the 28px gutter under the speaker name", () => {
 		show();
 		const bodies = all("[data-docked-turn]");
 		expect(bodies.length).toBeGreaterThan(0);
 		for (const body of bodies) expect(body.className.split(" ").filter((name) => /^p[lrx]-/.test(name))).toEqual(["px-2.5"]);
 		for (const head of all("[data-turn-head='agent']")) expect(head.parentElement!.className).toContain("px-2.5");
-		for (const text of all("[data-user-surface] p")) expect(text.className).not.toMatch(/\bpl-/);
+		for (const prose of all("[data-docked-turn] .prose-pika")) expect(prose.className).toContain("pl-7");
+		for (const text of all("[data-user-surface] p")) expect(text.className).toContain("pl-7");
 	});
 
 	it("gives a table that streams and one that is settled the same cells, and both a bar that stays", () => {
@@ -125,7 +126,7 @@ describe("A docked conversation", () => {
 	it("leads from an edit to its place in the document beside it, and nowhere when the place is not known", () => {
 		const open = vi.fn();
 		show({ beside: links({ open }) });
-		expect(q("[data-document-link]")!.textContent).toBe("设计说明 · 3. 合并与冲突");
+		expect(q("[data-document-link]")!.textContent).toBe("3. 合并与冲突");
 		fireEvent.click(q("[data-document-link]")!);
 		expect(open).toHaveBeenCalledWith({ summary: expect.stringContaining("Edited a paragraph"), at: expect.any(Number) });
 		cleanup();
@@ -133,7 +134,7 @@ describe("A docked conversation", () => {
 		show({ beside: links({ placeOf: () => "3. 合并与冲突 · Paragraph" }) });
 		const link = q("[data-document-link]")!;
 		expect([link.textContent, link.dataset.tip, link.getAttribute("aria-label")]).toEqual([
-			"设计说明 · 3. 合并与冲突",
+			"3. 合并与冲突",
 			"设计说明 · 3. 合并与冲突 · Paragraph",
 			"Show in document: 设计说明 · 3. 合并与冲突 · Paragraph",
 		]);

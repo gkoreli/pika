@@ -939,8 +939,8 @@ const StreamingPlainFenceBlock = memo(function StreamingPlainFenceBlock({ raw }:
 	const body = firstNl === -1 ? "" : raw.slice(firstNl + 1);
 
 	return (
-		<div className="overflow-hidden rounded-sm border border-line bg-code" data-code-block="" data-streaming-large-fence="true">
-			<div className="flex h-7 items-center justify-between border-b border-line/80 bg-sidebar/70 px-2.5 text-meta text-muted">
+		<div className="min-w-0 max-w-full overflow-hidden rounded-sm border border-line bg-soft" data-code-block="" data-streaming-large-fence="true">
+			<div className="flex h-7 items-center justify-between border-b border-line px-2.5 text-meta text-muted">
 				<span className="mono">{lang || "text"}</span>
 				<button
 					type="button"

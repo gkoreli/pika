@@ -131,7 +131,7 @@ function MarkdownFileLink({ parsed, children }: { parsed: ParsedFileLink; childr
 }
 
 const MENTION_CHIP_CLASS =
-	"rounded-sm border border-line bg-soft px-1 py-px font-mono text-meta font-medium text-ink";
+	"rounded-full bg-soft px-1.5 py-px font-mono text-meta font-medium text-ink";
 
 const SKIP_TAGS = new Set(["a", "code", "pre", "script", "style"]);
 
@@ -270,7 +270,7 @@ function createMarkdownComponents(streaming: boolean): Components {
 		},
 		table: ({ children }) =>
 			streaming ? (
-				<div className="overflow-hidden rounded-sm border border-line bg-page" data-markdown-table="">
+				<div className="min-w-0 max-w-full" data-markdown-table="">
 					<div className="max-w-full overflow-x-auto" data-markdown-table-scroll="">
 						<table className="!my-0 !w-full">{children}</table>
 					</div>

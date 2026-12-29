@@ -1,4 +1,6 @@
 import { tableType } from "@pika/docs-table";
+import { slidesModule } from "@pika/docs-slides";
+import slidesMode from "../src/documents/modes/slides";
 import { type AgentChange, type AgentRef, DocumentError, type DocumentSession, type EditPair, encodeTextRange } from "@pika/documents";
 import { createMemoryLocalStore, docAddress, entryForItem } from "@pika/documents/browser";
 import { createMemoryDevice } from "@pika/outbox";
@@ -63,6 +65,7 @@ interface HarnessProps {
 	dockUpdate?: DocumentsWorkspaceProps["dockUpdate"];
 	conversationsFailed?: DocumentAgents["conversationsFailed"];
 	newAgentMachines?: DocumentAgents["newAgentMachines"];
+	startActiveId?: string;
 }
 const COLUMN = { open: true, onOpenChange: () => {}, width: null, onWidthChange: () => {} };
 const TARGETS: readonly DocumentAgentTarget[] = [ATLAS, ECHO].map((ref) => ({ id: `${ref.nodeId}:${ref.agentId}`, label: ref.name, ref }));
@@ -72,10 +75,10 @@ function WithColumn({ children }: { children: (column: ReturnType<typeof useSide
 	return children(useSidebarColumn());
 }
 
-function Harness({ backend, keysRef, asked, start, targets = TARGETS, modes = loaders, missingAccess = () => undefined, updateRequired, dockUpdate, conversationsFailed, newAgentMachines }: HarnessProps) {
+function Harness({ backend, keysRef, asked, start, targets = TARGETS, modes = loaders, missingAccess = () => undefined, updateRequired, dockUpdate, conversationsFailed, newAgentMachines, startActiveId }: HarnessProps) {
 	const [store] = useState(() => new WorkspaceShellStore({ routeView: "documents", hasNodeTarget: false }));
 	const [id, setId] = useState(start);
-	const [activeId, setActiveId] = useState("n1:echo");
+	const [activeId, setActiveId] = useState(startActiveId ?? "n1:echo");
 	const agents: DocumentAgents = {
 		targets,
 		...(newAgentMachines ? { newAgentMachines } : {}),
@@ -118,10 +121,10 @@ function Harness({ backend, keysRef, asked, start, targets = TARGETS, modes = lo
 
 const memory = () => createMemoryDocuments({ modules: [sampleModule], seed: [{ id: "doc", type: "text", title: "Notes", source: SOURCE }] });
 
-function mount(start?: string, { targets, modes, missingAccess, updateRequired, dockUpdate, conversationsFailed, newAgentMachines, strict = false, backend = memory() }: { conversationsFailed?: DocumentAgents["conversationsFailed"]; missingAccess?: DocumentAgents["missingAccess"]; updateRequired?: DocumentAgents["updateRequired"]; dockUpdate?: DocumentsWorkspaceProps["dockUpdate"]; newAgentMachines?: DocumentAgents["newAgentMachines"]; targets?: readonly DocumentAgentTarget[]; modes?: ModeLoaders; strict?: boolean; backend?: MemoryDocuments } = {}) {
+function mount(start?: string, { targets, modes, missingAccess, updateRequired, dockUpdate, conversationsFailed, newAgentMachines, startActiveId, strict = false, backend = memory() }: { conversationsFailed?: DocumentAgents["conversationsFailed"]; missingAccess?: DocumentAgents["missingAccess"]; updateRequired?: DocumentAgents["updateRequired"]; dockUpdate?: DocumentsWorkspaceProps["dockUpdate"]; newAgentMachines?: DocumentAgents["newAgentMachines"]; startActiveId?: string; targets?: readonly DocumentAgentTarget[]; modes?: ModeLoaders; strict?: boolean; backend?: MemoryDocuments } = {}) {
 	const keysRef: RefObject<DocumentKeys> = { current: {} };
 	const asked: (SurfaceContextChip | null)[] = [];
-	const ui = <Harness backend={backend} keysRef={keysRef} asked={asked} {...(start ? { start } : {})} {...(targets ? { targets } : {})} {...(modes ? { modes } : {})} {...(missingAccess ? { missingAccess } : {})} {...(updateRequired ? { updateRequired } : {})} {...(dockUpdate ? { dockUpdate } : {})} {...(conversationsFailed ? { conversationsFailed } : {})} {...(newAgentMachines ? { newAgentMachines } : {})} />;
+	const ui = <Harness backend={backend} keysRef={keysRef} asked={asked} {...(start ? { start } : {})} {...(targets ? { targets } : {})} {...(modes ? { modes } : {})} {...(missingAccess ? { missingAccess } : {})} {...(updateRequired ? { updateRequired } : {})} {...(dockUpdate ? { dockUpdate } : {})} {...(conversationsFailed ? { conversationsFailed } : {})} {...(newAgentMachines ? { newAgentMachines } : {})} {...(startActiveId ? { startActiveId } : {})} />;
 	renderWithApi(strict ? <StrictMode>{ui}</StrictMode> : ui, (async () => new Response("{}")) as typeof fetch);
 	return { backend, keysRef, asked };
 }
@@ -166,6 +169,13 @@ beforeEach(() => {
 			unobserve() {}
 		},
 	);
+	// Capturing IO: every observed card reports fully visible, so the first-visible fallback can run.
+	vi.stubGlobal("IntersectionObserver", class {
+		constructor(private cb: IntersectionObserverCallback) {}
+		observe(el: Element) { this.cb([{ target: el, intersectionRatio: 1, boundingClientRect: el.getBoundingClientRect() } as IntersectionObserverEntry], this as unknown as IntersectionObserver); }
+		unobserve() {}
+		disconnect() {}
+	});
 });
 afterEach(() => {
 	cleanup();
@@ -2591,7 +2601,7 @@ describe("Room for the canvas", () => {
 			await field();
 			await agentEdit(backend, "third line is long", "third line is short");
 			const next = await el("[data-next-change]");
-			expect([next.textContent, next.querySelector("svg") !== null]).toEqual([brief ? "1" : "1 change", true]);
+			expect([next.textContent, next.querySelector("svg") !== null]).toEqual([brief ? "1" : "1 change", brief]);
 			expect(next.getAttribute("aria-label")).toBe(brief ? "Next change, 1 change waiting" : "Next change, 1 waiting");
 			expect(next.getAttribute("data-tip")!.startsWith("1 change waiting. ")).toBe(brief);
 			cleanup();
@@ -3125,4 +3135,157 @@ describe("Review agent proposals", () => {
 		await waitFor(() => expect(start).toHaveBeenCalledTimes(2));
 		session.close();
 	});
+});
+
+describe("solid Keep ownership (Round 3 rules)", () => {
+	it("fills bulk Keep all only after explicit selection, never from the first-visible fallback", async () => {
+		const { backend } = mount("doc");
+		await field();
+		backend.agent(ATLAS).edit(
+			"doc",
+			[
+				{ op: "replace", expected: "first", text: "opening" },
+				{ op: "replace", expected: "third", text: "final" },
+			],
+			{ changeId: "call_bulk", turnId: "turn_bulk" },
+		);
+		await el("[data-document-change-count='2']");
+		if (!q("[data-revert-place]")) await click("[data-document-panel-toggle='comments']");
+		await waitFor(() => expect(document.querySelectorAll("[data-revert-place]").length).toBe(2));
+		// No explicit selection yet: bulk Keep stays outline (no filled variant class on the button).
+		const bulk = q<HTMLButtonElement>("[data-keep-change]")!;
+		expect(bulk).not.toBeNull();
+		expect(bulk.className).not.toContain("bg-accent");
+		expect(bulk.textContent).toContain("Keep all 2");
+		// First-visible fallback fills at most one card; bulk stays outline without explicit selection.
+		const filledBulk = [...document.querySelectorAll<HTMLButtonElement>("[data-keep-change]")].filter((b) => b.className.includes("bg-accent"));
+		expect(filledBulk.length).toBeLessThanOrEqual(1);
+		await click("[data-document-change]");
+		await waitFor(() => expect(q<HTMLButtonElement>("[data-keep-change]")!.className).toContain("bg-accent"));
+	});
+
+	it("detaches no fill when pendingDecision skips an owner-replaced change", async () => {
+		let live!: ModeProps;
+		function Watch(props: ModeProps) {
+			live = props;
+			return <sampleMode.Canvas {...props} />;
+		}
+		const { backend } = mount("doc", { modes: { text: async () => ({ default: { ...sampleMode, Canvas: Watch } }) } });
+		await field();
+		await agentEdit(backend, "third line is long", "third line is short");
+		await waitFor(() => expect(q("[data-next-change]")?.textContent).toBe("1 change"));
+		const { session } = live;
+		const store = session.changes as typeof session.changes & { set(items: AgentChange[]): void };
+		await act(async () => { store.set(store.get().map((item) => ({ ...item, replaced: true as const }))); });
+		if (!q("[data-document-change]")) await click("[data-document-panel-toggle='comments']");
+		const card = await el("[data-document-change][data-replaced]");
+		expect(card.textContent).toContain("Replaced by you");
+		expect(card.querySelector("[data-keep-change], [data-revert-change]")).toBeNull();
+	});
+});
+
+describe("solid Keep ownership extra rules (Round 3 review)", () => {
+	it("does not let wide slides hover steal the fill (hover highlights only)", async () => {
+		const backend = createMemoryDocuments({ modules: [slidesModule], seed: [{ id: "deck", type: "slides", title: "Deck" }] });
+		mount("deck", { backend, modes: { slides: async () => ({ default: slidesMode }) } });
+		await waitFor(() => expect(q("[data-slide-stage]")).not.toBeNull());
+		const titleId = document.querySelector("[data-el]")!.getAttribute("data-el")!;
+		backend.agent(ATLAS).edit("deck", [{ op: "replace_text", id: titleId, find: "Deck", replace: "Opening" } as never], { changeId: "call_hover_a", turnId: "turn_ha" });
+		await waitFor(() => expect(q("[data-next-change]")?.textContent).toContain("1 change"));
+		backend.agent(ECHO).edit("deck", [{ op: "add_slide", layout: "title", content: { title: "Second title" } } as never], { changeId: "call_hover_b", turnId: "turn_hb" });
+		await waitFor(() => expect(q("[data-next-change]")?.textContent).toBe("2 changes"));
+		await click("[data-document-panel-toggle='comments']");
+		await waitFor(() => expect(document.querySelectorAll("[data-keep-change]").length).toBe(2));
+		const keeps = () => [...document.querySelectorAll<HTMLButtonElement>("[data-keep-change]")];
+		const filledIdx = () => keeps().findIndex((b) => b.className.includes("bg-accent"));
+		// Explicitly pick the first card: it owns the fill.
+		await click("[data-document-change]");
+		await waitFor(() => expect(filledIdx()).toBe(0));
+		// Hover the second change's mark on its slide: hover may highlight that
+		// mark, but the fill must stay on the explicit first card.
+		const thumbs = [...document.querySelectorAll<HTMLElement>("[data-slide-thumb]")];
+		expect(thumbs).toHaveLength(2);
+		await act(async () => { fireEvent.click(thumbs[1]!); });
+		const second = await el<HTMLElement>("[data-doc-change='call_hover_b']");
+		const inactive = second.className;
+		await act(async () => { fireEvent.pointerMove(second); });
+		await act(async () => { await new Promise((r) => setTimeout(r, 300)); });
+		await waitFor(() => expect(second.className).not.toBe(inactive));
+		expect(second.className).toContain("outline-2");
+		expect(filledIdx()).toBe(0);
+	});
+
+	it("skips ghost (non-primary) changes when choosing the filled card", async () => {
+		const { backend } = mount("doc");
+		await field();
+		backend.agent(ATLAS).edit("doc", [{ op: "replace", expected: "first", text: "opening" }], { changeId: "call_ghost_a", turnId: "turn_ga" });
+		await el("[data-document-change-count='1']");
+		backend.agent(ECHO).edit("doc", [{ op: "replace", expected: "third", text: "final" }], { changeId: "call_ghost_b", turnId: "turn_gb" });
+		await waitFor(() => expect(q("[data-next-change]")?.textContent).toBe("2 changes"));
+		if (!q("[data-keep-change]")) await click("[data-document-panel-toggle='comments']");
+		await waitFor(() => expect(document.querySelectorAll("[data-keep-change]").length).toBeGreaterThan(0));
+		const keeps = [...document.querySelectorAll<HTMLButtonElement>("[data-keep-change]")];
+		const filled = keeps.filter((b) => b.className.includes("bg-accent"));
+		// Exactly one filled Keep (first fully visible fallback), never two.
+		expect(filled.length).toBe(1);
+		expect(filled[0]).toBe(keeps[0]);
+	});
+
+	it("gives no second filled button while the docked agent waits (approval precedence)", async () => {
+		const waitingAtlas = TARGETS.map((target) => (target.ref === ATLAS ? { ...target, mark: "waiting" as const } : target));
+		const { backend } = mount("doc", { targets: waitingAtlas, startActiveId: "n1:atlas" });
+		await field();
+		backend.agent(ATLAS).edit("doc", [{ op: "replace", expected: "third", text: "short" }], { changeId: "call_wait", turnId: "turn_wait" });
+		await el("[data-document-change-count='1']");
+		if (!q("[data-document-change]")) await click("[data-document-panel-toggle='comments']");
+		await waitFor(() => expect(q("[data-keep-change]")).not.toBeNull());
+		const keeps = [...document.querySelectorAll<HTMLButtonElement>("[data-keep-change]")];
+		// Docked Atlas waits: its approval owns the screen fill, so no Keep is filled.
+		expect(keeps.filter((b) => b.className.includes("bg-accent")).length).toBe(0);
+	});
+	it("fills Keep for a pure text deletion with no anchor spans", async () => {
+		const { backend } = mount("doc");
+		await field();
+		backend.agent(ATLAS).edit("doc", [{ op: "replace", expected: "third line is long", text: "" }], { changeId: "call_del", turnId: "turn_del" });
+		await el("[data-document-change-count='1']");
+		if (!q("[data-document-change]")) await click("[data-document-panel-toggle='comments']");
+		await waitFor(() => expect(q("[data-keep-change]")).not.toBeNull());
+		await click("[data-document-change]");
+		await waitFor(() => expect([...document.querySelectorAll<HTMLButtonElement>("[data-keep-change]")].filter((b) => b.className.includes("bg-accent")).length).toBe(1));
+	});
+
+	it("clears hover highlight on pointer leave (no stuck mark)", async () => {
+		const backend = createMemoryDocuments({ modules: [slidesModule], seed: [{ id: "deck", type: "slides", title: "Deck" }] });
+		mount("deck", { backend, modes: { slides: async () => ({ default: slidesMode }) } });
+		await waitFor(() => expect(q("[data-slide-stage]")).not.toBeNull());
+		const titleId = document.querySelector("[data-el]")!.getAttribute("data-el")!;
+		backend.agent(ATLAS).edit("deck", [{ op: "replace_text", id: titleId, find: "Deck", replace: "Opening" } as never], { changeId: "call_leave_a", turnId: "turn_la" });
+		await waitFor(() => expect(q("[data-next-change]")?.textContent).toContain("1 change"));
+		backend.agent(ECHO).edit("deck", [{ op: "add_slide", layout: "title", content: { title: "Second title" } } as never], { changeId: "call_leave_b", turnId: "turn_lb" });
+		await waitFor(() => expect(q("[data-next-change]")?.textContent).toBe("2 changes"));
+		await click("[data-document-panel-toggle='comments']");
+		await waitFor(() => expect(document.querySelectorAll("[data-keep-change]").length).toBe(2));
+		const keeps = () => [...document.querySelectorAll<HTMLButtonElement>("[data-keep-change]")];
+		const filledIdx = () => keeps().findIndex((b) => b.className.includes("bg-accent"));
+		// Explicit first card owns the fill; hover the second mark, then leave.
+		await click("[data-document-change]");
+		await waitFor(() => expect(filledIdx()).toBe(0));
+		const thumbs = [...document.querySelectorAll<HTMLElement>("[data-slide-thumb]")];
+		expect(thumbs).toHaveLength(2);
+		await act(async () => { fireEvent.click(thumbs[1]!); });
+		const second = await el<HTMLElement>("[data-doc-change='call_leave_b']");
+		const inactive = second.className;
+		await act(async () => { fireEvent.pointerMove(second); });
+		await act(async () => { await new Promise((r) => setTimeout(r, 300)); });
+		await waitFor(() => expect(second.className).not.toBe(inactive));
+		expect(second.className).toContain("outline-2");
+		const editor = second.closest<HTMLElement>("[data-document-canvas]")!;
+		expect(editor).not.toBeNull();
+		await act(async () => { fireEvent.pointerLeave(editor); });
+		await act(async () => { await new Promise((r) => setTimeout(r, 200)); });
+		// No stuck mark: hover highlight is gone and the explicit fill is unchanged.
+		await waitFor(() => expect(second.className).toBe(inactive));
+		expect(filledIdx()).toBe(0);
+	});
+
 });

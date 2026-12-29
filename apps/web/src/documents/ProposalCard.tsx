@@ -98,7 +98,7 @@ function Difference({ before, after }: { before: string; after: string }) {
 			);
 		if (piece.to > piece.from)
 			out.push(
-				<ins key={"after-" + piece.from} className="px-0.5 text-green underline decoration-dashed underline-offset-4">
+				<ins key={"after-" + piece.from} className="rounded-xs bg-add px-0.5 text-on-add">
 					{to.slice(piece.from, piece.to)}
 				</ins>,
 			);
@@ -147,14 +147,14 @@ function SuggestedWords({ edit, field, expanded }: { edit: ProposalEdit; field?:
 						</div>
 						<div className="line-clamp-2">
 							{stale && <span className="text-meta text-subtle">Proposed </span>}
-							<ins className="text-green underline decoration-dashed underline-offset-4">{sanitize(brief[1])}</ins>
+							<ins className="rounded-xs bg-add px-0.5 text-on-add">{sanitize(brief[1])}</ins>
 						</div>
 					</>
 				) : compare && (field || edit.anchor?.kind === "table.cell") ? (
 					<>
 						<del className="text-red">{sanitize(before.text) || "Empty"}</del>
 						<span className="text-subtle"> → </span>
-						<ins className="text-green underline decoration-dashed underline-offset-4">{sanitize(after.text) || "Empty"}</ins>
+						<ins className="rounded-xs bg-add px-0.5 text-on-add">{sanitize(after.text) || "Empty"}</ins>
 					</>
 				) : compare ? (
 					<Difference before={before.text} after={after.text} />
@@ -180,7 +180,7 @@ function SuggestedWords({ edit, field, expanded }: { edit: ProposalEdit; field?:
 				{!brief && !compare && after && (stale || before?.text !== after.text) && (
 					<p>
 						{stale && <span className="text-meta text-subtle">Proposed </span>}
-						<ins className="text-green underline decoration-dashed underline-offset-4">
+						<ins className="rounded-xs bg-add px-0.5 text-on-add">
 							{sanitize(after.text) || "Empty"}
 							{after.cut && "…"}
 						</ins>
@@ -314,7 +314,7 @@ function CompactPair({ pair, stale, named }: { pair: Comparison; stale: boolean;
 			{stale && !named && <span className="shrink-0 text-yellow">Outdated</span>}
 			<del className="min-w-0 truncate text-red">{stale && pair.missing ? "Deleted" : sanitize(from)}</del>
 			<span className="shrink-0 text-subtle">→</span>
-			<ins className="min-w-0 truncate text-green underline decoration-dashed underline-offset-4">
+			<ins className="min-w-0 truncate rounded-xs bg-add px-0.5 text-on-add">
 				{pair.after ? sanitize(to) : "Deleted"}
 			</ins>
 		</span>
@@ -602,6 +602,7 @@ export function ProposalCard({
 	summary,
 	active = false,
 	primary,
+	primaryAll = false,
 }: {
 	proposal: Proposal;
 	edit: ProposalEdit;
@@ -613,6 +614,8 @@ export function ProposalCard({
 	summary?: string | undefined;
 	active?: boolean;
 	primary: boolean;
+	/** Bulk "Accept all N" fills only on explicit selection. */
+	primaryAll?: boolean;
 }) {
 	const many = (edit.parts?.length ?? 0) > 1;
 	const [opened, setOpened] = useState<string>();
@@ -746,7 +749,7 @@ export function ProposalCard({
 						{many ? "Reject all " + edit.parts!.length : "Reject"}
 					</DecisionButton>
 					{!stale && (
-						<DecisionButton action="accept" items={[edit]} actions={actions} primary={primary} tight={many}>
+						<DecisionButton action="accept" items={[edit]} actions={actions} primary={many ? primaryAll : primary} tight={many}>
 							<Check {...uiIcon(14)} />
 							{many ? "Accept all " + edit.parts!.length : "Accept"}
 						</DecisionButton>

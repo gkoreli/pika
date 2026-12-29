@@ -316,7 +316,8 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 			>
 				<div className={cx("relative flex min-h-0 min-w-0 flex-1 flex-col", isDraft && (compact ? "justify-end overflow-y-auto" : "justify-center overflow-y-auto"))}>
 					{isDraft ? (
-						<div className={cx("mx-auto w-full shrink-0", compact ? "px-3 pt-3 pb-2" : "max-w-[720px] px-5 pt-8 pb-3 xl:max-w-[820px] 2xl:max-w-[900px] min-[1920px]:max-w-[980px]")} data-draft-header-slot="">
+						<div className={cx("mx-auto w-full shrink-0", compact ? "px-3 pt-3 pb-2" : "px-5 pt-8 pb-3")} data-draft-header-slot="">
+							<div className={cx(!compact && "mx-auto max-w-chat")}>
 							<DraftTargetHeader
 								nodeId={node}
 								nodeName={nodeName}
@@ -330,6 +331,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 								compact={compact}
 								onOpenSpawnDialog={onOpenSpawnDialog}
 							/>
+							</div>
 						</div>
 					) : agent ? (
 						<div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
@@ -339,11 +341,11 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 									data-draft-header-exiting=""
 									className={cx(
 										"pointer-events-none absolute inset-x-0 top-0 z-10 mx-auto w-full transition-opacity duration-(--dur-micro) ease-(--ease-standard) motion-reduce:transition-none",
-										compact ? "px-3 pt-3" : "max-w-[720px] px-5 pt-6 xl:max-w-[820px] 2xl:max-w-[900px] min-[1920px]:max-w-[980px]",
+										compact ? "px-3 pt-3" : "px-5 pt-6",
 										draftHeaderExitActive ? "opacity-0" : "opacity-100",
 									)}
 								>
-									<div className="space-y-2 px-0.5">
+									<div className={cx("space-y-2 px-0.5", !compact && "mx-auto max-w-chat")}>
 										<div className="text-heading font-semibold text-ink">New Agent</div>
 										<div className="flex flex-wrap items-center gap-2 text-meta text-muted">
 											<span className="font-medium text-ink">{nodeName}</span>
@@ -416,7 +418,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 							data-thread-composer-slot={isDraft ? "draft" : "agent"}
 						>
 							{!isDraft && ctrl.commandError && (
-								<div className={cx("mx-auto mb-2 w-full", !compact && "max-w-[720px] xl:max-w-[820px] 2xl:max-w-[900px] min-[1920px]:max-w-[980px]")}>
+								<div className={cx("mx-auto mb-2 w-full", !compact && "max-w-chat")}>
 									<ComposerAlertBanner
 										message={ctrl.commandError}
 										onDismiss={() => ctrl.setCommandError(undefined)}

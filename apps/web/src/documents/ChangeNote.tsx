@@ -28,6 +28,8 @@ export interface ChangeNoteProps {
 	active: boolean;
 	/** The one filled button of the screen. */
 	primary: boolean;
+	/** Bulk actions fill only on explicit selection. */
+	primaryAll?: boolean;
 	readOnly: boolean;
 	session: DocumentSession;
 	onReveal: () => void;
@@ -107,7 +109,7 @@ function placesOf(change: AgentChange, group: readonly AgentChange[] = []): Plac
 	}));
 }
 
-export function ChangeNote({ change, group, anchor = change.anchors[0], inline, visiblePlace, look, active, primary, readOnly, session, onReveal, onRevealChange, onHistory, onFocusLost, notify }: ChangeNoteProps) {
+export function ChangeNote({ change, group, anchor = change.anchors[0], inline, visiblePlace, look, active, primary, primaryAll = false, readOnly, session, onReveal, onRevealChange, onHistory, onFocusLost, notify }: ChangeNoteProps) {
 	const nameOf = useAuthorName();
 	const authorLabel = nameOf(change.author);
 	const ref = useRef<HTMLDivElement>(null);
@@ -319,7 +321,7 @@ export function ChangeNote({ change, group, anchor = change.anchors[0], inline, 
 						)}
 					</div>
 				) : (
-					<>
+					<div className="pl-7">
 						{caption.label && <p className="truncate text-meta text-subtle" title={label} data-change-place="">{label}</p>}
 						<p className="line-clamp-2 text-ui leading-[22px] text-ink">
 							{inline ? changeDescription(change.edits ?? [], change.summary, look) : sanitize(caption.summary)} {!replaced && <span className="text-meta text-subtle">· Applied</span>}
@@ -334,7 +336,7 @@ export function ChangeNote({ change, group, anchor = change.anchors[0], inline, 
 								Show all {edits.length} places
 							</button>
 						)}
-					</>
+					</div>
 				)}
 				{fallen.length > 0 && (
 					<div className="mt-1.5 flex flex-col gap-1.5">
@@ -370,8 +372,8 @@ export function ChangeNote({ change, group, anchor = change.anchors[0], inline, 
 								)}
 								<Button
 									type="button"
-									variant={primary ? "default" : "outline"}
-									className={primary ? DECISION + " border border-transparent" : DECISION}
+									variant={primaryAll ? "default" : "outline"}
+									className={primaryAll ? DECISION + " border border-transparent" : DECISION}
 									onClick={keepAll}
 									aria-label={`Keep ${amountLabel(open.length)}`}
 									data-keep-change=""
@@ -456,7 +458,7 @@ function Edit({ edit, named, onHistory, visible }: { visible:boolean;edit: EditP
 				{visible ? "" : shown?.text && inserted ? "Added:" : wordsFor(edit)}{" "}
 				{shown?.text &&
 					(inserted ? (
-						<ins className="whitespace-pre-wrap text-green underline underline-offset-4">{sanitize(shown.text)}</ins>
+						<ins className="whitespace-pre-wrap rounded-xs bg-add px-0.5 text-on-add">{sanitize(shown.text)}</ins>
 					) : (
 						<del className="whitespace-pre-wrap text-red line-through">{sanitize(shown.text)}</del>
 					))}
@@ -464,7 +466,7 @@ function Edit({ edit, named, onHistory, visible }: { visible:boolean;edit: EditP
 			</p>
 			{added?.text && (
 				<p className={cx("break-words", long && !whole && "line-clamp-5")}>
-					After: <ins className="whitespace-pre-wrap text-green underline underline-offset-4">{sanitize(added.text)}</ins>{added.cut && "…"}
+					After: <ins className="whitespace-pre-wrap rounded-xs bg-add px-0.5 text-on-add">{sanitize(added.text)}</ins>{added.cut && "…"}
 				</p>
 			)}
 			{(cut || (long && !whole)) && (

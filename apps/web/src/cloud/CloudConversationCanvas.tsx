@@ -1210,7 +1210,7 @@ export function CloudConversationCanvas({
 				detail?.archiveState === "desynced" ||
 				activeExportNotice) && (
 				<div className="shrink-0 px-5 pt-3">
-					<div className="mx-auto w-full max-w-[780px] space-y-2">
+					<div className="mx-auto w-full max-w-chat space-y-2">
 						{isSealed && (
 							<div data-cloud-sealed-banner="">
 								<Callout tone="neutral" title="Conversation sealed (read-only)">
@@ -1328,7 +1328,7 @@ export function CloudConversationCanvas({
 
 			{/* Transcript / empty draft canvas */}
 			<div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-5 py-5" data-cloud-transcript="">
-				<div className="mx-auto flex w-full max-w-[780px] flex-col gap-4">
+				<div className="mx-auto flex w-full max-w-chat flex-col gap-4">
 					{isDraft ? (
 						<div className="flex flex-col items-center justify-center py-14 text-center" data-cloud-draft-empty="">
 							<KubaiConversationHero size={48} className="mb-3" />
@@ -1471,7 +1471,7 @@ export function CloudConversationCanvas({
 
 			{/* Bottom Composer dock (Graphite Flat Compact `.surface-composer`) */}
 			<div className="shrink-0 px-5 pt-2 pb-4">
-				<div className="mx-auto w-full max-w-[780px] space-y-2">
+				<div className="mx-auto w-full max-w-chat space-y-2">
 					{(ctrl.actionError || imageError) && (
 						<div className="space-y-1.5">
 							<ComposerAlertBanner

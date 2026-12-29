@@ -9,6 +9,8 @@ import { useStore } from "./hooks";
 import type { DocumentAgents } from "./host";
 import { useCellDrafts } from "./modes/table/cells";
 import { useLeft, useOutboxErrors } from "./OnlyHere";
+import { PanelRight } from "lucide-react";
+import { uiIcon } from "../components/icons";
 import { AuthorMark } from "./parts";
 import { sameAgent } from "./ThreadNote";
 
@@ -170,7 +172,14 @@ export function PresenceMarks({ session, agents, onFollow }: { session: Document
 						className="flex h-7 w-6 items-center justify-center rounded-sm not-disabled:hover:bg-hover"
 						data-presence={entry.author.kind}
 					>
-						<AuthorMark author={entry.author} working={working(entry)} />
+						<span className="relative inline-flex">
+							<AuthorMark author={entry.author} working={working(entry)} />
+							{entry.author.kind === "owner" && (
+								<span className="absolute -right-1 -bottom-1 grid size-3.5 place-content-center rounded-full bg-page text-subtle" aria-hidden="true">
+									<PanelRight {...uiIcon(14)} className="size-2.5" />
+								</span>
+							)}
+						</span>
 					</button>
 				</li>
 			))}

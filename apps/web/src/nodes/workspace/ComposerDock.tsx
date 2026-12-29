@@ -1,4 +1,4 @@
-import { AlertCircle, ArrowUp, Check, ChevronDown, Code, Crosshair, FileText, Globe, Image, Monitor, Paperclip, PenLine, Square, X } from "lucide-react";
+import { AlertCircle, ArrowUp, Check, ChevronDown, Code, Crosshair, FileText, Globe, Image, Monitor, Paperclip, PenLine, X } from "lucide-react";
 import {
 	memo,
 	useCallback,
@@ -133,7 +133,7 @@ const SURFACE_CHIP_ICONS: Readonly<Record<SurfaceContextChipKind, typeof Code>> 
 };
 
 const TOOLBAR_TRIGGER_BASE =
-	"inline-flex h-7 items-center gap-1.5 rounded-sm px-2 text-ui transition-colors duration-[120ms] outline-none select-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph disabled:opacity-45";
+	"inline-flex h-7 items-center gap-1.5 rounded-sm px-2 text-ui transition-colors duration-[120ms] outline-none select-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph disabled:opacity-60";
 
 const supportsCssFieldSizing = () =>
 	typeof CSS !== "undefined" && typeof CSS.supports === "function" && CSS.supports("field-sizing", "content");
@@ -1163,7 +1163,7 @@ export const ComposerDock = memo(function ComposerDock({
 	return (
 		<div
 			ref={dockWrapRef}
-			className={cx("relative mx-auto w-full", compact ? "@container flex max-w-[680px] flex-col" : "max-w-[720px] xl:max-w-[820px] 2xl:max-w-[900px] min-[1920px]:max-w-[980px]", className)}
+			className={cx("relative mx-auto w-full", compact ? "@container flex max-w-[680px] flex-col" : "max-w-chat", className)}
 			onKeyDown={handleDockKeyDown}
 			data-composer-dock=""
 		>
@@ -1311,30 +1311,8 @@ export const ComposerDock = memo(function ComposerDock({
 					</PopoverContent>
 				</Popover>
 
-				{effectiveShowHudStrip && (
-					<ContextTelemetryTrigger
-						telemetry={telemetry}
-						contextUsage={contextUsage}
-						onCompact={onCompact}
-						compacting={isCompacting}
-						onSelectContextCategory={onSelectContextCategory}
-						activeCatalogModel={activeCatalogModel}
-						serviceTier={effectiveTierForModel}
-						chartEffort={chartEffort}
-						running={running}
-						disabled={disabled}
-						activePopover={stripPopover}
-						onActivePopoverChange={(next) => {
-							modelHover.cancelOpen();
-							modelHover.cancelClose();
-							setActivePopover(next);
-						}}
-						suppressHover={modelPickerOpen || effortMenuOpen || autocompleteOpen}
-					/>
-				)}
-
 				{surfaceChips && surfaceChips.length > 0 && (
-					<div className={cx("flex flex-wrap items-center gap-1.5", compact ? "border-b border-line bg-soft px-2 py-1.5" : "px-3.5 pt-2.5")} data-surface-context-strip="">
+					<div className={cx("flex flex-wrap items-center gap-1.5", compact ? "border-b border-line bg-soft px-2.5 py-1.5" : "rounded-t-md border-b border-line bg-soft px-3.5 py-1.5")} data-surface-context-strip="">
 						{surfaceChips.map((chip) => {
 							const cleanLabel = sanitize(chip.label.trim()) || chip.kind;
 							const chipPicture = chipPictures.get(chip.id);
@@ -1351,7 +1329,7 @@ export const ComposerDock = memo(function ComposerDock({
 									title={chipTitle}
 									className={cx(
 										"inline-flex max-w-full items-center gap-1 pr-1.5 pl-2",
-										compact ? "h-6 rounded-xs border border-line bg-page text-meta text-muted" : "rounded-full bg-soft py-0.5 text-meta text-muted",
+										compact ? "h-6 rounded-xs bg-raised text-meta text-muted" : "rounded-xs bg-raised py-0.5 text-meta text-muted",
 									)}
 								>
 									{canJump ? (
@@ -1379,7 +1357,7 @@ export const ComposerDock = memo(function ComposerDock({
 											onClick={() => onDismissSurfaceChip(chip.id)}
 											aria-label={`Remove ${cleanLabel}`}
 											data-dismiss-surface-chip={chip.id}
-											className="inline-flex size-4 shrink-0 items-center justify-center rounded-full text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-45"
+											className="inline-flex size-4 shrink-0 items-center justify-center rounded-full text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-60"
 										>
 											<X {...uiIcon(14)} className="shrink-0" />
 										</button>
@@ -1509,7 +1487,7 @@ export const ComposerDock = memo(function ComposerDock({
 									aria-label="Attach image"
 									data-tip="Attach image"
 									data-composer-attach=""
-									className="inline-flex size-7 items-center justify-center rounded-sm text-muted transition-colors duration-[120ms] outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph disabled:opacity-45"
+									className="inline-flex size-7 items-center justify-center rounded-sm text-muted transition-colors duration-[120ms] outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph disabled:opacity-60"
 								>
 									{compact ? <Paperclip {...uiIcon()} /> : <Icon name="plus" {...uiIcon(14)} />}
 								</button>
@@ -1545,10 +1523,10 @@ export const ComposerDock = memo(function ComposerDock({
 								data-tip-keys="⌘⇧M"
 								onClick={handleModelTriggerClick}
 								className={cx(
-									"relative max-w-[248px] overflow-hidden hover:bg-hover",
+									"relative max-w-[248px] overflow-hidden hover:bg-hover @max-[308px]:max-w-[140px]",
 									TOOLBAR_TRIGGER_BASE,
 									modelPickerOpen && "bg-hover",
-									modelId?.trim() ? "font-medium text-ink" : "text-muted hover:text-ink",
+									modelId?.trim() ? "font-medium text-ink" : "text-ink hover:bg-hover",
 								)}
 							>
 								{showSwitchingHairline && (
@@ -1559,13 +1537,13 @@ export const ComposerDock = memo(function ComposerDock({
 										<MakerLogo maker={activeMaker} size={14} />
 									</span>
 								)}
-								<span className={cx("truncate font-medium", compact ? "text-meta text-muted" : "hud-model-title text-ui text-ink")}>{compact ? activeCleanModel.title.replace(/^Claude /, "") : activeCleanModel.title}</span>
+								<span className={cx("truncate font-medium", compact ? "text-meta font-medium text-ink" : "hud-model-title text-ui text-ink")}>{compact ? activeCleanModel.title.replace(/^Claude /, "") : activeCleanModel.title}</span>
 								{!compact && activeCleanModel.contextTag && (
 									<span className="shrink-0 font-mono text-meta font-normal text-subtle tnum" data-model-trigger-context="">
 										{activeCleanModel.contextTag}
 									</span>
 								)}
-								<ChevronDown {...uiIcon(14)} className="shrink-0 opacity-65" />
+								<ChevronDown {...uiIcon(14)} className="shrink-0 opacity-65 @max-[308px]:hidden" />
 							</button>
 						</div>
 
@@ -1583,8 +1561,8 @@ export const ComposerDock = memo(function ComposerDock({
 								if (next) closeModelPicker();
 							}}
 							showChevron={compact}
-							showBars={!compact}
-							className={cx(TOOLBAR_TRIGGER_BASE, "text-muted hover:bg-hover hover:text-ink", compact && "font-medium")}
+							showBars
+							className={cx(TOOLBAR_TRIGGER_BASE, "text-muted hover:bg-hover hover:text-ink", compact && "font-normal text-meta")}
 						/>
 
 						{tierTriggerCommon &&
@@ -1658,7 +1636,7 @@ export const ComposerDock = memo(function ComposerDock({
 									aria-label={`Delivery mode: ${delivery === "steer" ? "Steer" : "Follow up"}`}
 									data-composer-delivery=""
 									data-delivery-mode={delivery}
-									className="inline-flex h-7 items-center gap-1 rounded-sm bg-soft px-2 text-ui font-medium text-ink transition-colors duration-[120ms] outline-none select-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph disabled:opacity-45"
+									className="inline-flex h-7 items-center gap-1 rounded-sm bg-soft px-2 text-ui font-medium text-ink transition-colors duration-[120ms] outline-none select-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-blue-glyph disabled:opacity-60"
 								>
 									<span>{delivery === "steer" ? "Steer" : "Follow up"}</span>
 									<ChevronDown {...uiIcon(14)} className="shrink-0 opacity-65" />
@@ -1673,6 +1651,29 @@ export const ComposerDock = memo(function ComposerDock({
 									))}
 								</DropdownMenuContent>
 							</DropdownMenu>
+						)}
+
+					{!compact && effectiveShowHudStrip && (
+							<ContextTelemetryTrigger
+								variant="ring"
+								telemetry={telemetry}
+								contextUsage={contextUsage}
+								onCompact={onCompact}
+								compacting={isCompacting}
+								onSelectContextCategory={onSelectContextCategory}
+								activeCatalogModel={activeCatalogModel}
+								serviceTier={effectiveTierForModel}
+								chartEffort={chartEffort}
+								running={running}
+								disabled={disabled}
+								activePopover={stripPopover}
+								onActivePopoverChange={(next) => {
+									modelHover.cancelOpen();
+									modelHover.cancelClose();
+									setActivePopover(next);
+								}}
+								suppressHover={modelPickerOpen || effortMenuOpen || autocompleteOpen}
+							/>
 						)}
 
 						{compact && <LiveCompactContextUsageMeter fallbackUsage={contextUsage} onCompact={onCompact} compacting={isCompacting} disabled={disabled} />}
@@ -1700,11 +1701,11 @@ export const ComposerDock = memo(function ComposerDock({
 									? { "data-conversation-abort": "", ...(isAborting ? { "data-conversation-aborting": "true" } : {}) }
 									: {})}
 								className={cx(
-									"inline-flex h-7 items-center justify-center gap-1.5 rounded-full transition-[background-color,color,opacity,scale] duration-(--dur-micro) ease-(--ease-standard) outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph active:scale-[var(--scale-press)] disabled:opacity-45 motion-reduce:transition-none",
+									"inline-flex h-7 items-center justify-center gap-1.5 rounded-full transition-[background-color,color,opacity,scale] duration-(--dur-micro) ease-(--ease-standard) outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph active:scale-[var(--scale-press)] disabled:opacity-60 motion-reduce:transition-none",
 									isAborting ? "bg-soft px-2.5 text-ui font-medium text-muted" : "size-7 bg-ink text-page hover:opacity-85",
 								)}
 							>
-								<Square {...uiIcon(14)} fill="currentColor" stroke="none" className="shrink-0" />
+								<svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true" className="shrink-0"><rect x="3" y="3" width="8" height="8" fill="currentColor" /></svg>
 								{isAborting && <span>Stopping…</span>}
 							</button>
 						) : (
@@ -1718,7 +1719,7 @@ export const ComposerDock = memo(function ComposerDock({
 								data-composer-send=""
 								{...(isConversation ? { "data-conversation-send": "" } : { "data-agent-send": "" })}
 								className={cx(
-									"inline-flex h-7 items-center justify-center gap-1 rounded-full bg-ink text-page transition-[opacity,scale] duration-(--dur-micro) ease-(--ease-standard) outline-none not-disabled:hover:opacity-85 not-disabled:active:scale-[var(--scale-press)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph disabled:opacity-25 motion-reduce:transition-none",
+									"inline-flex h-7 items-center justify-center gap-1 rounded-full bg-ink text-page transition-[background-color,color,opacity,scale] duration-(--dur-micro) ease-(--ease-standard) outline-none not-disabled:hover:opacity-85 not-disabled:active:scale-[var(--scale-press)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph disabled:bg-soft disabled:text-subtle disabled:opacity-100 motion-reduce:transition-none",
 									running && hasDraft ? "px-2.5 text-ui font-medium" : "size-7",
 								)}
 							>

@@ -250,7 +250,7 @@ export function WorkspaceTopStrip({
 							mode={majorMode}
 							onSelectMode={onSelectMajorMode}
 							documents={documentsEnabled}
-							className="rounded-sm border border-line bg-sidebar/70 px-2.5 hover:border-line-strong"
+							className="rounded-sm px-2.5"
 							{...(modeActivity ? { activity: modeActivity } : {})}
 							{...(modeSwitcherOpen !== undefined ? { open: modeSwitcherOpen } : {})}
 							{...(onModeSwitcherOpenChange ? { onOpenChange: onModeSwitcherOpenChange } : {})}

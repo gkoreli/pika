@@ -36,6 +36,8 @@ export interface ContextTelemetryTriggerProps {
 	suppressHover?: boolean;
 	onSelectHotspot?: (callId: string) => void;
 	onSelectContextCategory?: (category: AgentContextCategory) => void;
+	/** Compact ring placement (standalone control row): no top bar; the ring opens the detail popovers. */
+	variant?: "strip" | "ring";
 }
 
 const HUD_TRIGGER_BASE =
@@ -109,6 +111,35 @@ function HudPopoverCard(props: {
 				{props.children}
 			</PopoverContent>
 		</Popover>
+	);
+}
+
+function HudRingPanelSwitcher({ activePanel, onSelect }: { activePanel: HudStripPopover; onSelect: (panel: Exclude<HudStripPopover, null>) => void }) {
+	return (
+		<div className="mb-2.5 flex items-center gap-0.5 border-b border-line pb-2" data-hud-ring-switcher="" role="tablist" aria-label="Usage details">
+			{([
+				["waterfall", "Speed"],
+				["tools", "Tools"],
+				["tokens", "Tokens"],
+				["cost", "Cost"],
+				["context", "Context"],
+			] as const).map(([panel, label]) => (
+				<button
+					key={panel}
+					type="button"
+					role="tab"
+					aria-selected={activePanel === panel}
+					data-hud-ring-panel={panel}
+					onClick={() => onSelect(panel)}
+					className={cx(
+						"inline-flex h-6 items-center rounded-xs px-2 text-meta font-medium transition-colors outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph",
+						activePanel === panel ? "bg-soft text-ink" : "text-subtle hover:bg-hover hover:text-ink",
+					)}
+				>
+					{label}
+				</button>
+			))}
+		</div>
 	);
 }
 
@@ -187,6 +218,7 @@ export function ContextTelemetryTrigger({
 	suppressHover = false,
 	onSelectHotspot,
 	onSelectContextCategory,
+	variant = "strip",
 }: ContextTelemetryTriggerProps) {
 	const stream = useOptionalTargetAgentStream(true, streamTarget);
 	const telemetry = stream?.telemetry ?? propTelemetry;
@@ -418,6 +450,8 @@ export function ContextTelemetryTrigger({
 	const toolDurationMs = toolStats?.totalDurationMs ?? 0;
 	const toolErrors = toolStats?.errorCount ?? 0;
 
+	const circumferenceForRing = 2 * Math.PI * 5;
+
 	const triggerProps = (panel: Exclude<HudStripPopover, null>, ariaLabel: string, extraClass?: string) => {
 		const open = activePanel === panel;
 		return {
@@ -439,8 +473,10 @@ export function ContextTelemetryTrigger({
 			ref={wrapRef}
 			data-hud-bezel=""
 			data-hud-telemetry-wrap=""
-			className="group/hud relative flex h-7 items-center justify-between gap-2 rounded-t-md border-b border-line/80 bg-hud-bezel px-3 font-sans text-meta text-muted select-none"
+			className={cx("group/hud relative flex items-center justify-between gap-2 font-sans text-meta text-muted select-none", variant === "ring" ? "h-7" : "h-7 rounded-t-md px-3")}
 		>
+			{variant !== "ring" ? (
+			<>
 			<button ref={wfTriggerRef} {...triggerProps("waterfall", "Inspect live turn waterfall", "min-w-0 gap-2")} data-hud-wf-trigger="" data-hud-speed-meter="">
 				<span className="inline-flex items-center gap-1.5">
 					<svg width="34" height="12" viewBox="0 0 44 14" aria-hidden="true" className="shrink-0 overflow-visible">
@@ -541,11 +577,50 @@ export function ContextTelemetryTrigger({
 					</span>
 				</button>
 			</div>
+			</>
+			) : (
+				<button
+					ref={contextTriggerRef}
+					{...triggerProps(
+						"context",
+						compacting ? "Compacting context…" : contextMap.hasData ? `Context ${contextMap.pct}% used — click for usage details` : "Inspect usage details",
+						cx("gap-1.5", contextMap.hasData ? severityTextTone(contextMap.pct) : "text-muted"),
+					)}
+					aria-busy={compacting || undefined}
+					data-hud-telemetry-trigger=""
+					data-hud-context-ring=""
+					data-hud-compacting={compacting ? "true" : undefined}
+				>
+					{compacting ? (
+						<WorkingRing size={14} />
+					) : (
+						<svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true" className="shrink-0 -rotate-90">
+							<circle cx="7" cy="7" r={5} fill="none" stroke="currentColor" strokeOpacity={0.65} strokeWidth={1.6} />
+							<circle
+								cx="7"
+								cy="7"
+								r={5}
+								fill="none"
+								stroke="currentColor"
+								strokeWidth={1.6}
+								strokeLinecap="round"
+								strokeDasharray={circumferenceForRing}
+								strokeDashoffset={circumferenceForRing * (1 - contextMap.pct / 100)}
+							/>
+						</svg>
+					)}
+					{contextMap.hasData && (
+						<span className={cx("font-mono text-meta tnum", contextMap.pct >= 75 && "font-medium")} data-hud-ctx-pct="">
+							{contextMap.pct}%
+						</span>
+					)}
+				</button>
+			)}
 
 			<HudPopoverCard
 				open={activePanel === "waterfall"}
-				anchor={wfTriggerRef}
-				align="start"
+				anchor={variant === "ring" ? contextTriggerRef : wfTriggerRef}
+				align={variant === "ring" ? "end" : "start"}
 				widthClass="w-[min(420px,calc(100vw-24px))]"
 				ariaLabel="Live Turn Waterfall"
 				dialogAttrs={{ "data-hud-waterfall-popover": "" }}
@@ -554,13 +629,14 @@ export function ContextTelemetryTrigger({
 				onMouseEnter={handlePopoverEnter}
 				onMouseLeave={handlePopoverLeave}
 			>
+				{variant === "ring" && <HudRingPanelSwitcher activePanel={activePanel} onSelect={(panel) => { pinnedRef.current = true; setActivePanel(panel); }} />}
 				<WaterfallPopover turns={telemetry?.turns} onClose={closePopover} />
 			</HudPopoverCard>
 
 			<HudPopoverCard
 				open={activePanel === "context"}
 				anchor={contextTriggerRef}
-				align="center"
+				align={variant === "ring" ? "end" : "center"}
 				widthClass="w-[308px]"
 				ariaLabel="Context window breakdown"
 				dialogAttrs={{ "data-hud-telemetry-popover": "", "data-hud-context-popover": "" }}
@@ -569,6 +645,9 @@ export function ContextTelemetryTrigger({
 				onMouseEnter={handlePopoverEnter}
 				onMouseLeave={handlePopoverLeave}
 			>
+				{variant === "ring" && (
+					<HudRingPanelSwitcher activePanel={activePanel} onSelect={(panel) => { pinnedRef.current = true; setActivePanel(panel); }} />
+				)}
 				<div data-hud-context-breakdown="" data-hud-context-mode={contextMap.mode}>
 					<div className="flex items-center justify-between gap-2">
 						<div className="flex min-w-0 items-center gap-1.5">
@@ -664,8 +743,8 @@ export function ContextTelemetryTrigger({
 
 			<HudPopoverCard
 				open={activePanel === "tools"}
-				anchor={toolsTriggerRef}
-				align="end"
+				anchor={variant === "ring" ? contextTriggerRef : toolsTriggerRef}
+				align={variant === "ring" ? "end" : "end"}
 				widthClass="w-[min(368px,calc(100vw-24px))]"
 				ariaLabel="Tool Execution and Latency"
 				dialogAttrs={{ "data-hud-tools-popover": "" }}
@@ -674,14 +753,15 @@ export function ContextTelemetryTrigger({
 				onMouseEnter={handlePopoverEnter}
 				onMouseLeave={handlePopoverLeave}
 			>
+				{variant === "ring" && <HudRingPanelSwitcher activePanel={activePanel} onSelect={(panel) => { pinnedRef.current = true; setActivePanel(panel); }} />}
 				<ToolStatsPopover toolStats={telemetry?.toolStats} turns={telemetry?.turns} onSelectHotspot={onSelectHotspot} onClose={closePopover} />
 			</HudPopoverCard>
 
 			<HudPopoverCard
 				open={activePanel === "tokens"}
-				anchor={tokensTriggerRef}
-				align="end"
-				widthClass="w-[264px]"
+				anchor={variant === "ring" ? contextTriggerRef : tokensTriggerRef}
+				align={variant === "ring" ? "end" : "end"}
+				widthClass="w-[308px]"
 				ariaLabel="Session token breakdown"
 				dialogAttrs={{ "data-hud-token-popover": "", "data-hud-token-breakdown": "" }}
 				wrapRef={wrapRef}
@@ -689,6 +769,7 @@ export function ContextTelemetryTrigger({
 				onMouseEnter={handlePopoverEnter}
 				onMouseLeave={handlePopoverLeave}
 			>
+				{variant === "ring" && <HudRingPanelSwitcher activePanel={activePanel} onSelect={(panel) => { pinnedRef.current = true; setActivePanel(panel); }} />}
 				<div className="flex items-center justify-between gap-2">
 					<span className="text-ui font-semibold text-ink">Token Breakdown</span>
 					{usageStats && <span className="font-mono text-meta font-medium text-green tnum">{usageStats.cacheHitPct}% cached</span>}
@@ -723,9 +804,9 @@ export function ContextTelemetryTrigger({
 
 			<HudPopoverCard
 				open={activePanel === "cost"}
-				anchor={costTriggerRef}
-				align="end"
-				widthClass="w-[268px]"
+				anchor={variant === "ring" ? contextTriggerRef : costTriggerRef}
+				align={variant === "ring" ? "end" : "end"}
+				widthClass="w-[308px]"
 				ariaLabel="Session cost breakdown"
 				dialogAttrs={{ "data-hud-cost-popover": "", "data-hud-cost-breakdown": "" }}
 				wrapRef={wrapRef}
@@ -733,6 +814,7 @@ export function ContextTelemetryTrigger({
 				onMouseEnter={handlePopoverEnter}
 				onMouseLeave={handlePopoverLeave}
 			>
+				{variant === "ring" && <HudRingPanelSwitcher activePanel={activePanel} onSelect={(panel) => { pinnedRef.current = true; setActivePanel(panel); }} />}
 				<div className="flex items-center justify-between gap-2">
 					<span className="text-ui font-semibold text-ink">Cost Breakdown</span>
 					{usageStats && (

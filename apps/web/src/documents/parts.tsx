@@ -187,7 +187,7 @@ export function CommentField({
 
 /** The frame of a comment or a change: a hairline, and an edge in amber while it is open. */
 export const cardClass = ({ open = true, active = false }: { open?: boolean; active?: boolean }): string =>
-	cx("rounded-sm border border-l-2 bg-page px-2.5 py-2", active ? "border-line-strong shadow-composer" : "border-line", open && (active ? "border-l-yellow-glyph" : "border-l-mark-line"));
+	cx("surface-card rounded-sm border border-l-2 bg-raised px-2.5 py-2", active ? "border-line-strong shadow-card" : "border-line", open && (active ? "border-l-yellow-glyph" : "border-l-mark-line"));
 
 export const SIDE_PANEL_PX = 288;
 

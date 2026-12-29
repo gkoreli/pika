@@ -148,6 +148,7 @@ export function ThreadNote({ thread, drafts, place, batch, active, readOnly, ses
 							{range}
 						</span>
 					)}
+					{detached && !range && <span className="block text-meta text-subtle" data-thread-removed="">Text removed</span>}
 					{!range && withPlace && label && quote && label !== quote && <span className="block truncate text-muted">{label}</span>}
 					<span className={cx("block truncate", detached && !range && "line-through")} data-thread-quote="">
 						{quote || label || "Comment"}

@@ -27,7 +27,7 @@ export function FileChangesList({
 	notify: (message: string, tone: "info" | "error") => void;
 }) {
 	const pending = useStore(session.changes).filter((change) => change.status === "pending");
-	const primary = pending.find((change) => change.id === activeId) ?? pending[0];
+	const primary = pending.find((change) => change.id === activeId);
 	return (
 		<>
 			<div className="min-h-0 flex-1 overflow-y-auto" data-document-changes="">
@@ -39,6 +39,7 @@ export function FileChangesList({
 								change={change}
 								active={change.id === activeId}
 								primary={change === primary}
+								primaryAll={change === primary}
 								readOnly={readOnly}
 								{...(showPlace ? { visiblePlace: false } : {})}
 								session={session}

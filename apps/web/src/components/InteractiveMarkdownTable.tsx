@@ -323,14 +323,14 @@ function InteractiveMarkdownTableView({ parsed }: { parsed: ParsedTable }) {
 
 	return (
 		<div
-			className="group/mdtable relative overflow-hidden rounded-sm border border-line bg-page"
+			className="group/mdtable relative min-w-0 max-w-full"
 			data-markdown-table=""
 			data-markdown-table-interactive="true"
 			data-markdown-table-virtualized={shouldVirtualize ? "true" : undefined}
 		>
 			{filterOpen && (
 				<div
-					className="flex min-h-7 items-center justify-between gap-2 border-b border-line bg-sidebar/45 px-3.5 py-1.5"
+					className="flex min-h-7 items-center justify-between gap-2 border-b border-line py-1.5 pr-3.5 pl-0"
 					data-md-table-filter-bar=""
 				>
 					<div className="flex min-w-0 flex-1 items-center gap-2">
@@ -496,7 +496,8 @@ function InteractiveMarkdownTableView({ parsed }: { parsed: ParsedTable }) {
 												onClick={header.column.getToggleSortingHandler()}
 												data-md-table-sort={String(colIdx)}
 												className={cx(
-													"group/th flex w-full cursor-pointer items-center gap-1.5 px-(--prose-cell-x,14px) py-(--prose-cell-y,10px) text-left font-semibold text-ink transition-colors hover:bg-hover/40",
+													"group/th flex w-full cursor-pointer items-center gap-1.5 px-(--prose-cell-x,14px) py-(--prose-cell-y,10px) text-left transition-colors hover:bg-hover/40",
+																colIdx === 0 && "pl-0",
 													align === "right" && "justify-end",
 													align === "center" && "justify-center",
 												)}
@@ -580,7 +581,7 @@ export function InteractiveMarkdownTable({ children }: { children: ReactNode }) 
 
 	if (!parsed || parsed.rows.length < 2) {
 		return (
-			<div className="overflow-hidden rounded-sm border border-line bg-page" data-markdown-table="">
+			<div className="min-w-0 max-w-full" data-markdown-table="">
 				<div className="max-w-full overflow-x-auto" data-markdown-table-scroll="">
 					<table className="!my-0 !w-full">{children}</table>
 				</div>

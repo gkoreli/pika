@@ -122,8 +122,8 @@ export function CodeBlock({
 			: null;
 
 	return (
-		<div className={cx("overflow-hidden rounded-sm border border-line bg-code", className)} data-code-block="">
-			<div className="flex h-7 items-center justify-between border-b border-line/80 bg-sidebar/70 px-2.5 text-meta text-muted">
+		<div className={cx("min-w-0 max-w-full overflow-hidden rounded-sm border border-line bg-soft", className)} data-code-block="">
+			<div className="flex h-7 items-center justify-between border-b border-line px-2.5 text-meta text-muted">
 				<span className="mono">{lang || "text"}</span>
 				<button
 					type="button"
@@ -158,7 +158,7 @@ export function CodeBlock({
 				)}
 			</pre>
 			{tooLong && (
-				<div className="border-t border-line/80 bg-sidebar/50 px-2.5 py-1">
+				<div className="border-t border-line px-2.5 py-1">
 					<button
 						type="button"
 						data-code-toggle-full=""

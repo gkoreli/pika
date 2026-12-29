@@ -45,7 +45,7 @@ const VIEW_FOLD_PREFIX: Record<AgentGroupBy, string | null> = { workspace: "ws:"
 const CARD_HEADING_BTN =
 	"flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded-sm px-1.5 text-left outline-none transition-colors duration-[120ms] hover:bg-[var(--ws-hover,var(--color-hover))] focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-blue-glyph";
 const CARD_TITLE = "min-w-0 flex-1 truncate text-ui font-medium text-ink";
-const TREE_BRANCH_LIST = "mt-0.5 ml-[11px] border-l border-[var(--ws-line,var(--color-line))] pl-1";
+const TREE_BRANCH_LIST = "mt-0.5 ml-[11px] pl-1";
 const isDefaultBranch = (branch: string | undefined): boolean => !branch || branch === "main" || branch === "master";
 const ROW_TAG_PILL = "shrink-0 rounded-xs bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-px text-meta text-subtle";
 const ROW_TAG_PILL_ACTIVE = "shrink-0 rounded-xs bg-[var(--ws-inset,var(--color-page))]/60 px-1.5 py-px text-meta text-muted";
@@ -817,12 +817,12 @@ export function AgentRail(props: AgentRailProps) {
 						data-new-rpc-agent=""
 						className={cx(QUICK_NAV_BTN, "text-ink disabled:cursor-not-allowed disabled:opacity-45")}
 					>
-						<SquarePen {...uiIcon()} className="shrink-0 text-muted transition-colors duration-[140ms] group-hover:text-ink" />
+						<SquarePen {...uiIcon(14)} className="shrink-0 text-muted transition-colors duration-[140ms] group-hover:text-ink" />
 						<span className="min-w-0 flex-1 truncate">New Agent</span>
 						{!newAgentEnabled ? (
 							<span className="shrink-0 text-meta text-subtle">Offline</span>
 						) : newThreadShortcut ? (
-							<ShortcutKeys chord={newThreadShortcut} tone="plain" size="xs" />
+							<span className="text-subtle font-normal"><ShortcutKeys chord={newThreadShortcut} tone="plain" size="xs" /></span>
 						) : null}
 					</button>
 				</div>
@@ -871,14 +871,14 @@ export function AgentRail(props: AgentRailProps) {
 							data-rail-view={prefs.view} data-rail-menu="" {...tip("Sidebar options")}
 							onClick={(e) => (rowMenu.openFor === "Sidebar" ? rowMenu.close() : onOptionsMenu(e.currentTarget))}
 						>
-							<Ellipsis {...uiIcon()} className="shrink-0" />
+							<Ellipsis {...uiIcon(14)} className="shrink-0" />
 						</button>
 					)}
 				</div>
 			</div>
 
 			<div
-				ref={list} className="min-h-0 flex-1 space-y-1.5 overflow-y-auto px-2 pt-0.5 pb-3" data-rail-list={prefs.view} data-tip-side="right"
+				ref={list} className="min-h-0 flex-1 space-y-0.5 overflow-y-auto px-2 pt-0.5 pb-3" data-rail-list={prefs.view} data-tip-side="right"
 				onPointerEnter={() => props.onHover(true)} onPointerLeave={() => props.onHover(false)}
 				onContextMenu={(event) => {
 					event.preventDefault();

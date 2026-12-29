@@ -496,7 +496,7 @@ describe("WorkspaceTopStrip", () => {
 		expect(q("[data-agent-header-status]", identity)).toBeNull();
 		const hibBadge = q("[data-agent-header-status='hibernated']", right)!;
 		expect(hibBadge).not.toBeNull();
-		expect(hibBadge.textContent?.trim()).toBe("");
+		expect(hibBadge.textContent?.trim()).toBe("Hibernated");
 		expect(hibBadge.getAttribute("data-tip")).toContain("Hibernated");
 		expect(hibBadge.getAttribute("data-tip")).toContain("0 MB RAM");
 

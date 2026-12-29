@@ -49,7 +49,7 @@ const CLOUD: DocumentAgentTarget = {
 	disabledReason: "Used web search or MCP, so it cannot read documents",
 };
 const SAMPLE_TEXT =
-	"The first release opens in a browser with every machine offline.\n\nAgents edit the same document as you do, and every change of theirs can be reverted.\n\n中文段落也要能正确地选中、评论和修改。\n";
+	"# Pika 文档：设计说明\n\nPika 文档把人和 agent 放进同一份内容里。你写下想法，agent 直接修改原文，每一处修改都标明作者，可以单独保留或撤销。\n\n过去的做法让 agent 在对话里输出一整篇 Markdown，再由人复制到别处。文档一长，两边的版本很快就对不上。Pika 文档要解决三件事：\n\n## 1. 目标\n\n- **同一份原文**：人和 agent 编辑的是同一个 `Y.Doc`，没有导入和导出。\n- **看得见的修改**：agent 改了哪一句、改之前是什么，在原文旁边就能看到。\n- **离线可用**：断网时照常编辑，恢复连接后自动合并。\n\n## 2. 四种文档\n\n四种文档共用评论、历史和权限，只有编辑区不同。\n\n| 类型 | 适合 | 存储 | 导出 |\n| --- | --- | --- | --- |\n| 文本 | 设计说明、会议记录 | `Y.XmlFragment` | Word、Markdown |\n| Typst | 论文、带公式的报告 | `Y.Text` | PDF |\n| 幻灯片 | 汇报、教学 | `Y.Map` | PowerPoint |\n| 网页 | 图表、交互原型 | `Y.Text` | HTML |\n\n## 3. 合并与冲突\n\n每次编辑都是一个增量 update，由 Durable Object 按到达顺序写入日志。日志超过 256 KB 或 500 条时，服务端合并出一份新快照，再删除旧的 update。客户端重连时只需要补上缺少的部分。\n\n离线可用：断网时照常编辑，恢复连接后自动合并。两处修改都会保留，字符按固定顺序交错，不会丢内容，但句子可能读不通。\n";
 
 /** Tables on the production engine, whose SQLite is loaded only here. `?rows=100000&columns=30` makes a large one. */
 async function tablesInMemory(modules: readonly DocumentTypeModule[]): Promise<MemoryDocuments> {
@@ -83,7 +83,7 @@ export function DocumentsDev({ type }: { type: string }) {
 					modules,
 					seed: [
 						{ id: "doc-empty", type: first.type, title: "Empty document" },
-						{ id: "doc-dev", type: first.type, title: "Release notes", ...(type === "sample" ? { source: SAMPLE_TEXT } : {}) },
+						{ id: "doc-dev", type: first.type, title: "Pika 文档：设计说明", ...(type === "sample" || type === "text" ? { source: SAMPLE_TEXT } : {}) },
 					],
 				});
 				window.pikaDocuments = memory;
@@ -186,6 +186,7 @@ function Page({ backend, loaders, store }: { backend: MemoryDocuments; loaders: 
 							sessions={targets}
 							activeSessionId={activeAgent}
 							onSelectSession={setActiveAgent}
+							onNewSession={() => setSent((items) => [...items, "New thread"])}
 							atWindowTop
 						>
 							{conversation && documentId && activeAgent === "mac:atlas" ? (
@@ -256,7 +257,7 @@ function AgentBar({ backend, documentId, agent }: { backend: MemoryDocuments; do
 		() => document.documentElement.dataset.theme ?? "light",
 	);
 	return (
-		<div className="flex h-9 shrink-0 items-center gap-1.5 border-t border-line bg-sidebar pr-20 pl-2" {...WORKSPACE_ROOT} data-documents-dev-bar="">
+		<div className="flex h-9 shrink-0 items-center gap-1.5 border-t border-line bg-sidebar pr-20 pl-2" {...WORKSPACE_ROOT} data-documents-dev-bar="" hidden={!new URLSearchParams(location.search).has("devbar")}>
 			<input
 				aria-label="Agent operations"
 				value={ops}

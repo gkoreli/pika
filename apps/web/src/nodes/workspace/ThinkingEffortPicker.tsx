@@ -154,7 +154,7 @@ export function ThinkingEffortPicker({
 				data-thinking-picker=""
 				data-thinking-unsupported="true"
 				data-tip="This model does not support extended thinking"
-				className={cx("inline-flex h-7 items-center gap-1.5 rounded-xs px-1.5 text-ui text-subtle opacity-70 select-none", className)}
+				className={cx("inline-flex h-7 items-center gap-1.5 rounded-xs px-1.5 text-ui text-ink select-none", className)}
 			>
 				<EffortBars bars={0} muted />
 				<span>No thinking</span>
@@ -234,14 +234,14 @@ export function ThinkingEffortPicker({
 					setOpen(!isOpen);
 				}}
 				className={cx(
-					"inline-flex h-7 items-center gap-1.5 rounded-xs px-1.5 text-ui text-muted transition-colors duration-100 outline-none select-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph disabled:opacity-45",
+					"inline-flex h-7 items-center gap-1.5 rounded-xs px-1.5 text-ui text-ink transition-colors duration-100 outline-none select-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-blue-glyph disabled:opacity-60",
 					className,
 					isOpen && "bg-hover text-ink",
 				)}
 			>
-				{showBars && <EffortBars bars={current.bars} />}
-				<span className="truncate">{current.label}</span>
-				{showChevron && <ChevronDown {...uiIcon(14)} className="shrink-0 opacity-65" />}
+				{showBars && <EffortBars bars={current.bars} className={showChevron ? "hidden @max-[308px]:inline-flex" : undefined} />}
+				<span className="truncate @max-[308px]:hidden">{current.label}</span>
+				{showChevron && <ChevronDown {...uiIcon(14)} className="shrink-0 opacity-65 @max-[308px]:hidden" />}
 			</button>
 
 			<PopoverContent

@@ -215,7 +215,7 @@ describe("Phase 1 Stream Isolation & Perf Guarantees", () => {
 			expect(streamingSurface).not.toBeNull();
 			expect(streamingSurface?.textContent).toContain("t0 ");
 			expect(streamingSurface?.textContent).toContain("t99");
-			expect(container.querySelector("[data-hud-tps]")?.textContent).toBe("80");
+			expect(container.querySelector("[data-hud-tps]")).toBeNull();
 			expect(container.querySelector("[data-hud-ctx-pct]")?.textContent).toBe("50%");
 			expect(container.querySelector("[data-chatrooms-header-unread='20']")?.textContent).toBe("20 new");
 			fireEvent.click(container.querySelector<HTMLButtonElement>('[data-highlights-toggle="chatrooms"]')!);
@@ -380,7 +380,7 @@ describe("Phase 1 Stream Isolation & Perf Guarantees", () => {
 		expect(anchorEl!.scrollTop).toBe(360);
 	});
 
-	it.each([["large", false, "agent"], ["docked", true, "agent"], ["cloud", false, "conversation"]] as const)("gives the button to the end room of its own that the end of the %s transcript gives up, so that no text moves", (name, compact, surface) => {
+	it.each([["large", false, "agent"], ["docked", true, "agent"], ["cloud", false, "conversation"]] as const)("floats the button inside the reserved end room of the %s transcript, so that no text moves", (name, compact, surface) => {
 		const { container } = render(
 			<AgentThreadView node="n1" nodeName="mac" home={HOME} agent={makeAgent({ agentId: `ag-room-${name}`, runState: "idle" })} thread={makeThread({ runState: "idle", entries: [makeEntry("r-1", "user", "Q"), makeEntry("r-2", "assistant", "A")] })} connected compact={compact} surface={surface} {...noopThreadHandlers} />,
 		);
@@ -393,10 +393,9 @@ describe("Phase 1 Stream Isolation & Perf Guarantees", () => {
 		scrollEl.scrollTop = 300;
 		fireEvent.scroll(scrollEl);
 		const room = container.querySelector<HTMLElement>("[data-jump-to-bottom]")!.parentElement!;
-		// 40 - 4 px at the end of the transcript are the 28 + 2 × 4 px of the row under it.
-		expect([endOf(), room.previousElementSibling === scrollEl || room.previousElementSibling?.previousElementSibling === scrollEl]).toEqual([["pb-1"], true]);
-		expect(room.className.split(" ")).toEqual(expect.arrayContaining(["shrink-0", "py-1"]));
-		expect(room.className).not.toContain("absolute");
+		// The transcript keeps pb-10 at all times; the chip floats inside the reserved room.
+		expect([endOf(), room.className]).toEqual([["pb-10"], expect.stringContaining("absolute")]);
+		expect(room.className).not.toContain("shrink-0");
 		expect(scrollEl.scrollTop).toBe(300);
 	});
 

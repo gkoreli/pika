@@ -1,7 +1,7 @@
 import { AlertCircle, ChevronDown, ChevronRight, GitBranch, GitFork, Users } from "lucide-react";
 import { type ReactNode, useContext, useState } from "react";
 import { FileTypeIcon } from "../../components/FileTypeIcon";
-import { Icon, UI_ICON_STROKE, uiIcon } from "../../components/icons";
+import { Icon, uiIcon } from "../../components/icons";
 import { MarkdownFileOpenerContext } from "../../components/Markdown";
 import { cx } from "../../components/ui";
 import { useCopyFeedback } from "../../lib/clipboard";
@@ -354,12 +354,12 @@ export interface RunReceiptBarProps {
 }
 
 /** Single-row schema-grounded fact strip: edited files, spawned workers, and factual tool errors only. */
-export function RunReceiptBar({ receipt, onOpenFile, compact = false }: RunReceiptBarProps) {
+export function RunReceiptBar({ receipt, onOpenFile }: RunReceiptBarProps) {
 	const [showAllFiles, setShowAllFiles] = useState(false);
 	const openMarkdownFile = useContext(MarkdownFileOpenerContext);
 
-	const small = compact ? "text-[11px]" : "text-meta";
-	const sign = compact ? { size: 11, strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true, "aria-hidden": true } : uiIcon(14);
+	const small = "text-meta";
+	const sign = uiIcon(14);
 
 	if (!receipt.hasDeliverables) return null;
 
@@ -374,14 +374,14 @@ export function RunReceiptBar({ receipt, onOpenFile, compact = false }: RunRecei
 
 	return (
 		<div
-			className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 rounded-sm border border-line bg-sidebar/40 px-3 py-1.5 text-meta"
+			className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 py-1.5 text-meta"
 			data-run-receipt=""
 		>
 			{receipt.files.length > 0 && (
 				<div className="flex flex-wrap items-center gap-1.5">
 					<span className={cx("inline-flex items-center gap-1 font-sans font-medium text-muted tnum", small)}>
 						<span>{formatCount(receipt.files.length)} {receipt.files.length === 1 ? "file" : "files"}</span>
-						{(receipt.totalAdded > 0 || receipt.totalRemoved > 0) && (
+						{receipt.files.length > 1 && (receipt.totalAdded > 0 || receipt.totalRemoved > 0) && (
 							<span className={cx("inline-flex items-center gap-1 font-mono", small)}>
 								{receipt.totalAdded > 0 && <span className="text-green">+{receipt.totalAdded}</span>}
 								{receipt.totalRemoved > 0 && <span className="text-red">−{receipt.totalRemoved}</span>}
@@ -397,13 +397,13 @@ export function RunReceiptBar({ receipt, onOpenFile, compact = false }: RunRecei
 							title={file.displayPath}
 							data-receipt-file={file.displayPath}
 							className={cx(
-								"inline-flex max-w-[180px] items-center gap-1 rounded-xs border border-line/80 bg-page px-1.5 font-mono text-ink transition-colors",
+								"inline-flex max-w-[180px] items-center gap-1 rounded-xs px-1.5 font-sans text-ink transition-colors",
 								small,
-								compact ? "h-[22px]" : "h-6",
+								"h-6",
 								canOpenFile ? "cursor-pointer hover:border-line-strong hover:bg-hover/60" : "cursor-default",
 							)}
 						>
-							<FileTypeIcon path={file.displayPath} size={compact ? 12 : 14} />
+							<FileTypeIcon path={file.displayPath} size={14} />
 							<span className="truncate">{file.basename}</span>
 							{(file.added > 0 || file.removed > 0) && (
 								<span className={cx("shrink-0 text-subtle tnum", small)}>
@@ -417,7 +417,7 @@ export function RunReceiptBar({ receipt, onOpenFile, compact = false }: RunRecei
 						<button
 							type="button"
 							onClick={() => setShowAllFiles(true)}
-							className={cx("inline-flex cursor-pointer items-center rounded-xs bg-code px-1.5 font-mono text-muted transition-colors hover:bg-hover hover:text-ink", small, compact ? "h-[22px]" : "h-6")}
+							className={cx("inline-flex cursor-pointer items-center rounded-xs bg-code px-1.5 font-mono text-muted transition-colors hover:bg-hover hover:text-ink", small, "h-6")}
 						>
 							+{hiddenFileCount}
 						</button>
@@ -435,7 +435,7 @@ export function RunReceiptBar({ receipt, onOpenFile, compact = false }: RunRecei
 					)}
 					{receipt.errorCount > 0 && (
 						<span
-							className={cx("inline-flex h-5 items-center gap-1 rounded-xs bg-red-soft px-1.5 font-sans font-medium text-red tnum", small)}
+							className={cx("inline-flex items-center gap-1 font-sans font-medium text-red tnum", small)}
 							data-receipt-errors=""
 						>
 							<AlertCircle {...sign} />

@@ -20,8 +20,8 @@
 	--ws-inset-shadow: var(--shadow-inset);
 	--ws-subtle: rgb(23 23 22 / 0.045);
 	--ws-hover: var(--color-hover);
-	--ws-active: rgb(23 23 22 / 0.075);
-	--ws-nav-active-bg: rgb(23 23 22 / 0.085);
+	--ws-active: rgb(72 64 40 / 0.11);
+	--ws-nav-active-bg: rgb(23 23 22 / 0.075);
 	--ws-nav-active-shadow: none;
 	--ws-line: rgb(23 23 22 / 0.08);
 	--ws-line-strong: rgb(23 23 22 / 0.14);

@@ -19,7 +19,7 @@ import { returnFocusTo } from "./returnFocus";
 import { isComposing, useStore } from "./hooks";
 import type { DocumentAgents } from "./host";
 import type { ModeHandle } from "./mode";
-import { changeCaption, replacedByOwner } from "./changeDescription";
+import { changeCaption, pendingDecision, replacedByOwner } from "./changeDescription";
 import { ChangeNote } from "./ChangeNote";
 import { DraftGlyph, DraftNote } from "./DraftNote";
 import { AWAY, createMemoryDraftBook, type DraftBook, draftName, noteDrafts } from "./drafts";
@@ -55,6 +55,9 @@ export interface NotesProps {
 	navigation?: { id: string } | undefined;
 	proposalActions?: ProposalActions;
 	onChange?: (id: string | null) => void;
+	/** Hover-only highlight (slides/diagram): never becomes the explicit selection that owns the filled Keep. */
+	onHoverChange?: (id: string | null) => void;
+	onHoverThread?: (id: string | null) => void;
 	onShowChange?: (item: ChangePlace) => void;
 	onChangeFocusLost?: () => void;
 	onOpenMark?: () => void;
@@ -311,8 +314,13 @@ export function Notes(props: NotesProps) {
 		const type = session.summary.get()?.type;
 		if (hover && wide && (type === "slides" || type === "diagram") && id !== selected) {
 			const note = byId.get(id)!;
-			if ("change" in note) props.onChange?.(note.change.id);
-			else if ("thread" in note) onThread(note.thread.item.id);
+			if ("change" in note) {
+				props.onHoverChange?.(note.change.id);
+				props.onHoverThread?.(null);
+			} else if ("thread" in note) {
+				props.onHoverThread?.(note.thread.item.id);
+				props.onHoverChange?.(null);
+			}
 		}
 		unlock();
 		fromWords.current = id;
@@ -323,20 +331,27 @@ export function Notes(props: NotesProps) {
 		const editor = handle.wordsHost ?? host.closest("[data-document-canvas-area]")?.querySelector<HTMLElement>("[data-document-canvas]");
 		if (!editor) return;
 
+		const clearHover = () => {
+			props.onHoverChange?.(null);
+			props.onHoverThread?.(null);
+		};
 		const point = (id?: string) => {
 			cancel();
 			if (id) delay.current = setTimeout(() => onWord.current?.(id, true), 120);
+			else clearHover();
 		};
 		const move = (event: PointerEvent) => point(event.buttons ? undefined : markOf(event.target as Node));
 		const source = (event: Event) => point((event as CustomEvent<string>).detail);
 		const leave = () => {
 			cancel();
+			clearHover();
 		};
 		const caret = () => {
 			const selection = document.getSelection();
-			if (!selection?.isCollapsed || !editor.contains(selection.anchorNode) || document.activeElement !== editor) return;
+			if (!selection?.isCollapsed || !editor.contains(selection.anchorNode) || document.activeElement !== editor) { clearHover(); return; }
 			const id = markOf(selection.anchorNode);
 			if (id) onWord.current?.(id);
+			else clearHover();
 		};
 		const focus = (event: Event) => {
 			const id = markOf(event.target as Node);
@@ -360,6 +375,8 @@ export function Notes(props: NotesProps) {
 	}, [handle.wordsHost, host, cancel]);
 	const dismiss = () => {
 		cancel();
+		props.onHoverChange?.(null);
+		props.onHoverThread?.(null);
 		front(undefined);
 		setByMark(undefined);
 		onThread(null);
@@ -369,6 +386,8 @@ export function Notes(props: NotesProps) {
 		const item = byId.get(id);
 		if (!item) return;
 		cancel();
+		props.onHoverChange?.(null);
+		props.onHoverThread?.(null);
 		fromWords.current = undefined;
 		front(id);
 		if (focus) {
@@ -467,11 +486,72 @@ export function Notes(props: NotesProps) {
 	const phone = usePhoneViewport();
 	usePhoneBack(phone && !!open, dismiss);
 	const viewportInset = useVisualViewportInset(phone && !!open);
+	// Solid Keep ownership: explicit selection first; otherwise the docked agent's own waiting
+	// card; otherwise the first fully visible actionable front card. Hover never steals it.
+	// Cards taller than the scroller count as visible when their top is inside the host.
+	const [fullyVisible, setFullyVisible] = useState<ReadonlySet<string>>(() => new Set());
+	const visibleKey = visible.map((group) => group.id).join(" ");
+	useEffect(() => {
+		const hostEl = root.current;
+		if (!hostEl || typeof IntersectionObserver === "undefined") return;
+		// The portaled <ul> itself never scrolls; observe against the nearest scrolling ancestor.
+		const scrollerOf = (el: Element | null): Element | null => {
+			for (let parent = el?.parentElement ?? null; parent; parent = parent.parentElement) {
+				const style = getComputedStyle(parent);
+				if (/auto|scroll|overlay/.test(style.overflowY)) return parent;
+			}
+			return null;
+		};
+		const scrollRoot = scrollerOf(hostEl) ?? hostEl;
+		const rootHeight = () => scrollRoot.clientHeight;
+		const io = new IntersectionObserver(
+			(entries) => {
+				setFullyVisible((prev) => {
+					const next = new Set(prev);
+					let changed = false;
+					for (const entry of entries) {
+						const id = entry.target.getAttribute("data-note");
+						if (!id) continue;
+						const height = rootHeight();
+						const tall = entry.boundingClientRect.height > height;
+						const inside = tall
+							? entry.boundingClientRect.top >= 0 && entry.boundingClientRect.top < height
+							: entry.intersectionRatio >= 1;
+						if (inside && !next.has(id)) { next.add(id); changed = true; }
+						if (!inside && next.has(id)) { next.delete(id); changed = true; }
+					}
+					return changed ? next : prev;
+				});
+			},
+			{ threshold: [0, 1], root: scrollRoot },
+		);
+		hostEl.querySelectorAll("[data-note]").forEach((el) => io.observe(el));
+		return () => io.disconnect();
+	}, [host, visibleKey]);
+	const actionableOf = (noteItem: (typeof visible)[number]["item"]): boolean => {
+		if (readOnly || "resolved" in noteItem || "draft" in noteItem || "thread" in noteItem) return false;
+		const change = noteItem.change;
+		if ("change" in change) {
+			return pendingDecision(change.change);
+		}
+		return change.edit.state === "open";
+	};
+	const explicitId = selected && visible.some((group) => group.id === selected && actionableOf(group.item)) ? selected : undefined;
+	const primaryId = (() => {
+		if (explicitId) return explicitId;
+		// Docked approval precedence: while the docked agent itself waits, the screen's one filled
+		// action is its approval — no card Keep fills beside it.
+		const docked = (agents.targets ?? []).find((target) => target.id === agents.activeId);
+		if (docked?.mark === "waiting") return undefined;
+		const firstVisible = visible.find((group) => actionableOf(group.item) && fullyVisible.has(group.id));
+		return firstVisible?.id;
+	})();
+
 	const card = (group: (typeof visible)[number]) => {
 		const { item, id, ids } = group;
 		const index = ids.indexOf(id);
 		const isActive = id === current;
-		const primary = isActive;
+		const primary = id === primaryId;
 		const arrow = (step: number) => choose(ids[(index + step + ids.length) % ids.length]!);
 		const move = (step: number) => {
 			if (canMove()) arrow(step);
@@ -555,6 +635,7 @@ export function Notes(props: NotesProps) {
 					anchor={change.anchor}
 					active={isActive}
 					primary={primary}
+					primaryAll={id === explicitId}
 					session={session}
 					readOnly={readOnly}
 					onReveal={() => props.onShowChange?.(change)}
@@ -576,6 +657,7 @@ export function Notes(props: NotesProps) {
 						actions={props.proposalActions}
 						onReveal={(edit) => props.onShowChange?.({ ...change, edit, ...(edit.anchor && { anchor: edit.anchor }) })}
 						primary={primary}
+						primaryAll={id === explicitId}
 					/>
 				)
 			);

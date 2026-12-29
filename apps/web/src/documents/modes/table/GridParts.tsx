@@ -361,7 +361,7 @@ function ProposedCell({ before, after, width }: { before: string; after: string;
 	return (
 		<span data-proposed-cell="" title={old + " → " + next} className="flex min-w-0 items-center gap-1 overflow-hidden">
 			{fits && <del className="min-w-0 truncate rounded-xs bg-del px-0.5 text-on-del">{old}</del>}
-			<ins className="max-w-full shrink-0 truncate text-green underline decoration-dashed underline-offset-4">{next}</ins>
+			<ins className="max-w-full shrink-0 truncate rounded-xs bg-add px-0.5 text-on-add">{next}</ins>
 		</span>
 	);
 }

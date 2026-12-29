@@ -37,6 +37,7 @@ import type {
 } from "../nodes/contract";
 import { AgentRail, type RailAgent, useInbox } from "../nodes/workspace/AgentRail";
 import { AgentThreadView } from "../nodes/workspace/AgentThreadView";
+import { ThreadTabShell } from "../nodes/workspace/ThreadTabShell";
 import { type BotDetailData, BotsCanvas, BotsSidebar, type BotWorkspaceTab } from "../nodes/workspace/BotsView";
 import { ConversationsSidebar } from "../nodes/workspace/ConversationsView";
 import type { FloatingHighlightsChangedFile } from "../nodes/workspace/FloatingHighlightsCard";
@@ -57,7 +58,7 @@ import { RunTimelinePreview } from "./RunTimelinePreview";
 import { StreamingPreview } from "./StreamingPreview";
 import { WorklogVariantsPreview } from "./WorklogVariantsPreview";
 
-type StudioPreset = "messy" | "empty" | "dense" | "worklog" | "streaming" | "ask" | "timeline" | "docked";
+type StudioPreset = "messy" | "empty" | "dense" | "worklog" | "streaming" | "ask" | "timeline" | "docked" | "draft";
 type StudioState = "idle" | "model-unmatched" | "model-benchmark" | "telemetry" | "inspector";
 
 const PRESETS: readonly { id: StudioPreset; label: string }[] = [
@@ -69,6 +70,7 @@ const PRESETS: readonly { id: StudioPreset; label: string }[] = [
 	{ id: "ask", label: "Ask UI" },
 	{ id: "timeline", label: "Run Timeline" },
 	{ id: "docked", label: "Docked" },
+	{ id: "draft", label: "New Agent draft" },
 ];
 
 const STATES: readonly { id: StudioState; label: string }[] = [
@@ -237,7 +239,18 @@ const MESSY_SUMMARY_TEXT = [
 	"",
 	"The version tracks upstream plus a Carrel suffix (for example `1.132.0+0.1.0`). Only `main` is pushed; stage bookmarks stay local. Releases are tag-triggered, and a full Electron unit suite has to pass before `main` moves or a tag is cut. The checkout's `package.json` currently reports upstream version `1.149.0`.",
 	"",
+	"### 测量结果",
+	"",
+	"| 版本 | 通常 | 最慢 | 停止后停顿 |",
+	"| --- | --- | --- | --- |",
+	"| 修复前 | 4635 ms | 6411 ms | 3963 ms |",
+	"| 只修文档数据 | 172 ms | 355 ms | 113 ms |",
+	"",
 	"本地化状态：中文界面（简体 / 繁體）与 CJK 字体回退已同步至 `i18n.resources.json`，在 macOS 与 Linux 桌面端均保持清晰字重与行高。",
+	"",
+	"```ts",
+	"const count = useStorePart(session.connection, (now) => now.unsavedUpdates);",
+	"```",
 ].join("\n");
 
 const MESSY_ENTRIES = makeEntryChain("m", [
@@ -1627,6 +1640,33 @@ export function DesignPlayground() {
 							<AskUserPreview />
 						) : preset === "timeline" ? (
 							<RunTimelinePreview />
+						) : preset === "draft" ? (
+							<>
+							<WorkspaceTopStrip
+								domain="agents"
+								majorMode={majorMode}
+								onSelectMajorMode={(entry) => entry !== "documents" && setMajorMode(entry)}
+								title="pika"
+								place={{ label: "main", detail: "", title: "pika: switch worktree", onOpen: noop }}
+								onQuickOpen={noop}
+							/>
+							<ThreadTabShell
+								mode="draft"
+								mountKey="studio-draft"
+								node={scenario.nodeId}
+								nodeName={scenario.nodeName}
+								home={scenario.home}
+								connected
+								clientRole="admin"
+								providers={effectiveProviders}
+								filePaths={CARREL_CHANGED_FILES.map((item) => item.path)}
+								onAttach={noop}
+								onDetach={noop}
+								onCommand={handleCommand}
+								onSubmitDraft={async () => undefined}
+								hideHeader
+							/>
+							</>
 						) : preset === "docked" ? (
 							<DockedThreadPreview />
 						) : (
@@ -1637,9 +1677,9 @@ export function DesignPlayground() {
 									onSelectMajorMode={(entry) => entry !== "documents" && setMajorMode(entry)}
 									title={scenario.title}
 									statusBadge={<AgentStatusBadge agent={agentWithRequests} runState={agentWithRequests.runState} />}
-									place={{
+place={{
 										label: scenario.placeLabel,
-										detail: scenario.placeDetail,
+										detail: "",
 										title: `${scenario.checkout.path}: switch worktree`,
 										onOpen: noop,
 									}}

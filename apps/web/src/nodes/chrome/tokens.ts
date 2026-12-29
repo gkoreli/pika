@@ -15,7 +15,7 @@ export const WORKSPACE_ROOT = { "data-workspace": "" } as const;
  */
 export const WORKSPACE_TOKENS = {
 	light: { ground: "#ffffff", chrome: "#f5f5f2", line: "#eae9e4", ink: "#181816", subtle: "#67645e", accent: "#111110", focus: "#2563eb" },
-	dark: { ground: "#181816", chrome: "#121211", line: "#272724", ink: "#eeeeea", subtle: "#9d9b94", accent: "#fafafa", focus: "#60a5fa" },
+	dark: { ground: "#181816", chrome: "#121211", line: "#2c2c29", ink: "#eeeeea", subtle: "#9d9b94", accent: "#fafafa", focus: "#60a5fa" },
 } as const satisfies Record<Theme, Record<string, string>>;
 
 /** The ground of selected text as a literal: `--selection` of `styles.css` over the page. */

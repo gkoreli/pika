@@ -181,9 +181,10 @@ export function AgentStatusBadge({ agent, runState }: { agent: AgentInfo; runSta
 				data-pane-badge={mark}
 				data-agent-header-status={runState}
 				{...tip("Hibernated · 0 MB RAM · wakes automatically when you type")}
-				className="inline-flex h-7 w-7 shrink-0 cursor-default items-center justify-center rounded-sm text-subtle transition-colors duration-[120ms] hover:bg-hover hover:text-muted"
+				className="inline-flex h-6 shrink-0 cursor-default items-center justify-center gap-1 rounded-sm px-1.5 text-meta text-subtle transition-colors duration-[120ms] hover:bg-hover hover:text-muted"
 			>
 				<Moon {...uiIcon(14)} className="shrink-0" />
+				<span>Hibernated</span>
 			</span>
 		);
 	}

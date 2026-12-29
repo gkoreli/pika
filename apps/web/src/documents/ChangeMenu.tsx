@@ -293,14 +293,14 @@ export function ChangeMenu({ brief, onlyChanged, setOnlyChanged, session, items,
 		>
 			<button
 				type="button"
-				className="inline-flex h-7 items-center gap-1.5 rounded-sm px-2 whitespace-nowrap hover:bg-hover"
+				className="inline-flex h-7 items-center gap-1.5 rounded-sm pl-2 pr-1 whitespace-nowrap hover:bg-hover"
 				onClick={onNext}
 				{...tip((position ? position + " · " : brief ? words + " waiting. " : "") + "Next change · Alt+↓ or Alt+↑ from a change")}
 				aria-label={"Next change, " + (position ?? (brief ? words : count)) + " waiting"}
 				data-next-change=""
 				ref={nextRef}
 			>
-				<PenLine {...uiIcon(14)} />
+				{brief && <PenLine {...uiIcon(14)} />}
 				{position ?? (brief ? count : words)}
 			</button>
 			{!disabled && (

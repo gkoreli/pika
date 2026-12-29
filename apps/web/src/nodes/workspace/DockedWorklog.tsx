@@ -148,7 +148,12 @@ function DocumentChip({ called, documentId }: { called: ReturnType<typeof useCal
 	const { name, place, full, open } = called;
 	const kindAt = place?.lastIndexOf(" · ") ?? -1;
 	const section = kindAt > 0 ? place!.slice(0, kindAt) : place;
-	const inside = (
+	const inside = open ? (
+		<>
+			<FileText {...uiIcon(14)} className="mr-1 shrink-0" />
+			<span className="min-w-0 truncate">{section ?? name}</span>
+		</>
+	) : (
 		<>
 			<FileText {...uiIcon(14)} className="mr-1 shrink-0" />
 			<span className="min-w-0 shrink-[99999] truncate">{name}</span>
@@ -267,7 +272,7 @@ function DockedToolRow({ step, isLive, cwd }: { step: WorklogStep; isLive: boole
 			data-step-status={step.status}
 			{...(mcp ? { "data-mcp-server": mcp.server } : {})}
 		>
-			<div className="relative flex gap-1.5">
+			<div className="relative flex gap-2">
 				{/* Behind the line, since the line can hold a link of its own. */}
 				<CollapsibleTrigger
 					type="button"
@@ -277,7 +282,7 @@ function DockedToolRow({ step, isLive, cwd }: { step: WorklogStep; isLive: boole
 					data-worklog-step-trigger={step.id}
 				/>
 				<span
-					className={cx("pointer-events-none relative flex shrink-0 items-center", isDocument && target ? "h-6" : "h-5")}
+					className={cx("pointer-events-none relative flex w-5 shrink-0 items-center justify-center", isDocument && target ? "h-6" : "h-5")}
 					aria-hidden="true"
 				>
 					<StepSign of={now} />
@@ -287,7 +292,7 @@ function DockedToolRow({ step, isLive, cwd }: { step: WorklogStep; isLive: boole
 						<span className={cx("shrink-0", now === "error" && "text-red")}>{verb}</span>
 						{target}
 						{meta && (
-							<span className="ml-auto shrink-0 pl-1 text-subtle tnum [&_*]:font-sans" data-step-meta="">
+							<span className="shrink-0 text-subtle tnum [&_*]:font-sans" data-step-meta="">
 								{meta}
 							</span>
 						)}
@@ -301,7 +306,7 @@ function DockedToolRow({ step, isLive, cwd }: { step: WorklogStep; isLive: boole
 			</div>
 			<CollapsiblePanel className="my-0 py-0" data-worklog-step-detail={step.id}>
 				{open && (
-					<div className="mt-1 mb-2 ml-5">
+					<div className="mt-1 mb-2 ml-7">
 						<TranscriptToolBody call={call} result={result} renderer={renderer} />
 					</div>
 				)}
@@ -358,10 +363,10 @@ export const DockedWorklog = memo(function DockedWorklog({
 					type="button"
 					aria-expanded={expanded}
 					onClick={() => onToggleExpanded?.(turnKey ?? block.id, !expanded)}
-					className="-ml-1 inline-flex h-6 max-w-full items-center gap-1.5 self-start rounded-xs px-1 text-meta text-subtle outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-blue-glyph"
+					className="inline-flex h-6 max-w-full items-center gap-2 self-start rounded-xs pr-1 text-meta text-subtle outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-blue-glyph"
 					data-worklog-summary=""
 				>
-					<span className="flex size-3.5 shrink-0 items-center justify-center">
+					<span className="flex w-5 shrink-0 items-center justify-center">
 						{thinkingNow ? <WorkingRing size={14} /> : <Chevron open={expanded} size={14} />}
 					</span>
 					<span className="shrink-0 tnum">{words.join(" · ")}</span>
@@ -423,8 +428,8 @@ const DOCKED_ACTION =
 /** A call whose arguments are still being written. */
 export function DockedPending({ id, label }: { id: string; label: string }) {
 	return (
-		<div className="flex h-5 items-center gap-1.5 text-meta text-muted" data-streaming-toolcall={id}>
-			<WorkingRing size={14} />
+		<div className="flex h-5 items-center gap-2 text-meta text-muted" data-streaming-toolcall={id}>
+			<span className="flex w-5 shrink-0 items-center justify-center"><WorkingRing size={14} /></span>
 			<span className="truncate">{label}</span>
 		</div>
 	);

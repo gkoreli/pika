@@ -256,7 +256,7 @@ export function BotChatTab({
 
 	return (
 		<div className="flex min-h-0 min-w-0 flex-1 flex-col items-center justify-center overflow-y-auto px-5 py-8" data-bot-chat-draft="">
-			<div className="mx-auto flex w-full max-w-[720px] flex-col gap-5 xl:max-w-[820px] 2xl:max-w-[900px] min-[1920px]:max-w-[980px]">
+			<div className="mx-auto flex w-full max-w-chat flex-col gap-5">
 				<div className="flex flex-col items-center space-y-2 text-center">
 					<KubaiBotsEmptyHero size={44} />
 					<h2 className="text-heading font-semibold text-ink">{bot.name}</h2>

@@ -423,6 +423,9 @@ function DocumentView({
 	const [margin, setMargin] = useState<HTMLDivElement | null>(null);
 	const [activeThread, setActiveThread] = useState<string | null>(null);
 	const [activeChange, setActiveChange] = useState<string | null>(null);
+	/** Hover over slides/diagram words highlights the mark without becoming the explicit selection. */
+	const [hoverChange, setHoverChange] = useState<string | null>(null);
+	const [hoverThread, setHoverThread] = useState<string | null>(null);
 	const [selection, setSelection] = useState<ModeSelection | null>(null);
 	const [draft, setDraft] = useState<CommentDraft | null>(null);
 	/** The place just commented on. It stays selected, but its text is not covered again until something else is. */
@@ -778,8 +781,8 @@ function DocumentView({
 		[proposals.enabled, groups, busy, decide, rejected, setShow],
 	);
 	const threadMarks = useMemo(
-		() => openThreads.map((thread) => ({ id: thread.id, anchor: thread.anchor, active: thread.id === activeThread, waiting: waitsForOwner(thread) })),
-		[openThreads, activeThread],
+		() => openThreads.map((thread) => ({ id: thread.id, anchor: thread.anchor, active: thread.id === activeThread || thread.id === hoverThread, waiting: waitsForOwner(thread) })),
+		[openThreads, activeThread, hoverThread],
 	);
 	const proposedMarks = useMemo(
 		() => (mode.module.type === "table" || mode.module.reviewPlaces ? proposalMarks(groups, activeChange, highlight ?? focusedPart) : []),
@@ -805,7 +808,7 @@ function DocumentView({
 			changes: [
 				...proposedMarks,
 				...pendingChanges.flatMap(({ id, author, anchors }) =>
-					anchors.map((anchor) => ({ id, anchor, author, active: id === activeChange })),
+					anchors.map((anchor) => ({ id, anchor, author, active: id === activeChange || id === hoverChange })),
 				),
 			],
 			pending: pendingChanges,
@@ -817,6 +820,7 @@ function DocumentView({
 		[
 			actions,
 			activeChange,
+			hoverChange,
 			threadMarks,
 			machines,
 			notesVisible,
@@ -1193,7 +1197,7 @@ function DocumentView({
 		...(Sidebar && {
 			sidebar: (
 				<>
-					<div className="flex h-11 shrink-0 items-center gap-1 pr-2 pl-4">
+					<div className="flex h-7 shrink-0 items-center gap-1 pr-2 pl-4 mt-2">
 						<h2 className="min-w-0 flex-1 truncate text-meta text-subtle">{info?.sidebarHeading}</h2>
 					</div>
 					<div className="flex min-h-0 flex-1 flex-col" data-document-sidebar={summary.type}>
@@ -1284,7 +1288,7 @@ function DocumentView({
 				</button>
 				{!phone &&
 					(unsentInBar ? (
-						<UnsentComments brief={tight} session={session} threads={unsentThreads} agents={agents} lastAgent={lastAgent} notify={notify} onFocusLost={() => liveHandle()?.focus()} />
+						<UnsentComments brief={tight || crowded} session={session} threads={unsentThreads} agents={agents} lastAgent={lastAgent} notify={notify} onFocusLost={() => liveHandle()?.focus()} />
 					) : (
 						BAR_LINE
 					))}
@@ -1484,6 +1488,8 @@ function DocumentView({
 								navigation={navigation}
 								proposalActions={proposalActions}
 								onChange={actions.activateChange}
+								onHoverChange={setHoverChange}
+								onHoverThread={setHoverThread}
 								onOpenMark={() => {
 									if (liveView?.wordsHost) setSelection(null);
 								}}
