@@ -15,8 +15,9 @@
  */
 import { fork, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync, unlinkSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, unlinkSync } from "node:fs";
 import { stat as statAsync } from "node:fs/promises";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
@@ -87,6 +88,7 @@ import { inside, place, resolveDirectoryProjectIdentity, type Placement } from "
 import { openToolCalls, parseStoredActivity, toolsLine, waitingLine, type StoredActivity } from "./cut-off.ts";
 import type { LocalReview } from "./local-review.ts";
 import { readAgentController, type CloudAgentSessionBinding } from "./cloud-agent.ts";
+import { effectiveSandboxConfig } from "./sandbox-config.ts";
 import { NodeError } from "./errors.ts";
 import { FffHost } from "./fff-host.ts";
 import { MemoryBudget, triggerAsyncAvailMemRefresh } from "./memory.ts";
@@ -507,6 +509,10 @@ function parseTelemetrySummary(raw: string | null | undefined): PersistedTelemet
 
 interface ManagedSession {
 	record: CatalogAgentRecord;
+	/** RFC-013 sandbox switch cache (display + hibernated fast-path). */
+	sandboxEnabled?: boolean;
+	sandboxPendingOverride?: boolean | null;
+	sandboxStatus?: import("@pika/protocol/protocol").AgentSandboxState;
 	placed: Placement | undefined;
 	pendingRequests: Map<string, PendingAgentUIRequest>;
 	attachments: Set<AgentPeer>;
@@ -611,6 +617,20 @@ const stopWorkerGracefully = (worker: LiveWorker, log?: (line: string) => void, 
 const errMsg = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
 const newId = (): string => `a${randomBytes(8).toString("hex")}`;
+
+function readFileSyncSafe(path: string): string { try { return readFileSync(path, "utf8"); } catch { return "{}"; } }
+
+function dirIdentityOf(dir: string): string | undefined {
+	try {
+		const stat = statSync(dir, { bigint: true });
+		if (!stat.isDirectory()) return undefined;
+		const real = realpathSync(dir);
+		if (real !== dir) return undefined;
+		return `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
+	} catch {
+		return undefined;
+	}
+}
 const defaultWorkerPath = (): string => join(dirname(fileURLToPath(import.meta.url)), "agent-host.ts");
 
 function normalizeSessionIds(rootSessionId: string, sessionId: string, existing?: readonly string[]): string[] {
@@ -965,8 +985,8 @@ export class AgentManager {
 				archived, pinned, generation, leaf_id, provider, model, thinking, service_tier,
 				context_window, session_file, workspace_id, project_key, project_name, project_root,
 				conversation_tools_json, bot_id, bot_permission_mode, bot_trigger_kind, bot_tools_json,
-				run_state, telemetry_summary_json, activity_json, message_ids_json, completed_turn, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				run_state, telemetry_summary_json, activity_json, message_ids_json, completed_turn, sandbox_enabled, sandbox_pending_override, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(agent_id) DO UPDATE SET
 				session_id = excluded.session_id,
 				root_session_id = excluded.root_session_id,
@@ -999,6 +1019,8 @@ export class AgentManager {
 				activity_json = excluded.activity_json,
 				message_ids_json = excluded.message_ids_json,
 				completed_turn = excluded.completed_turn,
+				sandbox_enabled = excluded.sandbox_enabled,
+				sandbox_pending_override = excluded.sandbox_pending_override,
 				created_at = excluded.created_at,
 				updated_at = excluded.updated_at
 		`);
@@ -1052,6 +1074,81 @@ export class AgentManager {
 	#nodeId(): string {
 		const id = this.#options.nodeId?.();
 		return typeof id === "string" && id.trim().length > 0 ? id.trim() : "local";
+	}
+
+	/** Builds the wave-2 sandbox host config for a core `kind: "agent"` worker (RFC-013 §8/Step 3). */
+	#sandboxHostConfig(session: ManagedSession, cfg: Config): import("@pika/agent-modules/host-context").RuntimeHostSandboxConfig {
+		const paths = this.#options.paths;
+		const userHome = this.#options.userHome ?? homedir();
+		const deniedRoots = [safeRealpath(paths.home), safeRealpath(join(userHome, ".pi", "agent"))];
+		const effective = effectiveSandboxConfig(cfg, paths.agentDir);
+		const cloud = session.cloud;
+		const execFloor = cloud?.execFloor;
+		let verifiedAllocation: import("@pika/agent-modules/host-context").RuntimeHostSandboxConfig["verifiedAllocation"];
+		if (cloud?.allocationId) {
+			try {
+				const db = this.#openDb(false);
+				const row = db?.prepare("SELECT canonical_dest, dir_identity, kind FROM node_allocations WHERE allocation_id = ? AND status = 'active'").get(cloud.allocationId) as { canonical_dest?: string; dir_identity?: string; kind?: string } | undefined;
+				if (row?.canonical_dest && row.dir_identity) {
+					const current = dirIdentityOf(row.canonical_dest);
+					if (current && current === row.dir_identity) {
+						const kind = row.kind === "agent_scratch" ? "agent_scratch" : row.kind === "worktree" ? "worktree" : undefined;
+						if (kind) {
+							const tmpDir = join(paths.home, "agent-tmp", session.record.agentId);
+							const tmpIdentity = dirIdentityOf(tmpDir);
+							verifiedAllocation = { allocationId: cloud.allocationId, kind, canonicalDest: row.canonical_dest, dirIdentity: row.dir_identity, ...(tmpIdentity ? { sessionTmpDir: tmpDir, sessionTmpIdentity: tmpIdentity } : {}) };
+						}
+					}
+				}
+			} catch { /* no allocation: ordinary layout under execFloor */ }
+		}
+		if (!verifiedAllocation && execFloor === "propose-only") {
+			const scratchDir = join(paths.home, "agent-scratch", session.record.agentId);
+			const dirIdentity = dirIdentityOf(scratchDir);
+			const tmpDir = join(paths.home, "agent-tmp", session.record.agentId);
+			const tmpIdentity = dirIdentityOf(tmpDir);
+			if (dirIdentity) {
+				verifiedAllocation = { allocationId: `local:${session.record.agentId}`, kind: "agent_scratch", canonicalDest: scratchDir, dirIdentity, ...(tmpIdentity ? { sessionTmpDir: tmpDir, sessionTmpIdentity: tmpIdentity } : {}) };
+			}
+		}
+		return {
+			...(effective.enabled !== undefined ? { nodeDefaultEnabled: effective.enabled } : {}),
+			...(effective.error ? { configError: effective.error } : {}),
+			deniedRoots,
+			...(execFloor ? { execFloor } : {}),
+			...(verifiedAllocation ? { verifiedAllocation } : {}),
+			...(session.sandboxPendingOverride !== null && session.sandboxPendingOverride !== undefined ? { pendingSessionOverride: session.sandboxPendingOverride } : {}),
+		};
+	}
+
+	#readDaemonSandboxGrants(session: ManagedSession): { projectGrants: Array<{path:string;kind:string}>; sessionGrants: Array<{path:string;kind:string}>; legacyPaths: string[] } {
+		const grantsFile = join(session.record.realCwd, ".pi", "scratch", "sandbox-grants.json");
+		const policyFile = join(session.record.realCwd, ".pi", "scratch", "policy.json");
+		let projectGrants: Array<{path:string;kind:string}> = [];
+		try {
+			const raw = JSON.parse(readFileSyncSafe(grantsFile)) as { grants?: unknown };
+			if (Array.isArray(raw.grants)) {
+				projectGrants = raw.grants.filter((g): g is {path:string;kind:string} => !!g && typeof (g as {path?:unknown}).path === "string" && typeof (g as {kind?:unknown}).kind === "string").slice(0,64).map(g=>({path:g.path,kind:g.kind}));
+			}
+		} catch { /* absent */ }
+		let legacyPaths: string[] = [];
+		try {
+			const raw = JSON.parse(readFileSyncSafe(policyFile)) as { allowedPaths?: unknown };
+			if (Array.isArray(raw.allowedPaths)) legacyPaths = raw.allowedPaths.filter((x): x is string => typeof x === "string").slice(0,64);
+		} catch { /* absent */ }
+		return { projectGrants, sessionGrants: [], legacyPaths };
+	}
+
+	#sandboxStateFor(session: ManagedSession): import("@pika/protocol/protocol").AgentSandboxState | undefined {
+		if (normalizeAgentKind(session.record.kind) !== "agent") return undefined;
+		if (session.sandboxStatus) return session.sandboxStatus;
+		const cfg = this.#options.config();
+		const effective = effectiveSandboxConfig(cfg, this.#options.paths.agentDir);
+		const floor = session.cloud?.execFloor;
+		const locked = floor === "read-only" || floor === "propose-only";
+		const backend: import("@pika/protocol/protocol").AgentSandboxState["backend"] = process.platform === "darwin" ? "seatbelt" : process.platform === "linux" ? "bubblewrap" : "unsupported";
+		const enabled = locked ? true : session.sandboxEnabled ?? effective.enabled ?? false;
+		return { enabled, source: locked ? "exec_floor" : effective.source === "config.json" ? "config" : effective.source === "sandbox.json" ? "sandbox_json" : "default", backend, ...(locked ? { locked: true } : {}), ...(effective.error ? { blocked: true, reason: effective.error } : {}) };
 	}
 
 	sessionIndexSnapshot(): Record<string, SessionIndexEntry> {
@@ -1136,6 +1233,8 @@ export class AgentManager {
 			activity_json: string | null;
 			message_ids_json: string | null;
 			completed_turn: number;
+			sandbox_enabled?: number | null;
+			sandbox_pending_override?: number | null;
 			created_at: number;
 			updated_at: number;
 		}
@@ -1258,6 +1357,8 @@ export class AgentManager {
 			} catch {
 				/* v1 catalog without v2 tables: no Cloud binding to restore */
 			}
+			session.sandboxEnabled = row.sandbox_enabled === null || row.sandbox_enabled === undefined ? undefined : row.sandbox_enabled === 1;
+			session.sandboxPendingOverride = row.sandbox_pending_override === null || row.sandbox_pending_override === undefined ? null : row.sandbox_pending_override === 1;
 			session.rememberedMessages = parseRememberedMessages(row.message_ids_json);
 			const summary = parseTelemetrySummary(row.telemetry_summary_json);
 			if (summary.telemetry) session.telemetry = summary.telemetry;
@@ -1336,6 +1437,8 @@ export class AgentManager {
 			this.#serializeActivity(session),
 			serializeRememberedMessages(session.rememberedMessages),
 			r.completedTurn ?? 0,
+			kind === "agent" ? (session.sandboxEnabled === undefined ? null : session.sandboxEnabled ? 1 : 0) : null,
+			kind === "agent" ? (session.sandboxPendingOverride === null || session.sandboxPendingOverride === undefined ? null : session.sandboxPendingOverride ? 1 : 0) : null,
 			r.createdAt,
 			r.updatedAt,
 		);
@@ -1730,6 +1833,7 @@ export class AgentManager {
 			...(isBot && r.botPermissionMode ? { botPermissionMode: r.botPermissionMode } : {}),
 			...(isBot && r.botTriggerKind ? { botTriggerKind: r.botTriggerKind } : {}),
 			activeDescendants,
+			...(() => { const s = this.#sandboxStateFor(session); return s ? { sandbox: s } : {}; })(),
 		};
 	}
 
@@ -2343,6 +2447,7 @@ export class AgentManager {
 			...(memoryConfig ? { memory: memoryConfig } : {}),
 			...(cfg.relay ? { relay: { ...cfg.relay } } : {}),
 			...(session.initialLanguage ? { defaultLanguage: session.initialLanguage } : {}),
+			...(sessionKind === "agent" ? { sandbox: this.#sandboxHostConfig(session, cfg) } : {}),
 		};
 
 		const init: WorkerInitMessage = {
@@ -4700,6 +4805,33 @@ export class AgentManager {
 			}
 		}
 		session.cancelled = false;
+		// RFC-013 §8.3 sandbox commands: forbidden under read-only/propose-only floors.
+		if (command.type === "set_sandbox" || command.type === "sandbox_allow" || command.type === "sandbox_deny" || command.type === "sandbox_status") {
+			const floor = session.cloud?.execFloor;
+			const locked = floor === "read-only" || floor === "propose-only";
+			if (locked && command.type !== "sandbox_status") {
+				throw new NodeError("forbidden", "Sandbox is locked ON by the execution floor for this session.");
+			}
+			const live = isWorkerActive(session.worker) ? session.worker : undefined;
+			if (command.type === "sandbox_status" && !live) {
+				const st = this.#sandboxStateFor(session);
+				const grants = this.#readDaemonSandboxGrants(session);
+				return { response: { command: "sandbox_status", data: { status: st, projectGrants: grants.projectGrants, sessionGrants: grants.sessionGrants, legacyPaths: grants.legacyPaths } }, agent: this.#info(session) };
+			}
+			if (command.type === "set_sandbox" && !live && !session.hydrating && !session.evictPromise) {
+				session.sandboxEnabled = command.enabled;
+				session.sandboxPendingOverride = command.enabled;
+				session.record.updatedAt = Date.now();
+				this.#persistSessionNow(session);
+				const info = this.#info(session);
+				this.#options.broadcast({ type: "agent.status", agent: info });
+				return { response: { command: "set_sandbox", data: { enabled: command.enabled, pending: true } }, agent: info };
+			}
+			if (!live) {
+				// Live-only sandbox mutations wake the worker (except set_sandbox handled above).
+				await this.#ensureHydrated(session);
+			}
+		}
 		const isConfigCommand =
 			command.type === "set_model" || command.type === "set_thinking_level" || command.type === "set_service_tier";
 		const liveWorker = isWorkerActive(session.worker) ? session.worker : undefined;

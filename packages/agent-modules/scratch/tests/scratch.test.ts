@@ -797,7 +797,7 @@ describe("index.ts — Pi session integration, tool_call enforcement, child prop
 		const scratchExt = createScratchModule(sb.host);
 		scratchExt(fakePi);
 		scratchExt(fakePi);
-		expect([tools, cmds]).toEqual([1, 1]);
+		expect([tools, cmds]).toEqual([1, 2]); // scratch + sandbox commands
 	});
 
 	it("AC-5 is registered in manifest before pika, wired into npm test, and documented", async () => {

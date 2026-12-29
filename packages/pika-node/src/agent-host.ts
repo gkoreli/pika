@@ -3345,6 +3345,34 @@ async function runWorkerMain(): Promise<void> {
 		const session = runtime.session;
 		try {
 			switch (command.type) {
+				case "set_sandbox": {
+					const bridge = host.sandboxBridge;
+					if (!bridge) { replyErr("unsupported", "sandbox bridge is not available in this session"); return; }
+					try { const status = await bridge.setEnabled(session.sessionId, command.enabled); replyOk({ enabled: status.enabled, source: status.source, backend: status.backend }); }
+					catch (error) { replyErr("forbidden", error instanceof Error ? error.message : String(error)); }
+					return;
+				}
+				case "sandbox_allow": {
+					const bridge = host.sandboxBridge;
+					if (!bridge) { replyErr("unsupported", "sandbox bridge is not available in this session"); return; }
+					try { const result = await bridge.allowPath(session.sessionId, { path: command.path, scope: command.scope, kind: command.kind, createIfMissing: command.createIfMissing }); replyOk({ path: result.path, kind: result.kind }); }
+					catch (error) { replyErr("forbidden", error instanceof Error ? error.message : String(error)); }
+					return;
+				}
+				case "sandbox_deny": {
+					const bridge = host.sandboxBridge;
+					if (!bridge) { replyErr("unsupported", "sandbox bridge is not available in this session"); return; }
+					try { const result = await bridge.denyPath(session.sessionId, command.path); replyOk({ removed: result.removed }); }
+					catch (error) { replyErr("forbidden", error instanceof Error ? error.message : String(error)); }
+					return;
+				}
+				case "sandbox_status": {
+					const bridge = host.sandboxBridge;
+					if (!bridge) { replyErr("unsupported", "sandbox bridge is not available in this session"); return; }
+					try { const status = bridge.getStatus(session.sessionId); const grants = await bridge.listGrants(session.sessionId); replyOk({ status, projectGrants: grants.projectGrants, sessionGrants: grants.sessionGrants, legacyPaths: grants.legacyPaths }); }
+					catch (error) { replyErr("forbidden", error instanceof Error ? error.message : String(error)); }
+					return;
+				}
 				case "prompt":
 					replyOk(await runPromptCommand(command, cloudTurn));
 					return;

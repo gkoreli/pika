@@ -90,7 +90,7 @@ export function resolveSandboxSwitch(input: ResolveSandboxSwitchInput): SandboxS
 		return { enabled: config.nodeDefaultEnabled, source: "config" };
 	}
 	const supported = platform === "darwin" || platform === "linux";
-	return { enabled: supported ? (input.platformDefault ?? false) : false, source: "default" };
+	return { enabled: supported ? (input.platformDefault ?? true) : false, source: "default" };
 }
 
 /** Denied roots always inserted into readOnly+fixed on every launch. */

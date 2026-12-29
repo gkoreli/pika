@@ -7,7 +7,7 @@ import {
 	type ChildSessionHook,
 } from "../host-context.ts";
 import { type GcResult, releaseAndCollectScratch, runScheduledSweep, runScratchGc, summarizeGc } from "./gc.ts";
-import { createSandboxSession, readPersistedSandboxSwitch } from "./sandbox-session.ts";
+import { createSandboxSession, readPersistedSandboxSwitch, type SandboxSessionHandle } from "./sandbox-session.ts";
 import { SANDBOX_ENTRY as SANDBOX_SWITCH_ENTRY } from "../sandbox-contract.ts";
 import {
 	allowProjectPath,
@@ -392,7 +392,7 @@ export function createModule(host: AgentHostContext = defaultHost): ExtensionFac
 			// processes' LaunchGate pairing (resolveLaunchGateForSession) finds
 			// it. Without this, required launches fail closed at the adapter.
 			try {
-				createSandboxSession({
+				const sandboxHandle = createSandboxSession({
 					host,
 					cwd: ctx.cwd,
 					pi,
@@ -403,7 +403,13 @@ export function createModule(host: AgentHostContext = defaultHost): ExtensionFac
 					appendEntry: (enabled) => {
 						pi.appendEntry(SANDBOX_SWITCH_ENTRY, { enabled, source: "user", platform: process.platform });
 					},
+					onPendingCommitted: () => {
+						try {
+							pi.appendEntry(SANDBOX_ENTRY_COMMITTED, {});
+						} catch { /* best effort */ }
+					},
 				});
+				installSandboxBridge(host, sandboxHandle, ctx.sessionManager?.getSessionId?.() ?? "__default__");
 			} catch (error) {
 				console.error(`[scratch] sandbox authority registration failed:`, error);
 			}
@@ -759,9 +765,72 @@ export function createModule(host: AgentHostContext = defaultHost): ExtensionFac
 			"Manage project scratch directories and external path permissions: /scratch [list | gc [--dry-run] [--yes] [--all] | allow <path> | deny <path> | pin <name> | unpin <name>]",
 		handler: (args, ctx) => handleScratchCommand(args, ctx),
 	});
+
+	pi.registerCommand("sandbox", {
+		description: "Command sandbox: /sandbox [on | off | status]",
+		handler: async (args, ctx) => {
+			const bridge = host.sandboxBridge;
+			const sessionId = ctx.sessionManager?.getSessionId?.() ?? "__default__";
+			const trimmed = args.trim().toLowerCase();
+			if (!bridge) { ctx.ui.notify("Sandbox bridge is unavailable in this session.", "warning"); return; }
+			if (trimmed === "on" || trimmed === "off") {
+				try {
+					const status = await bridge.setEnabled(sessionId, trimmed === "on");
+					ctx.ui.notify(`Command sandbox ${status.enabled ? "on" : "off"} (${status.backend}, ${status.source}).`, "info");
+				} catch (error) {
+					ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+				}
+				return;
+			}
+			const status = bridge.getStatus(sessionId);
+			if (!status) { ctx.ui.notify("Sandbox status is unavailable.", "warning"); return; }
+			ctx.ui.notify(`Command sandbox ${status.blocked ? "blocked" : status.enabled ? "on" : "off"} (${status.backend}, ${status.source})${status.lockedByExecFloor ? ` locked by ${status.lockedByExecFloor} floor` : ""}${status.reason ? `: ${status.reason}` : ""}`, "info");
+		},
+	});
 	};
 	return factory;
 }
+
+const SANDBOX_ENTRY_COMMITTED = "pika.sandbox.committed";
+
+/** Bridges a live SandboxSessionHandle onto `host.sandboxBridge` (RFC-013 §4.2). */
+export function installSandboxBridge(host: AgentHostContext, handle: SandboxSessionHandle, sessionId: string): void {
+	const stuck = new Map<string, Set<number>>();
+	host.sandboxBridge = {
+		getStatus: (id) => (id === sessionId ? handle.status() : undefined),
+		subscribe: (listener) => {
+			const wrapped = (status: ReturnType<SandboxSessionHandle["status"]>) => listener(sessionId, status);
+			listeners.add(wrapped);
+			return () => { listeners.delete(wrapped); };
+		},
+		setEnabled: async (id, enabled) => {
+			if (id !== sessionId) throw new Error("sandbox session not found");
+			await handle.setEnabled(enabled);
+			const status = handle.status();
+			for (const listener of listeners) listener(status);
+			return status;
+		},
+		allowPath: async (id, input) => {
+			if (id !== sessionId) throw new Error("sandbox session not found");
+			return handle.allowPath(input);
+		},
+		denyPath: async (id, rawPath) => {
+			if (id !== sessionId) throw new Error("sandbox session not found");
+			return handle.denyPath(rawPath);
+		},
+		listGrants: async (id) => {
+			if (id !== sessionId) throw new Error("sandbox session not found");
+			return handle.listGrants();
+		},
+		reportStuckProcessGroup: (cwd, pgid) => {
+			let set = stuck.get(cwd);
+			if (!set) { set = new Set(); stuck.set(cwd, set); }
+			set.add(pgid);
+		},
+		hasStuckProcessGroups: (cwd) => (stuck.get(cwd)?.size ?? 0) > 0,
+	};
+}
+const listeners = new Set<(status: ReturnType<SandboxSessionHandle["status"]>) => void>();
 
 export default function scratchExtension(pi: ExtensionAPI): void {
 	createModule()(pi);

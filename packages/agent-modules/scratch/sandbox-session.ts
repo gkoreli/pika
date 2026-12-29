@@ -55,6 +55,8 @@ interface SandboxSessionDeps {
 	sessionObject: object;
 	sessionId: string;
 	agentDir?: string;
+	/** Fired once the session switch is committed from a pending hibernated override. */
+	onPendingCommitted?: () => void;
 	/** Latest persisted JSONL switch, read at session_start. */
 	persistedSwitch?: { enabled: boolean; source: SandboxSwitchSource } | "corrupt";
 	/** Called when the switch errored (blocked): authority still required(). */
@@ -107,6 +109,7 @@ export function createSandboxSession(deps: SandboxSessionDeps): SandboxSessionHa
 			state.reason = "Sandbox switch could not be persisted; launches are blocked.";
 		}
 		state.committedPendingOverride = state.blocked !== true;
+		if (state.committedPendingOverride) deps.onPendingCommitted?.();
 	}
 	// execFloor locks protection ON regardless of toggle attempts.
 	const locked = config?.execFloor === "read-only" || config?.execFloor === "propose-only";
