@@ -1117,7 +1117,7 @@ function DocumentView({
 		[notify, session, summary.id, title],
 	);
 	const compare =
-		mode.module.type !== "table" && !preview && proposals.enabled && (summary.agentWrites === "review" || proposals.count > 0);
+		mode.module.type !== "table" && !preview && proposals.enabled && (proposals.count > 0 || !!proposals.preview);
 	const oneBarPx = mode.smallToolbar ? 0 : (mode.toolbarMinPx ?? ONE_BAR_MIN_PX);
 	// The owner's unsent-comments action still gets its own room when
 	// they close the column. Incoming review counts stay on the same row.
