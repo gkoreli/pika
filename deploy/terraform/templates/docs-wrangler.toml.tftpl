@@ -31,9 +31,18 @@ bucket_name = ${jsonencode(documents_bucket_name)}
 binding = "PIKA_RASTER"
 service = "pika-raster"
 
+# Return binding for private Docs -> Edge admission (batch.quickSend announcements and HMAC-signed requests).
+[[services]]
+binding = "PIKA_EDGE"
+service = ${jsonencode(worker_name)}
+
 [limits]
 cpu_ms = 60000
+
+[vars]
+PIKA_BASE_PATH = ${jsonencode(pika_base_path)}
 
 # Runtime secrets synced via `wrangler secret put` (never in Terraform state or git):
 # - PIKA_DOCS_SECRET       (required; the same value on workers/pika-edge and, with Cloud Conversations, workers/pika-conv)
 # - PIKA_DOCS_SECRET_NEXT  (only while rotating: also accepted by this Worker)
+# - PIKA_CLOUD_CONV_SECRET (shared HMAC secret for pinned Docs -> Edge admission; same value as Edge/Conv)

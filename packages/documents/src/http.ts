@@ -3,7 +3,7 @@ import type { DocumentList } from "./client.ts";
 import { sha256Hex } from "./encoding.ts";
 import { announcementText, type DocumentsRemote, type LiveConnection } from "./remote.ts";
 import type { CsvPreview, ImportResult } from "./table.ts";
-import { type AssetRef, DocumentError, type DocumentSummary, type DocumentVersion, type FallenText } from "./types.ts";
+import { type AssetRef, DocumentError, type DocumentSummary, type DocumentVersion, type FallenText, isCloudBatchTarget } from "./types.ts";
 import { fromWireError } from "./wire.ts";
 
 export interface HttpRemoteOptions {
@@ -144,21 +144,9 @@ export function createHttpRemote(options: HttpRemoteOptions): DocumentsRemote {
 			return response.status === 204 ? undefined : new Uint8Array(await response.arrayBuffer());
 		},
 		async announce(document, batch, to) {
+			// Cloud targets are delivered by DocumentDO over PIKA_EDGE; clients deliver Node targets only.
+			if (isCloudBatchTarget(to)) return false;
 			const text = announcementText(document, batch);
-			if (to.conversationId) {
-				// The batch id as request id: a repeated announcement is recognised there and starts no second turn.
-				try {
-					await request("POST", `/api/v1/cloud/conversations/${seg(to.conversationId)}/messages`, {
-						requestId: batch.id,
-						message: text,
-						delivery: "followUp",
-					});
-				} catch (error) {
-					// It has this batch already; only the title of the document changed since.
-					if (!(error instanceof DocumentError) || error.details.serverError !== "idempotency_key_conflict") throw error;
-				}
-				return true;
-			}
 			const { status } = await read<{ status: string }>("POST", "/api/v1/relay/messages", { id: batch.id, to: to.sessionId, text });
 			// "queued" means that its node is off now. The relay drops such a message after five minutes, so it does not count.
 			return status === "delivered";

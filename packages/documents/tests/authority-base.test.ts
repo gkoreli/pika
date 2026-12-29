@@ -159,6 +159,23 @@ it("keeps comments, and tells agents where they are now", () => {
 	expect(authority.summary()).toMatchObject({ openThreads: 1, lastAgent: ada });
 });
 
+it("never settles cloud batches on reads or client ACKs", () => {
+	const { authority } = setup();
+	const cloud = { ...ada, conversationId: "cc_bot1234", botId: "bot_1" };
+	authority.execute({ type: "thread.create", threadId: "thr_1", messageId: "msg_1", anchor, text: "Why?" });
+	authority.execute({ type: "batch.create", batchId: "bat_cloud", threadIds: ["thr_1"], to: cloud });
+	expect(authority.batches()).toMatchObject([{ id: "bat_cloud", delivery: "stored", frozenAnnouncement: expect.stringContaining("bat_cloud") }]);
+	authority.agentComments({ agent: cloud, batchId: "bat_cloud" });
+	expect(authority.batches()).toMatchObject([{ id: "bat_cloud", delivery: "stored", readAt: expect.any(Number) }]);
+	authority.execute({ type: "batch.announced", batchId: "bat_cloud" });
+	expect(authority.batches()).toMatchObject([{ id: "bat_cloud", delivery: "stored" }]);
+	// Node batches keep client/read settlement.
+	authority.execute({ type: "thread.create", threadId: "thr_node", messageId: "msg_node", anchor, text: "Node?" });
+	authority.execute({ type: "batch.send", batchId: "bat_node", threadIds: ["thr_node"], to: ada });
+	authority.execute({ type: "batch.announced", batchId: "bat_node" });
+	expect(authority.batches().find((batch) => batch.id === "bat_node")).toMatchObject({ delivery: "announced" });
+});
+
 it("shows a script the open threads sent to its agent, and leaves no trace of reading", () => {
 	const { authority, events } = setup();
 	const bob = { sessionId: "session-bob", name: "Bob" };

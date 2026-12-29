@@ -77,9 +77,11 @@ class TableHost implements DocumentHost {
 			return result;
 		});
 	}
-	async runScript(input: ScriptCall, open: () => this): Promise<ScriptAnswer> {
+	async runScript(input: ScriptCall, open: () => this, assertAllowed?: () => void): Promise<ScriptAnswer> {
 		const prepared = await this.#prepare(input);
 		try {
+			// Final transactional effect check after async script preparation (RFC-016 §5).
+			assertAllowed?.();
 			const { agent, turnId, changeId, dryRun, timeZone, summary } = input;
 			const call = { agent, turnId, changeId, ...(dryRun !== undefined && { dryRun }), ...(timeZone !== undefined && { timeZone }), ...(summary !== undefined && { summary }) };
 			return prepared.answer(open().authority.runScript(call, (table) => prepared.run({ ...table, readCsv })));

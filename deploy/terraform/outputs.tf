@@ -72,6 +72,8 @@ output "docs_wrangler_toml" {
     docs_worker_name        = var.docs_worker_name
     docs_compatibility_date = var.docs_compatibility_date
     documents_bucket_name   = cloudflare_r2_bucket.documents[0].name
+    worker_name             = var.worker_name
+    pika_base_path          = var.pika_base_path
   }) : ""
 }
 

@@ -1605,6 +1605,8 @@ export class LiveSession implements DocumentSession {
 		return this.#announce(batch);
 	}
 	async #announce(batch: CommentBatch): Promise<CommentBatch> {
+		// Cloud targets are delivered by DocumentDO only; clients never announce or ACK them.
+		if (batch.to.conversationId || batch.to.botId) return batch;
 		const summary = this.summary.get();
 		if (!summary) throw new DocumentError("unavailable", "The document is not loaded yet");
 		let reached: boolean;

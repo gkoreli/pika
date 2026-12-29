@@ -15,7 +15,7 @@ export type DocumentCommand =
 	| { type: "thread.resolve"; threadId: string }
 	| { type: "thread.reopen"; threadId: string }
 	| { type: "message.edit"; threadId: string; messageId: string; text: string }
-	| { type: "batch.create"; batchId: string; threadIds: string[]; to: AgentRef; note?: string }
+	| { type: "batch.create" | "batch.send"; batchId: string; threadIds: string[]; to: AgentRef; note?: string }
 	| { type: "batch.announced"; batchId: string }
 	| { type: "change.keep"; changeId: string; placeKey?: string }
 	| { type: "change.revert"; changeId: string; placeKey?: string }
