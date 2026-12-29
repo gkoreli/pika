@@ -1336,6 +1336,7 @@ export class FakePage {
 		if (this.isAlive) {
 			this.run(() => {
 				const ev = new Event("beforeunload", { cancelable: true });
+				Object.defineProperty(ev, "returnValue", { value: true, writable: true, configurable: true });
 				this.window.dispatchEvent(ev);
 			});
 			this.leave();

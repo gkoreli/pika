@@ -82,7 +82,11 @@ export class Outbox {
 			const guard = (event: { preventDefault(): void; returnValue?: unknown }) => {
 				if (!this.atRisk.get()) return;
 				event.preventDefault();
-				event.returnValue = "";
+				try {
+					event.returnValue = "";
+				} catch {
+					// Native Node 22.19 `Event.prototype.returnValue` is getter-only; `preventDefault()` already ran.
+				}
 			};
 			host().addEventListener?.("beforeunload", guard);
 			this.#stops.push(() => host().removeEventListener?.("beforeunload", guard));

@@ -1961,4 +1961,27 @@ describe("Model-discovered contract edge cases", () => {
 		expect(h2.errors.get()).toEqual([]);
 		expect(box.errors.get()).toEqual([]);
 	});
+
+	it("handles getter-only Event.returnValue in beforeunload guard without throwing (Node 22.19)", async () => {
+		const { page, box, holder } = await openHolder();
+		browser.isFull = true;
+		await expect(page.run(() => holder.put(entryFor("pending", "e_bu")))).rejects.toThrow();
+		expect(box.atRisk.get()).toBe(true);
+
+		const ev = new Event("beforeunload", { cancelable: true });
+		Object.defineProperty(ev, "returnValue", {
+			get: () => true,
+			configurable: true,
+		});
+		page.window.dispatchEvent(ev);
+		expect(ev.defaultPrevented).toBe(true);
+
+		// FakePage.end() also dispatches a browser-like beforeunload event with writable returnValue.
+		let seenReturnValue: unknown;
+		page.window.addEventListener("beforeunload", (e) => {
+			seenReturnValue = (e as BeforeUnloadEvent).returnValue;
+		});
+		page.end();
+		expect(seenReturnValue).toBe("");
+	});
 });
