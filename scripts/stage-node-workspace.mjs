@@ -1,6 +1,11 @@
 import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 
+const ROOT_PACKAGE_VERSION = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
+if (typeof ROOT_PACKAGE_VERSION !== "string" || ROOT_PACKAGE_VERSION.length === 0) {
+	throw new Error("root package.json is missing a version");
+}
+
 /**
  * Writes symlink-free `.mjs` re-export shims under `node_modules/@pika/<pkg>` mirroring every
  * subpath in the staged workspace package's `package.json` `exports` map so Node 22.19+ native
@@ -31,7 +36,7 @@ export function writeWorkspacePackageShim({ pkgName, stagedPkgDir, shimDir, rela
 
 	writeFileSync(
 		join(shimDir, "package.json"),
-		`${JSON.stringify({ name: pkgName, version: typeof rawPkg.version === "string" ? rawPkg.version : "0.10.0", private: true, type: "module", exports: shimExports }, null, 2)}\n`,
+		`${JSON.stringify({ name: pkgName, version: typeof rawPkg.version === "string" && rawPkg.version.length > 0 ? rawPkg.version : ROOT_PACKAGE_VERSION, private: true, type: "module", exports: shimExports }, null, 2)}\n`,
 		"utf8",
 	);
 	return shimExports;

@@ -8,6 +8,7 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	readdirSync,
+	readFileSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
@@ -41,6 +42,7 @@ const PIKA_NODE_PRUNE_DIR_NAMES = new Set(["tests", "test", "__tests__", ".vites
 const DEFAULT_SCRIPT_PATH = fileURLToPath(import.meta.url);
 const DEFAULT_APP_ROOT = resolve(dirname(DEFAULT_SCRIPT_PATH), "..");
 const DEFAULT_REPO_ROOT = resolve(DEFAULT_APP_ROOT, "../..");
+const DEFAULT_RTC_HELPER_VERSION = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
 
 const hasEnv = (env, key) => typeof env[key] === "string" && env[key].trim().length > 0;
 const isTruthyFlag = (value) => typeof value === "string" && (value.trim().toLowerCase() === "true" || value.trim() === "1");
@@ -459,8 +461,8 @@ export function formatUsage() {
 	].join("\n");
 }
 
-function renderRtcHelperPlist(version = "0.10.0") {
-	const v = String(version).replace(/[&<>"']/g, "") || "0.10.0";
+function renderRtcHelperPlist(version = DEFAULT_RTC_HELPER_VERSION) {
+	const v = String(version).replace(/[&<>"']/g, "") || DEFAULT_RTC_HELPER_VERSION;
 	return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -501,7 +503,7 @@ export function resolveRtcHelperSource(env = process.env, paths = {}) {
 	return null;
 }
 
-export function stageRtcHelperApp({ appRoot = DEFAULT_APP_ROOT, repoRoot = DEFAULT_REPO_ROOT, env = process.env, version = "0.10.0" } = {}) {
+export function stageRtcHelperApp({ appRoot = DEFAULT_APP_ROOT, repoRoot = DEFAULT_REPO_ROOT, env = process.env, version = DEFAULT_RTC_HELPER_VERSION } = {}) {
 	const stageDir = resolve(appRoot, RTC_HELPER_STAGE_REL_DIR);
 	const stagedAppPath = join(stageDir, RTC_HELPER_BUNDLE_NAME);
 	const source = resolveRtcHelperSource(env, { repoRoot });

@@ -17,13 +17,18 @@ out_dir="$crate_dir/dist"
 install_dir="$HOME/Library/Application Support/Pika"
 bundle_name="PikaRtcHelper.app"
 bundle_id="dev.pika.rtc-helper"
-bundle_version="${PIKA_RTC_HELPER_VERSION:-0.10.0}"
+default_version="$(awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' "$crate_dir/Cargo.toml")"
+if [[ -z "$default_version" ]]; then
+  echo "package-macos-app: could not read version from $crate_dir/Cargo.toml" >&2
+  exit 1
+fi
+bundle_version="${PIKA_RTC_HELPER_VERSION:-$default_version}"
 sign_identity="${PIKA_MACOS_SIGN_IDENTITY:-${CSC_NAME:--}}"
 no_install=0
 skip_sign=0
 
 usage() {
-  cat <<'EOF'
+  cat <<EOF
 Usage: crates/pika-rtc-helper/scripts/package-macos-app.sh [options]
 
 Options:
@@ -33,8 +38,8 @@ Options:
                            (default: crates/pika-rtc-helper/dist)
   --install-dir <dir>      Target install parent directory
                            (default: ~/Library/Application Support/Pika)
-  --version <ver>          CFBundleShortVersionString / CFBundleVersion (default: 0.10.0)
-  --sign-identity <id>     codesign identity (default: $PIKA_MACOS_SIGN_IDENTITY, $CSC_NAME, or '-' for ad-hoc)
+  --version <ver>          CFBundleShortVersionString / CFBundleVersion (default: ${default_version})
+  --sign-identity <id>     codesign identity (default: \$PIKA_MACOS_SIGN_IDENTITY, \$CSC_NAME, or '-' for ad-hoc)
   --no-install             Build PikaRtcHelper.app in --out-dir without installing into --install-dir
   --skip-sign              Skip codesign (for non-macOS inspection only)
   -h, --help               Show this help text

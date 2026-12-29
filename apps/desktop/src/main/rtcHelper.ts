@@ -2,6 +2,7 @@ import { chmod, copyFile, cp, mkdir, readFile, rename, rm, stat, writeFile } fro
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { escapeXml, writeAtomic as writeAtomicFile } from "@pika/node/setup";
+import desktopPackage from "../../package.json";
 import type { RtcHelperInstallResult, RtcHelperStatus } from "../shared/ipc";
 
 export { escapeXml, writeAtomicFile };
@@ -9,7 +10,7 @@ export { escapeXml, writeAtomicFile };
 export const RTC_HELPER_BUNDLE_NAME = "PikaRtcHelper.app";
 export const RTC_HELPER_BUNDLE_ID = "dev.pika.rtc-helper";
 export const RTC_HELPER_EXECUTABLE_NAME = "pika-rtc-helper";
-export const DEFAULT_RTC_HELPER_VERSION = "0.10.0";
+export const DEFAULT_RTC_HELPER_VERSION = desktopPackage.version;
 
 export const errorMessage = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 

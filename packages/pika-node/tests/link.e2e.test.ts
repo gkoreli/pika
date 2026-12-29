@@ -15,6 +15,7 @@ import {
     fromBase64Url, parseNodeMessage, parseNodeToServer, timing, toBase64Url,
     type AgentInfo, type Body, type Hs2, type Rec, type Snapshot, type TerminalInfo,
 } from "@pika/protocol/protocol";
+import { VERSION } from "../src/paths.ts";
 import { runDaemon, type Running } from "../src/run.ts";
 import { allowPending, loadIdentity, readPending, removeClient } from "../src/store.ts";
 import { Inbox, innerClient, outputAfter, ROOT, settle, tempHome, tempWorkspace, until, type InnerClient } from "./support.ts";
@@ -213,7 +214,7 @@ afterAll(async () => {
 describe("node link through a forwarding server", () => {
     it("connects to /api/node/ws and says hello with its key", async () => {
         expect(server.connectUrl).toBe("/api/node/ws");
-        expect(server.hello).toMatchObject({ type: "hello", version: "0.10.0", protocolVersions: [1] });
+        expect(server.hello).toMatchObject({ type: "hello", version: VERSION, protocolVersions: [1] });
         const identity = await loadIdentity(home, false);
         expect(server.hello!.publicKey).toBe(toBase64Url(identity.spki));
         expect(running.link.state).toMatchObject({ state: "online", node: NODE_ID, nodeName: "test-node" });
