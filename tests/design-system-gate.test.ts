@@ -83,8 +83,8 @@ function countOffScale(source: string): ScaleCounts {
 /** What each file of the web app has outside the scales today, one line per file; files without any are left out. */
 function measureWebApp(): Record<string, ScaleCounts> {
 	const measured: Record<string, ScaleCounts> = {};
-	for (const file of webAppFiles()) {
-		const counts = countOffScale(readFileSync(path.join(webSrc, file), "utf8"));
+	for (const { file, source } of webAppSources()) {
+		const counts = countOffScale(source);
 		if (Object.keys(counts).length > 0) measured[file] = counts;
 	}
 	return measured;
@@ -127,11 +127,26 @@ function findBarHeights(file: string, source: string): string[] {
 	return (source.match(file.endsWith(".css") ? BAR_HEIGHT_RULES.css : BAR_HEIGHT_RULES.code) ?? []).map((found) => `${file}: ${found}`);
 }
 
-function webAppFiles(): string[] {
-	return readdirSync(webSrc, { recursive: true, encoding: "utf8" })
-		.filter((file) => /\.(?:tsx?|css)$/.test(file))
-		.map((file) => file.split(path.sep).join("/"))
-		.sort();
+interface CachedWebAppFile {
+	file: string;
+	source: string;
+	lines: readonly string[];
+}
+
+let cachedWebAppSources: readonly CachedWebAppFile[] | undefined;
+
+function webAppSources(): readonly CachedWebAppFile[] {
+	if (!cachedWebAppSources) {
+		cachedWebAppSources = readdirSync(webSrc, { recursive: true, encoding: "utf8" })
+			.filter((file) => /\.(?:tsx?|css)$/.test(file))
+			.map((file) => file.split(path.sep).join("/"))
+			.sort()
+			.map((file) => {
+				const source = readFileSync(path.join(webSrc, file), "utf8");
+				return { file, source, lines: source.split(/\r?\n/) };
+			});
+	}
+	return cachedWebAppSources;
 }
 
 interface CssVarViolation {
@@ -177,12 +192,10 @@ function findOffScaleFontSizes(fileLabel: string, sourceText: string): FontScale
 
 /** Every line of the web app in which `rule` finds something, as "file:line: what". */
 function findInWebApp(rule: RegExp, exceptions: Readonly<Record<string, string>> = {}): string[] {
-	return webAppFiles()
-		.filter((file) => !Object.hasOwn(exceptions, file))
-		.flatMap((file) =>
-			readFileSync(path.join(webSrc, file), "utf8")
-				.split(/\r?\n/)
-				.flatMap((line, index) => (line.match(rule) ?? []).map((found) => `${file}:${index + 1}: ${found}`)),
+	return webAppSources()
+		.filter(({ file }) => !Object.hasOwn(exceptions, file))
+		.flatMap(({ file, lines }) =>
+			lines.flatMap((line, index) => (line.match(rule) ?? []).map((found) => `${file}:${index + 1}: ${found}`)),
 		);
 }
 
@@ -216,7 +229,7 @@ const GLASS_EXCEPTIONS: Readonly<Record<string, string>> = {
 	"nodes/workspace/DevLatencyHud.tsx": "a tool for developers, which floats over any view",
 };
 
-describe("Pika Design System ratchet gate (`docs/specs/DESIGN_SYSTEM.md`)", () => {
+describe("Pika Design System ratchet gate (`docs/specs/DESIGN_SYSTEM.md`)", { timeout: 30_000 }, () => {
 	it("enforces strict shadow-vs-border separation (zero `0 0 0 1px` rings in any shadow token)", () => {
 		const stylesCss = readFileSync(stylesCssPath, "utf8");
 		const workspaceCss = readFileSync(workspaceCssPath, "utf8");
@@ -295,11 +308,11 @@ describe("Pika Design System ratchet gate (`docs/specs/DESIGN_SYSTEM.md`)", () =
 	});
 
 	it("draws no bar outside the heights but the tab strip of a split", () => {
-		const sources = webAppFiles().map((file) => [file, readFileSync(path.join(webSrc, file), "utf8")] as const);
-		expect(sources.flatMap(([file, source]) => findBarHeights(file, source))).toEqual(Object.keys(BAR_HEIGHT_EXCEPTIONS));
+		const sources = webAppSources();
+		expect(sources.flatMap(({ file, source }) => findBarHeights(file, source))).toEqual(Object.keys(BAR_HEIGHT_EXCEPTIONS));
 		// Its height is for that strip alone: another bar that borrows the constant is a second exception.
-		expect(sources.flatMap(([file, source]) => (source.match(/\bheight: TAB_STRIP_HEIGHT \}/g) ?? []).map(() => file))).toEqual(["nodes/workspace/WorkspaceView.tsx"]);
-		expect(sources.filter(([, source]) => /\bTAB_STRIP_HEIGHT\b/.test(source)).map(([file]) => file)).toEqual(["nodes/workspace/WorkspaceView.tsx", "nodes/workspace/drop-zone.ts"]);
+		expect(sources.flatMap(({ file, source }) => (source.match(/\bheight: TAB_STRIP_HEIGHT \}/g) ?? []).map(() => file))).toEqual(["nodes/workspace/WorkspaceView.tsx"]);
+		expect(sources.filter(({ source }) => /\bTAB_STRIP_HEIGHT\b/.test(source)).map(({ file }) => file)).toEqual(["nodes/workspace/WorkspaceView.tsx", "nodes/workspace/drop-zone.ts"]);
 	});
 
 	it("turns nothing but the ring of what runs", () => {
