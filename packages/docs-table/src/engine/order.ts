@@ -76,7 +76,7 @@ export function fullOrder(store: Store, compiled: Compiled): Order {
 	const { group } = compiled;
 	const ids = new Uint32Array(store.rowCount);
 	const columns = group ? `r.id AS id, ${group.raw} AS g` : "r.id AS id";
-	const rows = store.db.sql.exec(`SELECT ${columns} FROM ${compiled.from} WHERE ${compiled.where} ORDER BY ${orderSql(compiled)}`, ...compiled.params);
+	const rows = store.db.exec(`SELECT ${columns} FROM ${compiled.from} WHERE ${compiled.where} ORDER BY ${orderSql(compiled)}`, ...compiled.params);
 	const groups: Group[] = group ? [] : [{ ...WHOLE }];
 	let n = 0;
 	let last = groups[0];
