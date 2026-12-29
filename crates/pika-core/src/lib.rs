@@ -10,6 +10,7 @@ pub mod object_writer;
 pub mod pdx;
 pub mod pjl;
 pub mod pjl_cursor;
+pub mod policy;
 pub mod pricing;
 pub mod read_pin;
 pub mod redact;
