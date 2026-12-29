@@ -11,11 +11,19 @@ import {
 	documentToolResult,
 } from "../../../packages/agent-modules/shared/document-tools.ts";
 import { computeHmacToken, utf8ByteLength } from "./auth.ts";
+import { ServiceBindingBudgetExhaustedError } from "./limits.ts";
 import { clampTextForToolResultJson } from "./mcp.ts";
 import type { CloudToolHost } from "./tools.ts";
 import { type Env, MAX_ACTIVE_CONTEXT_BYTES, MAX_TOOL_OUTPUT_BYTES, MAX_USER_WIRE_BYTES } from "./types.ts";
 
 export const DOCUMENT_TOOL_NAMES: readonly string[] = DOCUMENT_TOOLS.map((tool) => tool.name);
+
+export const BOT_ARG_DEPENDENT_DOC_MUTATIONS = new Set([
+	"document_edit",
+	"document_script",
+	"document_reply",
+	"document_upload",
+]);
 
 /**
  * A picture may fill the active context up to here: 2.25 of 4 MiB. Behind it the largest next message (1.5 MiB) and
@@ -90,12 +98,117 @@ function createTool(
 		async execute(args: JsonObject, api, context) {
 			const { PIKA_DOCS: service, PIKA_DOCS_SECRET: secret } = host.env;
 			if (!service || !secret) return failed("This Pika server has no documents.");
-			if (host.getDataAccessMode() === "external_tools") return failed(TAINTED);
-			if (!host.getServiceBindingBudget().tryConsume("general")) return park(host, api);
-			// Before the request: from here on, outside tools stay off in this conversation.
-			await host.setDataAccessMode("private_memory");
-			// The latch does nothing when a configuration change switched to outside tools in the meantime.
-			if (host.getDataAccessMode() !== "private_memory") return failed(TAINTED);
+
+			const ownerKind = host.getOwnerKind?.() ?? "human";
+			let botDocsActorHeader: string | undefined;
+			let botDocsMaxEffectHeader: string | undefined;
+
+			if (ownerKind !== "human") {
+				const toolEffect = host.getToolEffect?.(tool.name) ?? "deny";
+				if (toolEffect === "deny") {
+					return failed(`policy_denied: tool "${tool.name}" is denied by Bot policy.`);
+				}
+				const mutatedDocId = typeof args.documentId === "string" ? args.documentId : undefined;
+				const mode = typeof args.proposal === "string" && args.proposal.trim().length > 0 ? "review" : "direct";
+				const ctxDocId = host.getTargetDocId?.() ?? null;
+				const ctxRoom = host.getTargetRoom?.() ?? null;
+				const triggerKind = host.getTriggerKind?.() ?? null;
+				let effectiveDecision: "allow" | "ask" | "deny" = toolEffect;
+				let frozenPolicyTarget: Record<string, unknown> = {
+					toolName: tool.name,
+					...(triggerKind ? { triggerKind } : {}),
+					...(ctxDocId ? { contextDocId: ctxDocId, targetDocId: ctxDocId } : {}),
+					...(ctxRoom ? { targetRoom: ctxRoom } : {}),
+					...(mutatedDocId ? { docId: mutatedDocId, target: { docId: mutatedDocId } } : {}),
+					argsHint: { documentMode: mode },
+					mode,
+				};
+				let targetSummary = `${tool.name}${mutatedDocId ? ` (${mutatedDocId})` : ""}`;
+				let denyReason: string | undefined;
+
+				if (BOT_ARG_DEPENDENT_DOC_MUTATIONS.has(tool.name)) {
+					if (!host.requestBotDocumentPolicyDecision) {
+						return failed(`policy_denied: concrete PikaDO policy decision unavailable for ${tool.name}.`);
+					}
+					try {
+						const decision = await host.requestBotDocumentPolicyDecision({
+							toolName: tool.name,
+							targetDocId: mutatedDocId ?? "",
+							mode,
+							args,
+						});
+						effectiveDecision = decision.effect;
+						if (decision.frozenPolicyTarget) {
+							frozenPolicyTarget = {
+								...(triggerKind ? { triggerKind } : {}),
+								...(ctxDocId ? { contextDocId: ctxDocId, targetDocId: ctxDocId } : {}),
+								...(ctxRoom ? { targetRoom: ctxRoom } : {}),
+								...(mutatedDocId ? { docId: mutatedDocId, target: { docId: mutatedDocId } } : {}),
+								argsHint: { documentMode: mode },
+								...decision.frozenPolicyTarget,
+							};
+						}
+						if (decision.targetSummary) targetSummary = decision.targetSummary;
+						denyReason = decision.reason;
+						botDocsActorHeader = decision.docsActorHeader;
+						botDocsMaxEffectHeader = decision.docsMaxEffectHeader;
+					} catch (err) {
+						if (err instanceof ServiceBindingBudgetExhaustedError) {
+							return park(host, api);
+						}
+						const msg = err instanceof Error ? err.message : String(err);
+						return failed(`policy_decision_failed: ${msg}`);
+					}
+				}
+
+				if (effectiveDecision === "deny") {
+					return failed(`policy_denied: ${denyReason ?? `tool "${tool.name}" is denied by policy.`}`);
+				}
+				if (effectiveDecision === "ask") {
+					if (!host.requestToolApproval) {
+						return failed(`approval_unavailable: tool "${tool.name}" requires owner approval.`);
+					}
+					const run = (await api.snapshot(LiveDoc, api.conversationId, context))?.run;
+					const runEpoch = typeof run?.first === "number" ? run.first : Number(api.taskId) || 0;
+					try {
+						const opened = await host.requestToolApproval({
+							toolName: tool.name,
+							taskId: String(api.taskId),
+							runEpoch,
+							normalizedArgs: args,
+							frozenPolicyTarget,
+							targetSummary,
+							replaySafety: "safe",
+						});
+						return {
+							output: [
+								textPart(
+									JSON.stringify({
+										status: "waiting_for_owner",
+										approvalId: opened.approvalId,
+										expiresAt: opened.expiresAt,
+									}),
+								),
+							],
+						};
+					} catch (err) {
+						return failed(`approval_open_failed: ${err instanceof Error ? err.message : String(err)}`);
+					}
+				}
+				if (!host.getServiceBindingBudget().tryConsume("general")) return park(host, api);
+			} else {
+				if (host.getDataAccessMode() === "external_tools") return failed(TAINTED);
+				if (!host.getServiceBindingBudget().tryConsume("general")) return park(host, api);
+				// Before the request: from here on, outside tools stay off in this conversation (independent of tools.memory!).
+				try {
+					await host.setDataAccessMode("private_memory", "documents");
+				} catch (err) {
+					if (err instanceof ServiceBindingBudgetExhaustedError) return park(host, api);
+					return failed(TAINTED);
+				}
+				// The latch does nothing when a configuration change switched to outside tools in the meantime.
+				if (host.getDataAccessMode() !== "private_memory") return failed(TAINTED);
+			}
 
 			// The first entry of a run stays the same until the run ends, also across restarts and a continue after a failure.
 			const run = (await api.snapshot(LiveDoc, api.conversationId, context))?.run;
@@ -115,11 +228,18 @@ function createTool(
 				target: url.pathname + url.search,
 				timestampMs: host.now(),
 			});
+			const reqHeaders: Record<string, string> = {
+				"content-type": "application/json",
+				"X-Pika-Docs-Scope": scope,
+				"X-Pika-Docs-Auth": signature,
+			};
+			if (botDocsActorHeader) reqHeaders["X-Pika-Docs-Actor"] = botDocsActorHeader;
+			if (botDocsMaxEffectHeader) reqHeaders["X-Pika-Docs-Max-Effect"] = botDocsMaxEffectHeader;
 			let response: Response;
 			try {
 				response = await service.fetch(url.toString(), {
 					method: request.method,
-					headers: { "content-type": "application/json", "X-Pika-Docs-Scope": scope, "X-Pika-Docs-Auth": signature },
+					headers: reqHeaders,
 					...(request.body && { body: JSON.stringify({ ...request.body, agent: { name: "Cloud Conversation" } }) }),
 					signal: context.abortSignal,
 				});
@@ -135,4 +255,75 @@ function createTool(
 			return { output: result.images.length === 0 ? [textPart(result.text)] : fitPictures(result, await host.getProjectedContextBytes()) };
 		},
 	});
+}
+
+/**
+ * Executes an already-approved frozen document tool call directly against `PIKA_DOCS`
+ * using deterministic `approvalId` idempotency keys.
+ */
+export async function executeApprovedDocumentTool(opts: {
+	env: Env;
+	uid: string;
+	conversationId: string;
+	approvalId: string;
+	toolName: string;
+	args: JsonObject;
+	nowMs: number;
+	botId?: string | null;
+	docsMaxEffectHeader?: string | null;
+}): Promise<{ externalReceipt: boolean; result: unknown }> {
+	const tool = DOCUMENT_TOOLS.find((t) => t.name === opts.toolName);
+	if (!tool) {
+		throw new Error(`unknown_document_tool:${opts.toolName}`);
+	}
+	const { PIKA_DOCS: service, PIKA_DOCS_SECRET: secret } = opts.env;
+	if (!service || !secret) {
+		throw new Error("documents_unavailable");
+	}
+	const observations = new DocumentObservations();
+	const request = observations.request(
+		tool,
+		opts.args,
+		{ requestId: opts.approvalId, turnId: `approval-${opts.approvalId}` },
+		opts.conversationId,
+	);
+	const url = new URL(`https://pika-docs.internal/u/${encodeURIComponent(opts.uid)}${request.path}`);
+	for (const [name, value] of Object.entries(request.query ?? {})) url.searchParams.set(name, String(value));
+	const scope = `conversation:${opts.conversationId}`;
+	const signature = await signDocumentsRequest(secret.trim(), {
+		uid: opts.uid,
+		scope,
+		method: request.method,
+		target: url.pathname + url.search,
+		timestampMs: opts.nowMs,
+	});
+	const headers: Record<string, string> = {
+		"content-type": "application/json",
+		"X-Pika-Docs-Scope": scope,
+		"X-Pika-Docs-Auth": signature,
+	};
+	if (opts.botId) {
+		headers["X-Pika-Docs-Actor"] = `actor:bot:${opts.botId}`;
+		headers["X-Pika-Docs-Max-Effect"] = opts.docsMaxEffectHeader?.trim() || "allow";
+	}
+	const response = await service.fetch(url.toString(), {
+		method: request.method,
+		headers,
+		...(request.body && { body: JSON.stringify({ ...request.body, agent: { name: "Cloud Conversation" } }) }),
+	});
+	const answer: unknown = await response.json().catch(() => undefined);
+	if (!response.ok || answer === undefined) {
+		if (response.status >= 500) {
+			return { externalReceipt: false, result: { status: response.status, error: answer ?? "server_error" } };
+		}
+		return {
+			externalReceipt: true,
+			result: {
+				isError: true,
+				text: describeDocumentError(response.status, answer as Record<string, unknown> | undefined, tool),
+			},
+		};
+	}
+	const formatted = documentToolResult(tool, answer, opts.args);
+	return { externalReceipt: true, result: { isError: false, text: formatted.text } };
 }

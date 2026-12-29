@@ -15,6 +15,19 @@ let state = {
 	stageLineDefault: null,
 	memoryReadResponse: null,
 	memorySaveResponse: null,
+	latchResponse: null,
+	latchResponses: [],
+	latchedModes: {},
+	policyDecisionResponse: null,
+	policyDecisionResponses: [],
+	approvalProjectionResponse: null,
+	approvalProjectionResponses: [],
+	pauseCutoffAckResponse: null,
+	pauseCutoffAckResponses: [],
+	waitResponse: null,
+	waitResponses: [],
+	cloudAgentResponse: null,
+	cloudAgentResponses: [],
 };
 
 function resetState() {
@@ -30,6 +43,19 @@ function resetState() {
 		stageLineDefault: null,
 		memoryReadResponse: null,
 		memorySaveResponse: null,
+		latchResponse: null,
+		latchResponses: [],
+		latchedModes: {},
+		policyDecisionResponse: null,
+		policyDecisionResponses: [],
+		approvalProjectionResponse: null,
+		approvalProjectionResponses: [],
+		pauseCutoffAckResponse: null,
+		pauseCutoffAckResponses: [],
+		waitResponse: null,
+		waitResponses: [],
+		cloudAgentResponse: null,
+		cloudAgentResponses: [],
 	};
 }
 
@@ -129,6 +155,52 @@ export default {
 				return makeResponse(state.memoryReadResponse, 200, { notes: [] });
 			}
 			return makeResponse(state.memorySaveResponse, 200, { noteId: "mem_1", created: true });
+		}
+		if (url.pathname.endsWith("/__internal/cloud-conv/latch")) {
+			const next = state.latchResponses.length > 0 ? state.latchResponses.shift() : state.latchResponse;
+			if (next) return makeResponse(next, 200);
+			const parsed = JSON.parse(body || "{}");
+			const convId = parsed.conversationId || "_default";
+			const targetMode = parsed.targetMode;
+			const current = state.latchedModes[convId];
+			if (!current) {
+				state.latchedModes[convId] = targetMode;
+				return makeResponse({ status: 200, body: { ok: true, dataAccessMode: targetMode } }, 200);
+			}
+			if (current === targetMode) {
+				return makeResponse({ status: 200, body: { ok: true, dataAccessMode: current } }, 200);
+			}
+			return makeResponse(
+				{ status: 409, body: { error: "data_access_tainted", dataAccessMode: current } },
+				409,
+			);
+		}
+		if (url.pathname.endsWith("/__internal/cloud-conv/policy-decision")) {
+			const next =
+				state.policyDecisionResponses.length > 0 ? state.policyDecisionResponses.shift() : state.policyDecisionResponse;
+			return makeResponse(next, 200, { effect: "allow" });
+		}
+		if (url.pathname.endsWith("/__internal/cloud-conv/approval-projection")) {
+			const next =
+				state.approvalProjectionResponses.length > 0
+					? state.approvalProjectionResponses.shift()
+					: state.approvalProjectionResponse;
+			return makeResponse(next, 200, { ok: true });
+		}
+		if (url.pathname.endsWith("/__internal/cloud-conv/pause-cutoff-ack")) {
+			const next =
+				state.pauseCutoffAckResponses.length > 0
+					? state.pauseCutoffAckResponses.shift()
+					: state.pauseCutoffAckResponse;
+			return makeResponse(next, 200, { ok: true });
+		}
+		if (url.pathname.endsWith("/__internal/cloud-conv/waits")) {
+			const next = state.waitResponses.length > 0 ? state.waitResponses.shift() : state.waitResponse;
+			return makeResponse(next, 200, { ok: true, waitId: "wait_mock_1", status: "active" });
+		}
+		if (url.pathname.endsWith("/__internal/cloud-agent")) {
+			const next = state.cloudAgentResponses.length > 0 ? state.cloudAgentResponses.shift() : state.cloudAgentResponse;
+			return makeResponse(next, 200, { ok: true, nodes: [], checkouts: [], truncated: false });
 		}
 		return new Response(JSON.stringify({ error: "not_found", path: url.pathname }), {
 			status: 404,

@@ -35,6 +35,12 @@ const CONVERSATION_ACTION_TABLE: Readonly<
 	"/archive-repair": { methods: ["POST"], requireScopeExtra: true, maxBodyBytes: MAX_COMMAND_BODY_BYTES },
 	"/__internal/seal": { methods: ["POST"], maxBodyBytes: MAX_COMMAND_BODY_BYTES },
 	"/seal": { methods: ["POST"], maxBodyBytes: MAX_COMMAND_BODY_BYTES },
+	"/__internal/admit": { methods: ["POST"], maxBodyBytes: MAX_REQUEST_BODY_BYTES },
+	"/admit": { methods: ["POST"], maxBodyBytes: MAX_REQUEST_BODY_BYTES },
+	"/__internal/pause-cutoff": { methods: ["POST"], maxBodyBytes: MAX_COMMAND_BODY_BYTES },
+	"/pause-cutoff": { methods: ["POST"], maxBodyBytes: MAX_COMMAND_BODY_BYTES },
+	"/__internal/release": { methods: ["POST"], maxBodyBytes: MAX_COMMAND_BODY_BYTES },
+	"/release": { methods: ["POST"], maxBodyBytes: MAX_COMMAND_BODY_BYTES },
 	"/status": { methods: ["GET", "HEAD"] },
 	"/messages": { methods: ["GET", "HEAD", "POST"], maxBodyBytes: MAX_REQUEST_BODY_BYTES },
 	"/commands": { methods: ["POST"], maxBodyBytes: MAX_COMMAND_BODY_BYTES },
@@ -48,6 +54,9 @@ const CANONICAL_ACTION_MAP: Readonly<Record<string, string>> = {
 	"/config-sync": "/__internal/config-sync",
 	"/archive-repair": "/__internal/archive-repair",
 	"/seal": "/__internal/seal",
+	"/admit": "/__internal/admit",
+	"/pause-cutoff": "/__internal/pause-cutoff",
+	"/release": "/__internal/release",
 };
 
 function strictDecodeSegment(raw: string): string | null {

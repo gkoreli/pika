@@ -59,6 +59,51 @@ export const MCP_MAX_SSE_EVENTS = 256;
 export const MCP_WALL_TIMEOUT_MS = 30_000;
 export const MAX_REMOTE_MCP_SERVERS = 16;
 
+// RFC-014 / RFC-015 / RFC-016 Phase A constants
+export const APPROVAL_DEFAULT_TTL_MS = 24 * 60 * 60 * 1_000;
+export const WAIT_DEFAULT_TTL_MS = 60 * 60 * 1_000;
+export const WAIT_MAX_TTL_MS = 24 * 60 * 60 * 1_000;
+export const BOT_PROMPT_BUDGET_TOKENS = 4_096;
+export const SOUL_MD_MAX_BYTES = 8_192;
+export const NODE_LIST_MAX_OUTPUT_BYTES = MAX_TOOL_OUTPUT_BYTES;
+export const NODE_LIST_RPC_TIMEOUT_MS = 10_000;
+export const AGENT_STATUS_RPC_TIMEOUT_MS = 5_000;
+export const AGENT_CONTROL_RPC_TIMEOUT_MS = 10_000;
+export const WORKTREE_CREATE_RPC_TIMEOUT_MS = 30_000;
+export const WAIT_RPC_TIMEOUT_MS = 10_000;
+
+export type CloudOwnerKind = "human" | "bot_persistent" | "bot_automated";
+export type TrustClass = "owner_trusted" | "untrusted_external";
+export type AdmissionKind =
+	| "user_chat"
+	| "agent_event"
+	| "room_mention"
+	| "doc_batch"
+	| "webhook"
+	| "schedule"
+	| "approval_result"
+	| "wait_fired";
+export type TriggerKind =
+	| "owner_chat"
+	| "owner_doc_batch"
+	| "owner_schedule"
+	| "look_around"
+	| "room_mention_owner"
+	| "room_mention_non_owner"
+	| "external_webhook";
+export type PolicyEffect = "allow" | "ask" | "deny";
+export type ApprovalReplaySafety = "safe" | "unsafe";
+export type ApprovalState =
+	| "open"
+	| "executing"
+	| "completed"
+	| "denied"
+	| "expired"
+	| "cancelled"
+	| "unknown";
+export type ApprovalTerminalState = "completed" | "denied" | "expired" | "cancelled" | "unknown";
+export type InternalReceiptOutcome = "admitted" | "discarded_stale_epoch";
+
 export interface Env {
 	CONVERSATION_DO: DurableObjectNamespace;
 	PIKA_EDGE: Fetcher;
@@ -81,6 +126,8 @@ export interface CloudConversationTools {
 	web: boolean;
 	mcp: boolean;
 	browser: boolean;
+	nodes?: boolean;
+	waits?: boolean;
 }
 
 export interface CloudModelDescriptor {
@@ -117,12 +164,21 @@ export interface CloudRemoteMcpConfig {
 
 export interface EdgeConfigResponse {
 	conversationId: string;
-	lifecycleState: "initializing" | "active" | "sealed" | "deleting";
+	lifecycleState: "initializing" | "active" | "sealed" | "deleting" | "released";
 	initNonce: string;
 	configRevision: number;
 	archiveEpoch: number;
 	sessionId: string;
 	dataAccessMode: CloudDataAccessMode;
+	paused?: boolean;
+	ownerKind?: CloudOwnerKind;
+	botId?: string | null;
+	botEpoch?: number;
+	trustClass?: TrustClass;
+	projectId?: string | null;
+	soulMd?: string | null;
+	toolEffects?: Record<string, PolicyEffect> | null;
+	allowedMemoryScopes?: string[] | null;
 	name?: string | null;
 	nameSource?: "auto" | "owner";
 	provider?: string | null;
@@ -132,6 +188,7 @@ export interface EdgeConfigResponse {
 	language?: string | null;
 	tools?: Partial<CloudConversationTools>;
 	modelMeta?: CloudModelDescriptor | null;
+	snapshotRev?: number;
 	magpieCloud?: {
 		baseUrl: string;
 		apiKey: string;
@@ -148,6 +205,15 @@ export interface InitRequestBody {
 	archiveEpoch?: number;
 	configRevision?: number;
 	dataAccessMode?: CloudDataAccessMode;
+	ownerKind?: CloudOwnerKind;
+	botId?: string | null;
+	trustClass?: TrustClass;
+	projectId?: string | null;
+	botEpoch?: number;
+	soulMd?: string | null;
+	toolEffects?: Record<string, PolicyEffect> | null;
+	allowedMemoryScopes?: string[] | null;
+	triggerKind?: TriggerKind | null;
 	provider?: string | null;
 	model?: string | null;
 	thinking?: CloudThinkingLevel | null;
@@ -168,6 +234,45 @@ export interface ConfigSyncBody {
 	language?: string | null;
 	tools?: Partial<CloudConversationTools>;
 	modelMeta?: CloudModelDescriptor | null;
+	soulMd?: string | null;
+	toolEffects?: Record<string, PolicyEffect> | null;
+	allowedMemoryScopes?: string[] | null;
+}
+
+export interface InternalAdmitRequestBody {
+	producer: string;
+	occurrenceId: string;
+	recipient?: string;
+	contentDigest?: string;
+	admissionId?: string;
+	kind: AdmissionKind;
+	triggerKind: TriggerKind;
+	trustClass: TrustClass;
+	projectId?: string | null;
+	botEpoch?: number;
+	message?: string | Array<{ type: "text"; text: string } | PostMessageImageInput>;
+	text?: string;
+	content?: string | Array<{ type: "text"; text: string } | PostMessageImageInput>;
+	images?: PostMessageImageInput[];
+	whenBusy?: "steer" | "followUp";
+	pinnedMemory?: string;
+	toolEffects?: Record<string, PolicyEffect> | null;
+	allowedMemoryScopes?: string[] | null;
+	targetDocId?: string;
+	targetRoom?: string;
+}
+
+export interface PauseCutoffRequestBody {
+	botId: string;
+	abortEpoch: number;
+}
+
+export interface ApprovalSnapshotPayload {
+	approvalId: string;
+	frozenPolicyTarget: unknown;
+	snapPaused: boolean;
+	snapEpoch: number;
+	snapPolicyEffect: PolicyEffect;
 }
 
 export interface ArchiveRepairBody {
@@ -191,11 +296,22 @@ export interface PostMessageBody {
 	mode?: "prompt" | "steer" | "followUp" | "follow_up";
 }
 
-export interface CommandBody {
-	type: "abort" | "compact" | "continue";
-	customInstructions?: string;
-	instructions?: string;
-}
+export type CommandBody =
+	| {
+			type: "abort" | "compact" | "continue";
+			customInstructions?: string;
+			instructions?: string;
+	  }
+	| {
+			type: "approval_approve";
+			approvalId: string;
+			snapshot: ApprovalSnapshotPayload;
+	  }
+	| {
+			type: "approval_deny";
+			approvalId: string;
+			reason?: string;
+	  };
 
 export interface SealManifest {
 	sealedEntryId: number;
@@ -211,6 +327,14 @@ export interface AdmissionEntry {
 	submissionId: number;
 }
 
+export interface SubmissionTurnContext {
+	[key: string]: JsonValue;
+	botEpoch: number | null;
+	triggerKind: TriggerKind;
+	targetDocId: string | null;
+	targetRoom: string | null;
+}
+
 export interface PikaAdmissionState {
 	[key: string]: JsonValue;
 	sealed: boolean;
@@ -218,6 +342,12 @@ export interface PikaAdmissionState {
 	pausedTaskId: number | null;
 	userAbortedTaskId: number | null;
 	userTakeoverEpoch: number;
+	/** Authoritative atomic Bot pause-cutoff epoch floor inside Pi's serialized SQLite transaction. */
+	convMinEpoch: number;
+	/** Maps internal submissionId string -> issuing botEpoch for BotPauseFence turn-level fencing. */
+	submissionEpochs: Record<string, number>;
+	/** Maps internal submissionId string -> issuing triggerKind / targetDocId / targetRoom / botEpoch. */
+	submissionContexts: Record<string, SubmissionTurnContext>;
 }
 
 export interface FoldedSystemState {
@@ -294,6 +424,52 @@ export interface HostMetaRow {
 	last_error: string | null;
 	auto_name: string | null;
 	last_turn_at: number | null;
+	// RFC-014 / RFC-016 Phase A additive columns
+	owner_kind: CloudOwnerKind;
+	bot_id: string | null;
+	trust_class: TrustClass;
+	project_id: string | null;
+	soul_md: string | null;
+	conv_min_epoch: number;
+	active_turn_bot_epoch: number | null;
+	pending_cutoff_ack_epoch: number | null;
+	released: number;
+	tool_effects_json: string | null;
+	allowed_memory_scopes_json: string | null;
+	active_trigger_kind: TriggerKind | null;
+	active_target_doc_id: string | null;
+	active_target_room: string | null;
+}
+
+export interface HostApprovalRow {
+	approval_id: string;
+	intent_key: string;
+	tool_name: string;
+	normalized_args_json: string;
+	frozen_policy_target_json: string;
+	target_summary: string;
+	replay_safety: ApprovalReplaySafety;
+	bot_epoch: number;
+	state: ApprovalState;
+	expires_at: number;
+	external_receipt: number;
+	exec_recovery: number;
+	proj_rev: number;
+	proj_dirty: number;
+	result_delivery_pending: number;
+	last_result_json: string | null;
+	created_at: number;
+	updated_at: number;
+}
+
+export interface HostInternalReceiptRow {
+	producer: string;
+	occurrence_id: string;
+	recipient: string;
+	content_digest: string;
+	submission_id: string | null;
+	outcome: InternalReceiptOutcome;
+	admitted_at: number;
 }
 
 export interface WatermarkRow {
