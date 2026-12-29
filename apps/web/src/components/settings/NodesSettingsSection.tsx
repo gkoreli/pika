@@ -26,6 +26,7 @@ import { NodeDiagnosticsModal } from "../../nodes/NodeDiagnosticsModal";
 import { useOptionalWorkspaceRuntime } from "../../nodes/runtime";
 import { DismissibleNotice, errorMessage, SettingRow, SettingsDisclosure } from "../../nodes/workspace/settingsPrimitives";
 import { NodeLspSettingsPanel } from "./NodeLspSettingsPanel";
+import { NodeSandboxSettingsPanel } from "./NodeSandboxSettingsPanel";
 import { NodeUpgradeControl } from "./NodeUpgradeControl";
 import type { SettingsWorkspaceContext } from "./SettingsSections";
 import { Icon } from "../icons";
@@ -120,6 +121,7 @@ export function NodesSettingsSection({
 	const documentsEnabled = hasDocumentsFeature(useHealth().data);
 	const [providersOpen, setProvidersOpen] = useState(false);
 	const [lspOpen, setLspOpen] = useState(false);
+	const [sandboxOpen, setSandboxOpen] = useState(false);
 	const [confirmRevoke, setConfirmRevoke] = useState(false);
 	const [revoking, setRevoking] = useState(false);
 	const [notice, setNotice] = useState<{ tone: "green" | "red"; text: string } | null>(null);
@@ -582,6 +584,42 @@ export function NodesSettingsSection({
 										<p className="py-1 text-meta text-muted">
 											Connect this node over an active E2E channel to manage language servers.
 										</p>
+									)}
+								</SettingsDisclosure>
+							</div>
+
+							<div className="border-b border-line py-2.5">
+								<SettingsDisclosure
+									open={sandboxOpen}
+									onToggle={() => setSandboxOpen((o) => !o)}
+									title="Command sandbox"
+									badge={
+										<span className="text-meta text-muted">
+											{activeConnected && activeLive && !nodeHasCapability(activeLive, "sandbox")
+												? "Upgrade required"
+												: "OS-level isolation"}
+										</span>
+									}
+									buttonAttrs={{ "data-toggle-node-sandbox": "" }}
+									panelAttrs={{ "data-node-sandbox-container": "" }}
+								>
+									{activeConnected && client && activeLive ? (
+										nodeHasCapability(activeLive, "sandbox") ? (
+											<NodeSandboxSettingsPanel
+												key={activeNode.id}
+												nodeId={activeNode.id}
+												nodeName={activeNode.name}
+												client={client}
+												{...(client.clientRole(activeNode.id) ? { clientRole: client.clientRole(activeNode.id) } : {})}
+												{...(onFeedback ? { onFeedback } : {})}
+											/>
+										) : (
+											<p className="py-1 text-meta text-muted" data-node-sandbox-upgrade-hint="">
+												Upgrade pika-node to enable the command sandbox.
+											</p>
+										)
+									) : (
+										<p className="py-1 text-meta text-muted">Connect this node over an active E2E channel to manage the command sandbox.</p>
 									)}
 								</SettingsDisclosure>
 							</div>

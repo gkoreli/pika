@@ -30,6 +30,8 @@ import {
 	type OversizedSessionEntryStub, type PendingAgentUIRequest, type ServiceTier, type SessionEntryRecord, type StopTaskTarget, type TerminalInfo,
 } from "../contract";
 import { useReadAtEnd } from "../agentReads";
+import { useOptionalWorkspaceRuntime } from "../runtime";
+import { isAgentSandboxState } from "../contract";
 import { useMessageDrafts } from "../message-drafts";
 import { useShownThread } from "../onScreen";
 import { loadFilePathsSWR } from "../file-list-cache";
@@ -38,6 +40,7 @@ import { EMPTY_AGENT_MUTATION_META, type AgentMutationMeta, type ResolvedApprova
 import { AgentStreamTargetProvider, useAgentStream, useAgentStreamSource, useAgentThread, useOptionalTargetAgentStream, type AgentStreamSource } from "./AgentStreamContext";
 import { AskUserCard } from "./AskUserCard";
 import { ComposerAlertBanner, ComposerDock, type ComposerDockHandle, type ComposerDockProps, type ComposerSubmitPayload, type HarnessSlashCommand } from "./ComposerDock";
+import { SandboxStatusPill, type SandboxStatusData } from "./SandboxStatusPill";
 import { DOCKED_ACTIONS, DOCKED_BODY, DockedPending, DockedWorklog } from "./DockedWorklog";
 import { FloatingHighlightsCard, type FloatingHighlightsCardProps, type FloatingHighlightsChangedFile, type FloatingHighlightsTerminalItem } from "./FloatingHighlightsCard";
 import { ContextDetailsDialog } from "./hud/ContextDetailsDialog";
@@ -2411,6 +2414,33 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 		[ctrl.agentId, node, resolvedStreamSource],
 	);
 
+	const runtime = useOptionalWorkspaceRuntime();
+	const nodesClient = runtime?.client ?? null;
+	const sandboxPill = useMemo(() => {
+		if (isConversation || !agent || !nodesClient || !isAgentSandboxState(agent.sandbox)) return undefined;
+		const sandbox = agent.sandbox;
+		const supported = nodesClient.hasCapability(node, "sandbox");
+		if (!supported) return undefined;
+		const command = (payload: AgentCommand) => nodesClient.commandAgent(node, agent.agentId, payload, { skipOptimistic: true });
+		const loadStatus = async (): Promise<SandboxStatusData | null> => {
+			const res = await command({ type: "sandbox_status" });
+			const data = (res?.data ?? null) as SandboxStatusData | null;
+			return data && isAgentSandboxState(data.status) ? data : null;
+		};
+		return (
+			<SandboxStatusPill
+				sandbox={sandbox}
+				supported={supported}
+				disabled={!connected}
+				onSetEnabled={async (enabled) => { await command({ type: "set_sandbox", enabled }); }}
+				onAllow={async (path, scope) => { await command({ type: "sandbox_allow", path, scope }); }}
+				onDeny={async (path) => { await command({ type: "sandbox_deny", path }); }}
+				onRefreshProbe={async () => { await nodesClient.nodeSandboxStatus(node, true); }}
+				onLoadStatus={loadStatus}
+			/>
+		);
+	}, [agent, connected, isConversation, node, nodesClient]);
+
 	const draftOptimisticPrompt = draft?.optimisticPrompt;
 	const onConsumeDraftOptimisticPrompt = draft?.onConsumeOptimisticPrompt;
 	useEffect(() => {
@@ -2572,6 +2602,7 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 							{...(isDraft && draft?.responseLanguage ? { responseLanguage: draft.responseLanguage } : {})}
 							{...(isDraft && draft?.onChangeResponseLanguage ? { onChangeResponseLanguage: draft.onChangeResponseLanguage } : {})}
 							{...(agent ? buildAgentLiveComposerProps({ agent, thread: liveThread, ctrl, onPrewarm, compact }) : {})}
+							{...(sandboxPill ? { sandboxPill } : {})}
 							{...(agent ? { onSelectContextCategory: setInspectedContextCategory } : {})}
 							{...(surfaceChips ? { surfaceChips } : {})}
 							{...(onDismissSurfaceChip ? { onDismissSurfaceChip } : {})}

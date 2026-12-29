@@ -123,6 +123,7 @@ import {
 	type ModelAuthType,
 	type NodeDiagnosticsResult,
 	type NodeEvent,
+	type NodeSandboxStatusResult,
 	type NodeUpgradeResult,
 	type NodeUpgradeStatusResult,
 	type ParsedPairLink,
@@ -1659,6 +1660,20 @@ export class NodesClient {
 		if (!channel) throw new Error("The node is not connected.");
 		const { result, requestId } = await channel.requestWithId("node.diagnostics", includeLogs ? { includeLogs: true } : {});
 		return { diagnostics: result, requestId };
+	}
+
+	/** Node command-sandbox status (`RFC-013` §9): backend probe + `sandbox.json` override state. Throws when disconnected, mirroring `nodeDiagnostics`. Capability gating stays in components. */
+	nodeSandboxStatus(node: string, refreshProbe = false): Promise<NodeSandboxStatusResult> {
+		const channel = this.channel(node);
+		if (!channel) throw new Error("The node is not connected.");
+		return channel.request("node.sandbox_status", refreshProbe ? { refreshProbe: true } : {});
+	}
+
+	/** Node command-sandbox config write (`RFC-013` §9): set/clear the node default or clear the `sandbox.json` override file. Throws when disconnected. */
+	nodeSandboxConfig(node: string, params: Requests["node.sandbox_config"]): Promise<NodeSandboxStatusResult> {
+		const channel = this.channel(node);
+		if (!channel) throw new Error("The node is not connected.");
+		return channel.request("node.sandbox_config", params);
 	}
 
 	// --- RFC-005 Browser & WebRTC Plane 1 Signaling ----------------------------------------------------------

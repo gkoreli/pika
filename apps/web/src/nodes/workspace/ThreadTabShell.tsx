@@ -2,6 +2,8 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { MarkdownFileResolverContext } from "../../components/Markdown";
 import { cx } from "../../components/ui";
 import { agentLabel, type AgentThreadState } from "../client";
+import { isAgentSandboxState } from "../contract";
+import { useOptionalWorkspaceRuntime } from "../runtime";
 import type {
 	AgentCommand,
 	AgentContextCategory,
@@ -22,6 +24,7 @@ import type { AgentMutationMeta } from "../optimistic-ledger";
 import { AgentStreamTargetProvider, useAgentStreamSource, useAgentThread, type AgentStreamSource } from "./AgentStreamContext";
 import { AgentDescendantOverlay, AgentHighlightsCard, AgentThreadTranscriptBody, buildAgentLiveComposerProps } from "./AgentThreadView";
 import { ComposerAlertBanner, ComposerDock, type ComposerDockHandle, type ComposerDockProps, type ComposerSent, type ComposerSubmitPayload, type HarnessSlashCommand } from "./ComposerDock";
+import { SandboxStatusPill, type SandboxStatusData } from "./SandboxStatusPill";
 import { DraftFolderPickerModal, DraftTargetHeader, useDraftTargetController, type DraftNodeOption, type DraftThreadSubmitParams } from "./DraftThreadView";
 import { ContextDetailsDialog } from "./hud/ContextDetailsDialog";
 import type { WorkspaceSummary } from "../../lib/types";
@@ -164,6 +167,33 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 
 	const draftController = useDraftTargetController({ ...props, nodeId: node, checkouts, providers, active: isDraft });
 	const ctrl = useAgentThreadController({ ...props, thread: liveThread, active: !isDraft, resetDraftOnSwitch: false, onCommand, storeOwnedOptimistic, composerRef });
+
+	const runtime = useOptionalWorkspaceRuntime();
+	const nodesClient = runtime?.client ?? null;
+	const sandboxPill = useMemo(() => {
+		if (isDraft || !agent || !nodesClient || !isAgentSandboxState(agent.sandbox)) return undefined;
+		const sandbox = agent.sandbox;
+		const supported = nodesClient.hasCapability(node, "sandbox");
+		if (!supported) return undefined;
+		const command = (payload: AgentCommand) => nodesClient.commandAgent(node, agent.agentId, payload, { skipOptimistic: true });
+		const loadStatus = async (): Promise<SandboxStatusData | null> => {
+			const res = await command({ type: "sandbox_status" });
+			const data = (res?.data ?? null) as SandboxStatusData | null;
+			return data && isAgentSandboxState(data.status) ? data : null;
+		};
+		return (
+			<SandboxStatusPill
+				sandbox={sandbox}
+				supported={supported}
+				disabled={!connected}
+				onSetEnabled={async (enabled) => { await command({ type: "set_sandbox", enabled }); }}
+				onAllow={async (path, scope) => { await command({ type: "sandbox_allow", path, scope }); }}
+				onDeny={async (path) => { await command({ type: "sandbox_deny", path }); }}
+				onRefreshProbe={async () => { await nodesClient.nodeSandboxStatus(node, true); }}
+				onLoadStatus={loadStatus}
+			/>
+		);
+	}, [agent, connected, isDraft, node, nodesClient]);
 
 	const [rollbackNudge, setRollbackNudge] = useState(false);
 	const [draftHeaderExiting, setDraftHeaderExiting] = useState(false);
@@ -443,6 +473,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 								{...(isDraft && draftController.responseLanguage ? { responseLanguage: draftController.responseLanguage } : {})}
 								{...(isDraft ? { onChangeResponseLanguage: draftController.handleResponseLanguageChange } : {})}
 								{...(isDraft ? {} : buildAgentLiveComposerProps({ agent, thread: liveThread, ctrl, onPrewarm, compact }))}
+								{...(sandboxPill ? { sandboxPill } : {})}
 								{...(!isDraft && agent ? { onSelectContextCategory: setInspectedContextCategory } : {})}
 								{...(surfaceChips ? { surfaceChips } : {})}
 								{...(onDismissSurfaceChip ? { onDismissSurfaceChip } : {})}

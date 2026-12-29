@@ -2,6 +2,7 @@ import { useId, useMemo, useState, type FormEvent } from "react";
 import { Button } from "../../components/ui-shadcn/button";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogTitle } from "../../components/ui-shadcn/dialog";
 import { Input } from "../../components/ui-shadcn/input";
+import { Switch } from "../../components/ui-shadcn/switch";
 import { FolderPathField, type FolderQuickRoot } from "../chrome/FolderPathField";
 import { homePath } from "../client";
 import { LIMITS, type AgentThinkingLevel, type Requests, type ServiceTier } from "../contract";
@@ -24,6 +25,8 @@ export function AgentSpawnDialog({
 	providers = [],
 	canManageProviders = false,
 	onConnectProvider,
+	sandboxSupported = false,
+	sandboxDefault,
 	onSpawn,
 	onCancel,
 }: {
@@ -37,6 +40,10 @@ export function AgentSpawnDialog({
 	providers?: readonly HarnessModelProvider[];
 	canManageProviders?: boolean;
 	onConnectProvider?: (providerId?: string) => void;
+	/** Show the command-sandbox toggle (node advertises the `sandbox` capability). */
+	sandboxSupported?: boolean;
+	/** Initial toggle state when supported; defaults to on. */
+	sandboxDefault?: boolean;
 	onSpawn: (params: Requests["agent.spawn"]) => Promise<void>;
 	onCancel: () => void;
 }) {
@@ -47,6 +54,12 @@ export function AgentSpawnDialog({
 	const [model, setModel] = useState<string | undefined>(() => prefs.lastModel?.modelId);
 	const [thinking, setThinking] = useState<AgentThinkingLevel | undefined>(() => prefs.lastThinking);
 	const [serviceTier, setServiceTier] = useState<ServiceTier | undefined>(() => prefs.lastServiceTier);
+	// P1-2: the switch must never LOOK "on" for a node whose effective default
+	// is off or unknown. `sandboxDefault` is the node's real default
+	// (diagnostics.defaultEnabled); only untouched state inherits it, and the
+	// switch position + label below always narrate the effective value.
+	const [sandboxEnabled, setSandboxEnabled] = useState(() => sandboxDefault ?? false);
+	const [sandboxTouched, setSandboxTouched] = useState(false);
 	const [busy, setBusy] = useState(false);
 	const [error, setError] = useState<string>();
 	const cwdId = useId();
@@ -93,6 +106,7 @@ export function AgentSpawnDialog({
 				...(effectiveThinking ? { thinking: effectiveThinking } : {}),
 				...(serviceTier ? { serviceTier } : {}),
 				...(defaultLanguage ? { language: defaultLanguage } : {}),
+				...(sandboxSupported && sandboxTouched ? { sandbox: sandboxEnabled } : {}),
 			});
 		} catch (failure) {
 			setError(errorMessage(failure));
@@ -219,6 +233,34 @@ export function AgentSpawnDialog({
 							)}
 						</div>
 					</div>
+					{sandboxSupported && (
+						<div className="flex items-center justify-between gap-3 rounded-xs border border-line bg-soft px-2.5 py-2" data-spawn-sandbox-row="">
+							<div className="min-w-0">
+								<div className="text-ui font-medium text-ink">Command sandbox</div>
+								<div className="text-meta text-muted" data-spawn-sandbox-state="">
+									{sandboxTouched
+										? sandboxEnabled
+											? "On for this session (explicit)."
+											: "Off for this session (explicit)."
+										: sandboxDefault === true
+											? "On by node default. Turning it off applies only to this session."
+											: sandboxDefault === false
+												? "Off by node default. Turning it on applies only to this session."
+												: "Uses the node default for this session."}
+								</div>
+							</div>
+							<Switch
+								aria-label="Command sandbox"
+								data-spawn-sandbox=""
+								checked={sandboxEnabled}
+								disabled={busy}
+								onCheckedChange={(checked) => {
+									setSandboxTouched(true);
+									setSandboxEnabled(checked);
+								}}
+							/>
+						</div>
+					)}
 					{error && (
 						<p role="alert" className="text-talk text-red" data-spawn-error="">
 							{error}

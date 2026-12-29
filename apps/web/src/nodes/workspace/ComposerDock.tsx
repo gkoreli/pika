@@ -416,6 +416,8 @@ export interface ComposerDockProps {
 	telemetry?: AgentTelemetrySnapshot;
 	sessionModes?: readonly string[];
 	botPermissionMode?: BotPermissionMode;
+	/** Optional slot rendered beside `ModeStatusPill` (e.g. `SandboxStatusPill`, `RFC-013` §9). */
+	sandboxPill?: ReactNode;
 	onToggleSwarm?: (nextEnabled: boolean) => void;
 	orchestrationState?: OrchestrationStateSnapshot;
 	onOpenSwarmBoard?: () => void;
@@ -494,6 +496,7 @@ export const ComposerDock = memo(function ComposerDock({
 	telemetry: propTelemetry,
 	sessionModes,
 	botPermissionMode,
+	sandboxPill,
 	onToggleSwarm,
 	orchestrationState,
 	onOpenSwarmBoard,
@@ -1633,6 +1636,7 @@ export const ComposerDock = memo(function ComposerDock({
 								</button>
 							))}
 
+						{sandboxPill}
 						{showModePill && (
 							<ModeStatusPill
 								sessionModes={sessionModes}

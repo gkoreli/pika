@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { SandboxDiagnosticRow } from "../components/settings/NodeSandboxSettingsPanel";
 import { BUTTON, Callout, cx, Dialog, Pill } from "../components/ui";
 import { NodeRequestError } from "./channel";
 import type { NodesClient } from "./client";
@@ -141,6 +142,13 @@ export function NodeDiagnosticsModal({ nodeId, nodeName, client, clientRole, onC
 								SDK delta coalescing ratio: <span className="font-mono text-ink">{coalescingRatio.toFixed(2)}×</span> (
 								{diagnostics.rawSdkDeltas} raw &rarr; {diagnostics.coalescedWsFrames} WS frames)
 							</div>
+						)}
+
+						{diagnostics.sandbox && (
+							<section>
+								<h3 className="mb-1.5 text-meta font-medium text-muted">Command sandbox</h3>
+								<SandboxDiagnosticRow diagnostic={diagnostics.sandbox} />
+							</section>
 						)}
 
 						<section>

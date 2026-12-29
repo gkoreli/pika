@@ -27,6 +27,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { uiIcon } from "../../components/icons";
 import { ScrollRootContext } from "../../components/Layout";
+import { SandboxDiagnosticRow } from "../../components/settings/NodeSandboxSettingsPanel";
 import { Callout, cx } from "../../components/ui";
 import { Button } from "../../components/ui-shadcn/button";
 import { agentLabel, homePath, type NodesClient, type NodeView, paneLabel } from "../client";
@@ -552,6 +553,13 @@ export function MachineCanvas({
 							</div>
 						</div>
 					</section>
+
+					{diagnostics?.sandbox && (
+						<section className="space-y-2" data-machine-sandbox="">
+							<h2 className="text-ui font-semibold text-ink">Command sandbox</h2>
+							<SandboxDiagnosticRow diagnostic={diagnostics.sandbox} />
+						</section>
+					)}
 
 					{/* Running & Active Agents */}
 					<section aria-labelledby="machine-agents-heading" data-machine-agents="">

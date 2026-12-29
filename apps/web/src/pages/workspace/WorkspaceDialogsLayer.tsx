@@ -20,7 +20,7 @@ import {
 	RemoveWorktreeDialog,
 	UndoToast,
 } from "../../nodes/chrome/OnDemand";
-import { agentLabel, type NodesClient, type NodesSnapshot, type NodeView, paneLabel } from "../../nodes/client";
+import { agentLabel, nodeHasCapability, type NodesClient, type NodesSnapshot, type NodeView, paneLabel } from "../../nodes/client";
 import { type AgentModelProviderCatalog, type Checkout, sanitize, type TerminalInfo } from "../../nodes/contract";
 import type { QuickOpenChatroomItem, QuickOpenConversationItem, QuickOpenThreadItem } from "../../nodes/QuickOpen";
 import { useMessageDrafts } from "../../nodes/message-drafts";
@@ -363,6 +363,7 @@ export function WorkspaceDialogsLayer(props: WorkspaceDialogsLayerProps) {
 					defaultCwd={placePath(spawningAgent.place) ?? homeOf(spawningAgent.node)}
 					providers={modelCatalogs.get(spawningAgent.node) ?? EMPTY_MODEL_PROVIDERS}
 					canManageProviders={client?.clientRole(spawningAgent.node) === "admin"}
+					sandboxSupported={nodeHasCapability(viewOf(spawningAgent.node), "sandbox")}
 					onConnectProvider={(providerId) => handleConnectProvider(spawningAgent.node, providerId)}
 					onSpawn={async (params) => {
 						const { node, place: targetPlace } = spawningAgent;
