@@ -8,14 +8,21 @@ import { TERMINAL_OPTIONS, TerminalView } from "../src/nodes/TerminalView";
 import { createCanvas2dStub } from "./setup";
 import { DEFAULT_HOME, makeTerminal } from "./support/workspace";
 
-class FakeFonts extends EventTarget implements FontSet {
+class FakeFonts implements FontSet {
 	loaded = false;
 	loads: string[] = [];
 	#pending: { resolve: () => void; reject: (error: Error) => void }[] = [];
+	#listeners = new Set<(event: Event) => void>();
 	load = (font: string) => (this.loads.push(font), new Promise<void>((resolve, reject) => this.#pending.push({ resolve, reject })));
 	check = () => this.loaded;
+	addEventListener = (_: "loadingdone", fn: () => void) => { this.#listeners.add(fn); };
+	removeEventListener = (_: "loadingdone", fn: () => void) => { this.#listeners.delete(fn); };
+	get listening() { return this.#listeners.size; }
 	async finish(error?: Error) { this.loaded = !error; for (const p of this.#pending.splice(0)) error ? p.reject(error) : p.resolve(); await Promise.resolve().then(() => {}); }
-	loadingDone(family: string) { this.dispatchEvent(Object.assign(new Event("loadingdone"), { fontfaces: [{ family }] })); }
+	loadingDone = (family: string = SYMBOLS_FONT) => {
+		const event = Object.assign(new Event("loadingdone"), { fontfaces: [{ family }] });
+		for (const fn of this.#listeners) fn(event);
+	};
 }
 
 describe("the symbols font", () => {
@@ -116,5 +123,6 @@ describe("TerminalView fonts", () => {
 		measure.mockClear();
 		fonts.loadingDone(SYMBOLS_FONT);
 		expect(measure).not.toHaveBeenCalled();
+		expect(fonts.listening).toBe(0);
 	});
 });
