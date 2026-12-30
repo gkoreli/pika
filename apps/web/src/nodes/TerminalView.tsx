@@ -217,8 +217,6 @@ export function TerminalView({
 	const rendererRef = useRef<RendererTracker | null>(null);
 	/** Fits the grid to the host now, when it shows; set while the terminal is mounted. */
 	const measureRef = useRef<() => void>(() => {});
-	/** The shell's directory from OSC 7 / 9;9 / 1337, when it reports one; else the pane's session or starting cwd. */
-	const reportedCwd = useRef<string | undefined>(undefined);
 
 	useEffect(() => {
 		const element = host.current!;
@@ -245,10 +243,11 @@ export function TerminalView({
 
 		const checker = new PathChecker((dir) => channel.request("fs.readDir", { path: dir }).then((result) => result.entries));
 		let asked: { at: number; cwd: Promise<string> } | undefined;
-		/** Where relative paths start: the shell's OSC 7 when it sends one, else `paneCwd`, asked at most every 2 s. */
-		const cwdNow = (): Promise<string> => {
+		/** Use the terminal's current directory report or `paneCwd`, asked at most every 2 s. */
+		const cwdNow = (t: Terminal): Promise<string> => {
 			const info = latest.current.terminal;
-			if (reportedCwd.current) return Promise.resolve(reportedCwd.current);
+			const cwd = osc7Path(t.workingDirectory);
+			if (cwd) return Promise.resolve(cwd);
 			const now = Date.now();
 			if (!asked || now - asked.at > 2_000) asked = { at: now, cwd: paneCwd((type, params) => channel.request(type, params), info) };
 			return asked.cwd;
@@ -300,6 +299,7 @@ export function TerminalView({
 		const applyToTerm = (activeTerm: Terminal, ops: ScreenOp[]) => {
 			for (const op of ops) {
 				if (op.op === "reset") {
+					asked = undefined;
 					activeTerm.reset();
 					activeTerm.applyGeometry({ cols: op.cols, rows: op.rows });
 				} else if (op.op === "write") activeTerm.write(op.data);
@@ -413,9 +413,9 @@ export function TerminalView({
 				openSearch.current();
 				return true;
 			});
-			const onPwd = t.onPwdChange((uri) => {
-				const path = osc7Path(uri);
-				if (path) reportedCwd.current = path;
+			// A cleared directory report ends the previous term.cwd cache, even within its two-second lifetime.
+			const onPwd = t.onPwdChange(() => {
+				asked = undefined;
 			});
 			const onData = t.onData(send);
 			const onProposal = t.onProposal(scheduleMeasure);
@@ -431,7 +431,7 @@ export function TerminalView({
 					const matches = line ? findPaths(line.text) : [];
 					if (!line || matches.length === 0) return callback(undefined);
 					const relative = matches.some((match) => !match.path.startsWith("/") && !match.path.startsWith("~"));
-					void (relative ? cwdNow() : Promise.resolve("/"))
+					void (relative ? cwdNow(t) : Promise.resolve("/"))
 						.then((cwd) => Promise.all(matches.map((match) => linkFor(line, match, cwd))))
 						.then(
 							(found) => {

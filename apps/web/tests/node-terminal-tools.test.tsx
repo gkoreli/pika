@@ -1,5 +1,5 @@
-import { Terminal, type SearchResults } from "@gkoreli/ghostty-vt-js";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { Terminal, type ILink, type SearchResults } from "@gkoreli/ghostty-vt-js";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { createHash } from "node:crypto";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { countedTitle, paneCounts, PaneAlerts, type PaneScreen } from "../src/nodes/alerts";
@@ -15,7 +15,7 @@ import { findPaths, PathChecker, resolvePath } from "../src/nodes/links";
 import { clipboardImage, pasteText, shellQuote } from "../src/nodes/paste";
 import { QuickOpen } from "../src/nodes/QuickOpen";
 import { Sha256 } from "../src/nodes/sha256";
-import { TERMINAL_OPTIONS } from "../src/nodes/TerminalView";
+import { TERMINAL_OPTIONS, TerminalView } from "../src/nodes/TerminalView";
 import { UploadCancelled, uploadFiles, uploadName, type UploadRequest } from "../src/nodes/upload";
 import { FakeFs } from "./support/fakeFs";
 import { FakeNode, nodeCrypto, settle } from "./support/fakeNode";
@@ -499,6 +499,45 @@ describe("terminal search and file links", () => {
 		await new Promise<void>((resolve) => t.write(text, resolve));
 		return { t, host, results };
 	}
+
+	it("opens relative files against the current report and falls back after the program clears it", async () => {
+		const terminal = term("cwd");
+		let cwd = "/fallback";
+		const registered = vi.spyOn(Terminal.prototype, "registerLinkProvider");
+		const onOpenFile = vi.fn();
+		const channel = {
+			request: async (type: string) => {
+				if (type === "term.attach") return { terminal, snapshot: { data: "", cols: 40, rows: 5, outputSequence: 0 } };
+				if (type === "term.cwd") return { cwd };
+				if (type === "fs.readDir") return { entries: [{ name: "file.ts", kind: "file" }] };
+				throw new Error(type);
+			},
+			notify: async () => {},
+			onEvent: () => () => {},
+		} as unknown as NodeChannel;
+		const view = render(<TerminalView channel={channel} terminal={terminal} home={DEFAULT_HOME} theme="dark" onKill={() => {}} onOpenFile={onOpenFile} />);
+		try {
+			await waitFor(() => expect(registered).toHaveBeenCalledOnce());
+			const t = registered.mock.contexts[0] as Terminal;
+			const provider = registered.mock.calls[0]![0];
+			const click = async (report: string) => {
+				await new Promise<void>((done) => t.write(report + "\rfile.ts:2:3", done));
+				await waitFor(() => expect(t.lineText(0)?.text.trimEnd()).toBe("file.ts:2:3"));
+				const links = await new Promise<ILink[] | undefined>((done) => provider.provideLinks(0, done));
+				links?.[0]?.activate(new MouseEvent("click", { ctrlKey: true }));
+			};
+			await click("\x1b]7;file:///a%20b\x07");
+			await click("\x1b]7;\x07");
+			await click("\x1b]9;9;/elsewhere\x07");
+			cwd = "/after-reset";
+			await click("\x1bc");
+			const at = { line: 2, column: 3 };
+			expect(onOpenFile.mock.calls).toEqual([["/a b/file.ts", at], ["/fallback/file.ts", at], ["/elsewhere/file.ts", at], ["/after-reset/file.ts", at]]);
+		} finally {
+			view.unmount();
+			registered.mockRestore();
+		}
+	});
 
 	it("maps a file path and its location after a grapheme to the painted columns", async () => {
 		const { t, host } = await openSearch("🐝 e\u0301 src/文.ts:12:3");
